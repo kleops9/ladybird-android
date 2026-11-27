@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.2 (2026-11-27)
+
 ### Changed
 - About says that the app is a hobby project, made with Claude Code.
 

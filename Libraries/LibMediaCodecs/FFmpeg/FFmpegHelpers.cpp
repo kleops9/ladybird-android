@@ -6,6 +6,7 @@
 
 #include <AK/ScopeGuard.h>
 #include <LibMediaCodecs/CodedFrame.h>
+#include <LibMediaCodecs/Codecs/H264.h>
 
 #include "FFmpegHelpers.h"
 
@@ -31,6 +32,18 @@ DecoderErrorOr<void> set_codec_initialization_data(FFmpegFunctions const& functi
     parameters->extradata_size = static_cast<int>(codec_initialization_data.size());
     codec_initialization_data.copy_to({ parameters->extradata, codec_initialization_data.size() });
     memset(parameters->extradata + codec_initialization_data.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+#if defined(AK_OS_ANDROID)
+    // Android's decoders are configured with the size of the frames, which FFmpeg leaves to the demuxer to tell.
+    if (codec_id == CodecID::H264) {
+        if (auto parameter_sets = Codecs::H264::parse_parameter_sets_from_configuration_record(codec_initialization_data); parameter_sets.has_value() && !parameter_sets->sequence.is_empty()) {
+            if (auto sequence_parameter_set = Codecs::H264::parse_sequence_parameter_set(parameter_sets->sequence.first()); sequence_parameter_set.has_value()) {
+                parameters->width = static_cast<int>(sequence_parameter_set->width);
+                parameters->height = static_cast<int>(sequence_parameter_set->height);
+            }
+        }
+    }
+#endif
 
     if (functions.avcodec_parameters_to_context(&codec_context, parameters) < 0)
         return DecoderError::with_description(DecoderErrorCategory::Memory, "Failed to apply codec initialization data to FFmpeg codec"sv);

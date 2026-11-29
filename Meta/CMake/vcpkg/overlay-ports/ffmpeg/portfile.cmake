@@ -294,6 +294,10 @@ if("ladybird-components" IN_LIST FEATURES)
     if("vulkan" IN_LIST FEATURES)
         set(OPTIONS "${OPTIONS} --enable-decoder=av1 --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-libdrm")
     endif()
+    # Android's own decoders, for the formats that the other platforms' systems decode.
+    if(VCPKG_CMAKE_SYSTEM_NAME STREQUAL "Android")
+        set(OPTIONS "${OPTIONS} --enable-decoder=h264_mediacodec,aac_mediacodec")
+    endif()
 endif()
 
 if("swscale" IN_LIST FEATURES)

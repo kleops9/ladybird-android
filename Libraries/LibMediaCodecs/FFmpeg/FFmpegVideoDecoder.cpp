@@ -23,6 +23,13 @@ Optional<DecoderCapabilities> FFmpegVideoDecoder::capabilities(FFmpegFunctions c
         return {};
     if (!functions.avcodec_find_decoder(functions.ffmpeg_codec_id(codec.codec_id())))
         return {};
+#if defined(AK_OS_ANDROID)
+    // H.264 is decoded by the device, and few devices go beyond 8 bits with 4:2:0 chroma, which are the profiles up to High.
+    if (codec.codec_id() == CodecID::H264) {
+        if (auto parameters = codec.h264_parameters(); parameters.has_value() && parameters->profile_idc > 100)
+            return {};
+    }
+#endif
     return DecoderCapabilities { .smooth = true, .power_efficient = false };
 }
 
@@ -157,6 +164,7 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> FFmpegVideoDecoder::take_next_output(C
     auto pixel_format = static_cast<AVPixelFormat>(m_frame->format);
     auto bit_depth = [&]() -> Optional<u8> {
         switch (pixel_format) {
+        case AV_PIX_FMT_NV12:
         case AV_PIX_FMT_YUV420P:
         case AV_PIX_FMT_YUV422P:
         case AV_PIX_FMT_YUV444P:
@@ -187,6 +195,7 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> FFmpegVideoDecoder::take_next_output(C
 
     auto subsampling = [&] {
         switch (pixel_format) {
+        case AV_PIX_FMT_NV12:
         case AV_PIX_FMT_YUV420P:
         case AV_PIX_FMT_YUV420P10:
         case AV_PIX_FMT_YUV420P12:
@@ -249,6 +258,24 @@ DecoderErrorOr<void> FFmpegVideoDecoder::copy_pending_frame_into(Gfx::YUVData& y
                 buffers[plane].fill(static_cast<u8>(neutral_chroma));
             else
                 buffers[plane].reinterpret<u16>().fill(static_cast<u16>(neutral_chroma));
+            continue;
+        }
+
+        if (plane > 0 && pixel_format == AV_PIX_FMT_NV12) {
+            // NV12 has one plane of chroma, where the U and V samples take turns.
+            if (m_frame->linesize[1] < 0)
+                return DecoderError::with_description(DecoderErrorCategory::NotImplemented, "Reversed scanlines are not supported"sv);
+            auto width = plane_sizes[plane].width();
+            auto height = plane_sizes[plane].height();
+            VERIFY(m_frame->data[1] != nullptr);
+            VERIFY(width * 2 <= static_cast<size_t>(m_frame->linesize[1]));
+            VERIFY(buffers[plane].size() >= width * height);
+            for (size_t row = 0; row < height; row++) {
+                auto const* source = m_frame->data[1] + (row * static_cast<size_t>(m_frame->linesize[1])) + (plane - 1);
+                auto* destination = buffers[plane].data() + (row * width);
+                for (size_t column = 0; column < width; column++)
+                    destination[column] = source[column * 2];
+            }
             continue;
         }
 

@@ -7,6 +7,9 @@ made.
 
 ## Unreleased
 
+### Fixed
+- Videos in the H.264 format with AAC sound, which most sites use, play: Android's own decoders decode them.
+
 ## 0.1.3 (2026-11-29)
 
 ### Changed

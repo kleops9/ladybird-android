@@ -19,6 +19,14 @@ Download the APK of the [latest release](https://github.com/kleops9/ladybird-and
 it to install it. Android asks once to allow installing apps from your browser or file manager. It needs a 64-bit ARM
 phone with Android 11 or later. New releases install over the old one.
 
+To get updates on your phone, use one of these. Both install the same APKs, signed with the same key:
+- **F-Droid:** add the repository `https://kleops9.github.io/ladybird-android-fdroid/repo` in the F-Droid app, under
+  Settings › Repositories. Its fingerprint is
+  `E51AAFCA96A6CCCB85EAE737E1307A01A5ACBDB58A1999BE242C25B7C2042D0F`. This is the project's own repository: the app
+  isn't in F-Droid's main one.
+- **[Obtainium](https://obtainium.imranr.dev):** add `https://github.com/kleops9/ladybird-android`, and turn on
+  "Include prereleases", as all releases are prereleases while the port is in alpha.
+
 The [changelog](UI/Android/CHANGELOG.md) lists what each release brings and what doesn't work yet.
 
 ## What's here

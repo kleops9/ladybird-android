@@ -1,0 +1,22 @@
+<p>Ladybird for Android is an unofficial Android port of <a href="https://ladybird.org">Ladybird</a>, the truly independent web browser, with a novel engine based on web standards and no code borrowed from other browsers.</p>
+
+<p><b>This is alpha software.</b> Expect sites that don't work, and crashes. The port is made outside the Ladybird project, which doesn't support it. It's a hobby project, made in spare time together with Claude Code, Anthropic's AI coding assistant. There's no guarantee of support, though reports and suggestions are welcome.</p>
+
+<p><b>Browsing</b></p>
+<ul>
+<li>Tabs with a tab switcher, incognito tabs, and swiping sideways on the browser bar to switch tabs</li>
+<li>A new tab page with your most visited sites, plus history, bookmarks, downloads, find in page, sharing and zoom</li>
+<li>Pull to refresh, Android's own fling scrolling, and pinch to zoom</li>
+<li>Light and dark themes; in dark mode, sites without a dark theme of their own are darkened</li>
+</ul>
+
+<p><b>Privacy</b></p>
+<ul>
+<li>Ad and tracker blocking with EasyList, EasyPrivacy and other filter lists, lists of your own and your own rules</li>
+<li>Global Privacy Control</li>
+<li>Encrypted DNS with Cloudflare, Quad9, Google or a server of your own</li>
+</ul>
+
+<p>Only 64-bit ARM phones running Android 11 or later are supported.</p>
+
+<p>The source code, and a place to report problems, is at <a href="https://github.com/kleops9/ladybird-android">github.com/kleops9/ladybird-android</a>.</p>

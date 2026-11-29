@@ -5,10 +5,11 @@
 #   UI/Android/release.sh <version> [--publish]
 #
 # 1. Checks that the tree is clean and that CHANGELOG.md has notes under "## Unreleased".
-# 2. Turns those notes into the section of <version>, sets the version in version.properties, commits both, and tags
-#    the commit v<version>.
+# 2. Turns those notes into the section of <version> and the store listing's changelog, sets the version in
+#    version.properties, commits them, and tags the commit v<version>.
 # 3. Builds the native code (build-native.sh) and a release APK, Build/release/Ladybird-<version>-arm64-v8a.apk.
 # 4. With --publish, pushes the commit and the tag, and makes a GitHub prerelease with the APK and the version's notes.
+#    Then it updates the F-Droid repository (fdroid-repo.sh), if this computer has one.
 #
 # The APK is signed with the key that LADYBIRD_KEYSTORE names (see build.gradle.kts). The script reads those variables
 # from ~/.config/ladybird-android/signing.env, or the file LADYBIRD_SIGNING_ENV names, if there's one. Without a key,
@@ -56,7 +57,11 @@ fi
 DATE=$(date +%Y-%m-%d)
 sed -i "s/^## Unreleased$/## Unreleased\n\n## $VERSION ($DATE)/" "$CHANGELOG"
 sed -i "s/^version=.*/version=$VERSION/" "$SCRIPT_DIR/version.properties"
-git add "$CHANGELOG" "$SCRIPT_DIR/version.properties"
+# The store listing's changelog is plain text, and F-Droid shows 500 characters of it.
+VERSION_CODE=$(echo "$VERSION" | awk -F. '{ print $1 * 1000000 + $2 * 1000 + $3 }')
+STORE_CHANGELOG="$SCRIPT_DIR/fastlane/metadata/android/en-US/changelogs/$VERSION_CODE.txt"
+echo "$NOTES" | sed -e '/^### /d' -e 's/`//g' -e 's/\[\([^]]*\)\]([^)]*)/\1/g' | cat -s | sed -e '/./,$!d' > "$STORE_CHANGELOG"
+git add "$CHANGELOG" "$SCRIPT_DIR/version.properties" "$STORE_CHANGELOG"
 git commit -q -m "Android: Release $VERSION"
 git tag -a "$TAG" -m "Ladybird for Android $VERSION"
 echo "Tagged $TAG."
@@ -91,4 +96,7 @@ if [ "$PUBLISH" = yes ]; then
         "$NOTES" "$(basename "$APK")" "$SHA256" > Build/release/notes-$VERSION.md
     gh release create "$TAG" --verify-tag --prerelease --title "Ladybird for Android $VERSION" \
         --notes-file "Build/release/notes-$VERSION.md" "$APK"
+    if [ -f "${LADYBIRD_FDROID_DIR:-$HOME/.config/ladybird-android/fdroid}/config.yml" ]; then
+        "$SCRIPT_DIR/fdroid-repo.sh" --publish
+    fi
 fi

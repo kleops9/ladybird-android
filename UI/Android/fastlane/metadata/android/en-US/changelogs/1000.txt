@@ -1,0 +1,1 @@
+The first public alpha. It runs the Ladybird engine as of November 2026, with a browser interface made for Android: tabs, incognito tabs, history, bookmarks, downloads, pull to refresh, light and dark themes, ad and tracker blocking, Global Privacy Control and encrypted DNS.

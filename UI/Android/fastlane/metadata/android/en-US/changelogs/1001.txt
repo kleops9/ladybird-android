@@ -1,0 +1,1 @@
+About › Licenses opens the licenses of Ladybird and the software it includes, and their notice now says where the source code of this app is.

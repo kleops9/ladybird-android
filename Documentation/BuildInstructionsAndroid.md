@@ -97,8 +97,26 @@ export LADYBIRD_KEYSTORE_PASSWORD="..."
 export LADYBIRD_KEY_PASSWORD="..."
 ```
 
-Without a key, the script signs with the Android SDK's development key. Android only installs a new release over an old one signed with the same key, so a project's releases
-should always be signed with the same one.
+Without a key, the script signs with the Android SDK's development key. Android only installs a new release over an old
+one signed with the same key, so a project's releases should always be signed with the same one.
+
+### The F-Droid repository
+
+The project's own F-Droid repository, https://kleops9.github.io/ladybird-android-fdroid/repo, offers the APKs of the
+newest three GitHub releases. The store listing it shows is in
+[UI/Android/fastlane](../UI/Android/fastlane/metadata/android/en-US). `release.sh --publish` updates it, and it can be
+updated by itself:
+
+```sh
+UI/Android/fdroid-repo.sh            # Builds it in ~/.config/ladybird-android/fdroid
+UI/Android/fdroid-repo.sh --publish  # Also pushes it to GitHub Pages
+```
+
+This needs [fdroidserver](https://f-droid.org/docs/Installing_the_Server_and_Repo_Tools/), a JDK's `jar` and
+`jarsigner` (on the `PATH`, or in `JAVA_HOME`), and `config.yml` and `keystore.p12` in
+`~/.config/ladybird-android/fdroid` (or `LADYBIRD_FDROID_DIR`), which `fdroid init` makes. Keep both safe: people who
+added the repository only accept an index signed with that key. GitHub doesn't take files over 100 MB, which is a limit
+on the size of the APK.
 
 ## Following upstream
 

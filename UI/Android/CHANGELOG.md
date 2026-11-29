@@ -11,6 +11,9 @@ made.
 - The Ladybird engine as of 29 November 2026.
 - The app no longer contains Android Studio's default launcher icons, which no supported phone showed.
 
+### Known limitations
+- Sites can't use passkeys or security keys: such requests are refused.
+
 ## 0.1.2 (2026-11-27)
 
 ### Changed

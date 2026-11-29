@@ -44,7 +44,11 @@ ninja -C "$BUILD_DIR" ladybird $HELPERS
 JNI_DIR="$SCRIPT_DIR/build/prebuilt-jni/$ABI"
 rm -rf "$JNI_DIR"
 mkdir -p "$JNI_DIR"
-find "$BUILD_DIR/lib" -maxdepth 1 -name '*.so' -exec cp {} "$JNI_DIR/" \;
+# Only the ones this build uses: the directory can hold libraries of an earlier one, under names they no longer have.
+cp "$BUILD_DIR/lib/libladybird.so" "$JNI_DIR/"
+ninja -C "$BUILD_DIR" -t inputs ladybird $HELPERS | grep -E '^lib/[^/]+\.so$' | while read -r library; do
+    cp "$BUILD_DIR/$library" "$JNI_DIR/"
+done
 case "$ABI" in
     arm64-v8a) TRIPLE=aarch64-linux-android ;;
     x86_64) TRIPLE=x86_64-linux-android ;;

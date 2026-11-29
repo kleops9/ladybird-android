@@ -43,7 +43,7 @@ HubConnection* HubConnection::the_if_connected()
 
 ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& native_library_directory, Hub::UIInfo const& ui_info, Vector<ByteString> extra_arguments)
 {
-    auto hub_path = ByteString::formatted("{}/libHub.so", native_library_directory);
+    auto hub_path = ByteString::formatted("{}/libladybird-hub.so", native_library_directory);
 
     IPC::MessageBuffer ui_info_buffer;
     IPC::Encoder encoder { ui_info_buffer };
@@ -58,7 +58,7 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
     arguments.extend(move(extra_arguments));
 
     Core::ProcessSpawnOptions spawn_options {
-        .name = "Hub"sv,
+        .name = "ladybird-hub"sv,
         .executable = hub_path,
         .die_with_parent = true,
         .arguments = arguments,
@@ -296,6 +296,28 @@ void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16S
 void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem> items)
 {
     FOR_VIEW(view_id, did_request_select_dropdown(items));
+}
+
+// The UI has no prompts for passkeys and security keys, so it answers that the user chose none. Without an answer, the
+// page would wait for one.
+void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind, String, Vector<Utf16String>)
+{
+    async_view_answer_passkey_choice(view_id, answer_id, {});
+}
+
+void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind, String)
+{
+    async_view_answer(view_id, answer_id, false);
+}
+
+void HubConnection::view_request_security_key_pin(u64 view_id, u64 answer_id, WebView::SecurityKeyPinPromptReason, String)
+{
+    async_view_answer_security_key_pin(view_id, answer_id, {});
+}
+
+void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64, Utf16String)
+{
+    async_spell_checker_found_text_replacement(request_id, {});
 }
 
 void HubConnection::view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count)

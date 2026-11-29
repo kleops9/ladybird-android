@@ -49,6 +49,7 @@
 #include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -186,11 +187,9 @@ static void install_async_wait_hooks(JS::VM& vm)
     hooks.wake = [](void* context, JS::AsyncWaitQueue const* queue) {
         auto reference = make<AsyncWaitQueueReference>(queue);
         auto& weak_loop = static_cast<AsyncWaitEventLoop*>(context)->loop;
-        if (auto loop = weak_loop->take()) {
-            loop->deferred_invoke([reference = move(reference)] {
-                JS::VM::dispatch_async_wait_queue(reference->queue);
-            });
-        }
+        weak_loop->deferred_invoke([reference = move(reference)] {
+            JS::VM::dispatch_async_wait_queue(reference->queue);
+        });
     };
     hooks.destroy = [](void* context) {
         delete static_cast<AsyncWaitEventLoop*>(context);
@@ -242,6 +241,7 @@ void initialize_agent(HTML::AgentType type)
     if (type == HTML::AgentType::SimilarOriginWindow) {
         VERIFY(!main_thread_vm_ptr());
         main_thread_vm_ptr() = new_vm;
+        DOM::register_rust_rooted_node_lists();
     } else {
         ++s_worker_agent_count;
         ladybird_did_start_short_lived_thread();

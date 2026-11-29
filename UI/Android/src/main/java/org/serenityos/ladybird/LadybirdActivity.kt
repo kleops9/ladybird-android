@@ -2253,7 +2253,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     companion object {
         // Used to load the 'ladybird' library on application startup.
         init {
-            System.loadLibrary("Ladybird")
+            System.loadLibrary("ladybird")
         }
 
         /** Public DNS resolvers that answer over TLS, by the addresses their certificates name. */

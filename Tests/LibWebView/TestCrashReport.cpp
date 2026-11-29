@@ -15,6 +15,7 @@
 #include <LibTest/TestCase.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/ProcessManager.h>
+#include <LibWebView/SystemDescription.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -271,6 +272,26 @@ TEST_CASE(reports_of_processes_without_platform_features_say_so)
     EXPECT(StringView { contents }.contains("\nPlatform features: []\n"sv));
 }
 
+TEST_CASE(reports_say_what_kind_of_system_crashed)
+{
+    cleanup();
+    ScopeGuard guard = cleanup;
+    StringBuilder system;
+    WebView::append_system_for_report(system, WebView::describe_system_for_report());
+    EXPECT(system.string_view().contains("Install method: "sv));
+
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    MUST(report->save(SIGSEGV, test_directory()));
+    auto paths = report_paths();
+    EXPECT_EQ(paths.size(), 1u);
+    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
+    auto contents = MUST(file->read_until_eof());
+    EXPECT(StringView { contents }.contains(system.string_view()));
+
+    // A browser records the same before it can crash, for the launch that formats its report.
+    EXPECT(WebView::CrashReport::describe_current_build(WebView::ProcessType::Browser).contains(system.string_view()));
+}
+
 TEST_CASE(invalid_frame_lengths_are_ignored)
 {
     cleanup();
@@ -361,7 +382,8 @@ TEST_CASE(helper_process_names)
         auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
         auto contents = MUST(file->read_until_eof());
         auto basename = LexicalPath::basename(path);
-        auto name = basename.substring_view(21).split_view('-')[0];
+        // NB: A name is the timestamp, a dash, the process name, a dash, six characters and the extension.
+        auto name = basename.substring_view(21, basename.length() - 21 - 11);
         EXPECT(StringView { contents }.contains(ByteString::formatted("Process: {}\n", name)));
     }
 }

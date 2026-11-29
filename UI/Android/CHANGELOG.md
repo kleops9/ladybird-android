@@ -8,6 +8,7 @@ made.
 ## Unreleased
 
 ### Changed
+- The Ladybird engine as of 29 November 2026.
 - The app no longer contains Android Studio's default launcher icons, which no supported phone showed.
 
 ## 0.1.2 (2026-11-27)

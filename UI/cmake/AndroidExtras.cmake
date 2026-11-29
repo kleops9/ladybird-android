@@ -23,8 +23,13 @@ add_dependencies(ladybird archive-assets)
 function(set_android_helper_process_properties)
     set(helpers_dir "${LADYBIRD_SOURCE_DIR}/UI/Android/build/helpers/${ANDROID_ABI}")
     foreach (helper IN LISTS ARGN)
+        # The other processes look for a helper by the name of its executable, which isn't always that of its target.
+        get_target_property(executable_name ${helper} OUTPUT_NAME)
+        if (NOT executable_name)
+            set(executable_name ${helper})
+        endif()
         set_target_properties(${helper} PROPERTIES
-            OUTPUT_NAME "lib${helper}"
+            OUTPUT_NAME "lib${executable_name}"
             SUFFIX ".so"
             RUNTIME_OUTPUT_DIRECTORY "${helpers_dir}"
         )

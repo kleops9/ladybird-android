@@ -6,10 +6,12 @@
 
 #include <AK/ByteString.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
 #include <LibGfx/Font/SystemFontMatcher.h>
 #include <android/font.h>
 #include <android/system_fonts.h>
+#include <harfbuzz/hb.h>
 
 // Android lists its fonts in /system/etc/fonts.xml, in the order that it falls back through them, and the NDK reads that
 // list for us. AFontMatcher would match code points the way Android does, but it needs the fonts that the Java side of an
@@ -80,7 +82,12 @@ bool face_covers(Face const& face, u32 code_point)
     if (!file.has_value())
         return false;
     auto typeface = load(*file);
-    return !typeface.is_error() && typeface.value()->glyph_id_for_code_point(code_point) != 0;
+    if (typeface.is_error())
+        return false;
+    auto* font = hb_font_create(typeface.value()->harfbuzz_typeface());
+    ScopeGuard destroy_font = [&] { hb_font_destroy(font); };
+    hb_codepoint_t glyph_id = 0;
+    return hb_font_get_nominal_glyph(font, code_point, &glyph_id) && glyph_id != 0;
 }
 
 }

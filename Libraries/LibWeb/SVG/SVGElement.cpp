@@ -38,8 +38,6 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGElement);
-
 struct SVGElement::RareData final : DOM::Element::RareData {
     AK_ALLOC_WITH_KMALLOC;
 
@@ -75,8 +73,8 @@ void SVGElement::set_corresponding_element(Badge<SVGUseElement>, SVGElement& cor
     static_cast<RareData&>(corresponding_element.ensure_rare_data()).element_instances.set(*this);
 }
 
-SVGElement::SVGElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : Element(document, move(qualified_name))
+SVGElement::SVGElement(DOM::RustMadePrefix prefix)
+    : Element(prefix)
 {
 }
 
@@ -685,8 +683,7 @@ void SVGElement::remove_from_use_element_that_reference_this()
     for (auto& use_element : document().svg_use_elements()) {
         // Use elements that are part of the same subtree removal may still be registered, since removal hooks run
         // after the subtree has been detached. They are no longer reachable from the document and should not be
-        // notified. NB: This must check the tree structure, not Node::is_connected(), because the connected flag of
-        // nodes later in tree order has not been updated yet when we get here.
+        // notified.
         if (!use_element.root().is_document())
             continue;
         use_element.svg_element_removed(*this);

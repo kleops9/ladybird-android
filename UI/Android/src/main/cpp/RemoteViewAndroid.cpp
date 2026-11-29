@@ -225,7 +225,7 @@ void RemoteViewAndroid::pinch(float focus_x, float focus_y, float scale_delta, b
 
 void RemoteViewAndroid::find_in_page(Utf16String const& query)
 {
-    HubConnection::the().async_view_find_in_page(m_view_id, query, CaseSensitivity::CaseInsensitive, true);
+    HubConnection::the().async_view_find_in_page(m_view_id, query, CaseSensitivity::CaseInsensitive);
 }
 
 void RemoteViewAndroid::find_in_page_next()

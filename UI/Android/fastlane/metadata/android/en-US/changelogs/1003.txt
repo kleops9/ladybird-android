@@ -1,0 +1,4 @@
+- The Ladybird engine as of 29 November 2026.
+- The app no longer contains Android Studio's default launcher icons, which no supported phone showed.
+
+- Sites can't use passkeys or security keys: such requests are refused.

@@ -458,3 +458,63 @@ TEST_CASE(media_session_position_and_supported_action_changes_are_published)
     fixture.coordinator.handle_action(MediaSessionAction::Play);
     EXPECT_EQ(actions, 1u);
 }
+
+TEST_CASE(media_session_pauses_every_playing_source_and_resumes_those)
+{
+    CoordinatorFixture fixture;
+    static constexpr MediaSessionSource source_c { 3, Web::PageId { 3 } };
+    auto playing = playing_state();
+    auto paused = playing_state();
+    paused.playback_state = MediaSessionPlaybackState::Paused;
+
+    struct Action {
+        MediaSessionSource source;
+        MediaSessionAction action;
+        bool operator==(Action const&) const = default;
+    };
+    Vector<Action> actions;
+    fixture.coordinator.on_action = [&](MediaSessionSource source, MediaSessionAction action, auto, auto, auto) {
+        actions.append({ source, action });
+    };
+    auto expect_actions = [&](Vector<Action> const& expected) {
+        EXPECT(actions == expected);
+        actions.clear();
+    };
+    using ResumeLater = WebView::MediaSessionCoordinator::ResumeLater;
+
+    fixture.coordinator.update(source_a, playing, {});
+    fixture.coordinator.update(source_b, playing, {});
+    fixture.coordinator.update(source_c, paused, {});
+
+    // What was paused already stays paused.
+    fixture.coordinator.pause_all(ResumeLater::Yes);
+    expect_actions({ { source_a, MediaSessionAction::Pause }, { source_b, MediaSessionAction::Pause } });
+    fixture.coordinator.update(source_a, paused, {});
+    fixture.coordinator.update(source_b, paused, {});
+    fixture.coordinator.resume_paused();
+    expect_actions({ { source_a, MediaSessionAction::Play }, { source_b, MediaSessionAction::Play } });
+
+    // Resuming happens once.
+    fixture.coordinator.resume_paused();
+    expect_actions({});
+
+    // A source that goes away meanwhile isn't resumed.
+    fixture.coordinator.update(source_a, playing, {});
+    fixture.coordinator.update(source_b, playing, {});
+    fixture.coordinator.pause_all(ResumeLater::Yes);
+    actions.clear();
+    fixture.coordinator.update(source_a, paused, {});
+    fixture.coordinator.remove(source_b);
+    fixture.coordinator.update(source_b, paused, {});
+    fixture.coordinator.resume_paused();
+    expect_actions({ { source_a, MediaSessionAction::Play } });
+
+    // Pausing for good also forgets what would have been resumed.
+    fixture.coordinator.update(source_a, playing, {});
+    fixture.coordinator.pause_all(ResumeLater::Yes);
+    fixture.coordinator.update(source_a, paused, {});
+    fixture.coordinator.pause_all(ResumeLater::No);
+    actions.clear();
+    fixture.coordinator.resume_paused();
+    expect_actions({});
+}

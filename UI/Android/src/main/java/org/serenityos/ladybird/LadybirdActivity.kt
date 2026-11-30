@@ -22,6 +22,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
@@ -83,6 +84,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private lateinit var resourceDir: String
     private lateinit var store: BrowserStore
     private lateinit var downloads: Downloads
+    private val audioFocus by lazy { AudioFocus(applicationContext, { nativePauseAllMedia(it) }, { nativeResumePausedMedia() }) }
     private var timerService = TimerExecutorService()
 
     private val tabs = mutableListOf<Tab>()
@@ -136,6 +138,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         downloads = Downloads(this)
         applyNightMode()
         setDarkMode(isNight)
+        // The volume keys change how loud pages are, also while nothing plays.
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         buildUi()
@@ -181,6 +185,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         unregisterReceiver(downloadReceiver)
+        audioFocus.abandon()
         for (tab in tabs)
             tab.close()
         tabs.clear()
@@ -2233,6 +2238,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
+    /** Media started playing in the first tab or stopped playing in the last one. */
+    private fun onMediaPlayingChanged(isAnyPlaying: Boolean) = audioFocus.onPlayingChanged(isAnyPlaying)
+
     private val hubDownloadsAnnounced = mutableSetOf<Long>()
 
     private external fun initNativeCode(
@@ -2243,6 +2251,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun setDarkMode(dark: Boolean)
     private external fun nativeSettingsJson(): String
     private external fun nativeUpdateSettings(changes: String)
+    private external fun nativePauseAllMedia(resumeLater: Boolean)
+    private external fun nativeResumePausedMedia()
 
     /** The engine's own settings, which the Hub keeps, as on desktop. */
     private val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }

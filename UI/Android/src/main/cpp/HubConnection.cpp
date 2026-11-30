@@ -147,6 +147,11 @@ void HubConnection::download_updated(Hub::DownloadState download)
     AndroidApplication::download_changed(download);
 }
 
+void HubConnection::media_is_any_playing_change(bool is_any_playing)
+{
+    AndroidApplication::media_playing_changed(is_any_playing);
+}
+
 #define FOR_VIEW(view_id, action)                       \
     do {                                                \
         if (auto* view = RemoteViewAndroid::find(view_id)) \

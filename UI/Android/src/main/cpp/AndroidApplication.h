@@ -17,6 +17,7 @@ struct AndroidApplication {
     static void set_clipboard_text(String const&);
     static String clipboard_text();
     static void download_changed(Hub::DownloadState const&);
+    static void media_playing_changed(bool is_any_playing);
 };
 
 }

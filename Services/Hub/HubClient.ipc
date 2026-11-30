@@ -269,6 +269,8 @@ endpoint HubClient
     notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) =|
     notification_close(u64 id) =|
     media_session_update(Optional<Web::MediaSession::MediaSessionState> state) =|
+    // Whether media plays in any view, for the app to take and give up Android's audio focus.
+    media_is_any_playing_change(bool is_any_playing) =|
     geolocation_start() =|
     geolocation_request_position(u64 id) =|
     geolocation_cancel_position_request(u64 id) =|

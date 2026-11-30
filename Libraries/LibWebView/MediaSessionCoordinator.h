@@ -33,6 +33,8 @@ public:
 
     virtual ~MediaSessionPlatformBackend() = default;
     virtual void update(Optional<NowPlayingState> const&) = 0;
+    // Whether any view at all is playing, rather than the one that is presented.
+    virtual void is_any_playing_changed(bool) { }
 
     Function<void(Web::Bindings::MediaSessionAction, Optional<double>, Optional<double>, Optional<bool>)> on_action;
 };
@@ -47,6 +49,15 @@ public:
 
     Optional<NowPlayingState> const& now_playing_state() const { return m_now_playing_state; }
     void handle_action(Web::Bindings::MediaSessionAction, Optional<double> seek_offset = {}, Optional<double> seek_time = {}, Optional<bool> fast_seek = {});
+
+    // Pauses every view that is playing, for something outside of the browser that takes precedence, such as a call.
+    enum class ResumeLater : u8 {
+        No,
+        Yes,
+    };
+    void pause_all(ResumeLater);
+    // Resumes what pause_all() paused to resume later, unless it has gone or has been resumed since.
+    void resume_paused();
 
     // The state, and the action routing, that the view would get if it were the only one with a media session.
     Optional<NowPlayingState> state_for_view(u64 view_id) const;
@@ -68,6 +79,8 @@ private:
     Vector<SourceState> m_sources;
     u64 m_activation_sequence { 0 };
     Optional<NowPlayingState> m_now_playing_state;
+    Vector<MediaSessionSource> m_sources_to_resume;
+    bool m_is_any_playing { false };
     OwnPtr<MediaSessionPlatformBackend> m_backend;
 };
 

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <LibWebView/MediaSessionCoordinator.h>
 #include <string.h>
 
@@ -32,12 +33,14 @@ void MediaSessionCoordinator::update(MediaSessionSource source, Optional<Web::Me
 void MediaSessionCoordinator::remove(MediaSessionSource source)
 {
     m_sources.remove_all_matching([&](auto const& entry) { return entry.source == source; });
+    m_sources_to_resume.remove_all_matching([&](auto const& entry) { return entry == source; });
     publish();
 }
 
 void MediaSessionCoordinator::remove_view(u64 view_id)
 {
     m_sources.remove_all_matching([&](auto const& entry) { return entry.source.view_id == view_id; });
+    m_sources_to_resume.remove_all_matching([&](auto const& entry) { return entry.view_id == view_id; });
     publish();
 }
 
@@ -53,8 +56,10 @@ void MediaSessionCoordinator::set_fallback_title(u64 view_id, String const& titl
 void MediaSessionCoordinator::set_platform_backend(OwnPtr<MediaSessionPlatformBackend> backend)
 {
     m_backend = move(backend);
-    if (m_backend)
+    if (m_backend) {
         m_backend->update(m_now_playing_state);
+        m_backend->is_any_playing_changed(m_is_any_playing);
+    }
 }
 
 bool same_artwork(RefPtr<Gfx::Bitmap const> const& a, RefPtr<Gfx::Bitmap const> const& b)
@@ -108,6 +113,13 @@ NowPlayingState MediaSessionCoordinator::now_playing_state_for(SourceState const
 
 void MediaSessionCoordinator::publish()
 {
+    auto is_any_playing = any_of(m_sources, [](auto const& entry) { return entry.state.playback_state == Web::Bindings::MediaSessionPlaybackState::Playing; });
+    if (m_is_any_playing != is_any_playing) {
+        m_is_any_playing = is_any_playing;
+        if (m_backend)
+            m_backend->is_any_playing_changed(is_any_playing);
+    }
+
     auto const* selected = select_source({});
 
     Optional<NowPlayingState> state;
@@ -132,6 +144,28 @@ void MediaSessionCoordinator::handle_action(Web::Bindings::MediaSessionAction ac
 {
     if (auto const* selected = select_source({}))
         send_action(*selected, action, seek_offset, seek_time, fast_seek);
+}
+
+void MediaSessionCoordinator::pause_all(ResumeLater resume_later)
+{
+    if (resume_later == ResumeLater::No)
+        m_sources_to_resume.clear();
+    for (auto const& entry : m_sources) {
+        if (entry.state.playback_state != Web::Bindings::MediaSessionPlaybackState::Playing)
+            continue;
+        if (resume_later == ResumeLater::Yes && !m_sources_to_resume.contains_slow(entry.source))
+            m_sources_to_resume.append(entry.source);
+        send_action(entry, Web::Bindings::MediaSessionAction::Pause, {}, {}, {});
+    }
+}
+
+void MediaSessionCoordinator::resume_paused()
+{
+    auto sources_to_resume = move(m_sources_to_resume);
+    for (auto const& entry : m_sources) {
+        if (entry.state.playback_state != Web::Bindings::MediaSessionPlaybackState::Playing && sources_to_resume.contains_slow(entry.source))
+            send_action(entry, Web::Bindings::MediaSessionAction::Play, {}, {}, {});
+    }
 }
 
 Optional<NowPlayingState> MediaSessionCoordinator::state_for_view(u64 view_id) const

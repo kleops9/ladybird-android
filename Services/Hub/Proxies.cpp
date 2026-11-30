@@ -68,6 +68,12 @@ void MediaSessionPlatformBackendInUI::update(Optional<WebView::NowPlayingState> 
         ui->async_media_session_update(state);
 }
 
+void MediaSessionPlatformBackendInUI::is_any_playing_changed(bool is_any_playing)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_media_is_any_playing_change(is_any_playing);
+}
+
 static NotificationBackendInUI* s_notification_backend;
 
 NotificationBackendInUI::NotificationBackendInUI()

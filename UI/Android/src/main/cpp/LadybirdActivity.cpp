@@ -30,6 +30,7 @@ static jmethodID s_open_url_in_new_tab_method;
 static jmethodID s_set_clipboard_text_method;
 static jmethodID s_clipboard_text_method;
 static jmethodID s_download_changed_method;
+static jmethodID s_media_playing_changed_method;
 static Hub::UIInfo s_ui_info;
 static u64 s_next_settings_change_id { 1 };
 
@@ -97,6 +98,12 @@ void AndroidApplication::download_changed(Hub::DownloadState const& download)
     env.get()->DeleteLocalRef(jdestination);
 }
 
+void AndroidApplication::media_playing_changed(bool is_any_playing)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_media_playing_changed_method, static_cast<jboolean>(is_any_playing));
+}
+
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv*, jobject, jstring, jstring, jstring, jstring, jstring, jstring, jstring, jobject, jboolean);
@@ -105,6 +112,8 @@ extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_setDarkMode(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT jstring JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSettingsJson(JNIEnv*, jobject);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeUpdateSettings(JNIEnv*, jobject, jstring);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePauseAllMedia(JNIEnv*, jobject, jboolean);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, jobject);
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobject thiz, jstring native_library_dir, jstring resource_dir, jstring data_dir, jstring cache_dir, jstring downloads_dir, jstring certificates_path, jstring tag_name, jobject timer_service, jboolean dark_mode)
@@ -141,6 +150,8 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_set_clipboard_text_method = env->GetMethodID(clazz, "setClipboardText", "(Ljava/lang/String;)V");
     s_clipboard_text_method = env->GetMethodID(clazz, "clipboardText", "()Ljava/lang/String;");
     s_download_changed_method = env->GetMethodID(clazz, "onDownloadChanged", "(JLjava/lang/String;Ljava/lang/String;IJJZ)V");
+    s_media_playing_changed_method = env->GetMethodID(clazz, "onMediaPlayingChanged", "(Z)V");
+    VERIFY(s_media_playing_changed_method);
     VERIFY(s_schedule_event_loop_method && s_open_url_in_new_tab_method && s_set_clipboard_text_method && s_clipboard_text_method && s_download_changed_method);
     env->DeleteLocalRef(clazz);
 
@@ -226,4 +237,18 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeUpdateSettings(JNIEnv* env, 
     if (!s_hub_connection)
         return;
     s_hub_connection->async_update_settings(s_next_settings_change_id++, byte_string_from_jstring(env, changes));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativePauseAllMedia(JNIEnv*, jobject, jboolean resume_later)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_media_pause_all(resume_later);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, jobject)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_media_resume_paused();
 }

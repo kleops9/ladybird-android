@@ -393,6 +393,17 @@ void ConnectionFromUI::media_session_action(Web::Bindings::MediaSessionAction ac
     Application::the().media_session_coordinator().handle_action(action, seek_offset, seek_time, fast_seek);
 }
 
+void ConnectionFromUI::media_pause_all(bool resume_later)
+{
+    using ResumeLater = WebView::MediaSessionCoordinator::ResumeLater;
+    Application::the().media_session_coordinator().pause_all(resume_later ? ResumeLater::Yes : ResumeLater::No);
+}
+
+void ConnectionFromUI::media_resume_paused()
+{
+    Application::the().media_session_coordinator().resume_paused();
+}
+
 void ConnectionFromUI::notification_shown(u64 id)
 {
     if (auto* backend = NotificationBackendInUI::the(); backend && backend->on_shown)

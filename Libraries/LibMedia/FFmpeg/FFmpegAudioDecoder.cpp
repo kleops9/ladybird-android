@@ -91,8 +91,14 @@ DecoderErrorOr<NonnullOwnPtr<FFmpegAudioDecoder>> FFmpegAudioDecoder::try_create
             return DecoderError::with_description(DecoderErrorCategory::Memory, "Failed to set the channel layout"sv);
     }
 
+#if defined(AK_OS_ANDROID)
+    prepare_to_open_codec(codec_id);
+    if (auto result = functions.avcodec_open2(codec_context, codec, nullptr); result < 0)
+        return DecoderError::format(DecoderErrorCategory::Unknown, "Could not open FFmpeg codec {}: {}: {}", codec_id, av_error_code_to_string(result), codec_open_errors());
+#else
     if (functions.avcodec_open2(codec_context, codec, nullptr) < 0)
         return DecoderError::format(DecoderErrorCategory::Unknown, "Unknown error occurred when opening FFmpeg codec {}", codec_id);
+#endif
 
     packet = functions.av_packet_alloc();
     if (!packet)

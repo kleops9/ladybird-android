@@ -10,7 +10,74 @@
 
 #include "FFmpegHelpers.h"
 
+#if defined(AK_OS_ANDROID)
+#    include <dlfcn.h>
+#    include <pthread.h>
+#    include <stdarg.h>
+#    include <stdio.h>
+#endif
+
 namespace FFMPEG_ABI_NAMESPACE {
+
+#if defined(AK_OS_ANDROID)
+
+static thread_local char s_codec_open_errors[1024];
+static thread_local size_t s_codec_open_errors_length { 0 };
+
+[[gnu::format(printf, 3, 0)]] static void record_codec_open_error(void* context, int level, char const* format, va_list arguments)
+{
+    if (level <= AV_LOG_WARNING && s_codec_open_errors_length + 1 < sizeof(s_codec_open_errors)) {
+        va_list arguments_copy;
+        va_copy(arguments_copy, arguments);
+        auto available = sizeof(s_codec_open_errors) - s_codec_open_errors_length;
+        auto written = vsnprintf(s_codec_open_errors + s_codec_open_errors_length, available, format, arguments_copy);
+        va_end(arguments_copy);
+        if (written > 0)
+            s_codec_open_errors_length += min(static_cast<size_t>(written), available - 1);
+    }
+    av_log_default_callback(context, level, format, arguments);
+}
+
+// MediaCodec talks to the codecs' process over Binder, and since Android 15 gets its replies on the threads that serve
+// Binder. Apps have them, but this process isn't started as an app's, so MediaCodec would wait for replies forever.
+static void start_binder_thread_pool()
+{
+    auto* library = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+    if (library == nullptr) {
+        warnln("Could not load libbinder_ndk.so: {}", dlerror());
+        return;
+    }
+    // The NDK doesn't declare these, as apps needn't call them.
+    auto set_max_thread_count = reinterpret_cast<bool (*)(u32)>(dlsym(library, "ABinderProcess_setThreadPoolMaxThreadCount"));
+    auto start_thread_pool = reinterpret_cast<void (*)()>(dlsym(library, "ABinderProcess_startThreadPool"));
+    if (start_thread_pool == nullptr) {
+        warnln("libbinder_ndk.so can't start Binder's threads");
+        return;
+    }
+    if (set_max_thread_count != nullptr)
+        set_max_thread_count(1);
+    start_thread_pool();
+}
+
+void prepare_to_open_codec(CodecID codec_id)
+{
+    s_codec_open_errors_length = 0;
+    if (codec_id != CodecID::H264 && codec_id != CodecID::AAC)
+        return;
+
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+        av_log_set_callback(record_codec_open_error);
+        start_binder_thread_pool();
+    });
+}
+
+StringView codec_open_errors()
+{
+    return { s_codec_open_errors, s_codec_open_errors_length };
+}
+
+#endif
 
 DecoderErrorOr<void> set_codec_initialization_data(FFmpegFunctions const& functions, AVCodecContext& codec_context, CodecID codec_id, ReadonlyBytes codec_initialization_data)
 {

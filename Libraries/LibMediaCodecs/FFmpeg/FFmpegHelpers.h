@@ -149,6 +149,13 @@ static inline TrackType track_type_from_ffmpeg_media_type(AVMediaType media_type
     VERIFY_NOT_REACHED();
 }
 
+#if defined(AK_OS_ANDROID)
+// Prepares this thread to open a decoder, which for some codecs is one of Android's, in another process.
+MEDIACODECS_API void prepare_to_open_codec(CodecID);
+// What FFmpeg reported on this thread since prepare_to_open_codec().
+MEDIACODECS_API StringView codec_open_errors();
+#endif
+
 MEDIACODECS_API DecoderErrorOr<void> set_codec_initialization_data(FFmpegFunctions const&, AVCodecContext&, CodecID, ReadonlyBytes);
 MEDIACODECS_API DecoderErrorOr<void> add_new_extradata_to_packet(FFmpegFunctions const&, AVPacket&, ReadonlyBytes);
 

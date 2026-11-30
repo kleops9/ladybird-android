@@ -65,8 +65,14 @@ DecoderErrorOr<NonnullOwnPtr<FFmpegVideoDecoder>> FFmpegVideoDecoder::try_create
     }
     VERIFY(functions.av_opt_set_int(codec_context, "max_pixels", MAX_VIDEO_FRAME_AREA, 0) == 0);
 
+#if defined(AK_OS_ANDROID)
+    prepare_to_open_codec(codec_id);
+    if (auto result = functions.avcodec_open2(codec_context, codec, nullptr); result < 0)
+        return DecoderError::format(DecoderErrorCategory::Unknown, "Could not open FFmpeg codec {}: {}: {}", codec_id, av_error_code_to_string(result), codec_open_errors());
+#else
     if (functions.avcodec_open2(codec_context, codec, nullptr) < 0)
         return DecoderError::format(DecoderErrorCategory::Unknown, "Unknown error occurred when opening FFmpeg codec {}", codec_id);
+#endif
 
     packet = functions.av_packet_alloc();
     if (!packet)

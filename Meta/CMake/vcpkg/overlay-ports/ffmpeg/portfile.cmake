@@ -24,6 +24,7 @@ vcpkg_from_github(
         0102-vulkan-av1-clear-unused-ref-frame-mvs.patch
         0103-vulkan-dont-skip-switch-layout-in-prepare-frame.patch
         0104-vulkan-wait-for-decode-before-export-layout-transition.patch
+        0105-mediacodec-fall-back-to-software-h264.patch
 )
 
 if(SOURCE_PATH MATCHES " ")

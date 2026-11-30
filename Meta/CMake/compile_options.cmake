@@ -241,6 +241,16 @@ if (LINUX)
     endif()
 endif()
 
+# NB: LINUX is false for Android. The NDK asks for full RELRO by itself.
+if (ANDROID)
+    add_cxx_compile_options(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+    add_cxx_compile_options(-fstack-clash-protection)
+    if (CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        # Pointer authentication of return addresses, and landing pads for indirect branches.
+        add_cxx_compile_options(-mbranch-protection=standard)
+    endif()
+endif()
+
 if (APPLE)
     list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
     add_cxx_link_options(LINKER:-dead_strip)

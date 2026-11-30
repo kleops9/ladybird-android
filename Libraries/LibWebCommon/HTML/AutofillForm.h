@@ -40,6 +40,10 @@ struct AutofillForm {
     bool operator==(AutofillForm const&) const = default;
 };
 
+// NB: WebContent reports no more than these, and the browser process takes no more from it.
+static constexpr size_t maximum_autofill_fields = 64;
+static constexpr size_t maximum_autofill_text_length = 1024;
+
 struct AutofillValue {
     UniqueNodeID field_id { 0 };
     Utf16String value;

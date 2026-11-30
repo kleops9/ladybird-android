@@ -23,8 +23,10 @@ import android.graphics.Matrix
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.DateUtils
 import android.view.Gravity
@@ -35,6 +37,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
@@ -72,11 +75,8 @@ import com.google.android.material.shape.ShapeAppearanceModel
 import com.google.android.material.snackbar.Snackbar
 import org.serenityos.ladybird.databinding.ActivityMainBinding
 import java.io.File
-import java.nio.file.Files
 import java.util.zip.ZipFile
-import kotlin.io.path.Path
-import kotlin.io.path.inputStream
-import kotlin.io.path.isDirectory
+import kotlin.concurrent.thread
 
 class LadybirdActivity : AppCompatActivity(), TabHost {
 
@@ -152,17 +152,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         })
 
         restoreTabs()
-        intent?.dataString?.let { openUrlFromIntent(it) }
+        openUrlFromIntent(intent)
         if (tabs.isEmpty())
             createTab(null, activate = true)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.dataString?.let { openUrlFromIntent(it) }
+        openUrlFromIntent(intent)
     }
 
-    private fun openUrlFromIntent(url: String) {
+    /**
+     * Opens the address another app sent. The activity is open to every app, and an explicit intent needn't match its
+     * intent filters, so anything but a web address is ignored: a file: address would show the browser's own files.
+     */
+    private fun openUrlFromIntent(intent: Intent?) {
+        val url = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
+        if (url.scheme?.lowercase() in setOf("http", "https") && !url.host.isNullOrEmpty())
+            openInNewTab(url.toString())
+    }
+
+    private fun openInNewTab(url: String) {
         val tab = createTab(null, activate = true)
         tab.load(this, url)
         showActiveTab()
@@ -214,6 +224,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** Extracts the resources that came with this version of the APK, unless they're already there. */
     private fun extractAssetsIfNeeded() {
+        val certificates = File(filesDir, "cacert.pem")
+        // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
+        // uses what this one finds.
+        if (certificates.exists())
+            thread(name = "Certificates") { SystemCertificates.write(certificates) }
+        else
+            SystemCertificates.write(certificates)
+
         val version = packageManager.getPackageInfo(packageName, 0).lastUpdateTime.toString()
         val stamp = File(resourceDir, ".version")
         if (stamp.exists() && stamp.readText() == version)
@@ -226,7 +244,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         ZipFile(zipPath).use { zip ->
             zip.entries().asSequence().forEach { entry ->
                 val file = File(root, entry.name)
-                if (!file.canonicalPath.startsWith(root.canonicalPath))
+                if (!file.canonicalPath.startsWith(root.canonicalPath + File.separator))
                     return@forEach
                 if (!entry.isDirectory) {
                     file.parentFile?.mkdirs()
@@ -235,16 +253,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
         zipPath.delete()
-
-        // curl can't read Android's certificate directory (one file per certificate, named by hash), so it gets them all
-        // in one file.
-        val certMain = File(filesDir, "cacert.pem")
-        certMain.outputStream().use { output ->
-            Files.walk(Path("/system/etc/security/cacerts")).forEach { certPath ->
-                if (!certPath.isDirectory())
-                    certPath.inputStream().use { input -> input.copyTo(output) }
-            }
-        }
         stamp.writeText(version)
     }
 
@@ -723,6 +731,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun updateTabCount() {
         // Like the switcher, the toolbar counts the tabs of the kind you're in.
+        updateScreenshotPolicy()
         val incognito = activeTab?.isIncognito == true
         val count = tabs.count { it.isIncognito == incognito }
         binding.tabCount.text = if (count > 99) ":D" else count.toString()
@@ -755,7 +764,31 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
-    private fun displayUrl(url: String) = url.removePrefix("https://").removeSuffix("/")
+    /**
+     * The address as the address bar shows it. The end of the host tells whose site it is, so a host that doesn't fit
+     * loses its start, and the user name that can come before the host, which can look like another site, is left out.
+     */
+    private fun displayUrl(url: String): String {
+        val match = Regex("^(https?://)([^/?#]*)(.*)$", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).find(url) ?: return url.removeSuffix("/")
+        val (scheme, authority, rest) = match.destructured
+        val prefix = if (scheme.equals("https://", ignoreCase = true)) "" else scheme
+        val host = authority.substringAfterLast('@')
+        val field = binding.urlField
+        val room = field.width - field.paddingStart - field.paddingEnd - field.paint.measureText(prefix)
+        val shownHost = if (field.width > 0) TextUtils.ellipsize(host, field.paint, room, TextUtils.TruncateAt.START).toString() else host
+        return (prefix + shownHost + rest).removeSuffix("/")
+    }
+
+    /** Keeps incognito pages out of the pictures that Android keeps of recent apps. */
+    private fun updateScreenshotPolicy() {
+        val showsIncognito = activeTab?.isIncognito == true || (binding.tabSwitcher.root.isVisible && switcherShowsIncognito)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            setRecentsScreenshotEnabled(!showsIncognito)
+        else if (showsIncognito)
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
 
     private fun goHome() {
         val tab = activeTab ?: return
@@ -1185,7 +1218,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val cookies: String? = null
         val userAgent = WebViewImplementation.userAgent(!store.desktopSiteByDefault)
         try {
-            val entry = downloads.start(url, contentDisposition, mimeType, cookies, userAgent, tab.url)
+            val entry = downloads.start(url, contentDisposition, mimeType, cookies, userAgent, tab.url, tab.isIncognito)
             Snackbar.make(binding.content, "Downloading ${entry.fileName}", Snackbar.LENGTH_LONG)
                 .setAction(R.string.downloads) { showDownloads() }
                 .show()
@@ -1283,6 +1316,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun setSwitcherMode(incognito: Boolean) {
         switcherShowsIncognito = incognito
+        updateScreenshotPolicy()
         binding.tabSwitcher.switcherSegmentNormal.isSelected = !incognito
         binding.tabSwitcher.switcherSegmentIncognito.isSelected = incognito
         tabAdapter.refresh()
@@ -1295,12 +1329,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         activeTab?.captureThumbnail()
         updateTabCount()
         binding.tabSwitcher.root.isVisible = true
+        updateScreenshotPolicy()
         setSwitcherMode(activeTab?.isIncognito == true)
         applyChromeColors()
     }
 
     private fun hideTabSwitcher() {
         binding.tabSwitcher.root.isVisible = false
+        updateScreenshotPolicy()
         if (activeTab == null || tabs.isEmpty())
             createTab(null, activate = true)
         applyChromeColors()
@@ -1968,7 +2004,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         })
         menuDialog()
             .setView(content)
-            .setNeutralButton("Licenses") { _, _ -> openUrlFromIntent("about:licenses") }
+            .setNeutralButton("Licenses") { _, _ -> openInNewTab("about:licenses") }
             .setPositiveButton(android.R.string.ok, null)
             .show()
     }
@@ -2250,7 +2286,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             2 -> {
                 hubDownloadsAnnounced.remove(id)
                 try {
-                    val entry = downloads.importFile(File(destination), url)
+                    val entry = downloads.importFile(File(destination), url, isPrivate)
                     Snackbar.make(binding.content, "Downloaded ${entry.fileName}", Snackbar.LENGTH_LONG)
                         .setAction("Open") { openDownload(entry) }
                         .show()

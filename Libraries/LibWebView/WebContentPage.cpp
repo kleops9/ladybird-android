@@ -2645,9 +2645,16 @@ Optional<AutofillFormOfSite> WebContentPage::autofill_form_of_site(Web::HTML::Au
     if (!scheme.has_value() || !first_is_one_of(*scheme, "http"sv, "https"sv))
         return {};
 
+    if (form.fields.size() > Web::HTML::maximum_autofill_fields)
+        return {};
     auto offset = view().traversable().focused_navigable_host_offset();
-    for (auto& field : form.fields)
+    for (auto& field : form.fields) {
+        for (auto const* text : { &field.type, &field.name, &field.html_id, &field.autocomplete, &field.placeholder, &field.value }) {
+            if (text->length_in_code_units() > Web::HTML::maximum_autofill_text_length)
+                return {};
+        }
         field.rect.translate_by(offset);
+    }
     return AutofillFormOfSite { move(form), *scheme, document->origin().host().serialize() };
 }
 

@@ -7,6 +7,14 @@ made.
 
 ## Unreleased
 
+### Security
+- Other apps can only open web addresses in the browser, not its own files.
+- Certificate authorities that Android or you stopped trusting aren't trusted from the next start on.
+- The address bar shows the end of long hosts, and no user names.
+- Incognito stays out of the pictures of recent apps and the list of downloads.
+- Downloads don't tell other sites which page they come from.
+- Cookies and history aren't copied to a new device.
+
 ## 0.1.5 (2026-11-30)
 
 ### Added

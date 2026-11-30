@@ -538,7 +538,9 @@ void RemoteViewAndroid::did_change_favicon(Optional<Gfx::ShareableBitmap> const&
     auto const* bitmap = favicon->bitmap();
     auto width = bitmap->width();
     auto height = bitmap->height();
-    if (width <= 0 || height <= 0)
+    // A page picks the size of its icon, which is never shown larger than this.
+    static constexpr int maximum_favicon_size = 1024;
+    if (width <= 0 || height <= 0 || width > maximum_favicon_size || height > maximum_favicon_size)
         return;
 
     JavaEnvironment env(global_vm);

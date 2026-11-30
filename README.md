@@ -60,7 +60,9 @@ We aim to build a complete, usable browser for the modern web.
 Ladybird uses a [multi-process architecture](Documentation/ProcessArchitecture.md) with a main UI process,
 WebContent renderer processes, and helper processes for tasks such as networking, image decoding, compositing and media.
 
-Documents from different sites run in separate renderer processes, each sandboxed from the rest of the system.
+Documents from different sites run in separate renderer processes, each sandboxed from the rest of the system. On Android,
+they are separate processes as well, but not yet sandboxed from each other and from the app's data: only Android's own
+sandbox around the app confines them.
 Image decoding and network connections are done out of process, separately for each site, to be more robust against
 malicious content.
 

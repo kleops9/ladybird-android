@@ -37,6 +37,8 @@ class Downloads(private val context: Context) {
         val started: Long,
         /** For files written directly: their content:// URI. */
         val contentUri: String? = null,
+        /** Downloads of incognito tabs are forgotten when the browser closes. Their files stay. */
+        val isPrivate: Boolean = false,
     )
 
     enum class State { Pending, Running, Paused, Done, Failed }
@@ -62,11 +64,11 @@ class Downloads(private val context: Context) {
     }
 
     /** Starts a download and returns its entry, or throws with a message suitable for the user. */
-    fun start(url: String, contentDisposition: String, mimeType: String, cookies: String?, userAgent: String, referrer: String?): Entry {
+    fun start(url: String, contentDisposition: String, mimeType: String, cookies: String?, userAgent: String, referrer: String?, isPrivate: Boolean): Entry {
         val type = mimeType.ifEmpty { guessMimeType(url) }
         val name = suggestedFileName(url, contentDisposition, type)
         val entry = if (url.startsWith("data:", ignoreCase = true)) {
-            saveDataUrl(url, name, type)
+            saveDataUrl(url, name, type, isPrivate)
         } else {
             val request = DownloadManager.Request(Uri.parse(url))
                 .setTitle(name)
@@ -78,9 +80,8 @@ class Downloads(private val context: Context) {
                 request.setMimeType(type)
             if (!cookies.isNullOrEmpty())
                 request.addRequestHeader("Cookie", cookies)
-            if (!referrer.isNullOrEmpty() && BrowserStore.isRecordable(referrer))
-                request.addRequestHeader("Referer", referrer)
-            Entry(manager.enqueue(request), name, url, type, System.currentTimeMillis())
+            referrerFor(url, referrer)?.let { request.addRequestHeader("Referer", it) }
+            Entry(manager.enqueue(request), name, url, type, System.currentTimeMillis(), isPrivate = isPrivate)
         }
         entries.add(0, entry)
         save()
@@ -144,7 +145,7 @@ class Downloads(private val context: Context) {
     }
 
     /** Moves a file that the Hub downloaded into the public Downloads folder and records it. */
-    fun importFile(source: File, url: String): Entry {
+    fun importFile(source: File, url: String, isPrivate: Boolean): Entry {
         val name = sanitize(source.name)
         val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
         val values = ContentValues().apply {
@@ -158,13 +159,13 @@ class Downloads(private val context: Context) {
         resolver.openOutputStream(uri)?.use { output -> source.inputStream().use { it.copyTo(output) } } ?: error("Couldn't write the file")
         resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
         source.delete()
-        val entry = Entry(-1, name, url, type, System.currentTimeMillis(), uri.toString())
+        val entry = Entry(-1, name, url, type, System.currentTimeMillis(), uri.toString(), isPrivate)
         entries.add(0, entry)
         save()
         return entry
     }
 
-    private fun saveDataUrl(url: String, name: String, type: String): Entry {
+    private fun saveDataUrl(url: String, name: String, type: String, isPrivate: Boolean): Entry {
         // data:[<mediatype>][;base64],<data>
         val comma = url.indexOf(',')
         require(comma > 0) { "This data: URL is malformed" }
@@ -185,12 +186,12 @@ class Downloads(private val context: Context) {
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("Couldn't create the file")
         resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("Couldn't write the file")
         resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        return Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString())
+        return Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString(), isPrivate)
     }
 
     private fun save() {
         val array = JSONArray()
-        entries.take(MAX_ENTRIES).forEach {
+        entries.filter { !it.isPrivate }.take(MAX_ENTRIES).forEach {
             array.put(JSONObject().put("id", it.id).put("fileName", it.fileName).put("url", it.url).put("mimeType", it.mimeType)
                 .put("started", it.started).put("contentUri", it.contentUri ?: ""))
         }
@@ -211,6 +212,22 @@ class Downloads(private val context: Context) {
                 return sanitize("download" + (extension?.let { ".$it" } ?: ""))
             }
             return sanitize(URLUtil.guessFileName(url, null, mimeType.ifEmpty { null }))
+        }
+
+        /** What a page tells the server of a download about itself: strict-origin-when-cross-origin, the web's default. */
+        fun referrerFor(url: String, referrer: String?): String? {
+            if (referrer == null || !BrowserStore.isRecordable(referrer))
+                return null
+            val from = Uri.parse(referrer)
+            val to = Uri.parse(url)
+            if (from.scheme == "https" && to.scheme != "https")
+                return null
+            val host = from.encodedAuthority?.substringAfterLast('@') ?: return null
+            val origin = "${from.scheme}://$host/"
+            val isSameOrigin = from.scheme == to.scheme && host == to.encodedAuthority?.substringAfterLast('@')
+            if (!isSameOrigin)
+                return origin
+            return origin + from.encodedPath.orEmpty().removePrefix("/") + (from.encodedQuery?.let { "?$it" } ?: "")
         }
 
         private fun fileNameFromDisposition(contentDisposition: String): String? {

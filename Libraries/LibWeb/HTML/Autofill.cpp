@@ -17,9 +17,6 @@
 
 namespace Web::HTML {
 
-static constexpr size_t maximum_autofill_fields = 64;
-static constexpr size_t maximum_autofill_text_length = 1024;
-
 static bool is_autofill_field(HTMLInputElement const& input)
 {
     using enum HTMLInputElement::TypeAttributeState;

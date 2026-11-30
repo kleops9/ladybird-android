@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.4 (2026-11-30)
+
 ### Added
 - Sound: until now, the app played none at all.
 - Pages pause for calls and for other apps that play sound, and resume after a call. They also pause when headphones are

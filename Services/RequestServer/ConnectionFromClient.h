@@ -32,6 +32,8 @@
 
 namespace RequestServer {
 
+class LocalNetworkGuard;
+
 // Cap on an AIA response: these carry one DER or PKCS#7 certificate bundle, never anything large.
 constexpr inline size_t max_aia_response_size = 64 * KiB;
 
@@ -42,6 +44,7 @@ struct AIAFetch {
     ByteBuffer body;
     Vector<u64> request_ids;
     curl_slist* resolve_list { nullptr };
+    RefPtr<LocalNetworkGuard> local_network_guard;
 };
 
 // Diagnostics hook shared with the control connection; only does anything under REQUESTSERVER_WIRE_DEBUG.
@@ -73,6 +76,9 @@ public:
     bool looked_up_known_hsts_host(Badge<ControlConnectionFromClient>, u64 lookup_id, bool is_known);
 
     IsPrivate is_private() const { return m_is_private; }
+
+    // Whether this is the UI process's own connection.
+    bool is_unrestricted() const { return m_site_binding == SiteBinding::Unrestricted; }
 
     // Lets a bound client make requests for documents of frame_site under a top-level document of top_level_site. A
     // frame site of nothing stands for documents with opaque origins.
@@ -166,6 +172,7 @@ private:
         Function<void(String)> continuation;
     };
     HashMap<u64, WebSocketCookieRequest> m_websocket_cookie_requests;
+    HashMap<u64, RefPtr<LocalNetworkGuard>> m_websocket_local_network_guards;
     HashTable<u64> m_pending_known_hsts_host_lookups;
     HashMap<u64, RefPtr<WebSocket::WebSocket>> m_websockets;
 

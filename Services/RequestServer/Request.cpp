@@ -24,6 +24,7 @@
 #include <RequestServer/CertificateExceptions.h>
 #include <RequestServer/ConnectionFromClient.h>
 #include <RequestServer/ControlConnectionFromClient.h>
+#include <RequestServer/LocalNetworkGuard.h>
 #include <RequestServer/Request.h>
 #include <RequestServer/Resolver.h>
 #include <RequestServer/ResourceSubstitutionMap.h>
@@ -1437,6 +1438,18 @@ bool Request::configure_certificate_verification()
     return true;
 }
 
+void Request::guard_local_network()
+{
+    m_local_network_guard = nullptr;
+    if (m_proxy.has_value())
+        return;
+    // Any page can ask for a preconnection.
+    auto is_own_request = m_type != RequestType::Connect && m_client && m_client->is_unrestricted();
+    m_local_network_guard = LocalNetworkGuard::create(m_url, m_network_isolation_key, is_own_request ? LocalNetworkGuard::CausedBy::Browser : LocalNetworkGuard::CausedBy::Page);
+    if (m_local_network_guard)
+        m_local_network_guard->install(m_curl_easy_handle);
+}
+
 void Request::handle_connect_state()
 {
     m_curl_easy_handle = curl_easy_init();
@@ -1465,6 +1478,7 @@ void Request::handle_connect_state()
     set_option(CURLOPT_CONNECTTIMEOUT, s_connect_timeout_seconds);
     set_option(CURLOPT_CONNECT_ONLY, 1L);
     set_option(CURLOPT_PROXY, m_proxy.has_value() ? m_proxy->to_curl_url().characters() : "");
+    guard_local_network();
 
     // Pre-populate the multi's hostcache so libcurl skips its threaded resolver entirely.
     set_curl_resolve_list(m_dns_result ? build_curl_resolve_list(*m_dns_result, m_url.serialized_host(), m_url.port_or_default()) : Optional<ByteString> {});
@@ -1636,6 +1650,7 @@ void Request::handle_fetch_state()
     }
 
     set_option(CURLOPT_PROXY, m_proxy.has_value() ? m_proxy->to_curl_url().characters() : "");
+    guard_local_network();
 
     set_curl_resolve_list(m_dns_result ? build_curl_resolve_list(*m_dns_result, connect_host(), connect_port()) : Optional<ByteString> {});
 

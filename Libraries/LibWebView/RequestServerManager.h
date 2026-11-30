@@ -23,6 +23,7 @@
 #include <LibRequests/RequestControlClient.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
+#include <RequestServer/HostLocation.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace WebView {
@@ -101,6 +102,8 @@ public:
 
     // Makes every RequestServer of the session accept the certificate, including those launched later.
     void trust_certificate(BrowsingSession&, BrowsingSession::CertificateException const&);
+
+    void did_reach_host(RequestServerInstance&, String const& host, RequestServer::HostLocation);
 
     // Whether requests to hosts on the internet use HTTPS even where the page asks for HTTP, as if every host had HSTS.
     void set_upgrades_to_https(bool upgrades) { m_upgrades_to_https = upgrades; }

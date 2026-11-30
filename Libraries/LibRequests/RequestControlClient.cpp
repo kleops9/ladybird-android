@@ -57,6 +57,12 @@ void RequestControlClient::rejected_certificate(ByteString host, u16 port, ByteS
         on_rejected_certificate(host, port, fingerprint, errors, details);
 }
 
+void RequestControlClient::reached_host(String host, RequestServer::HostLocation location)
+{
+    if (on_reached_host)
+        on_reached_host(host, location);
+}
+
 void RequestControlClient::client_disconnected(int client_id)
 {
     if (on_client_disconnected)

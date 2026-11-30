@@ -5,6 +5,7 @@
 #include <LibRequests/CertificateError.h>
 #include <LibRequests/NetworkUsage.h>
 #include <LibURL/URL.h>
+#include <RequestServer/HostLocation.h>
 #include <RequestServer/IsPrivate.h>
 #include <RequestServer/RequestType.h>
 
@@ -20,6 +21,9 @@ endpoint RequestServerControlClient
 
     // Details describe unnamed errors.
     rejected_certificate(ByteString host, u16 port, ByteString fingerprint, Requests::CertificateError errors, ByteString details) =|
+
+    // A host that other RequestServers of the session should know of, see LocalNetworkGuard.
+    reached_host(String host, ::RequestServer::HostLocation location) =|
 
     network_usage(Vector<Requests::NetworkUsage> usage, u64 interval_microseconds) =|
 

@@ -28,6 +28,7 @@
 #include <RequestServer/CURL.h>
 #include <RequestServer/ConnectionFromClient.h>
 #include <RequestServer/ControlConnectionFromClient.h>
+#include <RequestServer/LocalNetworkGuard.h>
 #include <RequestServer/Request.h>
 #include <RequestServer/Resolver.h>
 #include <RequestServer/WebSocketImplCurl.h>
@@ -721,6 +722,12 @@ void ConnectionFromClient::start_aia_fetch(ByteString const& url, ByteString con
     set_option(CURLOPT_PROXY, proxy.has_value() ? proxy->to_curl_url().characters() : "");
     if (auto result = configure_tls_handshake(easy_handle); result != CURLE_OK)
         dbgln("RequestServer: AIA fetch failed to configure its TLS handshake: {}", curl_easy_strerror(result));
+    // The certificate, and so the server that any page can connect to, chose the URL.
+    if (auto parsed_url = URL::Parser::basic_parse(fetch_url); parsed_url.has_value() && !proxy.has_value()) {
+        fetch->local_network_guard = LocalNetworkGuard::create(*parsed_url, {}, LocalNetworkGuard::CausedBy::Page);
+        if (fetch->local_network_guard)
+            fetch->local_network_guard->install(easy_handle);
+    }
 
     curl_slist* resolve_list = nullptr;
     for (auto const& entry : { move(resolve_entry), curl_resolve_entry_for_proxy(proxy) }) {
@@ -778,6 +785,7 @@ void ConnectionFromClient::complete_aia_fetch(void* easy_handle, int result_code
 
 void ConnectionFromClient::fail_websocket(u64 websocket_id, Requests::WebSocket::Error error)
 {
+    m_websocket_local_network_guards.remove(websocket_id);
     async_websocket_ready_state_changed(websocket_id, to_underlying(Requests::WebSocket::ReadyState::Closed));
     async_websocket_errored(websocket_id, to_underlying(error));
     async_websocket_closed(websocket_id, to_underlying(WebSocket::CloseStatusCode::AbnormalClosure), {}, false);
@@ -973,6 +981,8 @@ void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Opt
     });
 
     m_pending_websockets.set(websocket_id);
+    if (auto guard = LocalNetworkGuard::create(url, network_isolation_key, is_unrestricted() ? LocalNetworkGuard::CausedBy::Browser : LocalNetworkGuard::CausedBy::Page))
+        m_websocket_local_network_guards.set(websocket_id, guard.release_nonnull());
 
     auto control_connection = ControlConnectionFromClient::the();
     if (!control_connection.has_value()) {
@@ -1099,6 +1109,7 @@ void ConnectionFromClient::open_websocket(u64 websocket_id, u64 originating_page
 
     auto impl = WebSocketImplCurl::create(m_websocket_curl.handle, m_is_private);
     impl->set_proxy(move(proxy));
+    impl->set_local_network_guard(m_websocket_local_network_guards.take(websocket_id).value_or(nullptr));
     impl->set_performance_origin(client_id(), originating_page_id);
     auto connection = WebSocket::WebSocket::create(move(connection_info), move(impl));
 

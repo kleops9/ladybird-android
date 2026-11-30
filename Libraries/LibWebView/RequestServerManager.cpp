@@ -202,10 +202,19 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         if (auto instance = weak_instance.strong_ref())
             the().did_reject_certificate(instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
     };
+    control_client->on_reached_host = [weak_instance](String const& host, RequestServer::HostLocation location) {
+        if (auto instance = weak_instance.strong_ref())
+            the().did_reach_host(*instance, host, location);
+    };
     Application::the().configure_request_server_control_client(*control_client);
 
     for (auto const& exception : instance.session().trusted_certificates)
         control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
+
+    for (auto const& host : instance.session().hosts_reached_on_internet)
+        control_client->async_remember_host(host, RequestServer::HostLocation::Internet);
+    for (auto const& host : instance.session().navigated_local_domains)
+        control_client->async_remember_host(host, RequestServer::HostLocation::NavigatedLocalNetwork);
 
     instance.m_control_client = move(control_client);
     instance.m_ui_client = nullptr;
@@ -380,6 +389,28 @@ void RequestServerManager::trust_certificate(BrowsingSession& session, BrowsingS
     }
 
     session.trusted_certificates.append(certificate);
+}
+
+void RequestServerManager::did_reach_host(RequestServerInstance& reaching_instance, String const& host, RequestServer::HostLocation location)
+{
+    // As many as a RequestServer remembers.
+    static constexpr size_t maximum_remembered_hosts = 16384;
+
+    if (location != RequestServer::HostLocation::Internet && location != RequestServer::HostLocation::NavigatedLocalNetwork)
+        return;
+
+    auto& session = reaching_instance.session();
+    auto& hosts = location == RequestServer::HostLocation::Internet ? session.hosts_reached_on_internet : session.navigated_local_domains;
+    if (hosts.contains(host))
+        return;
+    if (hosts.size() >= maximum_remembered_hosts)
+        hosts.clear();
+    hosts.set(host);
+
+    for (auto& instance : m_instances) {
+        if (instance.ptr() != &reaching_instance && &instance->session() == &session)
+            instance->control_client().async_remember_host(host, location);
+    }
 }
 
 void RequestServerManager::disk_cache_settings_changed()

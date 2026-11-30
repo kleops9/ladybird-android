@@ -9,6 +9,7 @@
 #include <RequestServer/AIA.h>
 #include <RequestServer/CURL.h>
 #include <RequestServer/ConnectionFromClient.h>
+#include <RequestServer/LocalNetworkGuard.h>
 #include <RequestServer/Request.h>
 #include <RequestServer/Resolver.h>
 #include <RequestServer/WebSocketImplCurl.h>
@@ -47,6 +48,11 @@ WebSocketImplCurl::~WebSocketImplCurl()
     }
 }
 
+void WebSocketImplCurl::set_local_network_guard(RefPtr<LocalNetworkGuard> guard)
+{
+    m_local_network_guard = move(guard);
+}
+
 void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
 {
     VERIFY(!m_easy_handle);
@@ -83,6 +89,8 @@ void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
     set_option(CURLOPT_PROTOCOLS_STR, "ws,wss");
     set_option(CURLOPT_CONNECTTIMEOUT, s_connect_timeout_seconds);
     set_option(CURLOPT_PROXY, m_proxy.has_value() ? m_proxy->to_curl_url().characters() : "");
+    if (m_local_network_guard && !m_proxy.has_value())
+        m_local_network_guard->install(m_easy_handle);
 
     if (auto root_certs = info.root_certificates_path(); root_certs.has_value())
         set_option(CURLOPT_CAINFO, root_certs->characters());

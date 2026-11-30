@@ -469,10 +469,16 @@ async fn resolve_ice_servers(state: &State, servers: Vec<RTCIceServer>) -> Vec<R
                 continue;
             };
             match url.host.parse::<IpAddr>() {
+                Ok(address @ IpAddr::V4(_)) if guards_local_network() && is_local_address(address) => {
+                    log::warn!("ignoring ICE server '{raw}' on the local network");
+                }
                 Ok(IpAddr::V4(_)) => urls.push(raw.clone()),
                 Ok(IpAddr::V6(_)) => log::warn!("ignoring ICE server '{raw}': ICE only gathers over IPv4"),
                 Err(_) => {
                     for address in addresses_by_host.get(&url.host).into_iter().flatten() {
+                        if guards_local_network() && is_local_address(IpAddr::V4(*address)) {
+                            continue;
+                        }
                         url.host = address.to_string();
                         urls.push(url.to_string());
                     }
@@ -485,6 +491,39 @@ async fn resolve_ice_servers(state: &State, servers: Vec<RTCIceServer>) -> Vec<R
         }
     }
     resolved
+}
+
+/// Whether pages are kept from the devices on the user's network, as RequestServer does for what it loads.
+fn guards_local_network() -> bool {
+    static GUARDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GUARDS.get_or_init(|| std::env::var_os("LADYBIRD_GUARD_LOCAL_NETWORK").is_some())
+}
+
+fn is_local_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            octets[0] == 0
+                || address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || (octets[0] == 100 && octets[1] & 0xC0 == 64)
+                || octets[0] >= 224
+        }
+        // ICE only gathers over IPv4.
+        IpAddr::V6(_) => true,
+    }
+}
+
+/// Whether a remote candidate gives an address on the local network. Peers that are there have mDNS names instead.
+fn candidate_is_on_guarded_network(candidate: &str) -> bool {
+    let candidate = candidate.strip_prefix("a=").unwrap_or(candidate);
+    guards_local_network()
+        && candidate
+            .split_ascii_whitespace()
+            .nth(4)
+            .and_then(|address| address.parse::<IpAddr>().ok())
+            .is_some_and(is_local_address)
 }
 
 /// Whether a remote candidate names its host, which webrtc-rs would look up with the system's resolver. mDNS names
@@ -501,8 +540,10 @@ fn candidate_needs_name_resolution(candidate: &str) -> bool {
 fn remove_candidates_needing_name_resolution(sdp: &str) -> String {
     let mut result = String::with_capacity(sdp.len());
     for line in sdp.split_inclusive('\n') {
-        if line.starts_with("a=candidate:") && candidate_needs_name_resolution(line.trim_end()) {
-            log::debug!("ignoring a remote candidate with a host name: {}", line.trim_end());
+        if line.starts_with("a=candidate:")
+            && (candidate_needs_name_resolution(line.trim_end()) || candidate_is_on_guarded_network(line.trim_end()))
+        {
+            log::debug!("ignoring a remote candidate with a host name or a local address: {}", line.trim_end());
             continue;
         }
         result.push_str(line);
@@ -775,8 +816,8 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
         }
         Message::AddIceCandidate(req) => {
             let candidate = to_string(req.candidate);
-            let event = if candidate_needs_name_resolution(&candidate) {
-                log::debug!("ignoring a remote candidate with a host name: {candidate}");
+            let event = if candidate_needs_name_resolution(&candidate) || candidate_is_on_guarded_network(&candidate) {
+                log::debug!("ignoring a remote candidate with a host name or a local address: {candidate}");
                 Client::OnAddIceCandidateResult {
                     pc_id: req.pc_id,
                     request_id: req.request_id,

@@ -43,6 +43,8 @@ struct curl_slist;
 
 namespace RequestServer {
 
+class LocalNetworkGuard;
+
 class AIACollector;
 
 class Request final : public HTTP::CacheRequest {
@@ -320,6 +322,8 @@ private:
     RequestType m_type { RequestType::Fetch };
     State m_state { State::Init };
 
+    void guard_local_network();
+
     Optional<HTTP::Cookie::PartitionContext> cookie_partition_context() const
     {
         if (!m_network_isolation_key.has_value())
@@ -353,6 +357,7 @@ private:
     bool m_proxy_host_resolved { false };
     Optional<HTTP::Proxy> m_resolved_proxy;
     Optional<HTTP::Proxy> m_proxy;
+    RefPtr<LocalNetworkGuard> m_local_network_guard;
     CacheLevel m_connect_cache_level { CacheLevel::ResolveOnly };
 
     URL::URL m_url;

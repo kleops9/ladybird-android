@@ -56,6 +56,8 @@ private:
 
     virtual void trust_certificate(ByteString host, u16 port, ByteString fingerprint, Requests::CertificateError, ByteString error_details) override;
 
+    virtual void remember_host(String host, HostLocation) override;
+
     virtual void set_performance_monitor_enabled(bool) override;
 
     virtual void estimate_cache_size_accessed_since(u64 cache_size_estimation_id, UnixDateTime since) override;

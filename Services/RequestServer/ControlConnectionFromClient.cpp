@@ -10,6 +10,7 @@
 #include <RequestServer/AlternativeServices.h>
 #include <RequestServer/CertificateExceptions.h>
 #include <RequestServer/ControlConnectionFromClient.h>
+#include <RequestServer/LocalNetworkGuard.h>
 #include <RequestServer/Request.h>
 #include <RequestServer/Resolver.h>
 
@@ -206,6 +207,15 @@ void ControlConnectionFromClient::set_proxy_configuration(HTTP::ProxyConfigurati
 void ControlConnectionFromClient::trust_certificate(ByteString host, u16 port, ByteString fingerprint, Requests::CertificateError errors, ByteString error_details)
 {
     add_certificate_exception(host, port, move(fingerprint), errors, move(error_details));
+}
+
+void ControlConnectionFromClient::remember_host(String host, HostLocation location)
+{
+    if (location != HostLocation::Internet && location != HostLocation::NavigatedLocalNetwork) {
+        did_misbehave("remember_host: invalid location");
+        return;
+    }
+    LocalNetworkGuard::remember_host(host, location);
 }
 
 void ControlConnectionFromClient::set_performance_monitor_enabled(bool enabled)

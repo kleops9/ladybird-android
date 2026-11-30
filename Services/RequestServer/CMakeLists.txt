@@ -6,6 +6,7 @@ set(SOURCES
     ControlConnectionFromClient.cpp
     CURL.cpp
     DNSStreamCurl.cpp
+    LocalNetworkGuard.cpp
     Request.cpp
     RequestPipe.cpp
     Resolver.cpp

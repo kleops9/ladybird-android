@@ -71,6 +71,10 @@ public:
     // Every RequestServer of the session accepts these, including those launched after the user trusted them.
     Vector<CertificateException> trusted_certificates;
 
+    // What the RequestServers of the session, including those launched later, know of the hosts that they reached.
+    HashTable<String> hosts_reached_on_internet;
+    HashTable<String> navigated_local_domains;
+
     // Hosts that the user went on to without HTTPS, until the session ends.
     HashTable<String> hosts_allowed_without_https;
 

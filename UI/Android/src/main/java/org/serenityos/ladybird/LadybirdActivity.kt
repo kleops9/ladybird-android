@@ -76,7 +76,6 @@ import com.google.android.material.snackbar.Snackbar
 import org.serenityos.ladybird.databinding.ActivityMainBinding
 import java.io.File
 import java.util.zip.ZipFile
-import kotlin.concurrent.thread
 
 class LadybirdActivity : AppCompatActivity(), TabHost {
 
@@ -124,6 +123,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         resourceDir = File(filesDir, "Lagom").absolutePath
         extractAssetsIfNeeded()
+        SystemCertificates.waitForRefresh()
         val hubDownloads = File(cacheDir, "downloads").apply { mkdirs() }
         if (!initNativeCode(
                 applicationInfo.nativeLibraryDir, resourceDir, filesDir.absolutePath, cacheDir.absolutePath,
@@ -133,6 +133,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         nativeStarted = true
+        // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
+        // uses what this one finds.
+        SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
 
         store = BrowserStore(this)
         downloads = Downloads(this)
@@ -225,11 +228,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** Extracts the resources that came with this version of the APK, unless they're already there. */
     private fun extractAssetsIfNeeded() {
         val certificates = File(filesDir, "cacert.pem")
-        // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
-        // uses what this one finds.
-        if (certificates.exists())
-            thread(name = "Certificates") { SystemCertificates.write(certificates) }
-        else
+        if (!certificates.exists())
             SystemCertificates.write(certificates)
 
         val version = packageManager.getPackageInfo(packageName, 0).lastUpdateTime.toString()

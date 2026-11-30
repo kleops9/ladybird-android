@@ -7,6 +7,9 @@ made.
 
 ## Unreleased
 
+### Fixed
+- Long pressing links and images opens their menu again.
+
 ## 0.1.4 (2026-11-30)
 
 ### Added

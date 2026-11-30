@@ -255,12 +255,14 @@ LADYBIRD_JNI(void, nativeMouseEvent, JNIEnv*, jobject, jlong instance, jint even
 {
     auto& view = view_from(instance);
     auto mouse_button = static_cast<Web::UIEvents::MouseButton>(button);
+    // A long press opens the context menu as a right click does, which LibWeb doesn't do for a touch.
+    bool is_touch = mouse_button != Web::UIEvents::MouseButton::Secondary;
     switch (event_type) {
     case 0:
-        view.mouse_event(Web::MouseEvent::Type::MouseDown, x, y, raw_x, raw_y, mouse_button, 0, 0, true, 1);
+        view.mouse_event(Web::MouseEvent::Type::MouseDown, x, y, raw_x, raw_y, mouse_button, 0, 0, is_touch, 1);
         break;
     case 1:
-        view.mouse_event(Web::MouseEvent::Type::MouseUp, x, y, raw_x, raw_y, mouse_button, 0, 0, true, 1);
+        view.mouse_event(Web::MouseEvent::Type::MouseUp, x, y, raw_x, raw_y, mouse_button, 0, 0, is_touch, 1);
         break;
     case 2:
         view.mouse_event(Web::MouseEvent::Type::MouseMove, x, y, raw_x, raw_y, mouse_button, 0, 0, true, 0);

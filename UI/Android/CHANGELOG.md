@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.8 (2026-11-30)
+
 ### Security
 - Websites can't reach devices on your home network.
 - Certificates must be in public logs (Certificate Transparency).

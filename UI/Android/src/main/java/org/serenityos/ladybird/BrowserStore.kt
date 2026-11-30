@@ -63,6 +63,28 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("httpsFirst", true)
         set(value) = prefs.edit().putBoolean("httpsFirst", value).apply()
 
+    // Protections that the engine's processes start with, so that a change takes effect when the app starts anew.
+
+    /** Keeps pages of the internet from devices on the local network. */
+    var guardLocalNetwork: Boolean
+        get() = prefs.getBoolean("guardLocalNetwork", true)
+        set(value) = prefs.edit().putBoolean("guardLocalNetwork", value).apply()
+
+    /** Refuses certificates that aren't publicly logged. */
+    var certificateTransparency: Boolean
+        get() = prefs.getBoolean("certificateTransparency", true)
+        set(value) = prefs.edit().putBoolean("certificateTransparency", value).apply()
+
+    /** Keeps the processes of pages from making new code, which leaves WebAssembly to its interpreter. */
+    var forbidNewCode: Boolean
+        get() = prefs.getBoolean("forbidNewCode", true)
+        set(value) = prefs.edit().putBoolean("forbidNewCode", value).apply()
+
+    /** Has the phone check the engine's accesses to memory, where it can. */
+    var memoryTagging: Boolean
+        get() = prefs.getBoolean("memoryTagging", false)
+        set(value) = prefs.edit().putBoolean("memoryTagging", value).apply()
+
     /** Starts without the tabs of the last time. */
     var closeTabsOnExit: Boolean
         get() = prefs.getBoolean("closeTabsOnExit", false)

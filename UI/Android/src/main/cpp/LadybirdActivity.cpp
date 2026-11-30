@@ -20,6 +20,7 @@
 #include <LibWebView/Utilities.h>
 #include <jni.h>
 #include <stdlib.h>
+#include <sys/auxv.h>
 
 JavaVM* global_vm;
 static OwnPtr<Core::EventLoop> s_main_event_loop;
@@ -269,4 +270,29 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeSetUpgradesToHttps(JNIEnv*, 
 {
     if (s_hub_connection)
         s_hub_connection->async_set_upgrades_to_https(upgrades);
+}
+
+// Whether the CPU tags memory, and the system lets processes use it.
+extern "C" JNIEXPORT jboolean JNICALL Java_org_serenityos_ladybird_LadybirdActivity_00024Companion_nativeSupportsMemoryTagging(JNIEnv*, jobject);
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_00024Companion_nativeSupportsMemoryTagging(JNIEnv*, jobject)
+{
+#if defined(__aarch64__)
+    static constexpr unsigned long hwcap2_mte = 1ul << 18;
+    return (getauxval(AT_HWCAP2) & hwcap2_mte) != 0;
+#else
+    return false;
+#endif
+}
+
+// Sets what the engine's processes find in their environment, before the Hub starts. Nothing removes it.
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_00024Companion_nativeSetEnvironment(JNIEnv*, jobject, jstring, jstring);
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_00024Companion_nativeSetEnvironment(JNIEnv* env, jobject, jstring name, jstring value)
+{
+    auto name_string = byte_string_from_jstring(env, name);
+    if (value)
+        setenv(name_string.characters(), byte_string_from_jstring(env, value).characters(), 1);
+    else
+        unsetenv(name_string.characters());
 }

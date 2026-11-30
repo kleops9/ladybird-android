@@ -81,8 +81,10 @@ UI/Android/release.sh 0.2.0            # Builds Build/release/Ladybird-0.2.0-arm
 UI/Android/release.sh 0.2.0 --publish  # Also pushes it, and makes a GitHub release
 ```
 
-The script needs a clean tree and notes under "Unreleased". It turns the notes into the version's section, sets the
-version, commits and tags it as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes the commit and the
+The script needs a clean tree, notes under "Unreleased", and the network: it updates the list of Certificate
+Transparency's logs with [update-ct-logs.py](../UI/Android/update-ct-logs.py), as the app stops to require Certificate
+Transparency 70 days after its list was made. It turns the notes into the version's section, sets the version, commits
+and tags all of this as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes the commit and the
 tag and makes a GitHub prerelease with the APK, its SHA-256 and the notes.
 
 Releases are signed with the key in the keystore that `LADYBIRD_KEYSTORE` names, with `LADYBIRD_KEY_ALIAS`,

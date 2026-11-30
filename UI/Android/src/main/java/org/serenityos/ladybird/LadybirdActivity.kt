@@ -136,6 +136,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         resourceDir = File(filesDir, "Lagom").absolutePath
         extractAssetsIfNeeded()
         SystemCertificates.waitForRefresh()
+        store = BrowserStore(this)
+        setUpEngineEnvironment()
         val hubDownloads = File(cacheDir, "downloads").apply { mkdirs() }
         if (!initNativeCode(
                 applicationInfo.nativeLibraryDir, resourceDir, filesDir.absolutePath, cacheDir.absolutePath,
@@ -149,7 +151,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // uses what this one finds.
         SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
 
-        store = BrowserStore(this)
         downloads = Downloads(this)
         nativeSetUpgradesToHttps(store.httpsFirst)
         if (!store.turnedOnGlobalPrivacyControl) {
@@ -242,6 +243,20 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     // --- Setup ---
 
+    /** Tells the engine's processes which protections to start with. They get this from the environment of the app. */
+    private fun setUpEngineEnvironment() {
+        // Threads of the engine may read the environment once it has started.
+        if (hasSetUpEngineEnvironment)
+            return
+        hasSetUpEngineEnvironment = true
+        val logs = File(filesDir, "ct-logs.cnf")
+        nativeSetEnvironment("LADYBIRD_CT_LOGS", if (store.certificateTransparency) logs.absolutePath else null)
+        nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", if (store.guardLocalNetwork) "1" else null)
+        nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (store.forbidNewCode) "1" else null)
+        nativeSetEnvironment("LIBWASM_JIT", if (store.forbidNewCode) "off" else null)
+        nativeSetEnvironment("MEMTAG_OPTIONS", if (store.memoryTagging && nativeSupportsMemoryTagging()) "async" else null)
+    }
+
     /** Extracts the resources that came with this version of the APK, unless they're already there. */
     private fun extractAssetsIfNeeded() {
         val certificates = File(filesDir, "cacert.pem")
@@ -269,6 +284,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
         zipPath.delete()
+        resources.openRawResource(R.raw.ct_logs).use { input ->
+            File(filesDir, "ct-logs.cnf").outputStream().use { output -> input.copyTo(output) }
+        }
         stamp.writeText(version)
     }
 
@@ -1910,6 +1928,34 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
+    private fun showAdvancedProtection() {
+        fun onOff(on: Boolean) = if (on) "On" else "Off"
+        class Row(val text: String, val icon: Int, val action: () -> Unit)
+        val rows = listOf(
+            Row("Protect your home network\nKeep websites from devices on your network · ${onOff(store.guardLocalNetwork)}", R.drawable.ic_home) {
+                store.guardLocalNetwork = !store.guardLocalNetwork
+            },
+            Row("Require public certificates\nRefuse certificates missing from public logs · ${onOff(store.certificateTransparency)}", R.drawable.ic_check_circle) {
+                store.certificateTransparency = !store.certificateTransparency
+            },
+            Row("Block new code in pages\nMakes WebAssembly slower · ${onOff(store.forbidNewCode)}", R.drawable.ic_code) {
+                store.forbidNewCode = !store.forbidNewCode
+            },
+            if (nativeSupportsMemoryTagging())
+                Row("Memory tagging (experimental)\nCloses pages that misuse memory · ${onOff(store.memoryTagging)}", R.drawable.ic_memory) {
+                    store.memoryTagging = !store.memoryTagging
+                }
+            else
+                Row("Memory tagging\nThis phone doesn't support it, or has it turned off", R.drawable.ic_memory) {},
+        )
+        val entries = rows.map { it.text }.toTypedArray()
+        showSettingsList("Advanced protection", entries, rows.map { it.icon }.toIntArray(), { showPrivacySettings() }) { which ->
+            rows[which].action()
+            Toast.makeText(this, R.string.takes_effect_on_restart, Toast.LENGTH_SHORT).show()
+            showAdvancedProtection()
+        }
+    }
+
     private fun showPrivacySettings() {
         val settings = engineSettings
         val dns = settings.dnsServer
@@ -1929,6 +1975,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 store.openExternalLinksInIncognito = !store.openExternalLinksInIncognito
                 showPrivacySettings()
             },
+            Row("Advanced protection\nHome network, certificates, new code, memory", R.drawable.ic_shield) { showAdvancedProtection() },
             Row("Close tabs on exit\nStart without the tabs of the last time · ${onOff(store.closeTabsOnExit)}", R.drawable.ic_close) {
                 store.closeTabsOnExit = !store.closeTabsOnExit
                 saveTabs()
@@ -2416,6 +2463,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         init {
             System.loadLibrary("ladybird")
         }
+
+        private var hasSetUpEngineEnvironment = false
+
+        private external fun nativeSupportsMemoryTagging(): Boolean
+        private external fun nativeSetEnvironment(name: String, value: String?)
 
         private const val MAXIMUM_UPGRADED_HOSTS = 500
         /** How long after a request to a host a page that fails to load is taken to have failed for its upgrade. */

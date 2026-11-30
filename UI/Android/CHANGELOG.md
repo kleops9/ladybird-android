@@ -7,6 +7,13 @@ made.
 
 ## Unreleased
 
+### Security
+- Websites can't reach devices on your home network.
+- Certificates must be in public logs (Certificate Transparency).
+- Processes of pages can't make new code, so WebAssembly is interpreted.
+- Memory tagging, on phones that support it (experimental, off by default).
+- Each can be changed in Settings › Privacy & security › Advanced protection.
+
 ## 0.1.7 (2026-11-30)
 
 ### Security

@@ -5,10 +5,11 @@
 #   UI/Android/release.sh <version> [--publish]
 #
 # 1. Checks that the tree is clean and that CHANGELOG.md has notes under "## Unreleased".
-# 2. Turns those notes into the section of <version> and the store listing's changelog, sets the version in
-#    version.properties, commits them, and tags the commit v<version>.
-# 3. Builds the native code (build-native.sh) and a release APK, Build/release/Ladybird-<version>-arm64-v8a.apk.
-# 4. With --publish, pushes the commit and the tag, and makes a GitHub prerelease with the APK and the version's notes.
+# 2. Updates the list of Certificate Transparency's logs (update-ct-logs.py), which expires 70 days after it's made.
+# 3. Turns those notes into the section of <version> and the store listing's changelog, sets the version in
+#    version.properties, commits all of that, and tags the commit v<version>.
+# 4. Builds the native code (build-native.sh) and a release APK, Build/release/Ladybird-<version>-arm64-v8a.apk.
+# 5. With --publish, pushes the commit and the tag, and makes a GitHub prerelease with the APK and the version's notes.
 #    Then it updates the F-Droid repository (fdroid-repo.sh), if this computer has one.
 #
 # The APK is signed with the key that LADYBIRD_KEYSTORE names (see build.gradle.kts). The script reads those variables
@@ -55,6 +56,9 @@ if [ -z "$(echo "$NOTES" | tr -d '[:space:]')" ]; then
     exit 1
 fi
 
+# Before anything else changes, as this needs the network.
+"$SCRIPT_DIR/update-ct-logs.py"
+
 # The notes become the section of the version, under a new, empty "Unreleased".
 DATE=$(date +%Y-%m-%d)
 sed -i "s/^## Unreleased$/## Unreleased\n\n## $VERSION ($DATE)/" "$CHANGELOG"
@@ -63,7 +67,7 @@ sed -i "s/^version=.*/version=$VERSION/" "$SCRIPT_DIR/version.properties"
 VERSION_CODE=$(echo "$VERSION" | awk -F. '{ print $1 * 1000000 + $2 * 1000 + $3 }')
 STORE_CHANGELOG="$SCRIPT_DIR/fastlane/metadata/android/en-US/changelogs/$VERSION_CODE.txt"
 echo "$NOTES" | sed -e '/^### /d' -e 's/`//g' -e 's/\[\([^]]*\)\]([^)]*)/\1/g' | cat -s | sed -e '/./,$!d' > "$STORE_CHANGELOG"
-git add "$CHANGELOG" "$SCRIPT_DIR/version.properties" "$STORE_CHANGELOG"
+git add "$CHANGELOG" "$SCRIPT_DIR/version.properties" "$STORE_CHANGELOG" "$SCRIPT_DIR/src/main/res/raw/ct_logs.cnf"
 git commit -q -m "Android: Release $VERSION"
 git tag -a "$TAG" -m "Ladybird for Android $VERSION"
 echo "Tagged $TAG."

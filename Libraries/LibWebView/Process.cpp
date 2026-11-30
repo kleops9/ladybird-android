@@ -175,6 +175,8 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
         // The helpers' libraries are in the app's native library directory, which the linker doesn't search by itself,
         // and bionic finds the system's directories, such as the one with the time zone data, through ANDROID_*.
         is_allowed |= entry.name == "LD_LIBRARY_PATH"sv || entry.name.starts_with("ANDROID_"sv);
+        // Whether bionic tags the memory of the process, where the phone can.
+        is_allowed |= entry.name == "MEMTAG_OPTIONS"sv;
 #endif
         if (is_allowed)
             environment.append(entry.full_entry);

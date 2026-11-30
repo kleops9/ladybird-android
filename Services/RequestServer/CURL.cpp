@@ -13,6 +13,7 @@
 #include <RequestServer/AIA.h>
 #include <RequestServer/CURL.h>
 #include <RequestServer/CertificateExceptions.h>
+#include <RequestServer/CertificateTransparency.h>
 #include <RequestServer/Resolver.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -255,8 +256,13 @@ CURLcode configure_ssl_context(CURL*, [[maybe_unused]] void* ssl_context, [[mayb
     // curl keeps one SSL context callback per handle, and AIA has to run against the same SSL_CTX configured above. So
     // both are applied here. The collector arrives as CURLOPT_SSL_CTX_DATA and is null on handles lacking AIA state.
     // NB: On macOS, curl uses SecTrust only if OpenSSL has not already verified the certificate.
-    if (uses_openssl && aia_collector)
-        apply_aia_verification(static_cast<SSL_CTX*>(ssl_context), *static_cast<AIACollector*>(aia_collector));
+    if (uses_openssl && aia_collector) {
+        auto& collector = *static_cast<AIACollector*>(aia_collector);
+        apply_aia_verification(static_cast<SSL_CTX*>(ssl_context), collector);
+        // The user decided on the certificates that have exceptions.
+        if (!collector.checks_host_name)
+            require_certificate_transparency(static_cast<SSL_CTX*>(ssl_context));
+    }
 
     return CURLE_OK;
 }

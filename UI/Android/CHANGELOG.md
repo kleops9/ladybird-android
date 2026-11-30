@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.5 (2026-11-30)
+
 ### Added
 - Password managers: the one chosen in Android's settings fills login forms, and offers to save new passwords. In
   incognito tabs, it fills but doesn't save.

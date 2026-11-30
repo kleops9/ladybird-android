@@ -11,6 +11,10 @@ if (LINUX OR ANDROID)
     )
 endif()
 
+if (ANDROID)
+    list(APPEND SOURCES ExecutableMemory.cpp)
+endif()
+
 ladybird_lib(LibSandbox sandbox)
 
 if (LINUX OR APPLE OR ANDROID)

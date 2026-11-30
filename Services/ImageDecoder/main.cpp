@@ -17,6 +17,10 @@
 #include <LibCore/StatsLog.h>
 #include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibSandbox/ExecutableMemory.h>
+#    include <stdlib.h>
+#endif
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -52,6 +56,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         warnln("Could not set main thread QoS: {}", result.error());
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+
+#if defined(AK_OS_ANDROID)
+    if (getenv("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY")) {
+        if (auto result = Sandbox::forbid_new_executable_memory(); result.is_error())
+            warnln("Memory can be made executable: {}", result.error());
+    }
+#endif
 
     if (!disable_sandbox)
         TRY(ImageDecoder::apply_sandbox(mach_server_name));

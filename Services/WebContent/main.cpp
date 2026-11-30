@@ -51,6 +51,11 @@
 #include <WebContent/WebContentCompositorHost.h>
 #include <WebContent/WebDriverConnection.h>
 #include <WebContent/Worker/WorkerThread.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibSandbox/ExecutableMemory.h>
+#    include <dlfcn.h>
+#    include <stdlib.h>
+#endif
 
 #include <openssl/thread.h>
 
@@ -302,6 +307,16 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     // WebRTC and Web Audio encode and convert audio through FFmpeg, whose libraries load before the sandbox would keep
     // them from reading their files.
     TRY(Media::FFmpeg::load_bundled_ffmpeg());
+
+#if defined(AK_OS_ANDROID)
+    if (getenv("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY")) {
+        // Decoding AAC loads these, which nothing can be from now on.
+        (void)dlopen("libbinder_ndk.so", RTLD_NOW);
+        (void)dlopen("libmediandk.so", RTLD_NOW);
+        if (auto result = Sandbox::forbid_new_executable_memory(); result.is_error())
+            warnln("Memory can be made executable: {}", result.error());
+    }
+#endif
 
     if (!disable_sandbox)
         TRY(RendererSandbox::apply_sandbox(mach_server_name));

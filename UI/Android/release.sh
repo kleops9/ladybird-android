@@ -36,6 +36,8 @@ SOURCE_DIR=$(cd "$SCRIPT_DIR/../.." && pwd)
 CHANGELOG="$SCRIPT_DIR/CHANGELOG.md"
 TAG="v$VERSION"
 ABI=arm64-v8a
+# Named for gh, which can otherwise take upstream for the repository that releases go to.
+GITHUB_REPO=kleops9/ladybird-android
 ANDROID_HOME=${ANDROID_HOME:-$HOME/Android/Sdk}
 cd "$SOURCE_DIR"
 
@@ -94,7 +96,7 @@ if [ "$PUBLISH" = yes ]; then
     git push origin HEAD "$TAG"
     printf '%s\n\n**APK:** `%s` (arm64-v8a, Android 11 or later)  \n**SHA-256:** `%s`\n' \
         "$NOTES" "$(basename "$APK")" "$SHA256" > Build/release/notes-$VERSION.md
-    gh release create "$TAG" --verify-tag --prerelease --title "Ladybird for Android $VERSION" \
+    gh release create "$TAG" --repo "$GITHUB_REPO" --target android --verify-tag --prerelease --title "Ladybird for Android $VERSION" \
         --notes-file "Build/release/notes-$VERSION.md" "$APK"
     if [ -f "${LADYBIRD_FDROID_DIR:-$HOME/.config/ladybird-android/fdroid}/config.yml" ]; then
         "$SCRIPT_DIR/fdroid-repo.sh" --publish

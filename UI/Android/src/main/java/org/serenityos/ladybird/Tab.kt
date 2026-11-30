@@ -14,6 +14,8 @@ import android.os.SystemClock
 interface TabHost {
     fun onTabStateChanged(tab: Tab)
     fun onTabNavigated(tab: Tab, url: String, title: String)
+    /** The tab shows an error page for the address in [Tab.url]. */
+    fun onTabLoadFailed(tab: Tab)
     fun onTabRequestsNewTab(opener: Tab, activate: Boolean, pageIndex: Long): Tab?
     fun onTabRequestsClose(tab: Tab)
     fun onTabRequestsActivate(tab: Tab)
@@ -156,7 +158,7 @@ class Tab(
         host.onTabStateChanged(this)
     }
 
-    override fun onLoadFinish(url: String) {
+    override fun onLoadFinish(url: String, isErrorPage: Boolean) {
         // The blank start of a new view finishing isn't the page the tab is loading.
         if (isBlankOnTheWay(url))
             return
@@ -166,13 +168,15 @@ class Tab(
         isLoading = false
         loadProgress = 1f
         // Keep showing the address that failed rather than about:error, so it can be fixed or reloaded.
-        isErrorPage = url == ABOUT_ERROR
-        if (!isErrorPage) {
+        this.isErrorPage = isErrorPage
+        if (url != ABOUT_ERROR) {
             this.url = url
             committedUrl = url
         }
         host.onTabStateChanged(this)
-        if (!isErrorPage)
+        if (isErrorPage)
+            host.onTabLoadFailed(this)
+        else
             host.onTabNavigated(this, url, title)
     }
 

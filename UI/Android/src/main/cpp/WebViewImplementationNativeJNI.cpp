@@ -299,6 +299,11 @@ LADYBIRD_JNI(void, nativePaste, JNIEnv*, jobject, jlong instance)
     view_from(instance).paste();
 }
 
+LADYBIRD_JNI(void, nativeAllowHostWithoutHttps, JNIEnv* env, jobject, jlong instance, jstring host)
+{
+    view_from(instance).allow_host_without_https(string_from_jstring(env, host));
+}
+
 LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)
 {
     view_from(instance).select_all();

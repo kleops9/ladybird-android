@@ -8,6 +8,7 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/HashMap.h>
+#include <AK/Function.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
@@ -101,6 +102,10 @@ public:
     // Makes every RequestServer of the session accept the certificate, including those launched later.
     void trust_certificate(BrowsingSession&, BrowsingSession::CertificateException const&);
 
+    // Whether requests to hosts on the internet use HTTPS even where the page asks for HTTP, as if every host had HSTS.
+    void set_upgrades_to_https(bool upgrades) { m_upgrades_to_https = upgrades; }
+    Function<void(BrowsingSession const&, String const& host)> on_upgrade_to_https;
+
     void disk_cache_settings_changed();
     void dns_settings_changed();
 
@@ -114,6 +119,9 @@ public:
     void retire_without_delay_once_disconnected(int client_id);
 
 private:
+    bool upgrades_to_https(RequestServerInstance const&, StringView host) const;
+
+    bool m_upgrades_to_https { false };
     ErrorOr<NonnullRefPtr<RequestServerInstance>> launch(NonnullRefPtr<BrowsingSession>, Optional<Utf16String> site);
     ErrorOr<void> launch_process(RequestServerInstance&);
     void did_lose_process(RequestServerInstance&);

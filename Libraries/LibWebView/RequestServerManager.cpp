@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
+#include <AK/Array.h>
 #include <AK/Hex.h>
 #include <AK/LexicalPath.h>
 #include <AK/QuickSort.h>
@@ -15,6 +17,7 @@
 #include <LibCrypto/Authentication/HMAC.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibURL/Host.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/HSTSStore.h>
@@ -73,6 +76,35 @@ ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::browser_inst
             return instance;
     }
     return launch(session, {});
+}
+
+bool RequestServerManager::upgrades_to_https(RequestServerInstance const& instance, StringView host) const
+{
+    if (!m_upgrades_to_https)
+        return false;
+
+    // Names that aren't on the internet, for which nobody could have a certificate. Fetch asks about no IP addresses.
+    auto lowercase_host = host.to_ascii_lowercase_string();
+    auto name = lowercase_host.bytes_as_string_view().trim("."sv, TrimMode::Right);
+    if (!name.contains('.'))
+        return false;
+    static constexpr Array local_suffixes { ".localhost"sv, ".local"sv, ".internal"sv, ".home.arpa"sv, ".lan"sv, ".test"sv, ".onion"sv };
+    if (any_of(local_suffixes, [&](auto suffix) { return name.ends_with(suffix); }))
+        return false;
+
+    // A site that the user went on to without HTTPS gets what it loads from others the same way.
+    auto const& allowed_hosts = instance.session().hosts_allowed_without_https;
+    if (allowed_hosts.contains(MUST(String::from_utf8(name))))
+        return false;
+    if (instance.site().has_value()) {
+        auto site = instance.site()->to_utf8();
+        for (auto const& allowed_host : allowed_hosts) {
+            auto registrable_domain = URL::Host { String { allowed_host } }.registrable_domain();
+            if (site == MUST(String::formatted("http://{}", registrable_domain.has_value() ? *registrable_domain : allowed_host)))
+                return false;
+        }
+    }
+    return true;
 }
 
 ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::instance_for_site(BrowsingSession& session, Utf16String const& top_level_site)
@@ -158,7 +190,13 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         auto instance = weak_instance.strong_ref();
         if (!instance || !instance->has_client(client_id))
             return true;
-        return instance->session().hsts_store->is_known_hsts_host(host);
+        if (instance->session().hsts_store->is_known_hsts_host(host))
+            return true;
+        if (!the().upgrades_to_https(*instance, host))
+            return false;
+        if (the().on_upgrade_to_https)
+            the().on_upgrade_to_https(instance->session(), host);
+        return true;
     };
     control_client->on_rejected_certificate = [weak_instance](ByteString const& host, u16 port, ByteString const& fingerprint, Requests::CertificateError errors, ByteString const& details) {
         if (auto instance = weak_instance.strong_ref())

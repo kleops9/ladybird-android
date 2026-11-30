@@ -223,6 +223,7 @@ struct Hub::TranslationTarget {
 
 // What the UI needs to know about a view at any time, without having to ask.
 struct Hub::ViewState {
+    bool shows_error_page;
     URL::URL url;
     URL::URL displayed_url;
     Utf16String title;
@@ -280,6 +281,8 @@ endpoint HubClient
     media_session_update(Optional<Web::MediaSession::MediaSessionState> state) =|
     // Whether media plays in any view, for the app to take and give up Android's audio focus.
     media_is_any_playing_change(bool is_any_playing) =|
+    // A request without TLS used it after all. If the page then fails to load, the host may not have it.
+    did_upgrade_to_https(String host, bool is_private) =|
     geolocation_start() =|
     geolocation_request_position(u64 id) =|
     geolocation_cancel_position_request(u64 id) =|

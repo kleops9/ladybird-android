@@ -46,6 +46,7 @@ private:
     virtual void download_added(Hub::DownloadState) override;
     virtual void download_updated(Hub::DownloadState) override;
     virtual void media_is_any_playing_change(bool) override;
+    virtual void did_upgrade_to_https(String, bool) override;
 
     virtual void view_install_backing_stores(u64, u64, Vector<i32>, Vector<Gfx::SharedImage>) override;
     virtual void view_add_backing_stores(u64, Vector<i32>, Vector<Gfx::SharedImage>) override;

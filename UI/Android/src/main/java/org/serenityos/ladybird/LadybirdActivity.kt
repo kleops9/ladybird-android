@@ -23,12 +23,18 @@ import android.graphics.Matrix
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.net.InetAddresses
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Editable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.DateUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -87,6 +93,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private var timerService = TimerExecutorService()
 
     private val tabs = mutableListOf<Tab>()
+    /** Hosts the user went on to without HTTPS, which the Hub also knows until its session ends. */
+    private val hostsWithoutHttps = HashSet<String>()
+    private val incognitoHostsWithoutHttps = HashSet<String>()
+    /** When requests to a host last used HTTPS although they were asked for without. */
+    private val upgradedHosts = HashMap<String, Long>()
+    private val incognitoUpgradedHosts = HashMap<String, Long>()
     private var activeTab: Tab? = null
     private var nextTabId = 1L
 
@@ -139,6 +151,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         store = BrowserStore(this)
         downloads = Downloads(this)
+        nativeSetUpgradesToHttps(store.httpsFirst)
+        if (!store.turnedOnGlobalPrivacyControl) {
+            engineSettings.setGlobalPrivacyControl(true)
+            store.turnedOnGlobalPrivacyControl = true
+        }
         applyNightMode()
         setDarkMode(isNight)
         // The volume keys change how loud pages are, also while nothing plays.
@@ -172,11 +189,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun openUrlFromIntent(intent: Intent?) {
         val url = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
         if (url.scheme?.lowercase() in setOf("http", "https") && !url.host.isNullOrEmpty())
-            openInNewTab(url.toString())
+            openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito)
     }
 
-    private fun openInNewTab(url: String) {
-        val tab = createTab(null, activate = true)
+    private fun openInNewTab(url: String, incognito: Boolean = false) {
+        val tab = createTab(null, activate = true, incognito = incognito)
         tab.load(this, url)
         showActiveTab()
     }
@@ -685,6 +702,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (tab.isIncognito && tabs.none { it.isIncognito }) {
             // The last incognito tab is gone (and its process with it): forget its cookies and site storage.
             WebViewImplementation.clearPrivateBrowsingData()
+            incognitoHostsWithoutHttps.clear()
+            incognitoUpgradedHosts.clear()
         }
         if (activeTab === tab) {
             activeTab = null
@@ -767,16 +786,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * The address as the address bar shows it. The end of the host tells whose site it is, so a host that doesn't fit
      * loses its start, and the user name that can come before the host, which can look like another site, is left out.
      */
-    private fun displayUrl(url: String): String {
-        val match = Regex("^(https?://)([^/?#]*)(.*)$", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).find(url) ?: return url.removeSuffix("/")
+    private fun displayUrl(url: String): CharSequence {
+        val match = Regex("^(https?://)([^/?#]*)(.*)$", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).find(url)
+            ?: return url.removeSuffix("/")
         val (scheme, authority, rest) = match.destructured
-        val prefix = if (scheme.equals("https://", ignoreCase = true)) "" else scheme
         val host = authority.substringAfterLast('@')
+        val isSecure = scheme.equals("https://", ignoreCase = true)
+        val prefix = if (isSecure) "" else getString(R.string.not_secure) + "  "
         val field = binding.urlField
         val room = field.width - field.paddingStart - field.paddingEnd - field.paint.measureText(prefix)
         val shownHost = if (field.width > 0) TextUtils.ellipsize(host, field.paint, room, TextUtils.TruncateAt.START).toString() else host
-        return (prefix + shownHost + rest).removeSuffix("/")
+        val text = SpannableStringBuilder(prefix + (shownHost + rest).removeSuffix("/"))
+        if (!isSecure)
+            text.setSpan(ForegroundColorSpan(dangerColor), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return text
     }
+
+    /** Red that can be read on the address bar, whose color a page's theme color or the incognito colors can set. */
+    private val dangerColor get() =
+        if (ColorUtils.calculateLuminance(binding.urlField.currentTextColor) > 0.5) Color.rgb(255, 180, 171) else Color.rgb(179, 38, 30)
 
     /** Keeps incognito pages out of the pictures that Android keeps of recent apps. */
     private fun updateScreenshotPolicy() {
@@ -814,12 +842,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (!::store.isInitialized)
             return
         // Incognito tabs are never written to disk.
-        val normal = tabs.filter { !it.isIncognito }
+        val normal = if (store.closeTabsOnExit) emptyList() else tabs.filter { !it.isIncognito }
         val saved = normal.map { BrowserStore.SavedTab(it.url, it.title) }
         store.saveTabs(saved, normal.indexOf(activeTab).coerceAtLeast(0))
     }
 
     private fun restoreTabs() {
+        if (store.closeTabsOnExit)
+            return
         val (saved, activeIndex) = store.loadTabs()
         for (s in saved) {
             // Restored tabs stay unloaded until they are shown.
@@ -1067,6 +1097,49 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             activateTab(tab)
     }
 
+    private fun allowedHostsWithoutHttps(tab: Tab) = if (tab.isIncognito) incognitoHostsWithoutHttps else hostsWithoutHttps
+
+    /** The address to download: Android's download manager doesn't know of the engine's upgrades to HTTPS. */
+    private fun downloadUrl(tab: Tab, url: String): String {
+        val uri = Uri.parse(url)
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return url
+        val isOnInternet = host.contains('.') && !InetAddresses.isNumericAddress(host) && LOCAL_SUFFIXES.none { host.endsWith(it) }
+        if (!store.httpsFirst || uri.scheme != "http" || !isOnInternet || host in allowedHostsWithoutHttps(tab))
+            return url
+        return uri.buildUpon().scheme("https").build().toString()
+    }
+
+    /** A request to this host used HTTPS although it was asked for without. Pages can make many such requests. */
+    private fun onUpgradedToHttps(host: String, isPrivate: Boolean) {
+        val upgraded = if (isPrivate) incognitoUpgradedHosts else upgradedHosts
+        if (upgraded.size >= MAXIMUM_UPGRADED_HOSTS)
+            upgraded.clear()
+        upgraded[host.lowercase().trimEnd('.')] = SystemClock.elapsedRealtime()
+    }
+
+    override fun onTabLoadFailed(tab: Tab) {
+        val uri = Uri.parse(tab.url)
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return
+        val allowed = allowedHostsWithoutHttps(tab)
+        val upgradedAt = (if (tab.isIncognito) incognitoUpgradedHosts else upgradedHosts)[host] ?: return
+        if (!store.httpsFirst || uri.scheme !in setOf("http", "https") || tab !== activeTab || host in allowed)
+            return
+        if (SystemClock.elapsedRealtime() - upgradedAt > UPGRADE_MILLIS)
+            return
+        val url = uri.buildUpon().scheme("http").build().toString()
+        menuDialog()
+            .setTitle(R.string.https_first_title)
+            .setMessage(getString(R.string.https_first_message, host))
+            .setPositiveButton(R.string.https_first_go_back, null)
+            .setNegativeButton(R.string.https_first_continue) { _, _ ->
+                val view = tab.view ?: return@setNegativeButton
+                allowed.add(host)
+                view.impl.allowHostWithoutHttps(host)
+                tab.load(this, url)
+            }
+            .show()
+    }
+
     override fun onTabCrashed(tab: Tab) {
         if (tab === activeTab)
             showActiveTab()
@@ -1217,7 +1290,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val cookies: String? = null
         val userAgent = WebViewImplementation.userAgent(!store.desktopSiteByDefault)
         try {
-            val entry = downloads.start(url, contentDisposition, mimeType, cookies, userAgent, tab.url, tab.isIncognito)
+            val entry = downloads.start(downloadUrl(tab, url), contentDisposition, mimeType, cookies, userAgent, tab.url, tab.isIncognito)
             Snackbar.make(binding.content, "Downloading ${entry.fileName}", Snackbar.LENGTH_LONG)
                 .setAction(R.string.downloads) { showDownloads() }
                 .show()
@@ -1346,8 +1419,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             tab.close()
             tabs.remove(tab)
         }
-        if (incognito)
+        if (incognito) {
             WebViewImplementation.clearPrivateBrowsingData()
+            incognitoHostsWithoutHttps.clear()
+            incognitoUpgradedHosts.clear()
+        }
         if (activeTab?.let { it !in tabs } != false)
             activeTab = tabs.lastOrNull()
         tabAdapter.refresh()
@@ -1837,25 +1913,36 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun showPrivacySettings() {
         val settings = engineSettings
         val dns = settings.dnsServer
-        val entries = mutableListOf(
-            "Global Privacy Control\nTell websites not to sell or share your data · ${if (settings.globalPrivacyControl) "On" else "Off"}",
-            "DNS server\n${dns?.let { dnsServerName(it) } ?: "System DNS"}",
+        fun onOff(on: Boolean) = if (on) "On" else "Off"
+        class Row(val text: String, val icon: Int, val action: () -> Unit)
+        val rows = mutableListOf(
+            Row("Use secure connections first\nUse HTTPS, and ask before going on without it · ${onOff(store.httpsFirst)}", R.drawable.ic_lock) {
+                store.httpsFirst = !store.httpsFirst
+                nativeSetUpgradesToHttps(store.httpsFirst)
+                showPrivacySettings()
+            },
+            Row("Global Privacy Control\nTell websites not to sell or share your data · ${onOff(settings.globalPrivacyControl)}", R.drawable.ic_privacy) {
+                settings.setGlobalPrivacyControl(!settings.globalPrivacyControl)
+                showPrivacySettings()
+            },
+            Row("Open links from other apps in incognito\n${onOff(store.openExternalLinksInIncognito)}", R.drawable.ic_incognito) {
+                store.openExternalLinksInIncognito = !store.openExternalLinksInIncognito
+                showPrivacySettings()
+            },
+            Row("Close tabs on exit\nStart without the tabs of the last time · ${onOff(store.closeTabsOnExit)}", R.drawable.ic_close) {
+                store.closeTabsOnExit = !store.closeTabsOnExit
+                saveTabs()
+                showPrivacySettings()
+            },
+            Row("DNS server\n${dns?.let { dnsServerName(it) } ?: "System DNS"}", R.drawable.ic_dns) { chooseDnsServer() },
         )
-        if (dns != null)
-            entries.add("Check DNSSEC signatures\n${if (dns.dnssec) "On" else "Off"}")
-        showSettingsList("Privacy & security", entries.toTypedArray(), intArrayOf(R.drawable.ic_privacy, R.drawable.ic_dns, R.drawable.ic_shield)) { which ->
-            when (which) {
-                0 -> {
-                    settings.setGlobalPrivacyControl(!settings.globalPrivacyControl)
-                    showPrivacySettings()
-                }
-                1 -> chooseDnsServer()
-                2 -> {
-                    settings.setDnsServer(dns!!.copy(dnssec = !dns.dnssec))
-                    showPrivacySettings()
-                }
-            }
+        if (dns != null) {
+            rows.add(Row("Check DNSSEC signatures\n${onOff(dns.dnssec)}", R.drawable.ic_shield) {
+                settings.setDnsServer(dns.copy(dnssec = !dns.dnssec))
+                showPrivacySettings()
+            })
         }
+        showSettingsList("Privacy & security", rows.map { it.text }.toTypedArray(), rows.map { it.icon }.toIntArray()) { rows[it].action() }
     }
 
     private fun chooseDnsServer() {
@@ -2315,6 +2402,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun nativeSettingsJson(): String
     private external fun nativeUpdateSettings(changes: String)
     private external fun nativePauseAllMedia(resumeLater: Boolean)
+    private external fun nativeSetUpgradesToHttps(upgrades: Boolean)
     private external fun nativeResumePausedMedia()
 
     /** The engine's own settings, which the Hub keeps, as on desktop. */
@@ -2328,6 +2416,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         init {
             System.loadLibrary("ladybird")
         }
+
+        private const val MAXIMUM_UPGRADED_HOSTS = 500
+        /** How long after a request to a host a page that fails to load is taken to have failed for its upgrade. */
+        private const val UPGRADE_MILLIS = 120_000L
+
+        /** The ends of names that aren't on the internet, as in RequestServerManager::upgrades_to_https(). */
+        private val LOCAL_SUFFIXES = listOf(".localhost", ".local", ".internal", ".home.arpa", ".lan", ".test", ".onion")
 
         /** Public DNS resolvers that answer over TLS, by the addresses their certificates name. */
         private val DNS_PRESETS = listOf(

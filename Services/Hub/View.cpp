@@ -760,6 +760,7 @@ ViewState View::current_state() const
         state.translation_target_language = translation.target_language();
         state.translation_prefers_higher_quality = Application::settings().translation_prefers_higher_quality();
     }
+    state.shows_error_page = has_traversable() && traversable().active_document().creation_url() == URL::about_error();
     state.input_method_state = input_method_state();
     state.page_mute_state = page_mute_state();
     state.plays_audio_indicator_visible = tab_indicator_visible(WebView::TabIndicator::PlayingAudio);

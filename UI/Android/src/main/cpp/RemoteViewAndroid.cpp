@@ -59,7 +59,7 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
 
     s_methods.invalidate_layout = get("invalidateLayout", "()V");
     s_methods.on_load_start = get("onLoadStart", "(Ljava/lang/String;Z)V");
-    s_methods.on_load_finish = get("onLoadFinish", "(Ljava/lang/String;)V");
+    s_methods.on_load_finish = get("onLoadFinish", "(Ljava/lang/String;Z)V");
     s_methods.on_url_change = get("onUrlChange", "(Ljava/lang/String;)V");
     s_methods.on_title_change = get("onTitleChange", "(Ljava/lang/String;)V");
     s_methods.on_favicon_change = get("onFaviconChange", "([III)V");
@@ -280,6 +280,11 @@ void RemoteViewAndroid::paste()
 void RemoteViewAndroid::select_all()
 {
     HubConnection::the().async_view_select_all(m_view_id);
+}
+
+void RemoteViewAndroid::allow_host_without_https(String host)
+{
+    HubConnection::the().async_view_allow_host_without_https(m_view_id, move(host));
 }
 
 void RemoteViewAndroid::autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)
@@ -518,7 +523,10 @@ void RemoteViewAndroid::did_start_loading()
 
 void RemoteViewAndroid::did_finish_loading(URL::URL const& url)
 {
-    call_java_with_string(s_methods.on_load_finish, url.to_string());
+    JavaEnvironment env(global_vm);
+    auto jurl = env.jstring_from_ak_string(url.to_string());
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_load_finish, jurl, static_cast<jboolean>(m_state.shows_error_page));
+    env.get()->DeleteLocalRef(jurl);
 }
 
 void RemoteViewAndroid::did_change_title(Utf16String const& title)

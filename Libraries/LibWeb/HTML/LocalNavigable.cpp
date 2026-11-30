@@ -47,6 +47,7 @@
 #include <LibWeb/Fetch/Fetching/Checks.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -2622,13 +2623,55 @@ static void perform_navigation_params_fetch(JS::Realm& realm, GC::Ref<Navigation
             return;
         }
 
-        // 21. Set currentURL to locationURL.
-        state_holder->current_url = state_holder->location_url.value().value();
+        auto follow_redirect = GC::create_function(realm.heap(), GC::captures(realm, state_holder, top_level_completion_steps, fetch_completion_steps), [](auto& realm, auto& state_holder, auto& top_level_completion_steps, auto& fetch_completion_steps) {
+            // 21. Set currentURL to locationURL.
+            state_holder->current_url = state_holder->location_url.value().value();
 
-        // 22. Set entry's URL to currentURL.
-        state_holder->redirected_url = state_holder->current_url;
+            // 22. Set entry's URL to currentURL.
+            state_holder->redirected_url = state_holder->current_url;
 
-        perform_navigation_params_fetch(realm, state_holder, top_level_completion_steps, fetch_completion_steps);
+            perform_navigation_params_fetch(realm, state_holder, top_level_completion_steps, fetch_completion_steps);
+        });
+
+        // AD-HOC: A redirect to the same address without TLS, of a host that main fetch upgrades to HTTPS, leads right
+        //         back to this response. Fail at once, as following it can only end in too many redirects, and waits for
+        //         this very response where it's cached.
+        auto upgraded_location = *state_holder->location_url.value();
+        if (upgraded_location.scheme() == "http"sv && upgraded_location.host().has_value() && upgraded_location.host()->is_domain()) {
+            auto host = upgraded_location.host()->template get<String>();
+            upgraded_location.set_scheme("https"sv);
+            if (upgraded_location.equals(state_holder->current_url, URL::ExcludeFragment::Yes)) {
+                auto look_up_finished = [realm = GC::make_root(realm), state_holder = GC::make_root(state_holder), top_level_completion_steps = GC::make_root(top_level_completion_steps), fetch_completion_steps = GC::make_root(fetch_completion_steps), follow_redirect = GC::make_root(follow_redirect)](bool is_upgraded) {
+                    HTML::TemporaryExecutionContext execution_context { *realm };
+                    auto& navigable = *state_holder->navigable;
+                    if (navigable.has_been_destroyed() || !navigable.active_document()
+                        || (state_holder->navigation_id.has_value() && navigable.ongoing_navigation() != *state_holder->navigation_id)) {
+                        state_holder->fetch_controller->abort(*realm, {});
+                        auto result = GC::Heap::the().allocate<InternalNavigationResult>();
+                        result->navigation_params = LocalNavigable::NullOrError {};
+                        top_level_completion_steps->function()(*result);
+                        return;
+                    }
+                    if (!is_upgraded) {
+                        follow_redirect->function()();
+                        return;
+                    }
+                    state_holder->fetch_controller->stop_fetch();
+                    state_holder->location_url = OptionalNone {};
+                    state_holder->response = Fetch::Infrastructure::ResponseView::network_error("Redirected away from the secure address it was upgraded to"_string);
+                    fetch_completion_steps->function()();
+                };
+                if (ResourceLoader::is_preloaded_hsts_host(host)) {
+                    look_up_finished(true);
+                    return;
+                }
+                auto network_partition_key = Fetch::Infrastructure::determine_the_network_partition_key(*state_holder->request);
+                ResourceLoader::the().look_up_known_hsts_host(network_partition_key, host, move(look_up_finished));
+                return;
+            }
+        }
+
+        follow_redirect->function()();
     });
 }
 

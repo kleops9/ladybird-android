@@ -58,6 +58,26 @@ class BrowserStore(context: Context) {
         // commit() rather than apply(): the next WebContent process reads the file right away.
         set(value) { prefs.edit().putBoolean(KEY_CPU_PAINTING, value).commit() }
 
+    /** Uses HTTPS where a page or an address asks for HTTP, and asks before going on without it. */
+    var httpsFirst: Boolean
+        get() = prefs.getBoolean("httpsFirst", true)
+        set(value) = prefs.edit().putBoolean("httpsFirst", value).apply()
+
+    /** Starts without the tabs of the last time. */
+    var closeTabsOnExit: Boolean
+        get() = prefs.getBoolean("closeTabsOnExit", false)
+        set(value) = prefs.edit().putBoolean("closeTabsOnExit", value).apply()
+
+    /** Opens links from other apps in incognito tabs. */
+    var openExternalLinksInIncognito: Boolean
+        get() = prefs.getBoolean("externalLinksInIncognito", false)
+        set(value) = prefs.edit().putBoolean("externalLinksInIncognito", value).apply()
+
+    /** Whether Global Privacy Control, which the engine leaves off, was turned on once. Then it's up to the user. */
+    var turnedOnGlobalPrivacyControl: Boolean
+        get() = prefs.getBoolean("turnedOnGlobalPrivacyControl", false)
+        set(value) = prefs.edit().putBoolean("turnedOnGlobalPrivacyControl", value).apply()
+
     var showFrameRate: Boolean
         get() = prefs.getBoolean("showFrameRate", false)
         set(value) = prefs.edit().putBoolean("showFrameRate", value).apply()

@@ -45,4 +45,9 @@
     <string name="copy">Copy</string>
     <string name="select_all">Select all</string>
     <string name="autofill">Autofill</string>
+    <string name="not_secure">Not secure</string>
+    <string name="https_first_title">No secure connection</string>
+    <string name="https_first_message">%1$s couldn\'t be reached over a secure connection. The site may not have one, or someone on the network may be blocking it.\n\nWithout it, others on the network can see and change what this site sends and gets.</string>
+    <string name="https_first_go_back">Don\'t go on</string>
+    <string name="https_first_continue">Go on without it</string>
 </resources>

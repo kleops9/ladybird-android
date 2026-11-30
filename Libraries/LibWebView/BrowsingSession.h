@@ -8,9 +8,11 @@
 
 #include <AK/ByteString.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
+#include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
@@ -68,6 +70,9 @@ public:
 
     // Every RequestServer of the session accepts these, including those launched after the user trusted them.
     Vector<CertificateException> trusted_certificates;
+
+    // Hosts that the user went on to without HTTPS, until the session ends.
+    HashTable<String> hosts_allowed_without_https;
 
 private:
     explicit BrowsingSession(IsPrivate);

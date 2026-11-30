@@ -393,6 +393,22 @@ void ConnectionFromUI::media_session_action(Web::Bindings::MediaSessionAction ac
     Application::the().media_session_coordinator().handle_action(action, seek_offset, seek_time, fast_seek);
 }
 
+void ConnectionFromUI::set_upgrades_to_https(bool upgrades)
+{
+    auto& request_server_manager = WebView::RequestServerManager::the();
+    request_server_manager.set_upgrades_to_https(upgrades);
+    request_server_manager.on_upgrade_to_https = [](WebView::BrowsingSession const& session, String const& host) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_did_upgrade_to_https(host, session.is_private() == WebView::IsPrivate::Yes);
+    };
+}
+
+void ConnectionFromUI::view_allow_host_without_https(u64 view_id, String host)
+{
+    if (auto* view = find_view(view_id))
+        view->session().hosts_allowed_without_https.set(host.bytes_as_string_view().trim("."sv, TrimMode::Right).to_ascii_lowercase_string());
+}
+
 void ConnectionFromUI::media_pause_all(bool resume_later)
 {
     using ResumeLater = WebView::MediaSessionCoordinator::ResumeLater;

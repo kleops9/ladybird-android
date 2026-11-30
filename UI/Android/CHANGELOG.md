@@ -7,8 +7,20 @@ made.
 
 ## Unreleased
 
+### Security
+- Secure connections first: addresses and links use HTTPS, and the browser asks before it goes on without it.
+- The address bar marks pages without a secure connection.
+- The engine is built with more protection against memory errors.
+
 ### Fixed
 - The app could fail to start, since 0.1.6.
+- Pages that fail to load no longer show a lock or end up in the history.
+
+### Added
+- Settings to close all tabs on exit, and to open links from other apps in incognito tabs.
+
+### Changed
+- Global Privacy Control is on unless you turn it off.
 
 ## 0.1.6 (2026-11-30)
 

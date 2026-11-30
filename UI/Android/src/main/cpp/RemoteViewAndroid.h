@@ -53,6 +53,7 @@ public:
     void commit_text(Utf16String const& text);
     void paste();
     void select_all();
+    void allow_host_without_https(String host);
     void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
 
     void set_surface(ANativeWindow*);

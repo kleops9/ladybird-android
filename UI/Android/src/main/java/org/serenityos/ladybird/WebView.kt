@@ -30,7 +30,7 @@ import kotlin.math.roundToInt
 /** Receives page events for one WebView. Implemented by Tab. */
 interface WebViewClient {
     fun onLoadStart(url: String, isRedirect: Boolean)
-    fun onLoadFinish(url: String)
+    fun onLoadFinish(url: String, isErrorPage: Boolean)
     fun onUrlChange(url: String)
     fun onTitleChange(title: String)
     fun onFaviconChange(favicon: Bitmap)

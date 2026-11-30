@@ -130,6 +130,8 @@ private:
     virtual void notification_closed(u64 id, bool by_user) override;
     virtual void media_session_action(Web::Bindings::MediaSessionAction, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) override;
     virtual void media_pause_all(bool resume_later) override;
+    virtual void set_upgrades_to_https(bool upgrades) override;
+    virtual void view_allow_host_without_https(u64 view_id, String host) override;
     virtual void media_resume_paused() override;
     virtual void geolocation_position(u64 id, Core::GeolocationCoordinates coordinates) override;
     virtual void geolocation_error(u64 id, Core::GeolocationError error) override;

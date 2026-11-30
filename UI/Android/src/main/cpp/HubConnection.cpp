@@ -155,6 +155,11 @@ void HubConnection::download_updated(Hub::DownloadState download)
     AndroidApplication::download_changed(download);
 }
 
+void HubConnection::did_upgrade_to_https(String host, bool is_private)
+{
+    AndroidApplication::did_upgrade_to_https(host, is_private);
+}
+
 void HubConnection::media_is_any_playing_change(bool is_any_playing)
 {
     AndroidApplication::media_playing_changed(is_any_playing);

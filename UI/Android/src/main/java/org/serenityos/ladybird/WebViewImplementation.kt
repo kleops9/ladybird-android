@@ -75,6 +75,7 @@ class WebViewImplementation(private val view: WebView) {
     fun commitText(text: String) = nativeCommitText(nativeInstance, text)
     fun paste() = nativePaste(nativeInstance)
     fun selectAll() = nativeSelectAll(nativeInstance)
+    fun allowHostWithoutHttps(host: String) = nativeAllowHostWithoutHttps(nativeInstance, host)
 
     /** Fills fields of a document of the page, which nothing happens to if it is no longer there. */
     fun autofill(document: PageAutofill.DocumentId, fields: LongArray, values: Array<String>) =
@@ -115,8 +116,8 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onLoadStart(url, isRedirect)
     }
 
-    fun onLoadFinish(url: String) {
-        view.client?.onLoadFinish(url)
+    fun onLoadFinish(url: String, isErrorPage: Boolean) {
+        view.client?.onLoadFinish(url, isErrorPage)
     }
 
     private var currentUrl = ""
@@ -247,6 +248,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeCommitText(instance: Long, text: String)
     private external fun nativePaste(instance: Long)
     private external fun nativeSelectAll(instance: Long)
+    private external fun nativeAllowHostWithoutHttps(instance: Long, host: String)
     private external fun nativeAutofill(instance: Long, documentNamespaceId: Long, documentLocalId: Long, fields: LongArray, values: Array<String>)
 
     companion object {

@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.6 (2026-11-30)
+
 ### Security
 - Other apps can only open web addresses in the browser, not its own files.
 - Certificate authorities that Android or you stopped trusting aren't trusted from the next start on.

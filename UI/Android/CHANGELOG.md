@@ -10,7 +10,7 @@ made.
 ### Security
 - Secure connections first: addresses and links use HTTPS, and the browser asks before it goes on without it.
 - The address bar marks pages without a secure connection.
-- The engine is built with more protection against memory errors.
+- More protection against memory errors in the engine.
 
 ### Fixed
 - The app could fail to start, since 0.1.6.

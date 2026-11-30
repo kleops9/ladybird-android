@@ -40,7 +40,7 @@ class BrowserStore(context: Context) {
     // --- Settings ---
 
     var searchEngine: String
-        get() = prefs.getString("searchEngine", null) ?: "Google"
+        get() = prefs.getString("searchEngine", null) ?: "DuckDuckGo"
         set(value) = prefs.edit().putString("searchEngine", value).apply()
 
     /** 0 = follow the system, 1 = dark, 2 = light (same values as WebViewImplementation.COLOR_SCHEME_*). */

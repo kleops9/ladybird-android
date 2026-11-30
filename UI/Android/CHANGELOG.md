@@ -7,6 +7,14 @@ made.
 
 ## Unreleased
 
+### Added
+- Sound: until now, the app played none at all.
+- Pages pause for calls and for other apps that play sound, and resume after a call. They also pause when headphones are
+  unplugged.
+
+### Changed
+- The search engine is DuckDuckGo unless you choose another one in Settings.
+
 ### Fixed
 - Videos in the H.264 format with AAC sound, which most sites use, play: Android's own decoders decode them.
 

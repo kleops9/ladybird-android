@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.7 (2026-11-30)
+
 ### Security
 - Secure connections first: addresses and links use HTTPS, and the browser asks before it goes on without it.
 - The address bar marks pages without a secure connection.

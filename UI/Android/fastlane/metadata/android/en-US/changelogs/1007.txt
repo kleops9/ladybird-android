@@ -1,0 +1,10 @@
+- Secure connections first: addresses and links use HTTPS, and the browser asks before it goes on without it.
+- The address bar marks pages without a secure connection.
+- More protection against memory errors in the engine.
+
+- The app could fail to start, since 0.1.6.
+- Pages that fail to load no longer show a lock or end up in the history.
+
+- Settings to close all tabs on exit, and to open links from other apps in incognito tabs.
+
+- Global Privacy Control is on unless you turn it off.

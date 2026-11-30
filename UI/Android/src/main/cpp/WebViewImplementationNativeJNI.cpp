@@ -294,6 +294,38 @@ LADYBIRD_JNI(void, nativeCommitText, JNIEnv* env, jobject, jlong instance, jstri
     view_from(instance).commit_text(Utf16String::from_utf8(string_from_jstring(env, text)));
 }
 
+LADYBIRD_JNI(void, nativePaste, JNIEnv*, jobject, jlong instance)
+{
+    view_from(instance).paste();
+}
+
+LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)
+{
+    view_from(instance).select_all();
+}
+
+LADYBIRD_JNI(void, nativeAutofill, JNIEnv* env, jobject, jlong instance, jlong document_namespace_id, jlong document_local_id, jlongArray field_ids, jobjectArray texts)
+{
+    auto count = env->GetArrayLength(field_ids);
+    VERIFY(env->GetArrayLength(texts) == count);
+    Vector<jlong> ids;
+    ids.resize(count);
+    env->GetLongArrayRegion(field_ids, 0, count, ids.data());
+
+    Vector<Web::HTML::AutofillValue> values;
+    for (jsize i = 0; i < count; ++i) {
+        // NB: Not through UTF-8, as JNI's form of it differs from the standard one.
+        auto text = static_cast<jstring>(env->GetObjectArrayElement(texts, i));
+        auto length = env->GetStringLength(text);
+        Vector<char16_t> code_units;
+        code_units.resize(length);
+        env->GetStringRegion(text, 0, length, reinterpret_cast<jchar*>(code_units.data()));
+        env->DeleteLocalRef(text);
+        values.append({ ids[i], Utf16String::from_utf16({ code_units.data(), code_units.size() }) });
+    }
+    view_from(instance).autofill({ static_cast<u64>(document_namespace_id), static_cast<u64>(document_local_id) }, move(values));
+}
+
 LADYBIRD_JNI(void, nativeAlertClosed, JNIEnv*, jobject, jlong instance)
 {
     view_from(instance).alert_closed();

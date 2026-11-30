@@ -25,6 +25,7 @@
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
+#include <LibWebView/AutofillFormOfSite.h>
 #include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
@@ -134,6 +135,7 @@ public:
     bool hosts_a_document_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
     void for_each_navigable_with_a_hosted_active_document(Function<IterationDecision(CanonicalNavigable const&)> const&) const;
     RefPtr<CanonicalDocument> hosted_document_with_id(Web::HTML::CrossProcessId) const;
+    Optional<AutofillFormOfSite> autofill_form_of_site(Web::HTML::AutofillForm) const;
     bool hosts_a_document_with_top_level_origin(URL::Origin const&) const;
     bool document_may_use(Web::HTML::CrossProcessId, Web::Permissions::PermissionName) const;
     // Whether a hosted document of a file: page may use the permission, which it was granted for as long as it lives.
@@ -325,7 +327,9 @@ private:
     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
-    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
+    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Utf16String input_type) override;
+    virtual void did_update_autofill_form(Optional<Web::HTML::AutofillForm> form) override;
+    virtual void did_submit_autofill_form(Web::HTML::AutofillForm form) override;
     virtual void did_change_theme_color(Gfx::Color color) override;
     virtual void did_change_scrolled_to_top(bool scrolled_to_top) override;
     virtual void did_change_background_color(Gfx::Color color) override;

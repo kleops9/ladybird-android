@@ -13,6 +13,7 @@
 #include <LibGfx/Size.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/HTML/AutofillForm.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
@@ -317,6 +318,7 @@ endpoint HubServer
     view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id) =|
     view_set_marked_text_from_input_method(u64 view_id, Utf16String text) =|
     view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
+    view_autofill(u64 view_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) =|
     view_toggle_page_mute_state(u64 view_id) =|
     view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) =|
     view_request_close(u64 view_id) =|

@@ -867,6 +867,25 @@ void HTMLInputElement::clear_search_value(Badge<HTMLButtonElement>)
     dispatch_event(create_event_for_element(*this, EventNames::input, { .bubbles = true, .composed = true }));
 }
 
+void HTMLInputElement::autofill(Utf16View value)
+{
+    // INTEROP: Browsers forget the undo history of a text control that they fill.
+    if (auto history = document().editing_history_if_exists())
+        history->forget_steps_for(*this);
+
+    auto old_value = relevant_value();
+    MUST(set_value(value));
+    if (relevant_value() == old_value)
+        return;
+    set_value_was_last_changed_by_user_edit(true);
+
+    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+    // NB: Filling a field changes its value and commits the change at once.
+    m_has_uncommitted_changes = true;
+    user_interaction_did_change_input_value();
+    commit_pending_changes();
+}
+
 void HTMLInputElement::commit_pending_changes()
 {
     // The change event fires when the value is committed, if that makes sense for the control,

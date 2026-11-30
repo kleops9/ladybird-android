@@ -25,6 +25,7 @@
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/HTML/AutofillForm.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
@@ -80,6 +81,15 @@ public:
     virtual Web::CompositorContextId allocate_compositor_context_id(Web::PagePresentationRegistration) override;
     virtual Web::HTML::CrossProcessId allocate_cross_process_id() override;
     virtual Web::HTML::CrossProcessId allocate_navigable_id() override;
+
+    // Whether the form differs from the one before.
+    bool set_autofill_form(Optional<Web::HTML::AutofillForm> const& form)
+    {
+        if (m_autofill_form == form)
+            return false;
+        m_autofill_form = form;
+        return true;
+    }
 
     void set_palette_impl(Gfx::PaletteImpl&);
     void set_viewport(Web::DevicePixelSize const&, double device_pixel_ratio);
@@ -417,6 +427,7 @@ private:
     virtual void page_did_set_device_pixel_ratio_for_testing(double ratio) override;
     virtual void page_did_change_theme_color(Gfx::Color color) override;
     virtual void page_did_change_scrolled_to_top(bool) override;
+    virtual void page_will_submit_form(Web::HTML::HTMLFormElement&) override;
     virtual void page_did_change_background_color(Gfx::Color color) override;
     virtual void page_did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem const&, StringView presentation_style, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
     virtual void page_did_request_clipboard_entries_for_paste(u64 request_id) override;
@@ -493,6 +504,7 @@ private:
     HashMap<u64, GC::Ref<Web::Streams::ReadableStreamDefaultReader>> m_download_readers;
     HashTable<u64> m_canceled_downloads;
     bool m_has_focus { true };
+    Optional<Web::HTML::AutofillForm> m_autofill_form;
     bool m_is_closed { false };
     bool m_did_start_using_gamepads { false };
 

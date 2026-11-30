@@ -27,6 +27,7 @@
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
+#include <LibWebCommon/HTML/AutofillForm.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
@@ -274,7 +275,9 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_show_validation_message(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) =|
     did_request_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
     did_finish_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_result) =|
-    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
+    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Utf16String input_type) =|
+    did_update_autofill_form(Web::PageId page_id, Optional<Web::HTML::AutofillForm> form) =|
+    did_submit_autofill_form(Web::PageId page_id, Web::HTML::AutofillForm form) =|
     did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|
     did_change_scrolled_to_top(Web::PageId page_id, bool scrolled_to_top) =|
     did_change_background_color(Web::PageId page_id, Gfx::Color color) =|

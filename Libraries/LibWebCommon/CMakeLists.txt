@@ -39,6 +39,7 @@ set(SOURCES
     HTML/Scripting/ScriptRegistryTypes.cpp
     HTML/Scripting/SerializedEnvironmentSettingsObject.cpp
     HTML/SelectedFile.cpp
+    HTML/AutofillForm.cpp
     HTML/SelectItem.cpp
     HTML/SerializationRecords.cpp
     HTML/SerializedPolicyContainer.cpp

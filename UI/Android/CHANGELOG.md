@@ -7,6 +7,13 @@ made.
 
 ## Unreleased
 
+### Added
+- Password managers: the one chosen in Android's settings fills login forms, and offers to save new passwords. In
+  incognito tabs, it fills but doesn't save.
+- Long press a text field to paste, copy, select all, or have it filled.
+- The keyboard suits the field: it knows passwords, so as not to suggest or learn them, and email, phone, number and
+  address fields get their own layouts.
+
 ### Fixed
 - Long pressing links and images opens their menu again.
 

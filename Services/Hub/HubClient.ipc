@@ -25,6 +25,7 @@
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebView/AccessibilityTreeManager.h>
+#include <LibWebView/AutofillFormOfSite.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/FileDownloader.h>
@@ -96,6 +97,14 @@ struct WebView::ViewImplementation::InputMethodState {
     Utf16String text_before_cursor;
     Utf16String text_after_cursor;
     Optional<Web::DevicePixelRect> caret_rect;
+    Utf16String input_type;
+}
+
+[ExistingCpp]
+struct WebView::AutofillFormOfSite {
+    Web::HTML::AutofillForm form;
+    String scheme;
+    String host;
 }
 
 [ExistingCpp]
@@ -418,6 +427,8 @@ endpoint HubClient
     view_theme_color_change(u64 view_id, Gfx::Color color) =|
     // Whether the page is scrolled to its top, which a UI may start pull-to-refresh at.
     view_scrolled_to_top_change(u64 view_id, bool scrolled_to_top) =|
+    view_autofill_form_change(u64 view_id, Optional<WebView::AutofillFormOfSite> form) =|
+    view_autofill_form_submit(u64 view_id, WebView::AutofillFormOfSite form) =|
     view_screen_wake_lock_state_changed(u64 view_id, Web::ScreenWakeLockState state) =|
     view_web_content_crashed(u64 view_id, WebView::ViewImplementation::WebContentCrashReason reason) =|
     view_crash_overlay_state_change(u64 view_id, bool active) =|

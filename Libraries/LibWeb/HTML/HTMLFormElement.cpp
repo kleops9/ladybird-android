@@ -177,6 +177,9 @@ WebIDL::ExceptionOr<void> HTMLFormElement::submit_form(GC::Ref<HTMLElement> subm
             }
         }
 
+        // NB: This comes before the submit event, as its listeners can clear the fields, or submit the form on their own.
+        document().page().client().page_will_submit_form(*this);
+
         // 5. Let submitterButton be null if submitter is form. Otherwise, let submitterButton be submitter.
         GC::Ptr<HTMLElement> submitter_button;
         if (submitter.ptr() != this)
@@ -199,6 +202,8 @@ WebIDL::ExceptionOr<void> HTMLFormElement::submit_form(GC::Ref<HTMLElement> subm
         // Spec Note: Cannot navigate is run again as dispatching the submit event could have changed the outcome.
         if (cannot_navigate())
             return {};
+    } else {
+        document().page().client().page_will_submit_form(*this);
     }
 
     // 6. Let encoding be the result of picking an encoding for the form.

@@ -2621,7 +2621,7 @@ void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_
     }
 }
 
-void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
+void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Utf16String input_type)
 {
 
     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
@@ -2631,7 +2631,45 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
         return;
     if (caret_rect.has_value())
         caret_rect->translate_by(traversable.focused_navigable_host_offset());
-    view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
+    view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect, move(input_type) });
+}
+
+// NB: The origin is the browser process's own word on the document, so a compromised WebContent process can't have a
+//     password manager fill the passwords of another site. Documents of opaque origins have no site to fill for.
+Optional<AutofillFormOfSite> WebContentPage::autofill_form_of_site(Web::HTML::AutofillForm form) const
+{
+    auto document = hosted_document_with_id(form.document_id);
+    if (!document || document->origin().is_opaque())
+        return {};
+    auto const& scheme = document->origin().scheme();
+    if (!scheme.has_value() || !first_is_one_of(*scheme, "http"sv, "https"sv))
+        return {};
+
+    auto offset = view().traversable().focused_navigable_host_offset();
+    for (auto& field : form.fields)
+        field.rect.translate_by(offset);
+    return AutofillFormOfSite { move(form), *scheme, document->origin().host().serialize() };
+}
+
+void WebContentPage::did_update_autofill_form(Optional<Web::HTML::AutofillForm> form)
+{
+    // Only the page hosting the tab's focused navigable has the field with the focus.
+    if (view().traversable().focused_navigable_host() != *this)
+        return;
+    if (!view().on_autofill_form_change)
+        return;
+    Optional<AutofillFormOfSite> form_of_site;
+    if (form.has_value())
+        form_of_site = autofill_form_of_site(form.release_value());
+    view().on_autofill_form_change(form_of_site);
+}
+
+void WebContentPage::did_submit_autofill_form(Web::HTML::AutofillForm form)
+{
+    if (!view().on_autofill_form_submit)
+        return;
+    if (auto form_of_site = autofill_form_of_site(move(form)); form_of_site.has_value())
+        view().on_autofill_form_submit(*form_of_site);
 }
 
 void WebContentPage::did_change_theme_color(Gfx::Color color)

@@ -42,6 +42,7 @@ private:
     virtual void app_open_view_in_new_tab(u64, Optional<u64>, WebView::IsPrivate, Web::HTML::ActivateTab) override;
     virtual void app_set_clipboard_text(String, WebView::Application::ClipboardType) override;
     virtual void app_read_clipboard_text(u64, WebView::Application::ClipboardType) override;
+    virtual void app_read_clipboard_item(u64) override;
     virtual void download_added(Hub::DownloadState) override;
     virtual void download_updated(Hub::DownloadState) override;
     virtual void media_is_any_playing_change(bool) override;
@@ -65,6 +66,8 @@ private:
     virtual void view_theme_color_change(u64, Gfx::Color) override;
     virtual void view_scrolled_to_top_change(u64, bool) override;
     virtual void view_input_method_state_change(u64) override;
+    virtual void view_autofill_form_change(u64, Optional<WebView::AutofillFormOfSite>) override;
+    virtual void view_autofill_form_submit(u64, WebView::AutofillFormOfSite) override;
     virtual void view_open_new_view(u64, u64, Hub::ViewState, Web::HTML::ActivateTab, Web::HTML::WebViewHints) override;
     virtual void view_activate_tab(u64) override;
     virtual void view_close(u64) override;

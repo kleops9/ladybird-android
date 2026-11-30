@@ -20,6 +20,7 @@
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Gamepad/GamepadStateBuffer.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
+#include <LibWebCommon/HTML/AutofillForm.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
@@ -257,6 +258,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
     commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     unmark_text_from_input_method(Web::PageId page_id) =|
+    autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) =|
 
     find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     find_in_page_next_match(Web::PageId page_id) =|

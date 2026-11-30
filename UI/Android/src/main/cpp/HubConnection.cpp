@@ -137,6 +137,14 @@ void HubConnection::app_read_clipboard_text(u64 request_id, WebView::Application
     async_answer_clipboard_text(request_id, Utf16String::from_utf8(AndroidApplication::clipboard_text()));
 }
 
+void HubConnection::app_read_clipboard_item(u64 request_id)
+{
+    Web::Clipboard::SystemClipboardItem item;
+    if (auto text = AndroidApplication::clipboard_text(); !text.is_empty())
+        item.system_clipboard_representations.append({ "text/plain"_string, text.to_byte_string() });
+    async_answer_clipboard_item(request_id, move(item));
+}
+
 void HubConnection::download_added(Hub::DownloadState download)
 {
     AndroidApplication::download_changed(download);
@@ -251,6 +259,16 @@ void HubConnection::view_theme_color_change(u64 view_id, Gfx::Color color)
 void HubConnection::view_scrolled_to_top_change(u64 view_id, bool scrolled_to_top)
 {
     FOR_VIEW(view_id, did_change_scrolled_to_top(scrolled_to_top));
+}
+
+void HubConnection::view_autofill_form_change(u64 view_id, Optional<WebView::AutofillFormOfSite> form)
+{
+    FOR_VIEW(view_id, did_change_autofill_form(form));
+}
+
+void HubConnection::view_autofill_form_submit(u64 view_id, WebView::AutofillFormOfSite form)
+{
+    FOR_VIEW(view_id, did_submit_autofill_form(form));
 }
 
 void HubConnection::view_input_method_state_change(u64 view_id)

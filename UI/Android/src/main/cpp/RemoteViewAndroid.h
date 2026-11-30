@@ -51,6 +51,9 @@ public:
     void prompt_closed(Optional<Utf16String> response);
     void select_dropdown_closed(Optional<u32> item_id);
     void commit_text(Utf16String const& text);
+    void paste();
+    void select_all();
+    void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
 
     void set_surface(ANativeWindow*);
     void set_presentation_paused(bool);
@@ -85,6 +88,8 @@ public:
     void did_change_theme_color(Gfx::Color);
     void did_change_scrolled_to_top(bool);
     void did_change_input_method_state();
+    void did_change_autofill_form(Optional<WebView::AutofillFormOfSite> const&);
+    void did_submit_autofill_form(WebView::AutofillFormOfSite const&);
     String did_request_new_view(u64 new_view_id, Web::HTML::ActivateTab);
     void did_request_activation();
     void did_request_close();
@@ -101,6 +106,7 @@ private:
     void release_backing_store(i32 bitmap_id);
     void call_java(jmethodID, ...) const;
     void call_java_with_string(jmethodID, StringView) const;
+    void call_java_with_autofill_form(WebView::AutofillFormOfSite const&, bool is_submitted) const;
 
     jobject m_java_instance { nullptr };
     u64 m_view_id { 0 };
@@ -116,6 +122,7 @@ private:
     double m_device_pixel_ratio { 1.0 };
     bool m_presentation_paused { false };
     bool m_input_method_enabled { false };
+    Utf16String m_input_method_type;
     u64 m_next_input_id { 1 };
 };
 

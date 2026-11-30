@@ -32,6 +32,8 @@ static struct {
     jmethodID on_theme_color_change;
     jmethodID on_scrolled_to_top_change;
     jmethodID on_focused_editable_change;
+    jmethodID on_autofill_form;
+    jmethodID on_no_autofill_form;
     jmethodID on_new_web_view;
     jmethodID on_close;
     jmethodID on_activate_tab;
@@ -64,7 +66,9 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_navigation_buttons_state_changed = get("onNavigationButtonsStateChanged", "(ZZ)V");
     s_methods.on_theme_color_change = get("onThemeColorChange", "(I)V");
     s_methods.on_scrolled_to_top_change = get("onScrolledToTopChange", "(Z)V");
-    s_methods.on_focused_editable_change = get("onFocusedEditableChange", "(Z)V");
+    s_methods.on_focused_editable_change = get("onFocusedEditableChange", "(ZLjava/lang/String;)V");
+    s_methods.on_autofill_form = get("onAutofillForm", "(JJLjava/lang/String;Ljava/lang/String;[J[Ljava/lang/String;[IIZ)V");
+    s_methods.on_no_autofill_form = get("onNoAutofillForm", "()V");
     s_methods.on_new_web_view = get("onNewWebView", "(ZJ)Ljava/lang/String;");
     s_methods.on_close = get("onClose", "()V");
     s_methods.on_activate_tab = get("onActivateTab", "()V");
@@ -266,6 +270,21 @@ void RemoteViewAndroid::select_dropdown_closed(Optional<u32> item_id)
 void RemoteViewAndroid::commit_text(Utf16String const& text)
 {
     HubConnection::the().async_view_commit_text_from_input_method(m_view_id, text, 0, 0);
+}
+
+void RemoteViewAndroid::paste()
+{
+    HubConnection::the().async_view_paste(m_view_id, Web::Clipboard::PasteMode::AllMimeTypes);
+}
+
+void RemoteViewAndroid::select_all()
+{
+    HubConnection::the().async_view_select_all(m_view_id);
+}
+
+void RemoteViewAndroid::autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)
+{
+    HubConnection::the().async_view_autofill(m_view_id, document_id, move(values));
 }
 
 void RemoteViewAndroid::set_surface(ANativeWindow* window)
@@ -485,7 +504,7 @@ void RemoteViewAndroid::did_change_state(Hub::ViewState state)
     auto previous = exchange(m_state, move(state));
     if (previous.can_navigate_back != m_state.can_navigate_back || previous.can_navigate_forward != m_state.can_navigate_forward)
         call_java(s_methods.on_navigation_buttons_state_changed, m_state.can_navigate_back, m_state.can_navigate_forward);
-    if (previous.input_method_state.is_enabled != m_state.input_method_state.is_enabled)
+    if (previous.input_method_state.is_enabled != m_state.input_method_state.is_enabled || previous.input_method_state.input_type != m_state.input_method_state.input_type)
         did_change_input_method_state();
 }
 
@@ -547,10 +566,82 @@ void RemoteViewAndroid::did_change_theme_color(Gfx::Color color)
 void RemoteViewAndroid::did_change_input_method_state()
 {
     auto enabled = m_state.input_method_state.is_enabled;
-    if (enabled == m_input_method_enabled)
+    auto const& type = m_state.input_method_state.input_type;
+    if (enabled == m_input_method_enabled && type == m_input_method_type)
         return;
     m_input_method_enabled = enabled;
-    call_java(s_methods.on_focused_editable_change, enabled);
+    m_input_method_type = type;
+
+    JavaEnvironment env(global_vm);
+    auto jtype = env.jstring_from_ak_string(type.to_utf8());
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_focused_editable_change, static_cast<jboolean>(enabled), jtype);
+    env.get()->DeleteLocalRef(jtype);
+}
+
+// NB: JNI's UTF-8 functions take Java's own form of it, which a password with an emoji would come out of broken.
+static jstring jstring_from_utf16_string(JNIEnv* env, Utf16String const& string)
+{
+    auto view = string.utf16_view();
+    Vector<jchar> code_units;
+    code_units.ensure_capacity(view.length_in_code_units());
+    for (size_t i = 0; i < view.length_in_code_units(); ++i)
+        code_units.unchecked_append(view.code_unit_at(i));
+    return env->NewString(code_units.data(), static_cast<jsize>(code_units.size()));
+}
+
+void RemoteViewAndroid::call_java_with_autofill_form(WebView::AutofillFormOfSite const& form_of_site, bool is_submitted) const
+{
+    auto const& fields = form_of_site.form.fields;
+    JavaEnvironment java_environment(global_vm);
+    auto* env = java_environment.get();
+    auto count = static_cast<jsize>(fields.size());
+
+    // Every field has one ID, six strings and four sides, in the order that WebViewImplementation.kt reads them in.
+    auto string_class = env->FindClass("java/lang/String");
+    auto jstrings = env->NewObjectArray(count * 6, string_class, nullptr);
+    Vector<jlong> ids;
+    Vector<jint> rects;
+    jint focused_index = -1;
+    for (jsize i = 0; i < count; ++i) {
+        auto const& field = fields[i];
+        ids.append(field.id.value());
+        for (auto side : { field.rect.left(), field.rect.top(), field.rect.right(), field.rect.bottom() })
+            rects.append(static_cast<jint>(side.value()));
+        if (field.is_focused)
+            focused_index = i;
+        jsize index = i * 6;
+        for (auto const* string : { &field.type, &field.name, &field.html_id, &field.autocomplete, &field.placeholder, &field.value }) {
+            auto jtext = jstring_from_utf16_string(env, *string);
+            env->SetObjectArrayElement(jstrings, index++, jtext);
+            env->DeleteLocalRef(jtext);
+        }
+    }
+    auto jids = env->NewLongArray(count);
+    env->SetLongArrayRegion(jids, 0, count, ids.data());
+    auto jrects = env->NewIntArray(count * 4);
+    env->SetIntArrayRegion(jrects, 0, count * 4, rects.data());
+    auto jscheme = java_environment.jstring_from_ak_string(form_of_site.scheme);
+    auto jhost = java_environment.jstring_from_ak_string(form_of_site.host);
+
+    auto const& document_id = form_of_site.form.document_id;
+    env->CallVoidMethod(m_java_instance, s_methods.on_autofill_form, static_cast<jlong>(document_id.namespace_id), static_cast<jlong>(document_id.local_id),
+        jscheme, jhost, jids, jstrings, jrects, focused_index, static_cast<jboolean>(is_submitted));
+
+    for (jobject reference : { static_cast<jobject>(string_class), static_cast<jobject>(jstrings), static_cast<jobject>(jids), static_cast<jobject>(jrects), static_cast<jobject>(jscheme), static_cast<jobject>(jhost) })
+        env->DeleteLocalRef(reference);
+}
+
+void RemoteViewAndroid::did_change_autofill_form(Optional<WebView::AutofillFormOfSite> const& form)
+{
+    if (form.has_value())
+        call_java_with_autofill_form(*form, false);
+    else
+        call_java(s_methods.on_no_autofill_form);
+}
+
+void RemoteViewAndroid::did_submit_autofill_form(WebView::AutofillFormOfSite const& form)
+{
+    call_java_with_autofill_form(form, true);
 }
 
 String RemoteViewAndroid::did_request_new_view(u64 new_view_id, Web::HTML::ActivateTab activate_tab)
@@ -576,7 +667,7 @@ void RemoteViewAndroid::did_request_close()
     call_java(s_methods.on_close);
 }
 
-// Context menu kinds, mirrored in WebViewImplementation.kt.
+// Context menu kinds, mirrored in WebViewImplementation.kt. Editable text has its selected text in place of a URL.
 void RemoteViewAndroid::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
     int kind = 0;
@@ -587,10 +678,16 @@ void RemoteViewAndroid::did_request_context_menu(WebView::ContextMenuRequest con
     } else if (request.link_navigation.has_value()) {
         kind = 1;
         url = request.link_navigation->url;
+    } else if (request.is_editable) {
+        kind = 3;
     }
 
     JavaEnvironment env(global_vm);
-    jstring url_string = url.has_value() ? env.jstring_from_ak_string(url->to_string()) : nullptr;
+    jstring url_string = nullptr;
+    if (url.has_value())
+        url_string = env.jstring_from_ak_string(url->to_string());
+    else if (kind == 3 && request.selected_text.has_value())
+        url_string = env.jstring_from_ak_string(*request.selected_text);
     env.get()->CallVoidMethod(m_java_instance, s_methods.on_context_menu, kind, url_string, request.widget_position.x(), request.widget_position.y());
     if (url_string)
         env.get()->DeleteLocalRef(url_string);

@@ -10,6 +10,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.text.InputType
+import android.util.SparseArray
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -17,6 +18,8 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
+import android.view.ViewStructure
+import android.view.autofill.AutofillValue
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -69,6 +72,10 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
 
     var isFocusedEditable = false
         private set
+    /** The type attribute of the focused input element, or empty for other editable elements. */
+    private var focusedInputType = ""
+
+    val autofill = PageAutofill(this)
 
     /** Whether the page is scrolled to its top, as the engine reports it. A pull down from there refreshes the page. */
     var isScrolledToTop = true
@@ -82,6 +89,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         // The framework would otherwise grey out the whole page while it has focus.
         defaultFocusHighlightEnabled = false
         isOpaque = true
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_YES
         surfaceTextureListener = this
     }
 
@@ -170,8 +178,9 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         return scaled
     }
 
-    fun onFocusedEditableChange(editable: Boolean) {
+    fun onFocusedEditableChange(editable: Boolean, inputType: String) {
         isFocusedEditable = editable
+        focusedInputType = inputType
         val imm = context.getSystemService(InputMethodManager::class.java)
         if (editable) {
             requestFocus()
@@ -421,7 +430,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (!isFocusedEditable)
             return null
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT
+        outAttrs.inputType = androidInputType(focusedInputType)
         outAttrs.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         if (isIncognito)
             outAttrs.imeOptions = outAttrs.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
@@ -485,10 +494,36 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
             return true
         }
 
+        override fun performContextMenuAction(id: Int): Boolean {
+            when (id) {
+                android.R.id.paste, android.R.id.pasteAsPlainText -> {
+                    composing = ""
+                    impl.paste()
+                }
+                android.R.id.selectAll -> impl.selectAll()
+                else -> return false
+            }
+            return true
+        }
+
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             dispatchPageKey(event)
             return true
         }
+    }
+
+    // --- Autofill: the page's fields are virtual children of this view. ---
+
+    override fun onProvideAutofillVirtualStructure(structure: ViewStructure, flags: Int) = autofill.provideStructure(structure)
+
+    override fun autofill(values: SparseArray<AutofillValue>) = autofill.fill(values)
+
+    override fun isVisibleToUserForAutofill(virtualId: Int) = autofill.isFieldVisible(virtualId)
+
+    override fun onDetachedFromWindow() {
+        // The tab is no longer on screen, and the user with it.
+        autofill.cancel()
+        super.onDetachedFromWindow()
     }
 
     private fun sendKey(key: Int, codePoint: Int, modifiers: Int = 0) {
@@ -593,6 +628,16 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
             KeyEvent.KEYCODE_DPAD_RIGHT to 0x27,
             KeyEvent.KEYCODE_DPAD_DOWN to 0x28,
         )
+
+        /** What tells the keyboard what it types into, such as not to suggest or learn passwords. */
+        fun androidInputType(htmlType: String): Int = when (htmlType) {
+            "password" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            "email" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+            "url" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            "tel" -> InputType.TYPE_CLASS_PHONE
+            "number" -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+            else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT
+        }
 
         fun keyCodeForCodePoint(codePoint: Int): Int = when (codePoint) {
             in 'a'.code..'z'.code -> codePoint - 'a'.code + 'A'.code

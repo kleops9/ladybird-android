@@ -106,6 +106,10 @@ public:
     void set_user_validity(bool);
 
     void commit_pending_changes();
+
+    // Sets the value as a password manager does, which counts as the user doing so.
+    void autofill(Utf16View);
+
     void clear_search_value(Badge<HTMLButtonElement>);
     bool has_uncommitted_changes() { return m_has_uncommitted_changes; }
 

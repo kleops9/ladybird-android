@@ -1492,6 +1492,12 @@ void ConnectionFromUI::view_date_picker_closed(u64 view_id, Optional<Utf16String
     }
 }
 
+void ConnectionFromUI::view_autofill(u64 view_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)
+{
+    if (auto* view = find_view(view_id))
+        view->autofill(document_id, move(values));
+}
+
 void ConnectionFromUI::view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id)
 {
     if (auto* view = find_view(view_id)) {

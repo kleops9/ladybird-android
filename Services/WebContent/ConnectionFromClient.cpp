@@ -61,6 +61,7 @@
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
+#include <LibWeb/HTML/Autofill.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -3388,6 +3389,26 @@ void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
     update_input_method_state(page_id);
 }
 
+void ConnectionFromClient::autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    GC::Ptr<Web::DOM::Document> document;
+    for (auto const& navigable : page->page().hosted_navigables()) {
+        auto active_document = navigable->active_document();
+        if (active_document && active_document->is_fully_active() && active_document->id() == document_id) {
+            document = active_document;
+            break;
+        }
+    }
+    // NB: The values are for the document they were asked for, not for one that replaced it.
+    if (!document)
+        return;
+    Web::HTML::autofill(*document, values);
+    update_input_method_state(page_id);
+}
+
 static constexpr size_t maximum_input_method_surrounding_text_length = 1024;
 
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
@@ -3405,6 +3426,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     i32 anchor_position = 0;
     Utf16String text_before_cursor;
     Utf16String text_after_cursor;
+    Utf16String input_type;
 
     auto navigable = page->page().hosted_focused_navigable();
     if (auto document = navigable ? navigable->active_document() : nullptr) {
@@ -3417,6 +3439,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             auto const& html_element = text_control->text_control_to_html_element();
             if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element)) {
                 using enum Web::HTML::HTMLInputElement::TypeAttributeState;
+                input_type = input_element->type().to_utf16_string();
                 is_enabled = input_element->is_mutable() && first_is_one_of(input_element->type_state(), Text, Search, Telephone, URL, Email, Password, Number);
             } else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element)) {
                 is_enabled = text_area_element->is_mutable();
@@ -3473,7 +3496,30 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
         }
     }
 
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
+    async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), move(input_type));
+    update_autofill_form(page_id);
+}
+
+void ConnectionFromClient::update_autofill_form(Web::PageId page_id)
+{
+    // Only Android asks the UI for the forms that its password managers fill.
+#if defined(AK_OS_ANDROID)
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+
+    Optional<Web::HTML::AutofillForm> form;
+    auto navigable = page->page().hosted_focused_navigable();
+    if (auto document = navigable ? navigable->active_document() : nullptr) {
+        if (auto* element = as_if<Web::DOM::Element>(document->focused_area().ptr()))
+            form = Web::HTML::autofill_form_of_focused_element(*element);
+    }
+
+    if (page->set_autofill_form(form))
+        async_did_update_autofill_form(page_id, move(form));
+#else
+    (void)page_id;
+#endif
 }
 
 void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)

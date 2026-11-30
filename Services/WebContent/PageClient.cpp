@@ -45,6 +45,7 @@
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
+#include <LibWeb/HTML/Autofill.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -2392,6 +2393,17 @@ void PageClient::page_did_request_select_dropdown(Web::HTML::CrossProcessId loca
 void PageClient::page_did_change_theme_color(Gfx::Color color)
 {
     client().async_did_change_theme_color(m_id, color);
+}
+
+void PageClient::page_will_submit_form(Web::HTML::HTMLFormElement& form_element)
+{
+    // Only Android asks the UI for the forms that its password managers save.
+#if defined(AK_OS_ANDROID)
+    if (auto form = Web::HTML::autofill_form_to_save(form_element); form.has_value())
+        client().async_did_submit_autofill_form(m_id, form.release_value());
+#else
+    (void)form_element;
+#endif
 }
 
 void PageClient::page_did_change_scrolled_to_top(bool scrolled_to_top)

@@ -86,6 +86,7 @@ public:
 
     Queue<Web::QueuedInputEvent>& input_event_queue() { return m_input_event_queue; }
     void update_input_method_state(Web::PageId page_id);
+    void update_autofill_form(Web::PageId page_id);
 
     void pump_and_dispatch_gamepad_events();
 
@@ -354,6 +355,7 @@ private:
     virtual void set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) override;
     virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
+    virtual void autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) override;
 
     virtual void system_time_zone_changed() override;
     virtual void set_system_font_family(String family) override;

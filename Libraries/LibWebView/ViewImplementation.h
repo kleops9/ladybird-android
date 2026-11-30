@@ -69,6 +69,7 @@
 #include <LibWebCommon/WebView/PageInfo.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
 #include <LibWebCommon/WebView/ZoomLevel.h>
+#include <LibWebView/AutofillFormOfSite.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/ContentBlocking.h>
@@ -589,6 +590,8 @@ public:
         Utf16String text_before_cursor;
         Utf16String text_after_cursor;
         Optional<Web::DevicePixelRect> caret_rect;
+        // The type attribute's state of the focused input element, and empty for any other editable element.
+        Utf16String input_type {};
     };
 
     void set_marked_text_from_input_method(Utf16String const& text);
@@ -596,6 +599,9 @@ public:
     void unmark_text_from_input_method();
     InputMethodState const& input_method_state() const { return m_input_method_state; }
     void set_input_method_state(Badge<WebContentPage>, InputMethodState);
+
+    // Fills fields of a document, which nothing happens to if it is no longer there.
+    void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
 
     Web::HTML::MuteState page_mute_state() const { return m_mute_state; }
     void toggle_page_mute_state();
@@ -711,6 +717,8 @@ public:
     Function<void(Optional<Gfx::Bitmap const&>)> on_favicon_change;
     Function<void(Gfx::Cursor const&)> on_cursor_change;
     Function<void()> on_input_method_state_change;
+    Function<void(Optional<AutofillFormOfSite> const&)> on_autofill_form_change;
+    Function<void(AutofillFormOfSite const&)> on_autofill_form_submit;
     Function<void(ByteString const&)> on_enter_tooltip_area;
     Function<void()> on_leave_tooltip_area;
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;

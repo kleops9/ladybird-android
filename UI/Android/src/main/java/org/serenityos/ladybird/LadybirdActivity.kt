@@ -1041,6 +1041,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     override fun onTabContextMenu(tab: Tab, kind: Int, url: String?) {
+        if (kind == WebViewImplementation.CONTEXT_MENU_EDITABLE) {
+            showEditMenu(tab, url)
+            return
+        }
         if (url == null || kind == WebViewImplementation.CONTEXT_MENU_PAGE)
             return
         val sheet = BottomSheetDialog(this)
@@ -1078,6 +1082,30 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         item(R.drawable.ic_content_copy, if (isImage) "Copy image address" else "Copy link address") { copyToClipboard(url) }
         item(R.drawable.ic_share, if (isImage) "Share image link" else "Share link") { shareUrl(url, null) }
+        sheet.setContentView(content)
+        sheet.show()
+    }
+
+    /** What a long press on a text field offers. */
+    private fun showEditMenu(tab: Tab, selectedText: String?) {
+        val view = tab.view ?: return
+        val sheet = BottomSheetDialog(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(16))
+        }
+        fun item(icon: Int, label: Int, action: () -> Unit) {
+            content.addView(menuRow(icon, getString(label)) {
+                sheet.dismiss()
+                action()
+            })
+        }
+        item(R.drawable.ic_content_paste, R.string.paste) { view.impl.paste() }
+        if (!selectedText.isNullOrEmpty())
+            item(R.drawable.ic_content_copy, R.string.copy) { copyToClipboard(selectedText) }
+        item(R.drawable.ic_select_all, R.string.select_all) { view.impl.selectAll() }
+        if (view.autofill.canRequest)
+            item(R.drawable.ic_lock, R.string.autofill) { view.post { view.autofill.request() } }
         sheet.setContentView(content)
         sheet.show()
     }

@@ -7,6 +7,7 @@
 package org.serenityos.ladybird
 
 import android.graphics.Bitmap
+import android.graphics.Rect
 
 /**
  * Wrapper around WebView::ViewImplementation for use by Kotlin.
@@ -48,10 +49,22 @@ class WebViewImplementation(private val view: WebView) {
     /** What a page names this tab by when it opens a view in it. */
     val handle: String get() = nativeViewId(nativeInstance).toString()
 
-    fun loadURL(url: String) = nativeLoadURL(nativeInstance, url)
-    fun reload() = nativeReload(nativeInstance)
+    fun loadURL(url: String) {
+        view.autofill.cancel()
+        nativeLoadURL(nativeInstance, url)
+    }
+
+    fun reload() {
+        view.autofill.cancel()
+        nativeReload(nativeInstance)
+    }
+
     fun stopLoading() = nativeStopLoading(nativeInstance)
-    fun traverseHistory(delta: Int) = nativeTraverseHistory(nativeInstance, delta)
+    fun traverseHistory(delta: Int) {
+        view.autofill.cancel()
+        nativeTraverseHistory(nativeInstance, delta)
+    }
+
     fun zoom(direction: Int): Float = nativeZoom(nativeInstance, direction)
     fun pinch(focusX: Float, focusY: Float, scaleDelta: Float, continuesGesture: Boolean) =
         nativePinch(nativeInstance, focusX, focusY, scaleDelta, continuesGesture)
@@ -60,6 +73,12 @@ class WebViewImplementation(private val view: WebView) {
     fun findInPagePrevious() = nativeFindInPagePrevious(nativeInstance)
     fun findInPageEnd() = nativeFindInPageEnd(nativeInstance)
     fun commitText(text: String) = nativeCommitText(nativeInstance, text)
+    fun paste() = nativePaste(nativeInstance)
+    fun selectAll() = nativeSelectAll(nativeInstance)
+
+    /** Fills fields of a document of the page, which nothing happens to if it is no longer there. */
+    fun autofill(document: PageAutofill.DocumentId, fields: LongArray, values: Array<String>) =
+        nativeAutofill(nativeInstance, document.namespaceId, document.localId, fields, values)
     fun drawIntoBitmap(bitmap: Bitmap) = nativeDrawIntoBitmap(nativeInstance, bitmap)
     fun setSurface(surface: android.view.Surface?) = nativeSetSurface(nativeInstance, surface)
     fun setPresentationPaused(paused: Boolean) = nativeSetPresentationPaused(nativeInstance, paused)
@@ -91,7 +110,8 @@ class WebViewImplementation(private val view: WebView) {
     fun onLoadStart(url: String, isRedirect: Boolean) {
         // A new document starts without a focused input; the old page won't tell us its input lost focus.
         if (view.isFocusedEditable)
-            view.onFocusedEditableChange(false)
+            view.onFocusedEditableChange(false, "")
+        view.autofill.onNavigation()
         view.client?.onLoadStart(url, isRedirect)
     }
 
@@ -99,7 +119,12 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onLoadFinish(url)
     }
 
+    private var currentUrl = ""
+
     fun onUrlChange(url: String) {
+        if (url != currentUrl)
+            view.autofill.onNavigation()
+        currentUrl = url
         view.client?.onUrlChange(url)
     }
 
@@ -124,8 +149,30 @@ class WebViewImplementation(private val view: WebView) {
         view.isScrolledToTop = scrolledToTop
     }
 
-    fun onFocusedEditableChange(editable: Boolean) {
-        view.onFocusedEditableChange(editable)
+    fun onFocusedEditableChange(editable: Boolean, inputType: String) {
+        view.onFocusedEditableChange(editable, inputType)
+    }
+
+    /** A form of which the user focused a field, or if it's submitted, one that they sent a password with. */
+    fun onAutofillForm(
+        documentNamespaceId: Long, documentLocalId: Long, scheme: String, host: String,
+        ids: LongArray, texts: Array<String>, rects: IntArray, focusedIndex: Int, submitted: Boolean
+    ) {
+        val fields = ids.mapIndexed { i, id ->
+            PageAutofill.Field(
+                id, texts[i * 6], texts[i * 6 + 1], texts[i * 6 + 2], texts[i * 6 + 3], texts[i * 6 + 4], texts[i * 6 + 5],
+                Rect(rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3]), i == focusedIndex
+            )
+        }
+        val form = PageAutofill.Form(PageAutofill.DocumentId(documentNamespaceId, documentLocalId), "$scheme://$host", fields)
+        if (submitted)
+            view.autofill.onFormSubmit(form)
+        else
+            view.autofill.onFormChange(form)
+    }
+
+    fun onNoAutofillForm() {
+        view.autofill.onFormChange(null)
     }
 
     fun onNewWebView(activate: Boolean, pageIndex: Long): String? {
@@ -198,6 +245,9 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeFindInPagePrevious(instance: Long)
     private external fun nativeFindInPageEnd(instance: Long)
     private external fun nativeCommitText(instance: Long, text: String)
+    private external fun nativePaste(instance: Long)
+    private external fun nativeSelectAll(instance: Long)
+    private external fun nativeAutofill(instance: Long, documentNamespaceId: Long, documentLocalId: Long, fields: LongArray, values: Array<String>)
 
     companion object {
         const val MOUSE_DOWN = 0
@@ -218,6 +268,7 @@ class WebViewImplementation(private val view: WebView) {
         const val CONTEXT_MENU_PAGE = 0
         const val CONTEXT_MENU_LINK = 1
         const val CONTEXT_MENU_IMAGE = 2
+        const val CONTEXT_MENU_EDITABLE = 3
 
         const val COLOR_SCHEME_AUTO = 0
         const val COLOR_SCHEME_DARK = 1

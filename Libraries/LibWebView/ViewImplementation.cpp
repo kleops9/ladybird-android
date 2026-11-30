@@ -3525,6 +3525,20 @@ void ViewImplementation::set_input_method_state(Badge<WebContentPage>, InputMeth
         on_input_method_state_change();
 }
 
+void ViewImplementation::autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)
+{
+    RefPtr<WebContentPage> host;
+    traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        auto document = navigable.document_with_id(document_id);
+        if (!document || &navigable.active_document() != document.ptr())
+            return IterationDecision::Continue;
+        host = document->host();
+        return IterationDecision::Break;
+    });
+    if (host && host->is_open())
+        host->async_autofill(document_id, move(values));
+}
+
 void ViewImplementation::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const
 {
     on_read(clipboard_item());

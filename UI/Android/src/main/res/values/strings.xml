@@ -41,4 +41,8 @@
     <string name="incognito_visible_title">Still visible to</string>
     <string name="incognito_visible">The sites you visit, your network, and your internet provider.</string>
     <string name="incognito_switcher_empty">No incognito tabs</string>
+    <string name="paste">Paste</string>
+    <string name="copy">Copy</string>
+    <string name="select_all">Select all</string>
+    <string name="autofill">Autofill</string>
 </resources>

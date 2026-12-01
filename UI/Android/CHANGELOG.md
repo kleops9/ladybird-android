@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.9 (2026-12-01)
+
 ### Security
 - Pages, images, the network and WebRTC run in a sandbox: a page that breaks into the engine can't read your cookies,
   history or files. Media and graphics don't yet. Settings › Privacy & security › Advanced protection turns it off.

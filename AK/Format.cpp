@@ -34,6 +34,7 @@
 
 #if defined(AK_OS_ANDROID)
 #    include <android/log.h>
+#    include <stdlib.h>
 #endif
 
 #if defined(AK_OS_WINDOWS)
@@ -1070,7 +1071,12 @@ static StringView process_name_for_logging()
     return process_name;
 }
 
+#ifdef AK_OS_ANDROID
+// This goes to the system's log, which isn't the app's own, and names the pages that the user visits. It's for developers.
+static bool is_debug_enabled = getenv("LADYBIRD_DEBUG_LOG") != nullptr;
+#else
 static bool is_debug_enabled = true;
+#endif
 
 void set_debug_enabled(bool value)
 {

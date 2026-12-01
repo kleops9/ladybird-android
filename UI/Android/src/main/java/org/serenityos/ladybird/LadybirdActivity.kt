@@ -364,6 +364,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         hasSetUpEngineEnvironment = true
         val logs = File(filesDir, "ct-logs.cnf")
+        nativeSetEnvironment("LADYBIRD_DEBUG_LOG", if (BuildConfig.DEBUG) "1" else null)
         nativeSetEnvironment("LADYBIRD_CT_LOGS", if (store.certificateTransparency) logs.absolutePath else null)
         nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", if (store.guardLocalNetwork) "1" else null)
         nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (store.forbidNewCode) "1" else null)

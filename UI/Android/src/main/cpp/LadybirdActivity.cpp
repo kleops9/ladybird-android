@@ -141,6 +141,8 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     auto data_directory = byte_string_from_jstring(env, data_dir);
     auto cache_directory = byte_string_from_jstring(env, cache_dir);
 
+    // This was loaded before the environment was set up.
+    AK::set_debug_enabled(getenv("LADYBIRD_DEBUG_LOG") != nullptr);
     AK::set_log_tag_name(byte_string_from_jstring(env, tag_name).characters());
 
     // Every helper process inherits these. An app has no home directory of its own, so the XDG directories point into

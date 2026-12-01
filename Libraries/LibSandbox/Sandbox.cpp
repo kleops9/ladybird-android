@@ -955,7 +955,7 @@ ErrorOr<void> restrict_filesystem(ReadonlySpan<PathRule> paths)
     // Android's kernels are built without Landlock, and the filter that Android puts on apps ends a process that asks for it.
     // The broker is a thread of another process, and its filter applies to every thread of this one.
     // Nothing in the sandbox can open the socket to the system's log, so this has to.
-    dbgln("Entering the sandbox");
+    outln("Entering the sandbox");
     return start_file_broker(paths);
 #    else
     // Landlock confines only the calling thread and the threads that it starts later, and forking the broker is only

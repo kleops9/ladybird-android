@@ -1,6 +1,7 @@
 - Pages, images, the network and WebRTC run in a sandbox: a page that breaks into the engine can't read your data.
+- Addresses of pages stay out of the system log.
 - Fixed: Android closed the app with many tabs open.
 - Fixed: crashes when the system's colors change or another app opens a link.
 - Fixed: the toolbar could end up under the status bar.
-- Fixed: light text on a light background in settings after a switch to dark mode.
+- Fixed: light text on a light background in settings.
 - What you type stays when dark mode changes or the screen turns.

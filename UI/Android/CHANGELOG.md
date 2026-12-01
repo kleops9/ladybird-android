@@ -12,6 +12,9 @@ made.
 ### Security
 - Pages, images, the network and WebRTC run in a sandbox: a page that breaks into the engine can't read your cookies,
   history or files. Media and graphics don't yet. Settings › Privacy & security › Advanced protection turns it off.
+- The sandbox's network processes can't connect to local sockets of the browser and the system, except the one that
+  Android's networking needs.
+- Addresses of pages no longer end up in Android's system log.
 
 ### Fixed
 - Android closed the app with many tabs open, as it limits processes. Tabs in the background are unloaded before that.
@@ -20,6 +23,8 @@ made.
 - The toolbar could end up under the status bar after a switch to or from dark mode, or after coming back to the app.
 - Settings and lists could show light text on a light background after a switch to or from dark mode.
 - What you type into the address bar or look for in a page stays when the screen turns or dark mode changes.
+- A background tab is asked once more whether it's busy, such as playing sound, before it's unloaded.
+- Unloaded tabs keep what their pages put into sessionStorage.
 
 ## 0.1.8 (2026-11-30)
 

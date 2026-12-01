@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace Sandbox {
@@ -268,6 +270,10 @@ public:
 
     void serve(int socket);
 
+#if defined(AK_OS_ANDROID)
+    void allow_connecting_sockets() { m_may_connect_sockets = true; }
+#endif
+
 private:
     struct Result {
         int error { 0 };
@@ -338,6 +344,7 @@ private:
     int remove(StringView path, bool directory);
     int rename_file(StringView old_path, StringView new_path);
     int bind_socket(int fd, char const* address, u32 length);
+    int connect_socket(int fd, char const* address, u32 length);
 
     void handle(FileBrokerRequest const&, int directory_fds[2], int reply_fd);
 
@@ -346,6 +353,9 @@ private:
     ByteString m_current_directory;
     ByteString m_helper_name;
     bool m_logs_refusals { false };
+#if defined(AK_OS_ANDROID)
+    bool m_may_connect_sockets { false };
+#endif
     mutable HashTable<ByteString> m_logged_refusals;
     mutable bool m_logged_too_many_refusals { false };
 };
@@ -550,6 +560,48 @@ int FileBrokerServer::bind_socket(int fd, char const* address, u32 length)
     return bind(fd, reinterpret_cast<sockaddr const*>(&storage), length) < 0 ? errno : 0;
 }
 
+// Seccomp can't see what a helper connects to, and a UNIX socket leads to anything that listens on one, such as the process
+// that the broker is in. As for binding, the address is a copy that the helper can't change after the check, and the
+// kernel refuses one whose family differs from the socket's own.
+int FileBrokerServer::connect_socket([[maybe_unused]] int fd, [[maybe_unused]] char const* address, [[maybe_unused]] u32 length)
+{
+#if defined(AK_OS_ANDROID)
+    static constexpr auto netd_socket_path = "/dev/socket/fwmarkd"sv;
+
+    sockaddr_storage storage {};
+    if (fd < 0 || length < sizeof(sa_family_t) || length > sizeof(storage))
+        return EINVAL;
+    memcpy(&storage, address, length);
+
+    auto is_allowed = false;
+    switch (storage.ss_family) {
+    case AF_INET:
+    case AF_INET6:
+    case AF_NETLINK:
+    // This disconnects a socket.
+    case AF_UNSPEC:
+        is_allowed = m_may_connect_sockets;
+        break;
+    case AF_UNIX: {
+        auto const* path = address + offsetof(sockaddr_un, sun_path);
+        StringView path_view { path, strnlen(path, length - min<size_t>(length, offsetof(sockaddr_un, sun_path))) };
+        is_allowed = m_may_connect_sockets && path_view == netd_socket_path;
+        break;
+    }
+    }
+    if (!is_allowed) {
+        if (m_logs_refusals)
+            warnln("Sandbox refusal in {}: connecting a socket of address family {}", m_helper_name, storage.ss_family);
+        return EACCES;
+    }
+
+    // The system call itself, as bionic's function would have netd mark the socket, which the helper's has done already.
+    return syscall(__NR_connect, fd, &storage, length) < 0 ? errno : 0;
+#else
+    return EACCES;
+#endif
+}
+
 static void send_response(int reply_fd, FileBrokerResponse const& response, int fd)
 {
     iovec io {
@@ -600,6 +652,10 @@ void FileBrokerServer::handle(FileBrokerRequest const& request, int directory_fd
         response.error = bind_socket(directory_fds[0], request.path, request.path_length);
         return;
     }
+    if (static_cast<FileBrokerOperation>(request.operation) == FileBrokerOperation::ConnectSocket) {
+        response.error = connect_socket(directory_fds[0], request.path, request.path_length);
+        return;
+    }
 
     StringView raw_path { request.path, request.path_length };
     StringView raw_second_path { request.second_path, request.second_path_length };
@@ -644,6 +700,7 @@ void FileBrokerServer::handle(FileBrokerRequest const& request, int directory_fd
         response.error = remove(path, true);
         return;
     case FileBrokerOperation::BindSocket:
+    case FileBrokerOperation::ConnectSocket:
         VERIFY_NOT_REACHED();
     case FileBrokerOperation::Rename: {
         auto second_or_error = absolute_path(raw_second_path, directory_fds[1]);
@@ -852,6 +909,7 @@ struct HostedFileBroker::Context : public AtomicRefCounted<HostedFileBroker::Con
     int socket { -1 };
     pid_t helper_pid { 0 };
     ByteString helper_name;
+    MayConnectSockets may_connect_sockets { MayConnectSockets::No };
 };
 
 ErrorOr<NonnullOwnPtr<HostedFileBroker>> HostedFileBroker::create()
@@ -876,11 +934,12 @@ HostedFileBroker::~HostedFileBroker()
     shutdown(m_context->socket, SHUT_RDWR);
 }
 
-ErrorOr<void> HostedFileBroker::start(pid_t helper_pid, ByteString helper_name)
+ErrorOr<void> HostedFileBroker::start(pid_t helper_pid, ByteString helper_name, MayConnectSockets may_connect_sockets)
 {
     close(exchange(m_helper_fd, -1));
     m_context->helper_pid = helper_pid;
     m_context->helper_name = move(helper_name);
+    m_context->may_connect_sockets = may_connect_sockets;
 
     auto context = m_context;
     pthread_t thread;
@@ -929,6 +988,8 @@ void* HostedFileBroker::run(void* data)
         return nullptr;
 
     FileBrokerServer server { rules.release_value(), context->helper_pid, ByteString::empty(), context->helper_name };
+    if (context->may_connect_sockets == MayConnectSockets::Yes)
+        server.allow_connecting_sockets();
     server.serve(context->socket);
     return nullptr;
 }

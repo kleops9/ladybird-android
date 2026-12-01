@@ -1629,12 +1629,12 @@ static i64 ask_file_broker(Detail::FileBrokerOperation operation, FileBrokerPath
     return exchange_with_file_broker(request, directory_fds, directory_fd_count, response);
 }
 
-static i64 bind_through_broker(int fd, void const* address, socklen_t length)
+static i64 address_call_through_broker(Detail::FileBrokerOperation operation, int fd, void const* address, socklen_t length)
 {
     Detail::FileBrokerRequest request;
     __builtin_memset(&request, 0, sizeof(request));
     request.magic = Detail::file_broker_magic;
-    request.operation = static_cast<u32>(Detail::FileBrokerOperation::BindSocket);
+    request.operation = static_cast<u32>(operation);
     request.directory_fd_mask = 1;
 
     if (length < sizeof(sa_family_t) || length > sizeof(sockaddr_storage))
@@ -1704,7 +1704,11 @@ static i64 perform_file_syscall(int syscall_number, SyscallRegisters const& regi
     switch (syscall_number) {
 #ifdef __NR_bind
     case __NR_bind:
-        return bind_through_broker(number(0), reinterpret_cast<void const*>(registers.arguments[1]), static_cast<socklen_t>(number(2)));
+        return address_call_through_broker(Operation::BindSocket, number(0), reinterpret_cast<void const*>(registers.arguments[1]), static_cast<socklen_t>(number(2)));
+#endif
+#if defined(AK_OS_ANDROID)
+    case __NR_connect:
+        return address_call_through_broker(Operation::ConnectSocket, number(0), reinterpret_cast<void const*>(registers.arguments[1]), static_cast<socklen_t>(number(2)));
 #endif
 #ifdef __NR_open
     case __NR_open:
@@ -2598,7 +2602,7 @@ void SeccompPolicy::allow_network()
 
 #if defined(AK_OS_ANDROID)
 // Bionic has netd mark internet sockets as they connect and send, with which Android routes them, such as through a VPN.
-// It asks netd over a UNIX socket, as seccomp can't tell from others. SELinux limits which of the system's an app reaches.
+// It asks netd over a UNIX socket, as seccomp can't tell from others, so the file broker decides which one it connects to.
 void SeccompPolicy::allow_android_network()
 {
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 7));
@@ -3248,6 +3252,10 @@ ErrorOr<void> install_file_system_filter()
 #endif
 #ifdef __NR_bind
         { __NR_bind, brokered },
+#endif
+#if defined(AK_OS_ANDROID)
+        // Other systems' policies don't let helpers make the UNIX sockets that this is about.
+        { __NR_connect, brokered },
 #endif
 #ifdef __NR_statx
         { __NR_statx, refused(ENOSYS) },

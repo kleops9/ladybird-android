@@ -369,8 +369,10 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     process = TRY(Core::Process::spawn(spawn_options));
 
 #    if defined(AK_OS_ANDROID)
-    if (file_broker)
-        TRY(file_broker->start(process->pid(), process_name_from_type(type)));
+    if (file_broker) {
+        auto uses_network = type == ProcessType::RequestServer || type == ProcessType::WebRTCClient;
+        TRY(file_broker->start(process->pid(), process_name_from_type(type), uses_network ? Sandbox::HostedFileBroker::MayConnectSockets::Yes : Sandbox::HostedFileBroker::MayConnectSockets::No));
+    }
 #    endif
 
     guard_fd_0.disarm();

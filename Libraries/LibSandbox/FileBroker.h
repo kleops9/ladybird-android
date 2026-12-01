@@ -37,6 +37,8 @@ enum class FileBrokerOperation : u32 {
     Rename,
     // The address travels in the first path field, and the socket as the first descriptor.
     BindSocket,
+    // Likewise.
+    ConnectSocket,
 };
 
 struct FileBrokerRequest {
@@ -124,8 +126,15 @@ public:
     ~HostedFileBroker();
 
     int helper_fd() const { return m_helper_fd; }
+    // Whether the helper may connect sockets, to any internet address and to the socket with which bionic has netd mark
+    // internet sockets. It can't connect any by itself.
+    enum class MayConnectSockets {
+        No,
+        Yes,
+    };
+
     // Once the helper is running. Its descriptor is closed here.
-    ErrorOr<void> start(pid_t helper_pid, ByteString helper_name);
+    ErrorOr<void> start(pid_t helper_pid, ByteString helper_name, MayConnectSockets);
 
 private:
     struct Context;

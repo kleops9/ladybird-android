@@ -16,7 +16,13 @@ ErrorOr<void> apply_sandbox(StringView, NetworkAccess network_access)
     TRY(Sandbox::configure_runtime());
 
     // Nothing on the file system is ours to read. Even host names are looked up by the renderer, through RequestServer.
+#if defined(AK_OS_ANDROID)
+    Vector<Sandbox::PathRule> paths;
+    TRY(Sandbox::add_android_system_paths(paths));
+    TRY(Sandbox::restrict_filesystem(paths.span()));
+#else
     TRY(Sandbox::restrict_filesystem({}));
+#endif
 
     Sandbox::SeccompPolicy policy;
     policy.allow_readonly_file_opens();
@@ -28,6 +34,10 @@ ErrorOr<void> apply_sandbox(StringView, NetworkAccess network_access)
     policy.allow_socket_pairs();
     if (network_access == NetworkAccess::Allowed)
         policy.allow_datagram_network();
+#if defined(AK_OS_ANDROID)
+    if (network_access == NetworkAccess::Allowed)
+        policy.allow_android_network();
+#endif
     policy.allow_common_runtime();
     TRY(policy.install());
 

@@ -28,6 +28,11 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(Sandbox::add_path_if_exists(paths, LexicalPath::join(build_root, "lib"sv).string(), Sandbox::PathRule::Access::ReadOnly));
     TRY(Sandbox::add_loaded_library_directories(paths, build_root));
     TRY(Sandbox::add_path_if_exists(paths, "/proc/self"sv, Sandbox::PathRule::Access::ReadOnly));
+#if defined(AK_OS_ANDROID)
+    // The libraries are next to the executable.
+    TRY(Sandbox::add_path_if_exists(paths, LexicalPath::dirname(executable_path), Sandbox::PathRule::Access::ReadOnly));
+    TRY(Sandbox::add_android_system_paths(paths));
+#endif
 
     TRY(Sandbox::restrict_filesystem(paths.span()));
 

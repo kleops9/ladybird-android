@@ -133,6 +133,12 @@ ErrorOr<void> apply_sandbox(StringView, Vector<ByteString> const& certificates, 
     if (disk_cache_directory.has_value())
         TRY(Sandbox::add_path_if_exists(paths, *disk_cache_directory, Sandbox::PathRule::Access::ReadWrite));
 
+#if defined(AK_OS_ANDROID)
+    TRY(Sandbox::add_android_system_paths(paths));
+#endif
+    if (auto logs = Core::Environment::get("LADYBIRD_CT_LOGS"sv); logs.has_value())
+        TRY(Sandbox::add_path_if_exists(paths, *logs, Sandbox::PathRule::Access::ReadOnly));
+
     TRY(Sandbox::restrict_filesystem(paths.span()));
 
     Sandbox::SeccompPolicy policy;
@@ -143,6 +149,9 @@ ErrorOr<void> apply_sandbox(StringView, Vector<ByteString> const& certificates, 
     policy.allow_ipc();
     policy.allow_socket_pairs();
     policy.allow_network();
+#if defined(AK_OS_ANDROID)
+    policy.allow_android_network();
+#endif
     policy.allow_common_runtime();
     TRY(policy.install());
 

@@ -15,7 +15,7 @@ set(SOURCES
     WebSocketImplCurl.cpp
 )
 
-if (LINUX)
+if (LINUX OR ANDROID)
     list(APPEND SOURCES SandboxLinux.cpp)
 elseif (APPLE)
     list(APPEND SOURCES SandboxMacOS.cpp SystemTrustMacOS.cpp)

@@ -95,6 +95,10 @@ struct SeatbeltProfile {
 // Whether restrict_filesystem() also kept this process from signalling any process outside its own tree.
 [[nodiscard]] bool signals_stay_within_the_process_tree();
 [[nodiscard]] ErrorOr<void> add_gpu_driver_paths(Vector<PathRule>& paths);
+#    if defined(AK_OS_ANDROID)
+// What bionic reads in any process.
+[[nodiscard]] ErrorOr<void> add_android_system_paths(Vector<PathRule>& paths);
+#    endif
 #endif
 
 #if defined(AK_OS_MACOS)

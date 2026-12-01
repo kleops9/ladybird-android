@@ -6,8 +6,12 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/ByteString.h>
 #include <AK/Error.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/NonnullRefPtr.h>
+#include <AK/Noncopyable.h>
 #include <AK/Span.h>
 #include <AK/StringView.h>
 #include <AK/Vector.h>
@@ -56,6 +60,17 @@ struct FileBrokerResponse {
     char link[PATH_MAX];
 };
 
+#if defined(AK_OS_ANDROID)
+// How a helper tells its HostedFileBroker the rules to go by. The last message has no path.
+struct FileBrokerRuleMessage {
+    u32 magic;
+    u32 access;
+    u32 is_directory;
+    char requested_path[PATH_MAX];
+    char resolved_path[PATH_MAX];
+};
+#endif
+
 // The socket that the SIGSYS handler sends its requests to.
 int file_broker_socket();
 
@@ -90,6 +105,39 @@ enum class FileBrokerAccess {
 // path, and a process forked from the helper does the work if the path is one the helper may use. The helper must have
 // only one thread, and must not have installed its seccomp policy yet. The broker exits when the helper does.
 [[nodiscard]] ErrorOr<void> start_file_broker(ReadonlySpan<PathRule>);
+
+#if defined(AK_OS_ANDROID)
+// Android counts every process that an app forks towards a limit that's shared by all apps, and ends apps' processes beyond
+// it, so a broker of its own for every helper would cost too much. The process that launches the helpers has a thread for
+// each of them instead. The helper tells it the rules before anything from the web reaches it, and they can't change later.
+class HostedFileBroker {
+    AK_MAKE_NONCOPYABLE(HostedFileBroker);
+    AK_MAKE_NONMOVABLE(HostedFileBroker);
+
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    // The helper finds the number of its descriptor in this environment variable.
+    static constexpr auto environment_variable = "LADYBIRD_FILE_BROKER_FD";
+
+    static ErrorOr<NonnullOwnPtr<HostedFileBroker>> create();
+    ~HostedFileBroker();
+
+    int helper_fd() const { return m_helper_fd; }
+    // Once the helper is running. Its descriptor is closed here.
+    ErrorOr<void> start(pid_t helper_pid, ByteString helper_name);
+
+private:
+    struct Context;
+
+    HostedFileBroker(NonnullRefPtr<Context>, int helper_fd);
+
+    static void* run(void*);
+
+    NonnullRefPtr<Context> m_context;
+    int m_helper_fd { -1 };
+};
+#endif
 
 // Tells the seccomp policy to trap system calls that take a path, in place of allowing them.
 [[nodiscard]] bool file_broker_is_active();

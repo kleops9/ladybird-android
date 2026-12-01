@@ -14,7 +14,13 @@ ErrorOr<void> apply_sandbox(StringView)
 {
     TRY(Sandbox::install_no_new_privileges());
     TRY(Sandbox::configure_runtime());
+#if defined(AK_OS_ANDROID)
+    Vector<Sandbox::PathRule> paths;
+    TRY(Sandbox::add_android_system_paths(paths));
+    TRY(Sandbox::restrict_filesystem(paths.span()));
+#else
     TRY(Sandbox::restrict_filesystem());
+#endif
 
     Sandbox::SeccompPolicy policy;
     policy.deny_readonly_filesystem_probes();

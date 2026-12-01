@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -659,7 +660,7 @@ void FileBrokerServer::handle(FileBrokerRequest const& request, int directory_fd
 
 void FileBrokerServer::serve(int socket)
 {
-    static FileBrokerRequest request;
+    FileBrokerRequest request;
 
     for (;;) {
         iovec io {
@@ -731,6 +732,7 @@ void FileBrokerServer::serve(int socket)
     }
 }
 
+#if !defined(AK_OS_ANDROID)
 static void close_all_descriptors_except(int keep)
 {
     auto* directory = opendir("/proc/self/fd");
@@ -836,5 +838,148 @@ ErrorOr<void> start_file_broker(ReadonlySpan<PathRule> rules)
     TRY(Detail::install_file_system_filter());
     return {};
 }
+
+#else
+
+struct HostedFileBroker::Context : public AtomicRefCounted<HostedFileBroker::Context> {
+    explicit Context(int socket)
+        : socket(socket)
+    {
+    }
+
+    ~Context() { close(socket); }
+
+    int socket { -1 };
+    pid_t helper_pid { 0 };
+    ByteString helper_name;
+};
+
+ErrorOr<NonnullOwnPtr<HostedFileBroker>> HostedFileBroker::create()
+{
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) < 0)
+        return Error::from_syscall("socketpair"sv, errno);
+    return adopt_own(*new HostedFileBroker(adopt_ref(*new Context(fds[0])), fds[1]));
+}
+
+HostedFileBroker::HostedFileBroker(NonnullRefPtr<Context> context, int helper_fd)
+    : m_context(move(context))
+    , m_helper_fd(helper_fd)
+{
+}
+
+HostedFileBroker::~HostedFileBroker()
+{
+    if (m_helper_fd >= 0)
+        close(m_helper_fd);
+    // This ends the thread, which has a reference to the context of its own.
+    shutdown(m_context->socket, SHUT_RDWR);
+}
+
+ErrorOr<void> HostedFileBroker::start(pid_t helper_pid, ByteString helper_name)
+{
+    close(exchange(m_helper_fd, -1));
+    m_context->helper_pid = helper_pid;
+    m_context->helper_name = move(helper_name);
+
+    auto context = m_context;
+    pthread_t thread;
+    if (auto error = pthread_create(&thread, nullptr, &HostedFileBroker::run, &context.leak_ref()); error != 0) {
+        m_context->unref();
+        return Error::from_syscall("pthread_create"sv, error);
+    }
+    pthread_detach(thread);
+    return {};
+}
+
+static Optional<Vector<ResolvedPathRule>> receive_rules(int socket)
+{
+    static constexpr size_t maximum_rules = 256;
+
+    FileBrokerRuleMessage message;
+    Vector<ResolvedPathRule> rules;
+    for (;;) {
+        ssize_t received = 0;
+        do {
+            received = recv(socket, &message, sizeof(message), 0);
+        } while (received < 0 && errno == EINTR);
+        if (received != sizeof(message) || message.magic != file_broker_magic || rules.size() >= maximum_rules)
+            return {};
+
+        auto requested_length = strnlen(message.requested_path, sizeof(message.requested_path));
+        auto resolved_length = strnlen(message.resolved_path, sizeof(message.resolved_path));
+        if (requested_length == 0)
+            return rules;
+        if (requested_length == sizeof(message.requested_path) || resolved_length == sizeof(message.resolved_path) || message.resolved_path[0] != '/' || message.access > to_underlying(PathRule::Access::ReadWrite))
+            return {};
+        rules.append({ ByteString { message.requested_path, requested_length }, ByteString { message.resolved_path, resolved_length }, static_cast<PathRule::Access>(message.access), message.is_directory != 0 });
+    }
+}
+
+void* HostedFileBroker::run(void* data)
+{
+    auto context = adopt_ref(*static_cast<Context*>(data));
+    (void)prctl(PR_SET_NAME, "FileBroker", 0ul, 0ul, 0ul);
+
+    auto rules = receive_rules(context->socket);
+    if (!rules.has_value())
+        return nullptr;
+    char const ready = 1;
+    if (send(context->socket, &ready, 1, MSG_NOSIGNAL) != 1)
+        return nullptr;
+
+    FileBrokerServer server { rules.release_value(), context->helper_pid, ByteString::empty(), context->helper_name };
+    server.serve(context->socket);
+    return nullptr;
+}
+
+ErrorOr<void> start_file_broker(ReadonlySpan<PathRule> rules)
+{
+    auto const* descriptor = getenv(HostedFileBroker::environment_variable);
+    if (!descriptor)
+        return Error::from_string_literal("There's no file broker for this process");
+    auto socket = atoi(descriptor);
+    (void)unsetenv(HostedFileBroker::environment_variable);
+    if (fcntl(socket, F_SETFD, FD_CLOEXEC) < 0)
+        return Error::from_syscall("fcntl"sv, errno);
+
+    FileBrokerRuleMessage message;
+    auto send_message = [&] -> ErrorOr<void> {
+        message.magic = file_broker_magic;
+        ssize_t sent = 0;
+        do {
+            sent = send(socket, &message, sizeof(message), MSG_NOSIGNAL);
+        } while (sent < 0 && errno == EINTR);
+        if (sent != sizeof(message))
+            return Error::from_string_literal("The file broker is gone");
+        return {};
+    };
+    for (auto const& rule : rules) {
+        memset(&message, 0, sizeof(message));
+        if (rule.path.length() >= sizeof(message.requested_path))
+            return Error::from_errno(ENAMETOOLONG);
+        memcpy(message.requested_path, rule.path.characters(), rule.path.length());
+        if (realpath(rule.path.characters(), message.resolved_path) == nullptr)
+            return Error::from_syscall("realpath"sv, errno);
+        message.access = to_underlying(rule.access);
+        message.is_directory = rule.is_directory ? 1 : 0;
+        TRY(send_message());
+    }
+    memset(&message, 0, sizeof(message));
+    TRY(send_message());
+
+    char ready = 0;
+    ssize_t received = 0;
+    do {
+        received = recv(socket, &ready, 1, 0);
+    } while (received < 0 && errno == EINTR);
+    if (received != 1 || ready != 1)
+        return Error::from_string_literal("The file broker could not start");
+
+    s_file_broker_socket = socket;
+    return Detail::install_file_system_filter();
+}
+
+#endif
 
 }

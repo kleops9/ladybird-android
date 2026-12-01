@@ -2596,6 +2596,31 @@ void SeccompPolicy::allow_network()
     append(BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 0));
 }
 
+#if defined(AK_OS_ANDROID)
+// Bionic has netd mark internet sockets as they connect and send, with which Android routes them, such as through a VPN.
+// It asks netd over a UNIX socket, as seccomp can't tell from others. SELinux limits which of the system's an app reaches.
+void SeccompPolicy::allow_android_network()
+{
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 7));
+    append(SECCOMP_LOAD_ARGUMENT(0));
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 4));
+    append(SECCOMP_LOAD_ARGUMENT(1));
+    append(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, ~static_cast<u32>(SOCK_CLOEXEC | SOCK_NONBLOCK)));
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM, 0, 1));
+    append(SECCOMP_ALLOW);
+    append(SECCOMP_LOAD_SYSCALL_NR);
+
+    // Bionic looks interfaces up with these, where glibc asks over netlink, which Android keeps apps from.
+    for (u32 request : { SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFNETMASK, SIOCGIFMTU }) {
+        append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
+        append(SECCOMP_LOAD_ARGUMENT(1));
+        append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, request, 0, 1));
+        append(SECCOMP_ALLOW);
+        append(SECCOMP_LOAD_SYSCALL_NR);
+    }
+}
+#endif
+
 // For the file broker's own policy. The broker runs without the file system filter, so it may bind outright, while
 // the helpers' policies send bind through the broker.
 void SeccompPolicy::allow_binding_sockets()
@@ -3124,8 +3149,12 @@ ErrorOr<void> SeccompPolicy::install()
     };
 
 #ifdef __NR_seccomp
-    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program) < 0)
+    auto result = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result < 0)
         return Error::from_syscall("seccomp(SECCOMP_SET_MODE_FILTER)"sv, errno);
+    // This is the ID of a thread that the filter can't apply to.
+    if (result > 0)
+        return Error::from_string_literal("A thread has a seccomp filter of its own");
 #else
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) < 0)
         return Error::from_syscall("prctl(PR_SET_SECCOMP)"sv, errno);
@@ -3414,8 +3443,12 @@ ErrorOr<void> install_file_system_filter()
         .len = static_cast<unsigned short>(filter.size()),
         .filter = filter.data(),
     };
-    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program) < 0)
+    auto result = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result < 0)
         return Error::from_syscall("seccomp(SECCOMP_SET_MODE_FILTER)"sv, errno);
+    // This is the ID of a thread that the filter can't apply to.
+    if (result > 0)
+        return Error::from_string_literal("A thread has a seccomp filter of its own");
     return {};
 }
 

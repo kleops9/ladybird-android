@@ -4,7 +4,7 @@ add_dependencies(webrtcclient_service-build LibWebRTCClient)
 
 add_executable(WebRTCClient main.cpp)
 
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(WebRTCClient PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(WebRTCClient PRIVATE SandboxMacOS.cpp)

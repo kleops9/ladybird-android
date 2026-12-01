@@ -805,6 +805,7 @@ ErrorOr<void> apply_macos_sandbox(SeatbeltProfile const& options)
 #endif
 
 #if defined(AK_OS_LINUX)
+#    if !defined(AK_OS_ANDROID)
 static ErrorOr<size_t> count_threads()
 {
     auto* directory = opendir("/proc/self/task");
@@ -819,6 +820,7 @@ static ErrorOr<size_t> count_threads()
     closedir(directory);
     return thread_count;
 }
+#    endif
 
 static bool s_signals_stay_within_the_process_tree = false;
 
@@ -827,6 +829,7 @@ bool signals_stay_within_the_process_tree()
     return s_signals_stay_within_the_process_tree;
 }
 
+#    if !defined(AK_OS_ANDROID)
 static ErrorOr<void> restrict_filesystem_with_landlock(ReadonlySpan<PathRule> paths, long landlock_abi)
 {
     // Before ABI 3, Landlock does not handle truncation, so a helper can truncate any file that it can open.
@@ -944,9 +947,17 @@ static ErrorOr<void> restrict_filesystem_with_landlock(ReadonlySpan<PathRule> pa
 
     return {};
 }
+#    endif
 
 ErrorOr<void> restrict_filesystem(ReadonlySpan<PathRule> paths)
 {
+#    if defined(AK_OS_ANDROID)
+    // Android's kernels are built without Landlock, and the filter that Android puts on apps ends a process that asks for it.
+    // The broker is a thread of another process, and its filter applies to every thread of this one.
+    // Nothing in the sandbox can open the socket to the system's log, so this has to.
+    dbgln("Entering the sandbox");
+    return start_file_broker(paths);
+#    else
     // Landlock confines only the calling thread and the threads that it starts later, and forking the broker is only
     // safe with one thread. A thread that already runs would keep full access to the file system.
     if (TRY(count_threads()) != 1)
@@ -959,7 +970,20 @@ ErrorOr<void> restrict_filesystem(ReadonlySpan<PathRule> paths)
         return restrict_filesystem_with_landlock(paths, landlock_abi);
 
     return start_file_broker(paths);
+#    endif
 }
+
+#    if defined(AK_OS_ANDROID)
+ErrorOr<void> add_android_system_paths(Vector<PathRule>& paths)
+{
+    // Bionic maps the system's properties as it's asked for them, counts the processors, and reads time zones.
+    for (auto path : { "/dev/__properties__"sv, "/sys/devices/system/cpu"sv, "/apex/com.android.tzdata/etc"sv, "/system/usr/share/zoneinfo"sv, "/dev/null"sv, "/dev/urandom"sv, "/proc/self"sv }) {
+        // Not every version of Android lets apps look at each of them.
+        (void)add_path_if_exists(paths, path, PathRule::Access::ReadOnly);
+    }
+    return {};
+}
+#    endif
 #endif
 
 }

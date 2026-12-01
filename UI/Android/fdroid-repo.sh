@@ -43,9 +43,9 @@ if [ ! -f "$FDROID_DIR/config.yml" ]; then
     exit 1
 fi
 
-# The APKs of the newest releases, from Build/release if they were built here, or else from GitHub.
+# The APKs of the newest releases that aren't prereleases, from Build/release if they were built here, or else from GitHub.
 mkdir -p "$FDROID_DIR/repo"
-TAGS=$(gh release list --repo "$GITHUB_REPO" --limit "$KEEP" --exclude-drafts --json tagName --jq '.[].tagName')
+TAGS=$(gh release list --repo "$GITHUB_REPO" --limit "$KEEP" --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName')
 KEPT=
 for tag in $TAGS; do
     version=${tag#v}

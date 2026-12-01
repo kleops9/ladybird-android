@@ -77,15 +77,19 @@ below 1.0 while the port is in alpha. The version code that Android orders versi
 To make a release:
 
 ```sh
-UI/Android/release.sh 0.2.0            # Builds Build/release/Ladybird-0.2.0-arm64-v8a.apk
-UI/Android/release.sh 0.2.0 --publish  # Also pushes it, and makes a GitHub release
+UI/Android/release.sh 0.2.0                       # Builds Build/release/Ladybird-0.2.0-arm64-v8a.apk
+UI/Android/release.sh 0.2.0 --publish             # Also pushes it, and makes a GitHub release
+UI/Android/release.sh 0.2.0 --publish-prerelease  # Makes a GitHub prerelease instead, which F-Droid doesn't offer
 ```
 
 The script needs a clean tree, notes under "Unreleased", and the network: it updates the list of Certificate
 Transparency's logs with [update-ct-logs.py](../UI/Android/update-ct-logs.py), as the app stops to require Certificate
 Transparency 70 days after its list was made. It turns the notes into the version's section, sets the version, commits
 and tags all of this as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes the commit and the
-tag and makes a GitHub prerelease with the APK, its SHA-256 and the notes.
+tag and makes a GitHub release with the APK, its SHA-256 and the notes.
+
+To turn a prerelease into a release, run `gh release edit v0.2.0 --prerelease=false --latest` and then
+`UI/Android/fdroid-repo.sh --publish`.
 
 Releases are signed with the key in the keystore that `LADYBIRD_KEYSTORE` names, with `LADYBIRD_KEY_ALIAS`,
 `LADYBIRD_KEYSTORE_PASSWORD` and `LADYBIRD_KEY_PASSWORD`. The script reads them from
@@ -105,7 +109,7 @@ one signed with the same key, so a project's releases should always be signed wi
 ### The F-Droid repository
 
 The project's own F-Droid repository, https://kleops9.github.io/ladybird-android-fdroid/repo, offers the APKs of the
-newest three GitHub releases. The store listing it shows is in
+newest three GitHub releases that aren't prereleases. The store listing it shows is in
 [UI/Android/fastlane](../UI/Android/fastlane/metadata/android/en-US). `release.sh --publish` updates it, and it can be
 updated by itself:
 

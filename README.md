@@ -24,8 +24,8 @@ To get updates on your phone, use one of these. Both install the same APKs, sign
   Settings › Repositories. Its fingerprint is
   `E51AAFCA96A6CCCB85EAE737E1307A01A5ACBDB58A1999BE242C25B7C2042D0F`. This is the project's own repository: the app
   isn't in F-Droid's main one.
-- **[Obtainium](https://obtainium.imranr.dev):** add `https://github.com/kleops9/ladybird-android`, and turn on
-  "Include prereleases", as all releases are prereleases while the port is in alpha.
+- **[Obtainium](https://obtainium.imranr.dev):** add `https://github.com/kleops9/ladybird-android`. Turn on
+  "Include prereleases" to test versions before they're released, which F-Droid doesn't offer.
 
 The [changelog](UI/Android/CHANGELOG.md) lists what each release brings and what doesn't work yet.
 

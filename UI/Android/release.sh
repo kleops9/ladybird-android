@@ -2,15 +2,16 @@
 #
 # Makes a release of Ladybird for Android:
 #
-#   UI/Android/release.sh <version> [--publish]
+#   UI/Android/release.sh <version> [--publish | --publish-prerelease]
 #
 # 1. Checks that the tree is clean and that CHANGELOG.md has notes under "## Unreleased".
 # 2. Updates the list of Certificate Transparency's logs (update-ct-logs.py), which expires 70 days after it's made.
 # 3. Turns those notes into the section of <version> and the store listing's changelog, sets the version in
 #    version.properties, commits all of that, and tags the commit v<version>.
 # 4. Builds the native code (build-native.sh) and a release APK, Build/release/Ladybird-<version>-arm64-v8a.apk.
-# 5. With --publish, pushes the commit and the tag, and makes a GitHub prerelease with the APK and the version's notes.
+# 5. With --publish, pushes the commit and the tag, and makes a GitHub release with the APK and the version's notes.
 #    Then it updates the F-Droid repository (fdroid-repo.sh), if this computer has one.
+#    With --publish-prerelease, it makes a GitHub prerelease instead, which stays out of the F-Droid repository.
 #
 # The APK is signed with the key that LADYBIRD_KEYSTORE names (see build.gradle.kts). The script reads those variables
 # from ~/.config/ladybird-android/signing.env, or the file LADYBIRD_SIGNING_ENV names, if there's one. Without a key,
@@ -22,9 +23,16 @@ set -e
 
 VERSION=$1
 PUBLISH=no
-[ "$2" = "--publish" ] && PUBLISH=yes
-if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-    echo "usage: $0 <major.minor.patch> [--publish]" >&2
+PRERELEASE=no
+USAGE=no
+case "$2" in
+    "") ;;
+    --publish) PUBLISH=yes ;;
+    --publish-prerelease) PUBLISH=yes PRERELEASE=yes ;;
+    *) USAGE=yes ;;
+esac
+if [ "$USAGE" = yes ] || ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "usage: $0 <major.minor.patch> [--publish | --publish-prerelease]" >&2
     exit 1
 fi
 
@@ -100,9 +108,11 @@ if [ "$PUBLISH" = yes ]; then
     git push origin HEAD "$TAG"
     printf '%s\n\n**APK:** `%s` (arm64-v8a, Android 11 or later)  \n**SHA-256:** `%s`\n' \
         "$NOTES" "$(basename "$APK")" "$SHA256" > Build/release/notes-$VERSION.md
-    gh release create "$TAG" --repo "$GITHUB_REPO" --target android --verify-tag --prerelease --title "Ladybird for Android $VERSION" \
+    KIND=--latest
+    [ "$PRERELEASE" = yes ] && KIND=--prerelease
+    gh release create "$TAG" --repo "$GITHUB_REPO" --target android --verify-tag "$KIND" --title "Ladybird for Android $VERSION" \
         --notes-file "Build/release/notes-$VERSION.md" "$APK"
-    if [ -f "${LADYBIRD_FDROID_DIR:-$HOME/.config/ladybird-android/fdroid}/config.yml" ]; then
+    if [ "$PRERELEASE" = no ] && [ -f "${LADYBIRD_FDROID_DIR:-$HOME/.config/ladybird-android/fdroid}/config.yml" ]; then
         "$SCRIPT_DIR/fdroid-repo.sh" --publish
     fi
 fi

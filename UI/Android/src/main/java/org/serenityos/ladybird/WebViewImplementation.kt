@@ -46,6 +46,11 @@ class WebViewImplementation(private val view: WebView) {
         nativeInstance = 0
     }
 
+    /** What the Hub keeps of a tab that it asked to unload, or -1 if it changed its mind. */
+    fun keepStateForDiscarding(): Long = nativeKeepStateForDiscarding(nativeInstance)
+    fun restoreStateOfDiscardedTab(id: Long) = nativeRestoreStateOfDiscardedTab(nativeInstance, id)
+    fun declineDiscard() = nativeDeclineDiscard(nativeInstance)
+
     /** What a page names this tab by when it opens a view in it. */
     val handle: String get() = nativeViewId(nativeInstance).toString()
 
@@ -227,6 +232,9 @@ class WebViewImplementation(private val view: WebView) {
 
     private external fun nativeDrawIntoBitmap(instance: Long, bitmap: Bitmap)
     private external fun nativeSetSurface(instance: Long, surface: android.view.Surface?)
+    private external fun nativeKeepStateForDiscarding(instance: Long): Long
+    private external fun nativeRestoreStateOfDiscardedTab(instance: Long, id: Long)
+    private external fun nativeDeclineDiscard(instance: Long)
     private external fun nativeSetPresentationPaused(instance: Long, paused: Boolean)
     private external fun nativeSetViewportGeometry(instance: Long, w: Int, h: Int)
     private external fun nativeSetDevicePixelRatio(instance: Long, ratio: Float)
@@ -286,6 +294,7 @@ class WebViewImplementation(private val view: WebView) {
         fun userAgent(mobile: Boolean): String = nativeUserAgent(mobile)
         /** The user agent belongs to the browser, so this changes it for every tab. */
         fun setMobileUserAgent(mobile: Boolean) = nativeSetMobileUserAgent(mobile)
+        fun forgetStateOfDiscardedTab(id: Long) = nativeForgetStateOfDiscardedTab(id)
         /** Forgets incognito cookies and site storage; call when the last incognito tab has closed. */
         fun clearPrivateBrowsingData() = nativeClearPrivateBrowsingData()
 
@@ -300,6 +309,7 @@ class WebViewImplementation(private val view: WebView) {
         private external fun nativeUserAgent(mobile: Boolean): String
         private external fun nativeSetMobileUserAgent(mobile: Boolean)
         private external fun nativeClearPrivateBrowsingData()
+        private external fun nativeForgetStateOfDiscardedTab(id: Long)
 
         init {
             nativeClassInit()

@@ -75,6 +75,8 @@ class Tab(
 
     /** Whether this is the start of a new view on its way to the address it was asked for. */
     private fun isBlankOnTheWay(url: String) = url == ABOUT_BLANK && navigatingTo != null && navigatingTo != ABOUT_BLANK
+    /** What the Hub keeps of the tab while it's unloaded, such as its sessionStorage, or -1. */
+    private var discardedStateId = -1L
     var lastActive = SystemClock.elapsedRealtime()
     private var pendingResources = 0
     private var peakResources = 0
@@ -91,6 +93,10 @@ class Tab(
         val newView = WebView(MutableContextWrapper(context))
         newView.client = this
         newView.initialize(isIncognito, existingViewId)
+        if (discardedStateId >= 0) {
+            newView.impl.restoreStateOfDiscardedTab(discardedStateId)
+            discardedStateId = -1
+        }
         newView.isIncognito = isIncognito
         view = newView
         isCrashed = false
@@ -138,6 +144,10 @@ class Tab(
 
     fun close() {
         discard()
+        if (discardedStateId >= 0) {
+            WebViewImplementation.forgetStateOfDiscardedTab(discardedStateId)
+            discardedStateId = -1
+        }
     }
 
     fun captureThumbnail() {
@@ -281,8 +291,17 @@ class Tab(
     override fun onDiscardRequested() {
         // This is called from inside the native view's own callback, which discarding frees.
         mainHandler.post {
-            if (!host.isTabActive(this))
-                discard()
+            val impl = view?.impl?.takeIf { it.isInitialized } ?: return@post
+            if (host.isTabActive(this)) {
+                impl.declineDiscard()
+                return@post
+            }
+            // The tab may have started to do something the user would miss, such as playing sound, in which case it stays.
+            val state = impl.keepStateForDiscarding()
+            if (state < 0)
+                return@post
+            discard()
+            discardedStateId = state
         }
     }
 

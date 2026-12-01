@@ -103,6 +103,11 @@ public:
     void did_crash();
     void did_request_discard();
 
+    // The answers to that. Keeping the state has the Hub check once more that the user would miss nothing.
+    Optional<u64> keep_state_for_discarding();
+    void restore_state_of_discarded_tab(u64 state_id);
+    void decline_discard();
+
 private:
     void present();
     void release_backing_store(i32 bitmap_id);

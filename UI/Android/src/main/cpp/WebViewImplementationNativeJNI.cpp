@@ -150,6 +150,12 @@ LADYBIRD_JNI_STATIC(void, nativeClearPrivateBrowsingData, JNIEnv*, jobject)
     HubConnection::the().async_reset_private_browsing_session();
 }
 
+LADYBIRD_JNI_STATIC(void, nativeForgetStateOfDiscardedTab, JNIEnv*, jobject, jlong state_id)
+{
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_forget_state_of_discarded_tab(static_cast<u64>(state_id));
+}
+
 LADYBIRD_JNI(jlong, nativeObjectInit, JNIEnv* env, jobject thiz, jboolean is_private, jlong existing_view_id, jfloat device_pixel_ratio, jfloat refresh_rate)
 {
     auto ref = env->NewGlobalRef(thiz);
@@ -163,6 +169,23 @@ LADYBIRD_JNI(jlong, nativeObjectInit, JNIEnv* env, jobject thiz, jboolean is_pri
 LADYBIRD_JNI(void, nativeObjectDispose, JNIEnv*, jobject, jlong instance)
 {
     delete &view_from(instance);
+}
+
+LADYBIRD_JNI(jlong, nativeKeepStateForDiscarding, JNIEnv*, jobject, jlong instance)
+{
+    auto state_id = view_from(instance).keep_state_for_discarding();
+    return state_id.has_value() ? static_cast<jlong>(*state_id) : -1;
+}
+
+LADYBIRD_JNI(void, nativeRestoreStateOfDiscardedTab, JNIEnv*, jobject, jlong instance, jlong state_id)
+{
+    view_from(instance).restore_state_of_discarded_tab(static_cast<u64>(state_id));
+}
+
+// The Hub asks again later.
+LADYBIRD_JNI(void, nativeDeclineDiscard, JNIEnv*, jobject, jlong instance)
+{
+    view_from(instance).decline_discard();
 }
 
 // What a page names a tab by when it opens a view in it, which here is the view's ID in the Hub.

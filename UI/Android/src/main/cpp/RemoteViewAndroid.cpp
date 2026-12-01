@@ -793,4 +793,24 @@ void RemoteViewAndroid::did_request_discard()
     call_java(s_methods.on_discard_requested);
 }
 
+Optional<u64> RemoteViewAndroid::keep_state_for_discarding()
+{
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub)
+        return {};
+    return hub->view_keep_state_for_discarding(m_view_id);
+}
+
+void RemoteViewAndroid::restore_state_of_discarded_tab(u64 state_id)
+{
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_view_restore_state_of_discarded_tab(m_view_id, state_id);
+}
+
+void RemoteViewAndroid::decline_discard()
+{
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_view_decline_discard(m_view_id);
+}
+
 }

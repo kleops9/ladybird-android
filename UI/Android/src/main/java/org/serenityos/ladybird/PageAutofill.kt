@@ -32,7 +32,7 @@ class PageAutofill(private val view: WebView) {
 
     private data class FieldKey(val document: DocumentId, val id: Long)
 
-    private val manager: AutofillManager? = view.context.getSystemService(AutofillManager::class.java)
+    private val manager: AutofillManager? get() = view.context.getSystemService(AutofillManager::class.java)
 
     /** The last form that had the focus. It stays after it lost the focus, as a password manager can ask for it later. */
     private var form: Form? = null

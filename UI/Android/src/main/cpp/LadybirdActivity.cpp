@@ -118,7 +118,6 @@ void AndroidApplication::media_playing_changed(bool is_any_playing)
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv*, jobject, jstring, jstring, jstring, jstring, jstring, jstring, jstring, jobject, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_execMainEventLoop(JNIEnv*, jobject);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_disposeNativeCode(JNIEnv*, jobject);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_setDarkMode(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT jstring JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSettingsJson(JNIEnv*, jobject);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeUpdateSettings(JNIEnv*, jobject, jstring);
@@ -129,6 +128,14 @@ extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobject thiz, jstring native_library_dir, jstring resource_dir, jstring data_dir, jstring cache_dir, jstring downloads_dir, jstring certificates_path, jstring tag_name, jobject timer_service, jboolean dark_mode)
 {
+    // Android can destroy the activity and make it again in the same process, such as when the system's colors change.
+    // The engine lives as long as the process does, and then talks to the new activity.
+    if (s_java_instance)
+        env->DeleteGlobalRef(s_java_instance);
+    s_java_instance = env->NewGlobalRef(thiz);
+    if (s_hub_connection)
+        return true;
+
     auto native_library_directory = byte_string_from_jstring(env, native_library_dir);
     auto resource_directory = byte_string_from_jstring(env, resource_dir);
     auto data_directory = byte_string_from_jstring(env, data_dir);
@@ -153,7 +160,6 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     env->GetJavaVM(&global_vm);
     VERIFY(global_vm);
 
-    s_java_instance = env->NewGlobalRef(thiz);
     jclass clazz = env->GetObjectClass(s_java_instance);
     VERIFY(clazz);
     s_schedule_event_loop_method = env->GetMethodID(clazz, "scheduleEventLoop", "()V");
@@ -167,13 +173,16 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     VERIFY(s_schedule_event_loop_method && s_open_url_in_new_tab_method && s_set_clipboard_text_method && s_clipboard_text_method && s_download_changed_method);
     env->DeleteLocalRef(clazz);
 
-    auto* event_loop_manager = new Ladybird::ALooperEventLoopManager(env->NewGlobalRef(timer_service));
-    event_loop_manager->on_did_post_event = [] {
-        Ladybird::JavaEnvironment env(global_vm);
-        env.get()->CallVoidMethod(s_java_instance, s_schedule_event_loop_method);
-    };
-    Core::EventLoopManager::install(*event_loop_manager);
-    s_main_event_loop = make<Core::EventLoop>();
+    // An activity before this one may have got this far, but failed to start the Hub.
+    if (!s_main_event_loop) {
+        auto* event_loop_manager = new Ladybird::ALooperEventLoopManager(env->NewGlobalRef(timer_service));
+        event_loop_manager->on_did_post_event = [] {
+            Ladybird::JavaEnvironment env(global_vm);
+            env.get()->CallVoidMethod(s_java_instance, s_schedule_event_loop_method);
+        };
+        Core::EventLoopManager::install(*event_loop_manager);
+        s_main_event_loop = make<Core::EventLoop>();
+    }
 
     // The app runs as app_process, so the Ladybird binaries are found from the APK's native library directory instead.
     WebView::platform_init(native_library_directory);
@@ -205,16 +214,6 @@ Java_org_serenityos_ladybird_LadybirdActivity_execMainEventLoop(JNIEnv*, jobject
 {
     if (s_main_event_loop)
         s_main_event_loop->pump(Core::EventLoop::WaitMode::PollForEvents);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_disposeNativeCode(JNIEnv* env, jobject)
-{
-    s_hub_connection = nullptr;
-    s_main_event_loop = nullptr;
-    s_schedule_event_loop_method = nullptr;
-    env->DeleteGlobalRef(s_java_instance);
-    delete &Core::EventLoopManager::the();
 }
 
 // Pages follow the app's dark mode, as do the browser's own pages.

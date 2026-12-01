@@ -7,10 +7,12 @@
 package org.serenityos.ladybird
 
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.ViewGroup
 
 /** What the browser UI needs to hear from a tab. Implemented by LadybirdActivity. */
 interface TabHost {
@@ -41,7 +43,8 @@ interface TabHost {
  */
 class Tab(
     val id: Long,
-    private val host: TabHost,
+    /** The activity, which Android can replace by a new one. */
+    private var host: TabHost,
     var url: String = NEW_TAB_URL,
     var title: String = "",
     /** The tab that opened this one (window.open or target=_blank); closing it returns there. */
@@ -85,7 +88,7 @@ class Tab(
      */
     fun ensureView(context: Context, existingViewId: Long = -1): WebView {
         view?.let { return it }
-        val newView = WebView(context)
+        val newView = WebView(MutableContextWrapper(context))
         newView.client = this
         newView.initialize(isIncognito, existingViewId)
         newView.isIncognito = isIncognito
@@ -104,6 +107,22 @@ class Tab(
         isLoading = true
         loadProgress = 0.1f
         host.onTabStateChanged(this)
+    }
+
+    /** Takes the page off screen, for the activity that replaces this one to show it. */
+    fun detach() {
+        val v = view ?: return
+        (v.parent as? ViewGroup)?.removeView(v)
+    }
+
+    /** Moves the tab to the activity that replaces the one it was in. */
+    fun moveTo(newHost: TabHost, context: Context) {
+        host = newHost
+        val v = view ?: return
+        detach()
+        (v.context as MutableContextWrapper).baseContext = context
+        // The activity before gave out the ID, and the new one may give it to another view.
+        v.autofillId = null
     }
 
     /** Frees the WebView and its process but keeps what's needed to restore the page later. */

@@ -20,6 +20,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
@@ -27,6 +28,7 @@ import android.net.InetAddresses
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.LocaleList
 import android.os.SystemClock
 import android.text.Editable
 import android.text.SpannableStringBuilder
@@ -89,16 +91,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private lateinit var resourceDir: String
     private lateinit var store: BrowserStore
     private lateinit var downloads: Downloads
-    private val audioFocus by lazy { AudioFocus(applicationContext, { nativePauseAllMedia(it) }, { nativeResumePausedMedia() }) }
-    private var timerService = TimerExecutorService()
 
     private val tabs = mutableListOf<Tab>()
     /** Hosts the user went on to without HTTPS, which the Hub also knows until its session ends. */
-    private val hostsWithoutHttps = HashSet<String>()
-    private val incognitoHostsWithoutHttps = HashSet<String>()
+    private val hostsWithoutHttps get() = session.hostsWithoutHttps
+    private val incognitoHostsWithoutHttps get() = session.incognitoHostsWithoutHttps
     /** When requests to a host last used HTTPS although they were asked for without. */
-    private val upgradedHosts = HashMap<String, Long>()
-    private val incognitoUpgradedHosts = HashMap<String, Long>()
+    private val upgradedHosts get() = session.upgradedHosts
+    private val incognitoUpgradedHosts get() = session.incognitoUpgradedHosts
     private var activeTab: Tab? = null
     private var nextTabId = 1L
 
@@ -147,6 +147,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         nativeStarted = true
+        current = this
         // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
         // uses what this one finds.
         SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
@@ -172,8 +173,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             override fun handleOnBackPressed() = handleBack()
         })
 
-        restoreTabs()
-        openUrlFromIntent(intent)
+        if (!adoptTabs())
+            restoreTabs()
+        // A new activity for the same task still has the intent of the first one, whose page is among the tabs.
+        if (savedInstanceState == null || tabs.isEmpty())
+            openUrlFromIntent(intent)
         if (tabs.isEmpty())
             createTab(null, activate = true)
     }
@@ -216,12 +220,66 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         unregisterReceiver(downloadReceiver)
-        audioFocus.abandon()
-        for (tab in tabs)
-            tab.close()
+        menuPopup?.dismiss()
+        openScreen?.dismiss()
+        // Pages wait for the answers to these.
+        for (dialog in pageDialogs.keys.toList())
+            dialog.dismiss()
+        if (isChangingConfigurations) {
+            for (tab in tabs)
+                tab.detach()
+            session.leftTabs = LeftTabs(tabs.toList(), activeTab, nextTabId)
+        } else {
+            audioFocus?.abandon()
+            val hadIncognitoTabs = tabs.any { it.isIncognito }
+            for (tab in tabs)
+                tab.close()
+            if (hadIncognitoTabs)
+                forgetIncognito()
+        }
         tabs.clear()
-        disposeNativeCode()
+        if (current === this)
+            current = null
         super.onDestroy()
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        // This restores the text of the address bar, but the tab may be somewhere else by now.
+        if (nativeStarted)
+            updateToolbar()
+    }
+
+    /** What an activity leaves to the one that replaces it, such as when the system's colors change. */
+    private class LeftTabs(val tabs: List<Tab>, val activeTab: Tab?, val nextTabId: Long)
+
+    /** What lasts as long as the engine does. */
+    private class Session {
+        var leftTabs: LeftTabs? = null
+        val hostsWithoutHttps = HashSet<String>()
+        val incognitoHostsWithoutHttps = HashSet<String>()
+        val upgradedHosts = HashMap<String, Long>()
+        val incognitoUpgradedHosts = HashMap<String, Long>()
+    }
+
+    /** Takes over the tabs of the activity that this one replaces, with their pages. */
+    private fun adoptTabs(): Boolean {
+        val left = session.leftTabs ?: return false
+        session.leftTabs = null
+        nextTabId = left.nextTabId
+        for (tab in left.tabs) {
+            tab.moveTo(this, this)
+            tabs.add(tab)
+        }
+        (left.activeTab ?: tabs.lastOrNull())?.let { activateTab(it) }
+        return tabs.isNotEmpty()
+    }
+
+    /** Forgets the cookies and storage of incognito tabs, after the last one is gone. */
+    private fun forgetIncognito() {
+        WebViewImplementation.clearPrivateBrowsingData()
+        incognitoHostsWithoutHttps.clear()
+        incognitoUpgradedHosts.clear()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -229,16 +287,72 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // Pages follow the app into dark mode and out of it.
         if (nativeStarted)
             setDarkMode(isNight)
-        // The activity handles uiMode itself so tabs survive a dark mode switch; rebuild the chrome with the new colors.
-        activeTab?.view?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        if (!::binding.isInitialized)
+            return
         menuPopup?.dismiss()
-        val switcherWasVisible = binding.tabSwitcher.root.isVisible
+        // The activity handles these changes itself so tabs survive them, but the chrome's views keep the colors, text
+        // sizes and texts they were made with. AppCompat may call this twice for one change.
+        if (chromeConfiguration() != builtChromeConfiguration)
+            rebuildUi()
+        else
+            updateSwitcherColumns()
+    }
+
+    /** What the views of the chrome are made for. Other changes, such as rotation, only lay them out again. */
+    private data class ChromeConfiguration(
+        val night: Boolean, val fontScale: Float, val densityDpi: Int, val locales: LocaleList, val layoutDirection: Int)
+
+    private var builtChromeConfiguration: ChromeConfiguration? = null
+
+    private fun chromeConfiguration() = resources.configuration.let {
+        ChromeConfiguration(isNight, it.fontScale, it.densityDpi, it.locales, it.layoutDirection)
+    }
+
+    /** Makes the chrome again, and puts the user back to where they were in it. */
+    private fun rebuildUi() {
+        val old = binding
+        val view = activeTab?.view
+        val pageHadFocus = view?.hasFocus() == true
+        val switcherWasVisible = old.tabSwitcher.root.isVisible
+        val editedUrl = if (isEditingUrl) old.urlField.text.toString() else null
+        val editedUrlSelection = old.urlField.selectionStart to old.urlField.selectionEnd
+        val query = if (isFinding) old.findField.text.toString() else null
+
+        // Views lose their focus as they go away, which isn't the user's doing.
+        old.urlField.onFocusChangeListener = null
+        old.frameRate.removeCallbacks(frameRateTicker)
+        (view?.parent as? ViewGroup)?.removeView(view)
         buildUi()
-        for (tab in tabs)
-            tab.view?.let { configureNewView(tab, it) }
         showActiveTab()
-        if (switcherWasVisible)
-            showTabSwitcher()
+
+        if (switcherWasVisible) {
+            showTabSwitcher(switcherShowsIncognito)
+        } else if (editedUrl != null) {
+            binding.urlField.requestFocus()
+            binding.urlField.setText(editedUrl)
+            val (start, end) = editedUrlSelection
+            binding.urlField.setSelection(start.coerceIn(0, editedUrl.length), end.coerceIn(0, editedUrl.length))
+        } else if (query != null) {
+            showFindBar()
+            binding.findField.setText(query)
+            binding.findField.setSelection(query.length)
+        } else if (pageHadFocus) {
+            view?.requestFocus()
+        }
+
+        // One that was just closed, such as by choosing the theme, stays closed.
+        openScreen?.takeIf { it.isShowing }?.let { screen ->
+            val reopen = reopenScreen
+            screen.dismiss()
+            reopen?.invoke()
+        }
+        // The page doesn't notice that its dialog is another one.
+        val dialogs = pageDialogs.filterKeys { it.isShowing }
+        pageDialogs.keys.removeAll(dialogs.keys)
+        for ((dialog, reopen) in dialogs) {
+            dialog.dismiss()
+            reopen()
+        }
     }
 
     // --- Setup ---
@@ -307,6 +421,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun buildUi() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        builtChromeConfiguration = chromeConfiguration()
+        // The theme's, which keeps the colors the activity started with.
+        window.setBackgroundDrawable(ColorDrawable(getColor(R.color.page_bg)))
         isEditingUrl = false
         isFinding = false
         // The pull to refresh indicator belonged to the views before.
@@ -324,6 +441,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             binding.tabSwitcher.root.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
+
+        // Android only sends the insets when they change, and AppCompat doesn't ask for them when it sets the content view.
+        // Without them, the toolbar would be under the status bar.
+        ViewCompat.requestApplyInsets(binding.root)
 
         binding.homeButton.setOnClickListener { goHome() }
         binding.tabSwitcherButton.setOnClickListener { showTabSwitcher() }
@@ -720,9 +841,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         tabs.removeAt(index)
         if (tab.isIncognito && tabs.none { it.isIncognito }) {
             // The last incognito tab is gone (and its process with it): forget its cookies and site storage.
-            WebViewImplementation.clearPrivateBrowsingData()
-            incognitoHostsWithoutHttps.clear()
-            incognitoUpgradedHosts.clear()
+            forgetIncognito()
         }
         if (activeTab === tab) {
             activeTab = null
@@ -1248,8 +1367,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setTitle(dialogTitle(tab))
             .setMessage(message)
             .setPositiveButton(android.R.string.ok, null)
-            .setOnDismissListener { tab.view?.impl?.alertClosed() }
-            .show()
+            .showForPage({ tab.view?.impl?.alertClosed() }) { onTabAlert(tab, message) }
     }
 
     override fun onTabConfirm(tab: Tab, message: String) {
@@ -1259,8 +1377,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setMessage(message)
             .setPositiveButton(android.R.string.ok) { _, _ -> accepted = true }
             .setNegativeButton(android.R.string.cancel, null)
-            .setOnDismissListener { tab.view?.impl?.confirmClosed(accepted) }
-            .show()
+            .showForPage({ tab.view?.impl?.confirmClosed(accepted) }) { onTabConfirm(tab, message) }
     }
 
     override fun onTabPrompt(tab: Tab, message: String, default: String) {
@@ -1276,8 +1393,20 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setView(frame)
             .setPositiveButton(android.R.string.ok) { _, _ -> response = input.text.toString() }
             .setNegativeButton(android.R.string.cancel, null)
-            .setOnDismissListener { tab.view?.impl?.promptClosed(response) }
-            .show()
+            .showForPage({ tab.view?.impl?.promptClosed(response) }) { onTabPrompt(tab, message, input.text.toString()) }
+    }
+
+    /** The dialogs of pages, which wait until they're closed, and what shows them again. */
+    private val pageDialogs = mutableMapOf<Dialog, () -> Unit>()
+
+    private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, reopen: () -> Unit) {
+        val dialog = create()
+        pageDialogs[dialog] = reopen
+        dialog.setOnDismissListener {
+            if (pageDialogs.remove(dialog) != null)
+                onClose()
+        }
+        dialog.show()
     }
 
     private fun dialogTitle(tab: Tab) = "${BrowserStore.hostOf(tab.url)} says"
@@ -1300,8 +1429,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     dialog.dismiss()
                 }
             }
-            .setOnDismissListener { tab.view?.impl?.selectDropdownClosed(chosen) }
-            .show()
+            .showForPage({ tab.view?.impl?.selectDropdownClosed(chosen) }) { onTabSelectDropdown(tab, labels, ids, enabled, selectedIndex) }
     }
 
     // --- Downloads ---
@@ -1368,10 +1496,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun switcherTabs() = tabs.filter { it.isIncognito == switcherShowsIncognito }
 
+    private val switcherColumns get() = if (resources.configuration.screenWidthDp >= 600) 3 else 2
+
+    private fun updateSwitcherColumns() {
+        (binding.tabSwitcher.switcherGrid.layoutManager as? GridLayoutManager)?.spanCount = switcherColumns
+    }
+
     private fun setupTabSwitcher() {
         val switcher = binding.tabSwitcher
-        val columns = if (resources.configuration.screenWidthDp >= 600) 3 else 2
-        switcher.switcherGrid.layoutManager = GridLayoutManager(this, columns)
+        switcher.switcherGrid.layoutManager = GridLayoutManager(this, switcherColumns)
         switcher.switcherGrid.adapter = tabAdapter
         switcher.switcherNewTab.setOnClickListener {
             hideTabSwitcher()
@@ -1416,14 +1549,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.tabSwitcher.switcherGrid.scrollToPosition(switcherTabs().indexOf(activeTab).coerceAtLeast(0))
     }
 
-    private fun showTabSwitcher() {
+    private fun showTabSwitcher(incognito: Boolean = activeTab?.isIncognito == true) {
         stopEditingUrl()
         hideFindBar()
         activeTab?.captureThumbnail()
         updateTabCount()
         binding.tabSwitcher.root.isVisible = true
         updateScreenshotPolicy()
-        setSwitcherMode(activeTab?.isIncognito == true)
+        setSwitcherMode(incognito)
         applyChromeColors()
     }
 
@@ -1441,9 +1574,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             tabs.remove(tab)
         }
         if (incognito) {
-            WebViewImplementation.clearPrivateBrowsingData()
-            incognitoHostsWithoutHttps.clear()
-            incognitoUpgradedHosts.clear()
+            forgetIncognito()
         }
         if (activeTab?.let { it !in tabs } != false)
             activeTab = tabs.lastOrNull()
@@ -1696,7 +1827,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             R.drawable.ic_search, R.drawable.ic_contrast, R.drawable.ic_desktop, R.drawable.ic_shield, R.drawable.ic_privacy,
             R.drawable.ic_tab, R.drawable.ic_public, R.drawable.ic_memory, R.drawable.ic_speed, R.drawable.ic_delete, R.drawable.ic_info,
         )
-        menuDialog()
+        val dialog = menuDialog()
             .setTitle(R.string.settings)
             .setAdapter(settingsAdapter(settingsRows(entries, icons))) { _, which ->
                 when (which) {
@@ -1723,6 +1854,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 }
             }
             .show()
+        keepScreenOpen(dialog) { showSettings() }
     }
 
     /** A dialog that looks like the menu: its surface, hairline border and corners. */
@@ -1786,11 +1918,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private fun showSettingsList(title: String, entries: Array<String>, icons: IntArray? = null, onBack: () -> Unit = { showSettings() }, onPick: (Int) -> Unit) {
-        menuDialog()
+        val dialog = menuDialog()
             .setTitle(title)
             .setAdapter(settingsAdapter(settingsRows(entries, icons))) { _, which -> onPick(which) }
             .setNegativeButton("Back") { _, _ -> onBack() }
             .show()
+        keepScreenOpen(dialog) { showSettingsList(title, entries, icons, onBack, onPick) }
     }
 
     private fun showContentBlockingSettings() {
@@ -1827,13 +1960,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
-    private fun chooseFilterLists() {
+    private fun chooseFilterLists(chosen: BooleanArray? = null) {
         val settings = engineSettings
         val lists = EngineSettings.BUILT_IN_LISTS
         val current = settings.builtInLists
         val labels = lists.map { (_, name, isLanguage) -> if (isLanguage) "Websites in $name" else name }.toTypedArray()
-        val checked = lists.map { current[it.first] == true }.toBooleanArray()
-        val original = checked.copyOf()
+        val original = lists.map { current[it.first] == true }.toBooleanArray()
+        val checked = chosen ?: original.copyOf()
         menuDialog()
             .setTitle("Filter lists")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
@@ -1850,7 +1983,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 showContentBlockingSettings()
             }
             .setNegativeButton(android.R.string.cancel) { _, _ -> showContentBlockingSettings() }
-            .show()
+            .showAsScreen { chooseFilterLists(checked) }
     }
 
     private fun showFilterListSubscriptions() {
@@ -1887,7 +2020,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     showFilterListSubscriptions()
                 }
                 .setNegativeButton(android.R.string.cancel) { _, _ -> showFilterListSubscriptions() }
-                .show()
+                .showAsScreen { showFilterListSubscriptions() }
         }
     }
 
@@ -2029,7 +2162,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 showPrivacySettings()
             }
             .setNegativeButton(android.R.string.cancel) { _, _ -> showPrivacySettings() }
-            .show()
+            .showAsScreen { chooseDnsServer() }
     }
 
     private fun showTabSettings() {
@@ -2052,7 +2185,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                             showTabSettings()
                         }
                         .setNegativeButton(android.R.string.cancel) { _, _ -> showTabSettings() }
-                        .show()
+                        .showAsScreen { showTabSettings() }
                 }
                 1 -> {
                     val values = processes.keys.toList()
@@ -2064,7 +2197,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                             showTabSettings()
                         }
                         .setNegativeButton(android.R.string.cancel) { _, _ -> showTabSettings() }
-                        .show()
+                        .showAsScreen { showTabSettings() }
                 }
             }
         }
@@ -2083,7 +2216,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     showSiteSettings()
                 }
                 .setNegativeButton(android.R.string.cancel) { _, _ -> showSiteSettings() }
-                .show()
+                .showAsScreen { showSiteSettings() }
         }
     }
 
@@ -2165,7 +2298,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 activeTab?.let { activateTab(it) }
                 Snackbar.make(binding.content, "Pages now render on the ${if (cpu) "CPU" else "GPU"}", Snackbar.LENGTH_SHORT).show()
             }
-            .show()
+            .showAsScreen { chooseRenderer() }
     }
 
     private fun chooseSearchEngine() {
@@ -2176,7 +2309,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 store.searchEngine = names[which]
                 dialog.dismiss()
             }
-            .show()
+            .showAsScreen { chooseSearchEngine() }
     }
 
     private fun chooseTheme() {
@@ -2191,7 +2324,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     applyNightMode()
                 }
             }
-            .show()
+            .showAsScreen { chooseTheme() }
     }
 
     private fun confirmClearHistory() {
@@ -2240,7 +2373,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     @SuppressLint("NotifyDataSetChanged")
-    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: (() -> Unit)?, liveRefresh: Boolean = false) {
+    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: (() -> Unit)?, liveRefresh: Boolean = false, query: String = "") {
         val dialog = Dialog(this, R.style.Theme_Ladybird_FullScreenDialog)
         dialog.setContentView(R.layout.dialog_list_screen)
         dialog.window?.let {
@@ -2344,6 +2477,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         } else {
             actionButton.isVisible = false
         }
+        search.setText(query)
         refresh()
 
         if (liveRefresh) {
@@ -2359,6 +2493,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.setOnShowListener { root.postDelayed(ticker, 1000) }
         }
         dialog.show()
+        keepScreenOpen(dialog) { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString()) }
+    }
+
+    // --- Screens that are dialogs ---
+
+    /** The list or the settings on screen, and what shows it again. */
+    private var openScreen: Dialog? = null
+    private var reopenScreen: (() -> Unit)? = null
+
+    private fun MaterialAlertDialogBuilder.showAsScreen(reopen: () -> Unit) = keepScreenOpen(show(), reopen)
+
+    /** Has [reopen] show [dialog] again when the colors or text sizes it was made with change. */
+    private fun keepScreenOpen(dialog: Dialog, reopen: () -> Unit) {
+        openScreen = dialog
+        reopenScreen = reopen
+        dialog.setOnDismissListener {
+            if (openScreen === dialog) {
+                openScreen = null
+                reopenScreen = null
+            }
+        }
     }
 
     // --- Back navigation ---
@@ -2442,7 +2597,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /** Media started playing in the first tab or stopped playing in the last one. */
-    private fun onMediaPlayingChanged(isAnyPlaying: Boolean) = audioFocus.onPlayingChanged(isAnyPlaying)
+    private fun onMediaPlayingChanged(isAnyPlaying: Boolean) {
+        val focus = audioFocus ?: AudioFocus(applicationContext, { current?.nativePauseAllMedia(it) }, { current?.nativeResumePausedMedia() })
+            .also { audioFocus = it }
+        focus.onPlayingChanged(isAnyPlaying)
+    }
 
     private val hubDownloadsAnnounced = mutableSetOf<Long>()
 
@@ -2461,7 +2620,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** The engine's own settings, which the Hub keeps, as on desktop. */
     private val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }
 
-    private external fun disposeNativeCode()
     private external fun execMainEventLoop()
 
     companion object {
@@ -2471,6 +2629,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
 
         private var hasSetUpEngineEnvironment = false
+
+        // The engine outlives the activity, and these go with it.
+        private val timerService = TimerExecutorService()
+        private val session = Session()
+        @SuppressLint("StaticFieldLeak") // It only holds the application's context.
+        private var audioFocus: AudioFocus? = null
+        /** The activity on screen. It's cleared when that is destroyed. */
+        @SuppressLint("StaticFieldLeak")
+        private var current: LadybirdActivity? = null
 
         private external fun nativeSupportsMemoryTagging(): Boolean
         private external fun nativeSetEnvironment(name: String, value: String?)

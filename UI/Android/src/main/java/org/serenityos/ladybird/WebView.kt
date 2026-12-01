@@ -194,7 +194,8 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
 
     // --- Touch input ---
 
-    private val density get() = resources.displayMetrics.density
+    // The resources of the activity that shows the view, which may not be the one that it was made in.
+    private val density get() = context.resources.displayMetrics.density
     private var wheelRemainderX = 0f
     private var wheelRemainderY = 0f
     private var isScrolling = false

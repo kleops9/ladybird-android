@@ -7,6 +7,14 @@ made.
 
 ## Unreleased
 
+### Security
+- Pages, images, the network and WebRTC run in a sandbox: a page that breaks into the engine can't read your cookies,
+  history or files. Media and graphics don't yet. Settings › Privacy & security › Advanced protection turns it off.
+
+### Fixed
+- Android closed the app with many tabs open, as it limits processes. Tabs in the background are unloaded before that.
+- Unloading background tabs after a while didn't work.
+
 ## 0.1.8 (2026-11-30)
 
 ### Security

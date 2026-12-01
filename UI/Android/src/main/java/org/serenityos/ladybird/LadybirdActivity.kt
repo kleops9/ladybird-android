@@ -254,6 +254,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", if (store.guardLocalNetwork) "1" else null)
         nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (store.forbidNewCode) "1" else null)
         nativeSetEnvironment("LIBWASM_JIT", if (store.forbidNewCode) "off" else null)
+        nativeSetEnvironment("LADYBIRD_DISABLE_SANDBOX", if (store.sandbox) null else "1")
         nativeSetEnvironment("MEMTAG_OPTIONS", if (store.memoryTagging && nativeSupportsMemoryTagging()) "async" else null)
     }
 
@@ -1934,6 +1935,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         fun onOff(on: Boolean) = if (on) "On" else "Off"
         class Row(val text: String, val icon: Int, val action: () -> Unit)
         val rows = listOf(
+            Row("Sandbox\nKeep pages from your data on this phone · ${onOff(store.sandbox)}", R.drawable.ic_shield) {
+                store.sandbox = !store.sandbox
+            },
             Row("Protect your home network\nKeep websites from devices on your network · ${onOff(store.guardLocalNetwork)}", R.drawable.ic_home) {
                 store.guardLocalNetwork = !store.guardLocalNetwork
             },

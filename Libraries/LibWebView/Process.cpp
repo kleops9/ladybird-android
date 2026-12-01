@@ -218,12 +218,25 @@ static void watch_with_process_reaper(pid_t pid)
 
 ErrorOr<Process::ProcessAndTransport> Process::spawn_with_transport(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
 {
-    auto [core_process, transport, output_capture] = TRY(spawn_and_connect_to_process(type, options, capture_output));
+    auto spawned = TRY(spawn_and_connect_to_process(type, options, capture_output));
 
-    Process process { type, nullptr, move(core_process) };
-    process.m_output_capture = move(output_capture);
-    return ProcessAndTransport { move(process), move(transport) };
+    Process process { type, nullptr, move(spawned.process) };
+    process.m_output_capture = move(spawned.output_capture);
+#if defined(AK_OS_ANDROID)
+    process.m_file_broker = move(spawned.file_broker);
+#endif
+    return ProcessAndTransport { move(process), move(spawned.transport) };
 }
+
+#if defined(AK_OS_ANDROID)
+// The others talk to the system's services and drivers through Binder and their device files, for media and for graphics.
+static bool is_sandboxed_on_android(ProcessType type)
+{
+    if (Application::browser_options().disable_sandbox == DisableSandbox::Yes)
+        return false;
+    return type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::RequestServer || type == ProcessType::WebRTCClient;
+}
+#endif
 
 // The lifetime, environment and input that every helper is spawned with, whether or not it is connected to over IPC.
 static void apply_helper_spawn_options([[maybe_unused]] ProcessType type, Core::ProcessSpawnOptions& spawn_options)
@@ -344,7 +357,21 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     else
         TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, takeover_string, Core::Environment::Overwrite::Yes));
 
+#    if defined(AK_OS_ANDROID)
+    OwnPtr<Sandbox::HostedFileBroker> file_broker;
+    if (is_sandboxed_on_android(type)) {
+        file_broker = TRY(Sandbox::HostedFileBroker::create());
+        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = file_broker->helper_fd(), .fd = file_broker->helper_fd() });
+        spawn_options.environment->append(ByteString::formatted("{}={}", Sandbox::HostedFileBroker::environment_variable, file_broker->helper_fd()));
+    }
+#    endif
+
     process = TRY(Core::Process::spawn(spawn_options));
+
+#    if defined(AK_OS_ANDROID)
+    if (file_broker)
+        TRY(file_broker->start(process->pid(), process_name_from_type(type)));
+#    endif
 
     guard_fd_0.disarm();
     auto transport = TRY(IPC::Transport::adopt_fd(socket_fds[0]));
@@ -361,7 +388,11 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     }
 
     terminate_process_on_failure.disarm();
+#if defined(AK_OS_ANDROID)
+    return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture), move(file_broker) };
+#else
     return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture) };
+#endif
 }
 
 ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)

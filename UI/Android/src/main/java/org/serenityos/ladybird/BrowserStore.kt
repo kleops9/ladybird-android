@@ -80,6 +80,11 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("forbidNewCode", true)
         set(value) = prefs.edit().putBoolean("forbidNewCode", value).apply()
 
+    /** Keeps the processes of pages, images and the network from the app's files and the rest of the system. */
+    var sandbox: Boolean
+        get() = prefs.getBoolean("sandbox", true)
+        set(value) = prefs.edit().putBoolean("sandbox", value).apply()
+
     /** Has the phone check the engine's accesses to memory, where it can. */
     var memoryTagging: Boolean
         get() = prefs.getBoolean("memoryTagging", false)

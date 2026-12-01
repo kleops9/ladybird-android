@@ -15,6 +15,9 @@
 #include <LibIPC/Connection.h>
 #include <LibIPC/Transport.h>
 #include <LibSandbox/ConnectBroker.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibSandbox/FileBroker.h>
+#endif
 #include <LibURL/URL.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CrashReport.h>
@@ -106,6 +109,9 @@ private:
         Core::Process process;
         NonnullOwnPtr<IPC::Transport> transport;
         ProcessOutputCapture output_capture;
+#if defined(AK_OS_ANDROID)
+        OwnPtr<Sandbox::HostedFileBroker> file_broker {};
+#endif
     };
     static ErrorOr<ProcessAndIPCTransport> spawn_and_connect_to_process(ProcessType, Core::ProcessSpawnOptions const& options, bool capture_output);
 
@@ -115,6 +121,9 @@ private:
 #if defined(AK_OS_LINUX)
 
     OwnPtr<Sandbox::ConnectBroker> m_connect_broker;
+#endif
+#if defined(AK_OS_ANDROID)
+    OwnPtr<Sandbox::HostedFileBroker> m_file_broker;
 #endif
     Process(ProcessType, pid_t);
 
@@ -146,12 +155,15 @@ struct Process::ProcessAndTransport {
 template<typename ClientType, typename... ClientArguments>
 ErrorOr<Process::ProcessAndClient<ClientType>> Process::spawn(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output, ClientArguments&&... client_arguments)
 {
-    auto [core_process, transport, output_capture] = TRY(spawn_and_connect_to_process(type, options, capture_output));
+    auto spawned = TRY(spawn_and_connect_to_process(type, options, capture_output));
 
     // NB: Create the record first, so that a failure below ends the helper rather than leaving it running untracked.
-    Process process { type, nullptr, move(core_process) };
-    process.m_output_capture = move(output_capture);
-    auto client = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) ClientType { move(transport), forward<ClientArguments>(client_arguments)... }));
+    Process process { type, nullptr, move(spawned.process) };
+    process.m_output_capture = move(spawned.output_capture);
+#if defined(AK_OS_ANDROID)
+    process.m_file_broker = move(spawned.file_broker);
+#endif
+    auto client = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) ClientType { move(spawned.transport), forward<ClientArguments>(client_arguments)... }));
     process.m_connection = *client;
     return ProcessAndClient<ClientType> { move(process), client };
 }

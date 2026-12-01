@@ -52,9 +52,8 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
     Vector<ByteString> arguments;
     arguments.append(ByteString::formatted("--ui-info={}", encode_hex(ui_info_buffer.data().span())));
     arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
-    // Android starts apps in a seccomp sandbox of its own, and app processes can't make the namespaces that the Linux
-    // sandbox uses.
-    arguments.append("--disable-sandbox"sv);
+    if (getenv("LADYBIRD_DISABLE_SANDBOX"))
+        arguments.append("--disable-sandbox"sv);
     arguments.extend(move(extra_arguments));
 
     Core::ProcessSpawnOptions spawn_options {

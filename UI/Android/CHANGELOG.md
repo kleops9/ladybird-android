@@ -16,6 +16,10 @@ made.
 ### Fixed
 - Android closed the app with many tabs open, as it limits processes. Tabs in the background are unloaded before that.
 - Unloading background tabs after a while didn't work.
+- The app could crash when the system's colors change, or when another app opens a link while the browser runs.
+- The toolbar could end up under the status bar after a switch to or from dark mode, or after coming back to the app.
+- Settings and lists could show light text on a light background after a switch to or from dark mode.
+- What you type into the address bar or look for in a page stays when the screen turns or dark mode changes.
 
 ## 0.1.8 (2026-11-30)
 

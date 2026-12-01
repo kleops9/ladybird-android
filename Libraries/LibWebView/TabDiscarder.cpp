@@ -7,12 +7,22 @@
 #include <LibCore/Platform/MemoryPressure.h>
 #include <LibCore/Timer.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/ProcessManager.h>
 #include <LibWebView/TabDiscarder.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace WebView {
 
+#if defined(AK_OS_ANDROID)
+static constexpr auto check_interval = AK::Duration::from_seconds(1);
+
+// Since version 12, Android ends processes that apps started once all apps have more than 32 of them, and often picks this
+// one. A tab has about four, and this leaves room for one that has many frames.
+static constexpr size_t process_count_to_discard_tabs_at = 23;
+static constexpr auto minimum_time_hidden_with_many_processes = AK::Duration::from_seconds(2);
+#else
 static constexpr auto check_interval = AK::Duration::from_seconds(5);
+#endif
 
 // A tab that the user saw a short while ago is likely to be one they come back to soon.
 static constexpr auto minimum_time_hidden_under_memory_pressure = AK::Duration::from_seconds(10 * 60);
@@ -69,14 +79,24 @@ void TabDiscarder::check_tabs()
     // NB: The memory of a discarded tab comes back as its processes exit, so one tab is discarded at a time, and the
     //     next check sees whether the system still needs more. The tab the user saw least recently goes first, but a
     //     tab whose processes all host other tabs too frees little, so one that lets a process exit goes before it.
-    if (Core::Platform::system_memory_pressure() == Core::Platform::MemoryPressure::Critical) {
+    auto minimum_time_hidden_under_pressure = minimum_time_hidden_under_memory_pressure;
+    auto is_under_pressure = Core::Platform::system_memory_pressure() == Core::Platform::MemoryPressure::Critical;
+#if defined(AK_OS_ANDROID)
+    size_t process_count = 0;
+    Application::process_manager().for_each_process([&](Process&) { ++process_count; });
+    if (process_count >= process_count_to_discard_tabs_at) {
+        is_under_pressure = true;
+        minimum_time_hidden_under_pressure = minimum_time_hidden_with_many_processes;
+    }
+#endif
+    if (is_under_pressure) {
         ViewImplementation* least_recently_seen = nullptr;
         ViewImplementation* least_recently_seen_ending_a_process = nullptr;
         auto seen_less_recently = [](ViewImplementation& view, ViewImplementation* other) {
             return !other || *view.hidden_since() < *other->hidden_since();
         };
         ViewImplementation::for_each_view([&](ViewImplementation& view) {
-            if (!view.may_be_discarded(ViewImplementation::DiscardReason::MemoryPressure, minimum_time_hidden_under_memory_pressure, now))
+            if (!view.may_be_discarded(ViewImplementation::DiscardReason::MemoryPressure, minimum_time_hidden_under_pressure, now))
                 return IterationDecision::Continue;
             if (seen_less_recently(view, least_recently_seen))
                 least_recently_seen = &view;
@@ -85,7 +105,7 @@ void TabDiscarder::check_tabs()
             return IterationDecision::Continue;
         });
         if (auto* view = least_recently_seen_ending_a_process ? least_recently_seen_ending_a_process : least_recently_seen) {
-            dbgln("Discarding tab {}, as the system is about to run out of memory", view->url());
+            dbgln("Discarding tab {}, as the system is about to run out of memory or processes", view->url());
             view->request_discard(ViewImplementation::DiscardReason::MemoryPressure);
         }
     }

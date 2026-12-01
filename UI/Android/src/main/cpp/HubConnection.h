@@ -82,6 +82,7 @@ private:
     virtual void view_request_security_key_prompt(u64, u64, WebView::SecurityKeyPromptKind, String) override;
     virtual void view_request_security_key_pin(u64, u64, WebView::SecurityKeyPinPromptReason, String) override;
     virtual void spell_checker_find_text_replacement(u64, i64, Utf16String) override;
+    virtual void view_discard(u64) override;
     virtual void view_web_content_crashed(u64, WebView::ViewImplementation::WebContentCrashReason) override;
 
     Hub::InitialState m_initial_state;

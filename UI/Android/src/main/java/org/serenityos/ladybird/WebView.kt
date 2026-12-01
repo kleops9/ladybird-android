@@ -49,6 +49,7 @@ interface WebViewClient {
     fun onRequestPrompt(message: String, default: String)
     fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
     fun onWebContentCrashed()
+    fun onDiscardRequested()
     fun onFindInPageResult(currentIndex: Int, totalMatches: Int)
     fun onZoomChanged(level: Float)
 }

@@ -101,6 +101,7 @@ public:
     void did_request_select_dropdown(Vector<Web::HTML::SelectItem> const&);
     void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count);
     void did_crash();
+    void did_request_discard();
 
 private:
     void present();

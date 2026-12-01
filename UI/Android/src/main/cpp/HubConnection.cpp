@@ -353,6 +353,11 @@ void HubConnection::view_find_in_page(u64 view_id, size_t current_match_index, O
     FOR_VIEW(view_id, did_find_in_page(current_match_index, total_match_count));
 }
 
+void HubConnection::view_discard(u64 view_id)
+{
+    FOR_VIEW(view_id, did_request_discard());
+}
+
 void HubConnection::view_web_content_crashed(u64 view_id, WebView::ViewImplementation::WebContentCrashReason)
 {
     FOR_VIEW(view_id, did_crash());

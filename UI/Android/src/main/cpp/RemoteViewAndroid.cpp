@@ -43,6 +43,7 @@ static struct {
     jmethodID on_request_prompt;
     jmethodID on_request_select_dropdown;
     jmethodID on_web_content_crashed;
+    jmethodID on_discard_requested;
     jmethodID on_find_in_page;
 } s_methods;
 
@@ -78,6 +79,7 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_request_prompt = get("onRequestPrompt", "(Ljava/lang/String;Ljava/lang/String;)V");
     s_methods.on_request_select_dropdown = get("onRequestSelectDropdown", "([Ljava/lang/String;[I[ZI)V");
     s_methods.on_web_content_crashed = get("onWebContentCrashed", "()V");
+    s_methods.on_discard_requested = get("onDiscardRequested", "()V");
     s_methods.on_find_in_page = get("onFindInPageResult", "(II)V");
 }
 
@@ -784,6 +786,11 @@ void RemoteViewAndroid::did_find_in_page(size_t current_match_index, Optional<si
 void RemoteViewAndroid::did_crash()
 {
     call_java(s_methods.on_web_content_crashed);
+}
+
+void RemoteViewAndroid::did_request_discard()
+{
+    call_java(s_methods.on_discard_requested);
 }
 
 }

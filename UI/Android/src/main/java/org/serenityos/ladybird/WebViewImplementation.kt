@@ -212,6 +212,10 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onWebContentCrashed()
     }
 
+    fun onDiscardRequested() {
+        view.client?.onDiscardRequested()
+    }
+
     fun onFindInPageResult(currentIndex: Int, totalMatches: Int) {
         view.client?.onFindInPageResult(currentIndex, totalMatches)
     }

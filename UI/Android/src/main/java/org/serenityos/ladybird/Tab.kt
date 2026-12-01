@@ -8,6 +8,8 @@ package org.serenityos.ladybird
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 
 /** What the browser UI needs to hear from a tab. Implemented by LadybirdActivity. */
@@ -25,6 +27,7 @@ interface TabHost {
     fun onTabPrompt(tab: Tab, message: String, default: String)
     fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
     fun onTabCrashed(tab: Tab)
+    fun isTabActive(tab: Tab): Boolean
     fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String)
     fun onTabFindResult(tab: Tab, currentIndex: Int, totalMatches: Int)
     fun configureNewView(tab: Tab, view: WebView)
@@ -250,12 +253,24 @@ class Tab(
         view?.let {
             view = null
             // This can be called from inside the native view's own callback; free it afterwards.
-            it.post { it.dispose() }
+            mainHandler.post { it.dispose() }
         }
         host.onTabCrashed(this)
     }
 
+    /** The engine wants the processes of this tab back, as the user hasn't looked at it for long or others need them. */
+    override fun onDiscardRequested() {
+        // This is called from inside the native view's own callback, which discarding frees.
+        mainHandler.post {
+            if (!host.isTabActive(this))
+                discard()
+        }
+    }
+
     companion object {
+        /** A view that isn't in the window, as those of background tabs, only runs what's posted to it once it is. */
+        private val mainHandler = Handler(Looper.getMainLooper())
+
         const val NEW_TAB_URL = "about:newtab"
         const val ABOUT_ERROR = "about:error"
         const val ABOUT_BLANK = "about:blank"

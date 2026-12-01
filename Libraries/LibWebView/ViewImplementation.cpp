@@ -685,8 +685,11 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
     auto blockers = DiscardBlockers::None;
     // NB: The UI brings a discarded tab back from the session history it keeps for the tab, which it only keeps for the
     //     tabs that report it.
+    // Android's loads the page anew, as it does for the tabs of the last time.
+#if !defined(AK_OS_ANDROID)
     if (!m_reports_session_history)
         blockers |= DiscardBlockers::NotRestorable;
+#endif
     if (traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
         blockers |= DiscardBlockers::Visible;
 

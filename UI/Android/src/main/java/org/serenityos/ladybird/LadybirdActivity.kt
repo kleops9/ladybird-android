@@ -1158,6 +1158,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .show()
     }
 
+    override fun isTabActive(tab: Tab) = tab === activeTab
+
     override fun onTabCrashed(tab: Tab) {
         if (tab === activeTab)
             showActiveTab()

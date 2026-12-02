@@ -6,6 +6,8 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/Proxies.h>
@@ -13,6 +15,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/RequestClient.h>
+#include <LibURL/Parser.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CrashReportStore.h>
@@ -20,6 +23,7 @@
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageTranslation.h>
+#include <LibWebView/PermissionManager.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
 #include <LibWebView/Settings.h>
@@ -894,6 +898,70 @@ Messages::HubServer::ProcessSnapshotsResponse ConnectionFromUI::process_snapshot
 Messages::HubServer::TerminateProcessResponse ConnectionFromUI::terminate_process(u64 child_id)
 {
     return WebView::end_process(Application::process_manager(), child_id);
+}
+
+static StringView permission_decision_name(WebView::PermissionDecision decision)
+{
+    switch (decision) {
+    case WebView::PermissionDecision::Allow:
+        return "allow"sv;
+    case WebView::PermissionDecision::AllowOnce:
+        return "allow-once"sv;
+    case WebView::PermissionDecision::Block:
+        return "block"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+Messages::HubServer::SitePermissionDecisionsResponse ConnectionFromUI::site_permission_decisions()
+{
+    JsonArray decisions;
+    for (auto name : Web::Permissions::PERMISSION_NAMES) {
+        for (auto const& site : WebView::Application::default_session().permission_manager->site_decisions(name)) {
+            JsonObject entry;
+            entry.set("origin"sv, site.origin.serialize());
+            entry.set("permission"sv, Web::Permissions::to_string(name));
+            entry.set("decision"sv, permission_decision_name(site.decision));
+            decisions.must_append(move(entry));
+        }
+    }
+    return JsonValue { move(decisions) }.serialized().to_byte_string();
+}
+
+void ConnectionFromUI::set_site_permission_decision(ByteString origin, ByteString permission, ByteString decision)
+{
+    auto url = URL::Parser::basic_parse(origin);
+    auto name = Web::Permissions::permission_name_from_string(permission);
+    if (!url.has_value() || !name.has_value())
+        return;
+
+    Optional<WebView::PermissionDecision> new_decision;
+    if (decision == "allow"sv)
+        new_decision = WebView::PermissionDecision::Allow;
+    else if (decision == "block"sv)
+        new_decision = WebView::PermissionDecision::Block;
+    else if (!decision.is_empty())
+        return;
+
+    WebView::Application::default_session().permission_manager->set_decision(*name, url->origin(), new_decision);
+    // The pages' permission rows show the change.
+    WebView::ViewImplementation::for_each_view([](WebView::ViewImplementation& view) {
+        static_cast<View&>(view).push_state_to_ui();
+        return IterationDecision::Continue;
+    });
+}
+
+void ConnectionFromUI::clear_browsing_data(i64 since_milliseconds, bool history, bool cached_files, bool site_data)
+{
+    using Delete = WebView::Application::ClearBrowsingDataOptions::Delete;
+    WebView::Application::ClearBrowsingDataOptions options;
+    options.since = since_milliseconds > 0 ? UnixDateTime::from_milliseconds_since_epoch(since_milliseconds) : UnixDateTime::earliest();
+    options.delete_history = history ? Delete::Yes : Delete::No;
+    options.delete_cached_files = cached_files ? Delete::Yes : Delete::No;
+    options.delete_site_data = site_data ? Delete::Yes : Delete::No;
+    WebView::Application::the().clear_browsing_data(options)->when_rejected([](Error const& error) {
+        dbgln("Unable to clear browsing data: {}", error);
+    });
 }
 
 Messages::HubServer::ViewNeedsBeforeunloadCheckResponse ConnectionFromUI::view_needs_beforeunload_check(u64 view_id)

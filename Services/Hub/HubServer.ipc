@@ -162,6 +162,13 @@ endpoint HubServer
     process_snapshots() => (Vector<WebView::ProcessSnapshot> processes)
     terminate_process(u64 child_id) => (bool terminated)
 
+    // The sites that the user allowed or blocked a permission for, as a JSON array of objects with "origin",
+    // "permission" and "decision" ("allow", "allow-once" or "block").
+    site_permission_decisions() => (ByteString decisions_json)
+    // Sets a site's decision for a permission, by the names above. An empty decision forgets it, so the site is asked.
+    set_site_permission_decision(ByteString origin, ByteString permission, ByteString decision) =|
+    clear_browsing_data(i64 since_milliseconds, bool history, bool cached_files, bool site_data) =|
+
     view_needs_beforeunload_check(u64 view_id) => (bool needs_check)
     view_session_history_traversal_items(u64 view_id, i32 direction) => (Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> items)
     view_session_history_snapshot(u64 view_id) => (Optional<WebView::SessionHistorySnapshot> snapshot)

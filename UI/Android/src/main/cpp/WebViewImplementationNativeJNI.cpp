@@ -328,6 +328,26 @@ LADYBIRD_JNI(void, nativeAllowHostWithoutHttps, JNIEnv* env, jobject, jlong inst
     view_from(instance).allow_host_without_https(string_from_jstring(env, host));
 }
 
+LADYBIRD_JNI(void, nativeSetIsFullscreen, JNIEnv*, jobject, jlong instance, jboolean is_fullscreen)
+{
+    view_from(instance).set_is_fullscreen(is_fullscreen);
+}
+
+LADYBIRD_JNI(void, nativeDenyFullscreenWindow, JNIEnv*, jobject, jlong instance)
+{
+    view_from(instance).deny_fullscreen_window();
+}
+
+LADYBIRD_JNI(void, nativeExitFullscreen, JNIEnv*, jobject, jlong instance)
+{
+    view_from(instance).exit_fullscreen();
+}
+
+LADYBIRD_JNI(void, nativeTakeFullScreenshot, JNIEnv*, jobject, jlong instance, jlong request_id)
+{
+    view_from(instance).take_full_screenshot(request_id);
+}
+
 LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)
 {
     view_from(instance).select_all();

@@ -59,6 +59,9 @@ interface WebViewClient {
     fun onWebContentCrashed()
     fun onDiscardRequested()
     fun onFindInPageResult(currentIndex: Int, totalMatches: Int)
+    /** The page asks for the window to fill the screen, as for a video, or is done with that. */
+    fun onFullscreenWindow(enter: Boolean)
+    fun onFullScreenshot(requestId: Long, path: String?)
     fun onZoomChanged(level: Float)
 }
 

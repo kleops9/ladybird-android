@@ -59,6 +59,13 @@ public:
     void paste();
     void select_all();
     void allow_host_without_https(String host);
+    // The answers to did_request_fullscreen_window(): whether the window fills the screen now, a refusal, or the user
+    // leaving the page's full screen.
+    void set_is_fullscreen(bool);
+    void deny_fullscreen_window();
+    void exit_fullscreen();
+    // A picture of the whole page, which comes back to did_take_full_screenshot().
+    void take_full_screenshot(u64 request_id);
     void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
 
     void set_surface(ANativeWindow*);
@@ -112,6 +119,9 @@ public:
     void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count);
     void did_crash();
     void did_request_discard();
+    void did_request_fullscreen_window();
+    void did_exit_fullscreen_window();
+    void did_take_full_screenshot(u64 request_id, Optional<ByteString> const& path);
 
     // The answers to that. Keeping the state has the Hub check once more that the user would miss nothing.
     Optional<u64> keep_state_for_discarding();

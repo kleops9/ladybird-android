@@ -50,6 +50,8 @@ static struct {
     jmethodID on_web_content_crashed;
     jmethodID on_discard_requested;
     jmethodID on_find_in_page;
+    jmethodID on_fullscreen_window;
+    jmethodID on_full_screenshot;
 } s_methods;
 
 void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
@@ -91,6 +93,8 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_web_content_crashed = get("onWebContentCrashed", "()V");
     s_methods.on_discard_requested = get("onDiscardRequested", "()V");
     s_methods.on_find_in_page = get("onFindInPageResult", "(II)V");
+    s_methods.on_fullscreen_window = get("onFullscreenWindow", "(Z)V");
+    s_methods.on_full_screenshot = get("onFullScreenshot", "(JLjava/lang/String;)V");
 }
 
 RemoteViewAndroid* RemoteViewAndroid::find(u64 view_id)
@@ -257,6 +261,26 @@ void RemoteViewAndroid::find_in_page_previous()
 void RemoteViewAndroid::find_in_page_end()
 {
     HubConnection::the().async_view_find_in_page_end(m_view_id);
+}
+
+void RemoteViewAndroid::set_is_fullscreen(bool is_fullscreen)
+{
+    HubConnection::the().async_view_set_is_fullscreen(m_view_id, is_fullscreen ? Web::ViewportIsFullscreen::Yes : Web::ViewportIsFullscreen::No);
+}
+
+void RemoteViewAndroid::deny_fullscreen_window()
+{
+    HubConnection::the().async_view_deny_fullscreen_window(m_view_id);
+}
+
+void RemoteViewAndroid::exit_fullscreen()
+{
+    HubConnection::the().async_view_exit_fullscreen(m_view_id);
+}
+
+void RemoteViewAndroid::take_full_screenshot(u64 request_id)
+{
+    HubConnection::the().async_view_take_full_screenshot(m_view_id, request_id);
 }
 
 void RemoteViewAndroid::alert_closed()
@@ -899,6 +923,25 @@ void RemoteViewAndroid::did_find_in_page(size_t current_match_index, Optional<si
 void RemoteViewAndroid::did_crash()
 {
     call_java(s_methods.on_web_content_crashed);
+}
+
+void RemoteViewAndroid::did_request_fullscreen_window()
+{
+    call_java(s_methods.on_fullscreen_window, JNI_TRUE);
+}
+
+void RemoteViewAndroid::did_exit_fullscreen_window()
+{
+    call_java(s_methods.on_fullscreen_window, JNI_FALSE);
+}
+
+void RemoteViewAndroid::did_take_full_screenshot(u64 request_id, Optional<ByteString> const& path)
+{
+    JavaEnvironment env(global_vm);
+    auto jpath = path.has_value() ? env.get()->NewStringUTF(path->characters()) : nullptr;
+    call_java(s_methods.on_full_screenshot, static_cast<jlong>(request_id), jpath);
+    if (jpath)
+        env.get()->DeleteLocalRef(jpath);
 }
 
 void RemoteViewAndroid::did_request_discard()

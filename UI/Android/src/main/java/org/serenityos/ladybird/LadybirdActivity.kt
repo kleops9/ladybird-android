@@ -9,6 +9,8 @@ package org.serenityos.ladybird
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DatePickerDialog
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.app.Dialog
 import android.app.DownloadManager
 import android.app.TimePickerDialog
@@ -23,6 +25,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
+import android.util.Rational
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
@@ -79,6 +83,8 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
@@ -212,8 +218,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      */
     private fun openUrlFromIntent(intent: Intent?) {
         val url = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
+        // The user put a shortcut of their own on the home screen, which isn't a link from another app.
+        val fromShortcut = intent.getBooleanExtra(EXTRA_FROM_SHORTCUT, false)
         if (url.scheme?.lowercase() in setOf("http", "https") && !url.host.isNullOrEmpty())
-            openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito)
+            openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito && !fromShortcut)
     }
 
     private fun openInNewTab(url: String, incognito: Boolean = false) {
@@ -225,7 +233,37 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onPause() {
         super.onPause()
         saveTabs()
+        // In picture-in-picture, the page stays on screen.
+        if (!isInPictureInPictureMode)
+            activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Such as when the picture-in-picture window was closed, which stops the activity without pausing it again.
         activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Android 12 and later go into picture-in-picture by themselves, as the parameters allow.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && canEnterPictureInPicture())
+            runCatching { enterPictureInPictureMode(pictureInPictureParams()) }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            menuPopup?.dismiss()
+            binding.frameRate.isVisible = false
+            return
+        }
+        updateFrameRateOverlay()
+        // Closing the window stops the activity, and then the video stops too. Opening it again resumes the activity.
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            nativePauseAllMedia(false)
+            exitFullscreen(byUser = true)
+        }
     }
 
     override fun onResume() {
@@ -261,6 +299,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             session.leftTabs = LeftTabs(tabs.toList(), activeTab, nextTabId)
         } else {
             audioFocus?.abandon()
+            MediaPlayback.shared?.release()
+            MediaPlayback.shared = null
             val hadIncognitoTabs = tabs.any { it.isIncognito }
             for (tab in tabs)
                 tab.close()
@@ -354,6 +394,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         (view?.parent as? ViewGroup)?.removeView(view)
         buildUi()
         showActiveTab()
+        if (fullscreenTab != null)
+            applyFullscreenChrome(true)
 
         if (switcherWasVisible) {
             showTabSwitcher(switcherShowsIncognito)
@@ -466,8 +508,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bottom = maxOf(bars.bottom, ime.bottom)
-            // The toolbar reaches under the status bar so its color (theme color, incognito) fills it too.
-            binding.browserColumn.setPadding(bars.left, 0, bars.right, bottom)
+            // The toolbar reaches under the status bar so its color (theme color, incognito) fills it too. A page in
+            // full screen has all of the screen, the cutout too.
+            if (fullscreenTab != null)
+                binding.browserColumn.setPadding(0, 0, 0, ime.bottom)
+            else
+                binding.browserColumn.setPadding(bars.left, 0, bars.right, bottom)
             binding.toolbarContainer.setPadding(0, bars.top, 0, 0)
             binding.tabSwitcher.root.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
@@ -850,6 +896,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun activateTab(tab: Tab) {
         val previous = activeTab
+        if (fullscreenTab != null && fullscreenTab !== tab)
+            exitFullscreen(byUser = true)
         if (previous != null && previous !== tab) {
             hideFindBar()
             previous.captureThumbnail()
@@ -868,6 +916,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val index = tabs.indexOf(tab)
         if (index < 0)
             return
+        if (fullscreenTab === tab)
+            exitFullscreen(byUser = true)
         tab.close()
         tabs.removeAt(index)
         if (tab.isIncognito && tabs.none { it.isIncognito }) {
@@ -1312,6 +1362,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun isTabActive(tab: Tab) = tab === activeTab
 
     override fun onTabCrashed(tab: Tab) {
+        if (tab === fullscreenTab)
+            exitFullscreen(byUser = false)
         if (tab === activeTab)
             showActiveTab()
     }
@@ -2102,6 +2154,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             add(R.drawable.ic_find_in_page, R.string.find_in_page) { showFindBar() }
             add(R.drawable.ic_share, R.string.share) { shareUrl(tab.url, tab.title) }
             add(R.drawable.ic_content_copy, R.string.copy_link) { copyToClipboard(tab.url) }
+            if (!tab.isIncognito)
+                add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
+            add(R.drawable.ic_print, R.string.print) { printPage(tab) }
 
             // Zoom: "−  100%  +" inline. Pinching the page changes the same zoom level.
             val zoomRow = menuRow(R.drawable.ic_zoom_in, getString(R.string.zoom)) {}
@@ -2609,9 +2664,182 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
+    // --- Full screen and picture-in-picture ---
+
+    /** The tab whose page fills the screen, such as with a video. */
+    private var fullscreenTab: Tab? = null
+
+    override fun onTabFullscreenWindow(tab: Tab, enter: Boolean) {
+        if (!enter) {
+            if (tab === fullscreenTab)
+                exitFullscreen(byUser = false)
+            return
+        }
+        // Only the tab on screen goes full screen. A request of another came after the user moved on.
+        if (tab !== activeTab || binding.tabSwitcher.root.isVisible) {
+            tab.view?.impl?.takeIf { it.isInitialized }?.denyFullscreenWindow()
+            return
+        }
+        if (fullscreenTab !== tab) {
+            hideFindBar()
+            if (isEditingUrl)
+                stopEditingUrl()
+            fullscreenTab = tab
+            applyFullscreenChrome(true)
+        }
+        // The page lays itself out for the screen once the window has its new size.
+        binding.root.post { tab.view?.impl?.takeIf { it.isInitialized && tab === fullscreenTab }?.setIsFullscreen(true) }
+    }
+
+    /** Puts the toolbar and Android's bars back. [byUser]: the user left, rather than the page. */
+    private fun exitFullscreen(byUser: Boolean) {
+        val tab = fullscreenTab ?: return
+        fullscreenTab = null
+        tab.view?.impl?.takeIf { it.isInitialized }?.let {
+            if (byUser)
+                it.exitFullscreen()
+            it.setIsFullscreen(false)
+        }
+        applyFullscreenChrome(false)
+    }
+
+    private fun applyFullscreenChrome(fullscreen: Boolean) {
+        binding.toolbarContainer.isVisible = !fullscreen
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            if (fullscreen) {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (fullscreen) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        }
+        if (fullscreen)
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ViewCompat.requestApplyInsets(binding.root)
+        updatePictureInPictureParams()
+    }
+
+    /** A page in full screen that plays, such as a video, goes on in a small window when the user leaves the app. */
+    private fun canEnterPictureInPicture() =
+        fullscreenTab != null && MediaPlayback.shared?.state?.playing == true && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun pictureInPictureParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+        // The shape of most videos: the page is laid out again at the window's size, so the video fills it. The Hub
+        // doesn't say how large the video itself is.
+        builder.setAspectRatio(Rational(16, 9))
+        val state = MediaPlayback.shared?.state
+        if (state != null) {
+            val action = if (state.playing) MediaPlayback.PAUSE else MediaPlayback.PLAY
+            val icon = if (state.playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+            val title = if (state.playing) "Pause" else "Play"
+            builder.setActions(listOf(RemoteAction(Icon.createWithResource(this, icon), title, title, MediaPlaybackService.actionIntent(this, action))))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(canEnterPictureInPicture())
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePictureInPictureParams() {
+        if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
+            runCatching { setPictureInPictureParams(pictureInPictureParams()) }
+    }
+
+    // --- Home screen shortcuts ---
+
+    private fun addToHomeScreen(tab: Tab) {
+        val shortcuts = getSystemService(android.content.pm.ShortcutManager::class.java)
+        if (shortcuts?.isRequestPinShortcutSupported != true) {
+            Snackbar.make(binding.content, "Your home screen doesn't take shortcuts", Snackbar.LENGTH_LONG).show()
+            return
+        }
+        val url = tab.url
+        val icon = shortcutIcon(tab)
+        promptForText(getString(R.string.add_to_home_screen), "Name", tab.title.ifBlank { BrowserStore.hostOf(url) }) { name ->
+            val intent = Intent(this, LadybirdActivity::class.java)
+                .setAction(Intent.ACTION_VIEW)
+                .setData(android.net.Uri.parse(url))
+                .putExtra(EXTRA_FROM_SHORTCUT, true)
+            val label = name.trim().ifBlank { BrowserStore.hostOf(url) }
+            val info = android.content.pm.ShortcutInfo.Builder(this, "site:${url.hashCode()}:${System.currentTimeMillis()}")
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(icon)
+                .setIntent(intent)
+                .build()
+            shortcuts.requestPinShortcut(info, null)
+        }
+    }
+
+    /** The site's icon on a plain background, or its first letter, in the shape the launcher gives icons. */
+    private fun shortcutIcon(tab: Tab): Icon {
+        // Adaptive icons are 108 dp, of which the launcher shows the middle 72 dp or less.
+        val size = 432
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        val favicon = tab.favicon
+        if (favicon != null && favicon.width > 0) {
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val side = size * 0.4f
+            val left = (size - side) / 2
+            val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(favicon, null, android.graphics.RectF(left, left, left + side, left + side), paint)
+        } else {
+            canvas.drawColor(getColor(R.color.brand_indigo))
+            val letter = BrowserStore.hostOf(tab.url).removePrefix("www.").take(1).uppercase().ifEmpty { "?" }
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                textSize = size * 0.3f
+                textAlign = android.graphics.Paint.Align.CENTER
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            }
+            canvas.drawText(letter, size / 2f, size / 2f - (paint.descent() + paint.ascent()) / 2, paint)
+        }
+        return Icon.createWithAdaptiveBitmap(bitmap)
+    }
+
+    // --- Printing ---
+
+    private var nextScreenshotRequest = 1L
+    private val screenshotRequests = mutableMapOf<Long, Tab>()
+
+    private fun printPage(tab: Tab) {
+        val impl = tab.view?.impl?.takeIf { it.isInitialized } ?: return
+        val id = nextScreenshotRequest++
+        screenshotRequests[id] = tab
+        Snackbar.make(binding.content, "Preparing the page…", Snackbar.LENGTH_SHORT).show()
+        impl.takeFullScreenshot(id)
+    }
+
+    override fun onTabFullScreenshot(tab: Tab, requestId: Long, path: String?) {
+        val requested = screenshotRequests.remove(requestId)
+        val file = path?.let { File(it) }
+        if (requested == null || file == null || !file.exists()) {
+            file?.delete()
+            if (requested != null)
+                Snackbar.make(binding.content, "Couldn't prepare the page for printing", Snackbar.LENGTH_LONG).show()
+            return
+        }
+        val name = tab.title.ifBlank { BrowserStore.hostOf(tab.url) }
+        val printManager = getSystemService(android.print.PrintManager::class.java)
+        // No print job where Android can't show its print dialog, such as when its Print Spooler is turned off.
+        if (runCatching { printManager.print(name, PagePrintAdapter(this, file, name), null) }.getOrNull() == null) {
+            file.delete()
+            Snackbar.make(binding.content, "Android's printing is turned off. Turn on Print Spooler in Settings › Apps.", Snackbar.LENGTH_LONG).show()
+        }
+    }
+
     // --- Clearing browsing data ---
 
-    private fun showClearBrowsingData() {
+    private fun showClearBrowsingData(onCleared: () -> Unit = {}) {
         val ranges = listOf("Last hour" to 3_600_000L, "Last 24 hours" to 86_400_000L, "Last 7 days" to 604_800_000L, "All time" to 0L)
         var range = ranges.lastIndex
         val content = LinearLayout(this).apply {
@@ -2659,6 +2887,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 if (history.isChecked || siteData.isChecked || cache.isChecked) {
                     nativeClearBrowsingData(since, history.isChecked, cache.isChecked, siteData.isChecked)
                     Snackbar.make(binding.content, "Browsing data cleared", Snackbar.LENGTH_SHORT).show()
+                    onCleared()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -2786,7 +3015,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 ListEntry(h.title.ifBlank { h.url }, h.url,
                     "${BrowserStore.hostOf(h.url)} · ${DateUtils.getRelativeTimeSpanString(h.lastVisit)}") { store.removeHistory(h) }
             }
-        }, { store.clearHistory() })
+        }, { refresh -> showClearBrowsingData(onCleared = refresh) })
     }
 
     private fun showBookmarks() {
@@ -2796,7 +3025,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     @SuppressLint("NotifyDataSetChanged")
-    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: (() -> Unit)?, liveRefresh: Boolean = false, query: String = "") {
+    /** [action] is given what shows the list again, for once it has changed. */
+    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "") {
         val dialog = Dialog(this, R.style.Theme_Ladybird_FullScreenDialog)
         dialog.setContentView(R.layout.dialog_list_screen)
         dialog.window?.let {
@@ -2893,10 +3123,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val actionButton = dialog.findViewById<com.google.android.material.button.MaterialButton>(R.id.list_action)
         if (actionLabel != null && action != null) {
             actionButton.text = actionLabel
-            actionButton.setOnClickListener {
-                action()
-                refresh()
-            }
+            actionButton.setOnClickListener { action(refresh) }
         } else {
             actionButton.isVisible = false
         }
@@ -2940,6 +3167,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun handleBack() {
         val tab = activeTab
         when {
+            fullscreenTab != null -> exitFullscreen(byUser = true)
             binding.tabSwitcher.root.isVisible -> hideTabSwitcher()
             isFinding -> hideFindBar()
             isEditingUrl -> stopEditingUrl()
@@ -3020,6 +3248,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val focus = audioFocus ?: AudioFocus(applicationContext, { current?.nativePauseAllMedia(it) }, { current?.nativeResumePausedMedia() })
             .also { audioFocus = it }
         focus.onPlayingChanged(isAnyPlaying)
+    }
+
+    /** What plays now, for Android's media controls, or nothing. See AndroidApplication::media_session_changed(). */
+    private fun onMediaSessionChanged(hasSession: Boolean, title: String?, artist: String?, album: String?, artwork: IntArray?,
+        artworkWidth: Int, artworkHeight: Int, playing: Boolean, durationMs: Long, positionMs: Long, rate: Float, actions: Int) {
+        val playback = MediaPlayback.shared ?: MediaPlayback(applicationContext) { action, seekOffset, seekTime ->
+            nativeMediaSessionAction(action, seekOffset, seekTime)
+        }.also { MediaPlayback.shared = it }
+        if (!hasSession) {
+            playback.update(null)
+            current?.updatePictureInPictureParams()
+            return
+        }
+        val bitmap = artwork?.let { Bitmap.createBitmap(it, artworkWidth, artworkHeight, Bitmap.Config.ARGB_8888) }
+        playback.update(MediaPlayback.State(title.orEmpty(), artist.orEmpty(), album.orEmpty(), bitmap, playing, durationMs, positionMs, rate, actions))
+        current?.updatePictureInPictureParams()
     }
 
     private val hubDownloadsAnnounced = mutableSetOf<Long>()
@@ -3135,6 +3379,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** The user turned the app away from the microphone. Android may not ask them again, so the app doesn't. */
         private var microphoneDeniedThisSession = false
         private var reportedMicrophoneAuthorization = -1
+        /** On an intent of a shortcut that the user put on the home screen. */
+        private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
+
+        /** An action from Android's media controls, a MediaPlayback action, for what plays now. */
+        @JvmStatic
+        private external fun nativeMediaSessionAction(action: Int, seekOffset: Double, seekTime: Double)
+
         /** The tab whose page waits for the files that the user picks. */
         private var pendingFilePickerTab: Tab? = null
 

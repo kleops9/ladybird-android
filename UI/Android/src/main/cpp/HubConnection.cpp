@@ -164,6 +164,11 @@ void HubConnection::media_is_any_playing_change(bool is_any_playing)
     AndroidApplication::media_playing_changed(is_any_playing);
 }
 
+void HubConnection::media_session_update(Optional<Web::MediaSession::MediaSessionState> state)
+{
+    AndroidApplication::media_session_changed(state);
+}
+
 #define FOR_VIEW(view_id, action)                       \
     do {                                                \
         if (auto* view = RemoteViewAndroid::find(view_id)) \
@@ -458,6 +463,21 @@ void HubConnection::view_discard(u64 view_id)
 void HubConnection::view_web_content_crashed(u64 view_id, WebView::ViewImplementation::WebContentCrashReason)
 {
     FOR_VIEW(view_id, did_crash());
+}
+
+void HubConnection::view_fullscreen_window(u64 view_id)
+{
+    FOR_VIEW(view_id, did_request_fullscreen_window());
+}
+
+void HubConnection::view_exit_fullscreen_window(u64 view_id)
+{
+    FOR_VIEW(view_id, did_exit_fullscreen_window());
+}
+
+void HubConnection::view_did_take_full_screenshot(u64 view_id, u64 request_id, Optional<ByteString> path)
+{
+    FOR_VIEW(view_id, did_take_full_screenshot(request_id, path));
 }
 
 }

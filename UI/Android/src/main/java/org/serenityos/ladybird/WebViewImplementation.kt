@@ -80,6 +80,10 @@ class WebViewImplementation(private val view: WebView) {
     fun commitText(text: String) = nativeCommitText(nativeInstance, text)
     fun paste() = nativePaste(nativeInstance)
     fun selectAll() = nativeSelectAll(nativeInstance)
+    fun setIsFullscreen(isFullscreen: Boolean) = nativeSetIsFullscreen(nativeInstance, isFullscreen)
+    fun denyFullscreenWindow() = nativeDenyFullscreenWindow(nativeInstance)
+    fun exitFullscreen() = nativeExitFullscreen(nativeInstance)
+    fun takeFullScreenshot(requestId: Long) = nativeTakeFullScreenshot(nativeInstance, requestId)
     fun allowHostWithoutHttps(host: String) = nativeAllowHostWithoutHttps(nativeInstance, host)
 
     /** Fills fields of a document of the page, which nothing happens to if it is no longer there. */
@@ -278,6 +282,16 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onFindInPageResult(currentIndex, totalMatches)
     }
 
+    /** The page asks for the window to fill the screen, or is done with that. */
+    fun onFullscreenWindow(enter: Boolean) {
+        view.client?.onFullscreenWindow(enter)
+    }
+
+    /** The file with a picture of the whole page, or null if there's none. */
+    fun onFullScreenshot(requestId: Long, path: String?) {
+        view.client?.onFullScreenshot(requestId, path)
+    }
+
     // Functions implemented in native code
     private external fun nativeObjectInit(isPrivate: Boolean, existingViewId: Long, devicePixelRatio: Float, refreshRate: Float): Long
     private external fun nativeObjectDispose(instance: Long)
@@ -318,6 +332,10 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeCommitText(instance: Long, text: String)
     private external fun nativePaste(instance: Long)
     private external fun nativeSelectAll(instance: Long)
+    private external fun nativeSetIsFullscreen(instance: Long, isFullscreen: Boolean)
+    private external fun nativeDenyFullscreenWindow(instance: Long)
+    private external fun nativeExitFullscreen(instance: Long)
+    private external fun nativeTakeFullScreenshot(instance: Long, requestId: Long)
     private external fun nativeAllowHostWithoutHttps(instance: Long, host: String)
     private external fun nativeAutofill(instance: Long, documentNamespaceId: Long, documentLocalId: Long, fields: LongArray, values: Array<String>)
 

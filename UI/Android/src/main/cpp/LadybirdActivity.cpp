@@ -15,12 +15,14 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/OwnPtr.h>
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/GeolocationAuthorization.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/System.h>
 #include <LibWebView/Utilities.h>
 #include <jni.h>
+#include <math.h>
 #include <stdlib.h>
 #include <sys/auxv.h>
 
@@ -34,6 +36,7 @@ static jmethodID s_set_clipboard_text_method;
 static jmethodID s_clipboard_text_method;
 static jmethodID s_download_changed_method;
 static jmethodID s_media_playing_changed_method;
+static jmethodID s_media_session_changed_method;
 static jmethodID s_did_upgrade_to_https_method;
 static jmethodID s_geolocation_request_method;
 static jmethodID s_location_authorization_method;
@@ -116,10 +119,84 @@ void AndroidApplication::did_upgrade_to_https(String const& host, bool is_privat
     env.get()->DeleteLocalRef(jhost);
 }
 
+// The pixels of a bitmap as Java's ARGB ints, if it's no larger than maximum_size on either side.
+static jintArray argb_pixels(JNIEnv* env, Gfx::Bitmap const& bitmap, int maximum_size)
+{
+    auto width = bitmap.width();
+    auto height = bitmap.height();
+    if (width <= 0 || height <= 0 || width > maximum_size || height > maximum_size)
+        return nullptr;
+    auto pixels = env->NewIntArray(width * height);
+    auto* elements = env->GetIntArrayElements(pixels, nullptr);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x)
+            elements[y * width + x] = static_cast<jint>(bitmap.get_pixel(x, y).value());
+    }
+    env->ReleaseIntArrayElements(pixels, elements, 0);
+    return pixels;
+}
+
 void AndroidApplication::media_playing_changed(bool is_any_playing)
 {
     JavaEnvironment env(global_vm);
     env.get()->CallVoidMethod(s_java_instance, s_media_playing_changed_method, static_cast<jboolean>(is_any_playing));
+}
+
+void AndroidApplication::media_session_changed(Optional<Web::MediaSession::MediaSessionState> const& state)
+{
+    JavaEnvironment env(global_vm);
+    auto* jenv = env.get();
+    if (!state.has_value()) {
+        jenv->CallVoidMethod(s_java_instance, s_media_session_changed_method, JNI_FALSE, nullptr, nullptr, nullptr, nullptr, 0, 0, JNI_FALSE, -1ll, 0ll, 1.0f, 0);
+        return;
+    }
+
+    jintArray artwork = nullptr;
+    int artwork_width = 0;
+    int artwork_height = 0;
+    if (state->artwork) {
+        artwork = argb_pixels(jenv, *state->artwork, Web::MediaSession::artwork_maximum_side);
+        if (artwork) {
+            artwork_width = state->artwork->width();
+            artwork_height = state->artwork->height();
+        }
+    }
+
+    auto playing = state->playback_state == Web::Bindings::MediaSessionPlaybackState::Playing;
+    // Android takes the position at a time on its own clock, so this is the position now. Live streams have no end.
+    jlong duration_ms = -1;
+    jlong position_ms = 0;
+    jfloat rate = 1.0f;
+    if (state->position.has_value()) {
+        auto const& position = *state->position;
+        auto seconds = position.position;
+        if (playing)
+            seconds += (MonotonicTime::now().to_seconds_f64() - position.last_position_updated_time.to_seconds_f64()) * position.playback_rate;
+        if (isfinite(position.duration) && position.duration >= 0) {
+            duration_ms = static_cast<jlong>(position.duration * 1000);
+            seconds = min(seconds, position.duration);
+        }
+        position_ms = static_cast<jlong>(max(seconds, 0.0) * 1000);
+        rate = static_cast<jfloat>(position.playback_rate);
+    }
+
+    // Bit n is the action with the value n, as in LadybirdActivity.kt.
+    jint actions = 0;
+    for (auto action : state->supported_actions) {
+        if (to_underlying(action) < 31)
+            actions |= 1 << to_underlying(action);
+    }
+
+    auto title = env.jstring_from_ak_string(state->title);
+    auto artist = env.jstring_from_ak_string(state->artist);
+    auto album = env.jstring_from_ak_string(state->album);
+    jenv->CallVoidMethod(s_java_instance, s_media_session_changed_method, JNI_TRUE, title, artist, album, artwork, artwork_width, artwork_height,
+        static_cast<jboolean>(playing), duration_ms, position_ms, rate, actions);
+    jenv->DeleteLocalRef(title);
+    jenv->DeleteLocalRef(artist);
+    jenv->DeleteLocalRef(album);
+    if (artwork)
+        jenv->DeleteLocalRef(artwork);
 }
 
 void AndroidApplication::geolocation_request(GeolocationRequest request, u64 id)
@@ -137,19 +214,11 @@ void AndroidApplication::show_notification(u64 id, Optional<u64> replaces, Web::
     jintArray pixels = nullptr;
     int width = 0;
     int height = 0;
-    static constexpr int maximum_icon_size = 512;
     if (icon.has_value() && icon->is_valid()) {
-        auto const* bitmap = icon->bitmap();
-        if (bitmap->width() > 0 && bitmap->height() > 0 && bitmap->width() <= maximum_icon_size && bitmap->height() <= maximum_icon_size) {
-            width = bitmap->width();
-            height = bitmap->height();
-            pixels = jenv->NewIntArray(width * height);
-            auto* elements = jenv->GetIntArrayElements(pixels, nullptr);
-            for (int y = 0; y < height; ++y) {
-                for (int x = 0; x < width; ++x)
-                    elements[y * width + x] = static_cast<jint>(bitmap->get_pixel(x, y).value());
-            }
-            jenv->ReleaseIntArrayElements(pixels, elements, 0);
+        pixels = argb_pixels(jenv, *icon->bitmap(), 512);
+        if (pixels) {
+            width = icon->bitmap()->width();
+            height = icon->bitmap()->height();
         }
     }
 
@@ -191,6 +260,7 @@ extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePauseAllMedia(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSetUpgradesToHttps(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, jobject);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeMediaSessionAction(JNIEnv*, jclass, jint, jdouble, jdouble);
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobject thiz, jstring native_library_dir, jstring resource_dir, jstring data_dir, jstring cache_dir, jstring downloads_dir, jstring certificates_path, jstring tag_name, jobject timer_service, jboolean dark_mode)
@@ -237,12 +307,13 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_clipboard_text_method = env->GetMethodID(clazz, "clipboardText", "()Ljava/lang/String;");
     s_download_changed_method = env->GetMethodID(clazz, "onDownloadChanged", "(JLjava/lang/String;Ljava/lang/String;IJJZ)V");
     s_media_playing_changed_method = env->GetMethodID(clazz, "onMediaPlayingChanged", "(Z)V");
+    s_media_session_changed_method = env->GetMethodID(clazz, "onMediaSessionChanged", "(ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;[IIIZJJFI)V");
     s_did_upgrade_to_https_method = env->GetMethodID(clazz, "onUpgradedToHttps", "(Ljava/lang/String;Z)V");
     s_geolocation_request_method = env->GetMethodID(clazz, "onGeolocationRequest", "(IJ)V");
     s_location_authorization_method = env->GetMethodID(clazz, "locationAuthorization", "()I");
     s_show_notification_method = env->GetMethodID(clazz, "onShowNotification", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[III)V");
     s_close_notification_method = env->GetMethodID(clazz, "onCloseNotification", "(J)V");
-    VERIFY(s_media_playing_changed_method && s_did_upgrade_to_https_method && s_geolocation_request_method && s_location_authorization_method);
+    VERIFY(s_media_playing_changed_method && s_media_session_changed_method && s_did_upgrade_to_https_method && s_geolocation_request_method && s_location_authorization_method);
     s_request_microphone_method = env->GetMethodID(clazz, "onMicrophoneAuthorizationRequest", "()V");
     s_microphone_authorization_method = env->GetMethodID(clazz, "microphoneAuthorization", "()I");
     VERIFY(s_show_notification_method && s_close_notification_method && s_request_microphone_method && s_microphone_authorization_method);
@@ -367,6 +438,16 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, j
 {
     if (s_hub_connection)
         s_hub_connection->async_media_resume_paused();
+}
+
+// An action from Android's media controls for what plays now. NaN stands for an offset or a time that isn't given.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeMediaSessionAction(JNIEnv*, jclass, jint action, jdouble seek_offset, jdouble seek_time)
+{
+    if (!s_hub_connection || action < 0 || action > to_underlying(Web::Bindings::MediaSessionAction::Voiceactivity))
+        return;
+    auto optional = [](double value) -> Optional<double> { return isnan(value) ? Optional<double> {} : value; };
+    s_hub_connection->async_media_session_action(static_cast<Web::Bindings::MediaSessionAction>(action), optional(seek_offset), optional(seek_time), {});
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationAuthorizationChanged(JNIEnv*, jobject, jint);

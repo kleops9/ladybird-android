@@ -46,6 +46,10 @@ private:
     virtual void download_added(Hub::DownloadState) override;
     virtual void download_updated(Hub::DownloadState) override;
     virtual void media_is_any_playing_change(bool) override;
+    virtual void media_session_update(Optional<Web::MediaSession::MediaSessionState>) override;
+    virtual void view_fullscreen_window(u64) override;
+    virtual void view_did_take_full_screenshot(u64, u64, Optional<ByteString>) override;
+    virtual void view_exit_fullscreen_window(u64) override;
     virtual void did_upgrade_to_https(String, bool) override;
     virtual void notification_show(u64, u64, Optional<u64>, Web::NotificationsAPI::NotificationData, String, Optional<Gfx::ShareableBitmap>) override;
     virtual void notification_close(u64) override;

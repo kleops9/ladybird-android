@@ -37,6 +37,8 @@ interface TabHost {
     fun isTabActive(tab: Tab): Boolean
     fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String)
     fun onTabFindResult(tab: Tab, currentIndex: Int, totalMatches: Int)
+    fun onTabFullscreenWindow(tab: Tab, enter: Boolean)
+    fun onTabFullScreenshot(tab: Tab, requestId: Long, path: String?)
     fun configureNewView(tab: Tab, view: WebView)
     fun onTabPullToRefresh(tab: Tab, progress: Float)
     fun onTabPullToRefreshEnd(tab: Tab, refresh: Boolean)
@@ -279,6 +281,8 @@ class Tab(
     override fun onCancelPermissionPrompt() = host.onTabCancelPermissionPrompt(this)
 
     override fun onFindInPageResult(currentIndex: Int, totalMatches: Int) = host.onTabFindResult(this, currentIndex, totalMatches)
+    override fun onFullscreenWindow(enter: Boolean) = host.onTabFullscreenWindow(this, enter)
+    override fun onFullScreenshot(requestId: Long, path: String?) = host.onTabFullScreenshot(this, requestId, path)
 
     override fun onZoomChanged(level: Float) {
         zoomLevel = level

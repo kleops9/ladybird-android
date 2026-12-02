@@ -195,6 +195,8 @@ public:
 
     // True unless the user has turned location off, or there's no way to find it.
     bool sites_can_ask_for_location() const;
+    // Works out again whether sites may ask for the location, as once the Hub knows whether its UI has a location source.
+    void location_source_changed();
     Core::GeolocationAuthorization geolocation_authorization();
 
     void permission_settings_changed(Badge<ApplicationSettingsObserver>);

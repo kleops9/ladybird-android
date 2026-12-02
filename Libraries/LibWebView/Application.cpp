@@ -3102,6 +3102,11 @@ bool Application::sites_can_ask_for_location() const
     return settings().permission_policy(Web::Permissions::PermissionName::Geolocation) == PermissionPolicy::Ask && has_location_source;
 }
 
+void Application::location_source_changed()
+{
+    update_permission_defaults();
+}
+
 void Application::permissions_changed(Badge<ApplicationPermissionManagerObserver>, PermissionManager const& manager)
 {
     // A revoked site loses what it was using before its pages hear of the change.

@@ -131,6 +131,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Core::GeolocationProvider::set_provider_functions(
             []() -> ErrorOr<NonnullOwnPtr<Core::GeolocationProvider>> { return make<Hub::GeolocationProviderInUI>(); },
             [] { return Hub::Application::the().ui_has_location_source(); });
+        // The services started before the UI's location source was known, which decides whether sites may ask for it.
+        application->location_source_changed();
     }
 
     return application->execute();

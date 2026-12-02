@@ -229,14 +229,15 @@ ErrorOr<Process::ProcessAndTransport> Process::spawn_with_transport(ProcessType 
 }
 
 #if defined(AK_OS_ANDROID)
-// The media, video and graphics helpers reach the system's codecs and drivers through Binder and device files that their
-// sandboxes leave open. The audio and camera helpers aren't sandboxed yet.
+// The media, video, graphics, audio and camera helpers reach the system's services and drivers through Binder and device
+// files that their sandboxes leave open.
 static bool is_sandboxed_on_android(ProcessType type)
 {
     if (Application::browser_options().disable_sandbox == DisableSandbox::Yes)
         return false;
     return type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::RequestServer || type == ProcessType::WebRTCClient
-        || type == ProcessType::MediaServer || type == ProcessType::VideoDecoderServer || type == ProcessType::Compositor;
+        || type == ProcessType::MediaServer || type == ProcessType::VideoDecoderServer || type == ProcessType::Compositor
+        || type == ProcessType::AudioServer || type == ProcessType::CameraServer;
 }
 #endif
 

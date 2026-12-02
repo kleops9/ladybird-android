@@ -1,0 +1,140 @@
+/*
+ * Copyright (c) 2026, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/Atomic.h>
+#include <AudioServer/PlatformAudio.h>
+#include <LibAudio/RecordStream.h>
+#include <LibCore/EventLoop.h>
+
+#include <aaudio/AAudio.h>
+
+namespace Audio {
+
+namespace {
+
+// Android's microphone. AAudio calls back on a thread of its own with each burst of samples, converted to the rate and
+// channels asked for. The app must hold the RECORD_AUDIO permission, which it asks the user for before a page captures.
+class RecordStreamAAudio final : public RecordStream {
+public:
+    static ErrorOr<NonnullRefPtr<RecordStreamAAudio>> create(SampleSpecification const& requested, RecordCallback callback)
+    {
+        auto sample_rate = requested.is_valid() ? requested.sample_rate() : DEFAULT_SAMPLE_RATE;
+        auto channel_map = requested.is_valid() && requested.channel_count() == 2 ? ChannelMap::stereo() : ChannelMap::mono();
+        auto stream = adopt_ref(*new RecordStreamAAudio(SampleSpecification { sample_rate, channel_map }, move(callback)));
+        TRY(stream->open());
+        return stream;
+    }
+
+    virtual ~RecordStreamAAudio() override
+    {
+        if (!m_stream)
+            return;
+        m_is_closing.store(true);
+        AAudioStream_requestStop(m_stream);
+        aaudio_stream_state_t state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+        AAudioStream_waitForStateChange(m_stream, AAUDIO_STREAM_STATE_STOPPING, &state, STOP_TIMEOUT_NS);
+        AAudioStream_close(m_stream);
+    }
+
+    virtual SampleSpecification const& sample_specification() const override { return m_specification; }
+
+private:
+    static constexpr u32 DEFAULT_SAMPLE_RATE = 48000;
+    static constexpr i64 STOP_TIMEOUT_NS = 500'000'000;
+
+    RecordStreamAAudio(SampleSpecification specification, RecordCallback callback)
+        : m_specification(specification)
+        , m_callback(move(callback))
+        , m_control_loop(Core::EventLoop::is_running() ? &Core::EventLoop::current() : nullptr)
+    {
+    }
+
+    ErrorOr<void> open()
+    {
+        AAudioStreamBuilder* builder = nullptr;
+        if (auto result = AAudio_createStreamBuilder(&builder); result != AAUDIO_OK) {
+            warnln("Could not create an AAudio stream builder: {}", AAudio_convertResultToText(result));
+            return Error::from_errno(EIO);
+        }
+        AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
+        AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+        AAudioStreamBuilder_setSampleRate(builder, static_cast<i32>(m_specification.sample_rate()));
+        AAudioStreamBuilder_setChannelCount(builder, m_specification.channel_count());
+        // Pages capture mostly for calls, which want the echo of what the speaker plays taken out.
+        AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
+        AAudioStreamBuilder_setDataCallback(builder, data_callback, this);
+        AAudioStreamBuilder_setErrorCallback(builder, error_callback, this);
+        auto result = AAudioStreamBuilder_openStream(builder, &m_stream);
+        AAudioStreamBuilder_delete(builder);
+        if (result != AAUDIO_OK) {
+            warnln("Could not open the microphone: {}", AAudio_convertResultToText(result));
+            m_stream = nullptr;
+            return Error::from_errno(EIO);
+        }
+        if (auto start = AAudioStream_requestStart(m_stream); start != AAUDIO_OK) {
+            warnln("Could not start the microphone: {}", AAudio_convertResultToText(start));
+            AAudioStream_close(m_stream);
+            m_stream = nullptr;
+            return Error::from_errno(EIO);
+        }
+        return {};
+    }
+
+    static aaudio_data_callback_result_t data_callback(AAudioStream*, void* user_data, void* audio_data, i32 frame_count)
+    {
+        auto& self = *static_cast<RecordStreamAAudio*>(user_data);
+        if (self.m_is_closing.load())
+            return AAUDIO_CALLBACK_RESULT_STOP;
+        auto byte_count = static_cast<size_t>(frame_count) * self.m_specification.channel_count() * sizeof(float);
+        self.m_callback(ReadonlyBytes { static_cast<u8 const*>(audio_data), byte_count }, self.m_specification);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+
+    // A disconnected device, such as a headset that was unplugged, ends the stream. The owner opens a new one.
+    static void error_callback(AAudioStream*, void* user_data, aaudio_result_t error)
+    {
+        auto& self = *static_cast<RecordStreamAAudio*>(user_data);
+        if (error != AAUDIO_ERROR_DISCONNECTED || !self.m_control_loop || self.m_is_closing.load() || self.m_did_report_loss.exchange(true))
+            return;
+        self.m_control_loop->deferred_invoke([self = NonnullRefPtr(self)] {
+            if (!self->m_is_closing.load() && self->on_capture_lost)
+                self->on_capture_lost();
+        });
+    }
+
+    SampleSpecification m_specification;
+    RecordCallback m_callback;
+    Core::EventLoop* m_control_loop { nullptr };
+    AAudioStream* m_stream { nullptr };
+    Atomic<bool> m_is_closing { false };
+    Atomic<bool> m_did_report_loss { false };
+};
+
+}
+
+NonnullRefPtr<RecordStream::CreatePromise> create_platform_record_stream(SampleSpecification const& specification, u32, StringView, RecordStream::RecordCallback callback)
+{
+    auto promise = RecordStream::CreatePromise::construct();
+    auto stream = RecordStreamAAudio::create(specification, move(callback));
+    if (stream.is_error())
+        promise->reject(stream.release_error());
+    else
+        promise->resolve(stream.release_value());
+    return promise;
+}
+
+// Android picks the microphone and the speaker itself, such as a headset's once one is plugged in.
+void watch_platform_audio_devices(AudioDeviceListCallback on_device_list)
+{
+    AudioDeviceEnumeration devices;
+    devices.inputs.append({ .dom_device_id = "aaudio:input:default", .label = "Microphone", .group_id = "aaudio:default", .sample_rate_hz = 48000, .channel_count = 1, .is_default = true });
+    devices.outputs.append({ .dom_device_id = "aaudio:output:default", .label = "Speaker", .group_id = "aaudio:default", .sample_rate_hz = 48000, .channel_count = 2, .is_default = true });
+    on_device_list(move(devices));
+}
+
+}

@@ -30,7 +30,11 @@ find_package(libyuv CONFIG REQUIRED)
 target_link_libraries(cameraserverservice PRIVATE LibCamera LibCore LibIPC LibThreading yuv)
 
 # The platform backends: the only code in the tree that opens a camera.
-if (NOT APPLE AND NOT WIN32)
+if (ANDROID)
+    target_sources(cameraserverservice PRIVATE AndroidCameraBackend.cpp)
+    target_compile_definitions(cameraserverservice PRIVATE CAMERASERVER_PLATFORM_BACKEND=1)
+    target_link_libraries(cameraserverservice PRIVATE camera2ndk mediandk)
+elseif (NOT APPLE AND NOT WIN32)
     pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)
     if (PIPEWIRE_FOUND)
         target_sources(cameraserverservice PRIVATE PipeWireCameraBackend.cpp)

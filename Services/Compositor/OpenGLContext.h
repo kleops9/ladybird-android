@@ -20,7 +20,9 @@
 
 class SkImage;
 
-#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS)
+// NB: Android's drawing buffers are read back too, as ANGLE draws through the system's OpenGL ES there, which can't share
+//     them with Skia's Vulkan.
+#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
 #    define ENABLE_WEBGL_CPU_PAINTING_SURFACE
 #endif
 

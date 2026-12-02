@@ -240,7 +240,9 @@ void const* OpenGLContext::address_of_function([[maybe_unused]] char const* name
 OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, WebGLVersion webgl_version, [[maybe_unused]] DrawingBufferOptions drawing_buffer_options)
 {
 #ifdef ENABLE_WEBGL
-#    ifdef ENABLE_WEBGL_CPU_PAINTING_SURFACE
+#    if defined(AK_OS_ANDROID)
+    bool use_cpu_painting_surface = true;
+#    elif defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
     bool use_cpu_painting_surface = !skia_backend_context;
 #    else
     if (!skia_backend_context)
@@ -263,6 +265,11 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
         EGL_PLATFORM_SURFACELESS_MESA,
 #    elif defined(AK_OS_WINDOWS)
         EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+#    elif defined(AK_OS_ANDROID)
+        // ANGLE is built as for Linux, where this device type draws through the system's default EGL display.
+        EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE,
+        EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE,
+        EGL_PLATFORM_ANGLE_DEVICE_TYPE_EGL_ANGLE,
 #    endif
     };
 #    ifdef USE_DIRECTX

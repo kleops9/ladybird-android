@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-02)
+
 ### Added
 - Sites can use the camera and the microphone, send notifications and know your location, once you allow them.
 - Site permissions, in Settings, shows what each site may use and changes it. Page info shows the same for the site

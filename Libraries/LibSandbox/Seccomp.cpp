@@ -2601,6 +2601,15 @@ void SeccompPolicy::allow_network()
 }
 
 #if defined(AK_OS_ANDROID)
+// Binder, shared memory and the GPU's drivers take ioctl()s of kinds that differ from phone to phone, and a policy that
+// missed one would break video or drawing on phones that no one tested. The file broker decides which device files can
+// be opened at all, so only those, and what Binder hands over, are asked.
+void SeccompPolicy::allow_android_device_operations()
+{
+    SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, ioctl);
+    allow_gpu_device_operations();
+}
+
 // Bionic has netd mark internet sockets as they connect and send, with which Android routes them, such as through a VPN.
 // It asks netd over a UNIX socket, as seccomp can't tell from others, so the file broker decides which one it connects to.
 void SeccompPolicy::allow_android_network()

@@ -35,6 +35,7 @@ public:
     void allow_binding_sockets();
 #if defined(AK_OS_ANDROID)
     void allow_android_network();
+    void allow_android_device_operations();
 #endif
     void allow_memory_without_executable_mappings();
     void allow_executable_memory_mappings();

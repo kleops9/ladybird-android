@@ -229,12 +229,14 @@ ErrorOr<Process::ProcessAndTransport> Process::spawn_with_transport(ProcessType 
 }
 
 #if defined(AK_OS_ANDROID)
-// The others talk to the system's services and drivers through Binder and their device files, for media and for graphics.
+// The media, video and graphics helpers reach the system's codecs and drivers through Binder and device files that their
+// sandboxes leave open. The audio and camera helpers aren't sandboxed yet.
 static bool is_sandboxed_on_android(ProcessType type)
 {
     if (Application::browser_options().disable_sandbox == DisableSandbox::Yes)
         return false;
-    return type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::RequestServer || type == ProcessType::WebRTCClient;
+    return type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::RequestServer || type == ProcessType::WebRTCClient
+        || type == ProcessType::MediaServer || type == ProcessType::VideoDecoderServer || type == ProcessType::Compositor;
 }
 #endif
 
@@ -275,11 +277,21 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
 
     auto spawn_options = options;
     apply_helper_spawn_options(type, spawn_options);
-    Vector<ByteString> arguments_with_stats;
-    if (auto* stats_log = Core::StatsLog::the()) {
-        arguments_with_stats = Vector<ByteString> { options.arguments };
-        arguments_with_stats.append(ByteString::formatted("--stats-log-dir={}", stats_log->directory()));
-        spawn_options.arguments = arguments_with_stats;
+    Vector<ByteString> arguments;
+    auto* stats_log = Core::StatsLog::the();
+#if defined(AK_OS_ANDROID)
+    // A helper that isn't sandboxed here gets no file broker, without which its own sandbox can't start.
+    auto disables_sandbox = !is_sandboxed_on_android(type) && !any_of(options.arguments, [](auto const& argument) { return argument == "--disable-sandbox"sv; });
+#else
+    auto disables_sandbox = false;
+#endif
+    if (stats_log || disables_sandbox) {
+        arguments = Vector<ByteString> { options.arguments };
+        if (stats_log)
+            arguments.append(ByteString::formatted("--stats-log-dir={}", stats_log->directory()));
+        if (disables_sandbox)
+            arguments.append("--disable-sandbox"sv);
+        spawn_options.arguments = arguments;
     }
 
     if (capture_output) {

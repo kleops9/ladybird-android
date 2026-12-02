@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/LexicalPath.h>
 #include <AK/String.h>
+#include <LibCore/System.h>
 #include <Compositor/Sandbox.h>
 #include <LibSandbox/Sandbox.h>
 #include <LibSandbox/Seccomp.h>
@@ -34,9 +36,27 @@ ErrorOr<void> restrict_filesystem(StringView resource_root)
     return {};
 }
 
-ErrorOr<void> apply_sandbox(StringView, StringView, StringView)
+ErrorOr<void> apply_sandbox(StringView, StringView, [[maybe_unused]] StringView resource_root)
 {
+#if defined(AK_OS_ANDROID)
+    // The file broker covers every thread, so the file system is restricted here, once the GPU's driver has started.
+    // The driver and the system's graphics allocator and display service are reached through device files and Binder.
+    TRY(Sandbox::install_no_new_privileges());
+    TRY(Sandbox::configure_runtime());
+    auto executable_path = TRY(Core::System::current_executable_path());
+    Vector<Sandbox::PathRule> paths;
+    Sandbox::open_android_binder();
+    TRY(Sandbox::add_android_device_paths(paths));
+    TRY(Sandbox::add_path_if_exists(paths, LexicalPath::dirname(executable_path), Sandbox::PathRule::Access::ReadAndExecute));
+    TRY(Sandbox::add_loaded_library_directories(paths));
+    TRY(Sandbox::add_path_if_exists(paths, resource_root, Sandbox::PathRule::Access::ReadOnly));
+    TRY(Sandbox::restrict_filesystem(paths.span()));
+#endif
+
     Sandbox::SeccompPolicy policy;
+#if defined(AK_OS_ANDROID)
+    policy.allow_android_device_operations();
+#endif
     policy.allow_readonly_file_opens();
     policy.allow_filesystem_metadata_queries();
     policy.allow_filesystem_writes();

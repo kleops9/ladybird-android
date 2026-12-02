@@ -47,7 +47,7 @@ ladybird_generated_sources(compositorservice)
 
 add_executable(Compositor main.cpp)
 
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(Compositor PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(Compositor PRIVATE SandboxMacOS.cpp)

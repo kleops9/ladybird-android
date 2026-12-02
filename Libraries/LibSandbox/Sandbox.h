@@ -98,6 +98,16 @@ struct SeatbeltProfile {
 #    if defined(AK_OS_ANDROID)
 // What bionic reads in any process.
 [[nodiscard]] ErrorOr<void> add_android_system_paths(Vector<PathRule>& paths);
+// What the media and graphics helpers reach the system's services and drivers through: the system's own code and
+// settings, Binder, shared memory and the GPU's device files. None of it holds anything of the user's.
+[[nodiscard]] ErrorOr<void> add_android_device_paths(Vector<PathRule>& paths);
+// Connects to Binder and starts the thread that serves it. Binder belongs to the process that opens it, so the file
+// broker can't open it for a helper, which has to before its sandbox.
+void open_android_binder();
+// Finds the system's codecs and connects to their services, which a sandboxed helper couldn't: MediaCodec finds the
+// services the first time it creates a codec, by files that the sandbox hides and over the hardware services' Binder,
+// which belongs to the process that opens it as well. Also opens Binder.
+void prepare_android_media_codecs();
 #    endif
 #endif
 

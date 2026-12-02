@@ -84,7 +84,8 @@ android {
         }
         release {
             signingConfig = signingConfigs.findByName("release")
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -119,6 +120,10 @@ android {
     }
     packaging {
         jniLibs {
+            useLegacyPackaging = true
+        }
+        // Compressed, as the system compiles the code when it installs the app anyway.
+        dex {
             useLegacyPackaging = true
         }
     }

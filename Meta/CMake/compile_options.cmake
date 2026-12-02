@@ -245,6 +245,8 @@ endif()
 if (ANDROID)
     add_cxx_compile_options(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
     add_cxx_compile_options(-fstack-clash-protection)
+    # Every Android version that we run on (11 and later) can load these.
+    add_cxx_link_options(LINKER:--pack-dyn-relocs=android+relr)
     if (CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         # Pointer authentication of return addresses, and landing pads for indirect branches.
         add_cxx_compile_options(-mbranch-protection=standard)

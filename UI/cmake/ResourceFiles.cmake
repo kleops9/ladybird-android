@@ -1,7 +1,10 @@
 set(FONTS
-    NotoEmoji.ttf
     SerenitySans-Regular.ttf
 )
+# Only layout tests ask for this one, which don't run on Android, and it would be 1.2 MB of the APK.
+if (NOT ANDROID)
+    list(APPEND FONTS NotoEmoji.ttf)
+endif()
 list(TRANSFORM FONTS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/fonts/")
 
 set(16x16_ICONS

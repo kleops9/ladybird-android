@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.1 (2026-12-02)
+
 ### Added
 - Sound plays on when you leave the app or turn the screen off, with controls in the notification and on the lock
   screen.

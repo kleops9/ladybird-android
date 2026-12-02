@@ -7,9 +7,32 @@
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Vector.h>
+#include <AK/AllOf.h>
+#include <AK/CharacterTypes.h>
 #include <LibURL/Parser.h>
+#include <LibURL/PublicSuffixData.h>
 #include <LibWeb/ContentBlockerRustFFI.h>
 #include <LibWeb/Loader/ContentBlocker.h>
+
+// The registrable domains of the adblock crate's rules (see LibUrlDomainResolver), from LibURL's public suffix list, so
+// that the crate needn't carry a copy of its own.
+extern "C" size_t ladybird_content_blocker_registrable_domain_length(u8 const* host, size_t length);
+extern "C" size_t ladybird_content_blocker_registrable_domain_length(u8 const* host, size_t length)
+{
+    StringView host_view { host, length };
+    // An address has no registrable domain.
+    if (host_view.contains(':') || all_of(host_view, [](char c) { return is_ascii_digit(c) || c == '.'; }))
+        return 0;
+    auto ends_host = [&](StringView domain) {
+        return domain.length() <= length && host_view.ends_with(domain, CaseSensitivity::CaseInsensitive);
+    };
+    if (auto domain = URL::PublicSuffixData::find_matching_registrable_domain(host_view, URL::PublicSuffixData::IncludeStarRule::Yes); domain.has_value())
+        return ends_host(domain->bytes_as_string_view()) ? domain->bytes().size() : 0;
+    // A host that is a public suffix itself is its own domain, as for the crate's own resolver.
+    if (auto suffix = URL::PublicSuffixData::find_matching_public_suffix(host_view, URL::PublicSuffixData::IncludeStarRule::Yes); suffix.has_value() && suffix->bytes_as_string_view().equals_ignoring_ascii_case(host_view))
+        return length;
+    return 0;
+}
 
 namespace Web {
 

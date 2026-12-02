@@ -339,6 +339,28 @@ fn has_generic_cosmetic_selectors_for_url(
         )
 }
 
+unsafe extern "C" {
+    /// The length of the registrable domain that `host` ends with, from LibURL's public suffix list, or 0 if none.
+    fn ladybird_content_blocker_registrable_domain_length(host: *const u8, length: usize) -> usize;
+}
+
+/// The registrable domains of hosts for the rules, from the public suffix list that the rest of the engine uses.
+struct LibUrlDomainResolver;
+
+impl adblock::url_parser::ResolvesDomain for LibUrlDomainResolver {
+    fn get_host_domain(&self, host: &str) -> (usize, usize) {
+        if host.is_empty() {
+            return (0, 0);
+        }
+        // SAFETY: The pointer and length are of a live string, which C++ only reads during the call.
+        let length = unsafe { ladybird_content_blocker_registrable_domain_length(host.as_ptr(), host.len()) };
+        if length == 0 || length > host.len() || !host.is_char_boundary(host.len() - length) {
+            return (0, host.len());
+        }
+        (host.len() - length, host.len())
+    }
+}
+
 /// An engine for `rules`, which C++ frees with `rust_content_blocker_free`, or null where the rules are not UTF-8.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut ContentBlockerEngine {
@@ -346,6 +368,9 @@ pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut C
         let Some(rules) = as_str(rules) else {
             return std::ptr::null_mut();
         };
+
+        // NB: Only the first call sets it; later ones get theirs back, as the same one is set already.
+        let _ = adblock::url_parser::set_domain_resolver(Box::new(LibUrlDomainResolver));
 
         let mut filter_set = adblock::lists::FilterSet::new(false);
         filter_set.add_filter_list(rules.to_string(), adblock::lists::ParseOptions::default());

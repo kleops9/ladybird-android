@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.1.10 (2026-12-02)
+
 ### Changed
 - The app is smaller: the download is 77 MB instead of 97 MB, and it takes about 45 MB less space on the phone.
 

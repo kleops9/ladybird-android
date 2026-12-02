@@ -31,7 +31,13 @@ public:
         Yes,
     };
 
+#if defined(AK_OS_ANDROID)
+    // NB: Many Android kernels give a process 39 bits of addresses, 512 GiB in all, which a larger cage doesn't fit in.
+    //     Libraries/LibJS/Rust/build.rs mirrors this.
+    static constexpr size_t default_cage_size = 128ull * GiB;
+#else
     static constexpr size_t default_cage_size = 4ull * TiB;
+#endif
     static_assert(is_power_of_two(default_cage_size));
     static constexpr size_t cage_offset_mask = default_cage_size - 1;
     // NB: JIT code accesses typed array elements at a masked offset plus a

@@ -7,6 +7,24 @@ made.
 
 ## Unreleased
 
+### Added
+- Sites can use the camera and the microphone, send notifications and know your location, once you allow them.
+- Site permissions, in Settings, shows what each site may use and changes it. Page info shows the same for the site
+  you're on, and can turn ad blocking off for it.
+- Clear browsing data: history, cookies and site data, and cached files, of the last hour, day, week or all time.
+- Uploading files, and pickers for colours and dates.
+- A downloaded APK installs when you tap it.
+
+### Changed
+- Settings are one page, with sections and switches. Advanced settings are folded away, and developer tools appear
+  when you tap the version 5 times.
+
+### Security
+- Media and graphics run in the sandbox too.
+
+### Fixed
+- Every page crashed on phones whose system gives apps less memory space, such as the Galaxy A15.
+
 ## 0.1.10 (2026-12-02)
 
 ### Changed

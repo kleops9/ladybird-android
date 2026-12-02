@@ -16,6 +16,8 @@
 #include <AK/JsonValue.h>
 #include <AK/OwnPtr.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/GeolocationAuthorization.h>
+#include <LibCore/GeolocationProvider.h>
 #include <LibCore/System.h>
 #include <LibWebView/Utilities.h>
 #include <jni.h>
@@ -33,6 +35,12 @@ static jmethodID s_clipboard_text_method;
 static jmethodID s_download_changed_method;
 static jmethodID s_media_playing_changed_method;
 static jmethodID s_did_upgrade_to_https_method;
+static jmethodID s_geolocation_request_method;
+static jmethodID s_location_authorization_method;
+static jmethodID s_show_notification_method;
+static jmethodID s_close_notification_method;
+static jmethodID s_request_microphone_method;
+static jmethodID s_microphone_authorization_method;
 static Hub::UIInfo s_ui_info;
 static u64 s_next_settings_change_id { 1 };
 
@@ -114,6 +122,62 @@ void AndroidApplication::media_playing_changed(bool is_any_playing)
     env.get()->CallVoidMethod(s_java_instance, s_media_playing_changed_method, static_cast<jboolean>(is_any_playing));
 }
 
+void AndroidApplication::geolocation_request(GeolocationRequest request, u64 id)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_geolocation_request_method, static_cast<jint>(request), static_cast<jlong>(id));
+}
+
+void AndroidApplication::show_notification(u64 id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData const& data, String const& attribution, Optional<Gfx::ShareableBitmap> const& icon)
+{
+    JavaEnvironment env(global_vm);
+    auto* jenv = env.get();
+
+    // The icon as ARGB pixels. A page picks its size, which Android shows small anyway.
+    jintArray pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    static constexpr int maximum_icon_size = 512;
+    if (icon.has_value() && icon->is_valid()) {
+        auto const* bitmap = icon->bitmap();
+        if (bitmap->width() > 0 && bitmap->height() > 0 && bitmap->width() <= maximum_icon_size && bitmap->height() <= maximum_icon_size) {
+            width = bitmap->width();
+            height = bitmap->height();
+            pixels = jenv->NewIntArray(width * height);
+            auto* elements = jenv->GetIntArrayElements(pixels, nullptr);
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x)
+                    elements[y * width + x] = static_cast<jint>(bitmap->get_pixel(x, y).value());
+            }
+            jenv->ReleaseIntArrayElements(pixels, elements, 0);
+        }
+    }
+
+    auto title = env.jstring_from_ak_string(data.title.to_utf8());
+    auto body = env.jstring_from_ak_string(data.body.to_utf8());
+    auto jattribution = env.jstring_from_ak_string(attribution);
+    jint silent = data.silent.has_value() ? (*data.silent ? 1 : 0) : -1;
+    jenv->CallVoidMethod(s_java_instance, s_show_notification_method, static_cast<jlong>(id), replaces.has_value() ? static_cast<jlong>(*replaces) : -1,
+        title, body, jattribution, silent, static_cast<jboolean>(data.renotify), pixels, width, height);
+    jenv->DeleteLocalRef(title);
+    jenv->DeleteLocalRef(body);
+    jenv->DeleteLocalRef(jattribution);
+    if (pixels)
+        jenv->DeleteLocalRef(pixels);
+}
+
+void AndroidApplication::request_microphone_authorization()
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_request_microphone_method);
+}
+
+void AndroidApplication::close_notification(u64 id)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_close_notification_method, static_cast<jlong>(id));
+}
+
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv*, jobject, jstring, jstring, jstring, jstring, jstring, jstring, jstring, jobject, jboolean);
@@ -121,6 +185,9 @@ extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_setDarkMode(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT jstring JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSettingsJson(JNIEnv*, jobject);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeUpdateSettings(JNIEnv*, jobject, jstring);
+extern "C" JNIEXPORT jstring JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSitePermissionDecisions(JNIEnv*, jobject);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSetSitePermissionDecision(JNIEnv*, jobject, jstring, jstring, jstring);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeClearBrowsingData(JNIEnv*, jobject, jlong, jboolean, jboolean, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePauseAllMedia(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSetUpgradesToHttps(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, jobject);
@@ -171,7 +238,14 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_download_changed_method = env->GetMethodID(clazz, "onDownloadChanged", "(JLjava/lang/String;Ljava/lang/String;IJJZ)V");
     s_media_playing_changed_method = env->GetMethodID(clazz, "onMediaPlayingChanged", "(Z)V");
     s_did_upgrade_to_https_method = env->GetMethodID(clazz, "onUpgradedToHttps", "(Ljava/lang/String;Z)V");
-    VERIFY(s_media_playing_changed_method && s_did_upgrade_to_https_method);
+    s_geolocation_request_method = env->GetMethodID(clazz, "onGeolocationRequest", "(IJ)V");
+    s_location_authorization_method = env->GetMethodID(clazz, "locationAuthorization", "()I");
+    s_show_notification_method = env->GetMethodID(clazz, "onShowNotification", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[III)V");
+    s_close_notification_method = env->GetMethodID(clazz, "onCloseNotification", "(J)V");
+    VERIFY(s_media_playing_changed_method && s_did_upgrade_to_https_method && s_geolocation_request_method && s_location_authorization_method);
+    s_request_microphone_method = env->GetMethodID(clazz, "onMicrophoneAuthorizationRequest", "()V");
+    s_microphone_authorization_method = env->GetMethodID(clazz, "microphoneAuthorization", "()I");
+    VERIFY(s_show_notification_method && s_close_notification_method && s_request_microphone_method && s_microphone_authorization_method);
     VERIFY(s_schedule_event_loop_method && s_open_url_in_new_tab_method && s_set_clipboard_text_method && s_clipboard_text_method && s_download_changed_method);
     env->DeleteLocalRef(clazz);
 
@@ -195,6 +269,11 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     // Flicks continue with Android's own fling, which the app reports as the momentum of the gesture.
     s_ui_info.reports_scroll_momentum = true;
     s_ui_info.preferred_languages = { "en"_string };
+    // Android's location, which the app may ask the user for when a site has been allowed it.
+    s_ui_info.has_location_source = true;
+    // Android's microphone, which the app asks the user for once a site they allowed it starts to capture.
+    s_ui_info.microphone_authorization = static_cast<WebView::MicrophoneAuthorization>(env->CallIntMethod(s_java_instance, s_microphone_authorization_method));
+    s_ui_info.location_authorization = static_cast<Core::GeolocationAuthorization>(env->CallIntMethod(s_java_instance, s_location_authorization_method));
     Ladybird::RemoteViewAndroid::set_websites_prefer_dark(dark_mode);
 
     Vector<ByteString> hub_arguments;
@@ -252,6 +331,30 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeUpdateSettings(JNIEnv* env, 
     s_hub_connection->async_update_settings(s_next_settings_change_id++, byte_string_from_jstring(env, changes));
 }
 
+// The sites that the user allowed or blocked a permission for, as JSON: [{ "origin", "permission", "decision" }].
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeSitePermissionDecisions(JNIEnv*, jobject)
+{
+    ByteString json = s_hub_connection ? s_hub_connection->site_permission_decisions() : ByteString { "[]"sv };
+    Ladybird::JavaEnvironment java { global_vm };
+    return java.jstring_from_ak_string(MUST(String::from_byte_string(json)));
+}
+
+// An empty decision forgets the site's decision, so that it's asked again.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeSetSitePermissionDecision(JNIEnv* env, jobject, jstring origin, jstring permission, jstring decision)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_set_site_permission_decision(byte_string_from_jstring(env, origin), byte_string_from_jstring(env, permission), byte_string_from_jstring(env, decision));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeClearBrowsingData(JNIEnv*, jobject, jlong since_milliseconds, jboolean history, jboolean cached_files, jboolean site_data)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_clear_browsing_data(since_milliseconds, history, cached_files, site_data);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativePauseAllMedia(JNIEnv*, jobject, jboolean resume_later)
 {
@@ -264,6 +367,89 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, j
 {
     if (s_hub_connection)
         s_hub_connection->async_media_resume_paused();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationAuthorizationChanged(JNIEnv*, jobject, jint);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationPosition(JNIEnv*, jobject, jlong, jdoubleArray);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationError(JNIEnv*, jobject, jlong, jint, jstring);
+
+// Authorizations as Core::GeolocationAuthorization has them.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationAuthorizationChanged(JNIEnv*, jobject, jint authorization)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_geolocation_authorization_changed(static_cast<Core::GeolocationAuthorization>(authorization));
+}
+
+// Latitude, longitude, accuracy, altitude, altitude accuracy, heading and speed, where NaN is a value Android doesn't have.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationPosition(JNIEnv* env, jobject, jlong id, jdoubleArray values)
+{
+    if (!s_hub_connection || env->GetArrayLength(values) != 7)
+        return;
+    double v[7];
+    env->GetDoubleArrayRegion(values, 0, 7, v);
+    auto optional = [](double value) -> Optional<double> {
+        if (__builtin_isnan(value))
+            return {};
+        return value;
+    };
+    Core::GeolocationCoordinates coordinates {
+        .latitude = v[0],
+        .longitude = v[1],
+        .accuracy = v[2],
+        .altitude = optional(v[3]),
+        .altitude_accuracy = optional(v[4]),
+        .heading = optional(v[5]),
+        .speed = optional(v[6]),
+    };
+    s_hub_connection->async_geolocation_position(static_cast<u64>(id), coordinates);
+}
+
+// Error types as Core::GeolocationError::Type has them.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationError(JNIEnv* env, jobject, jlong id, jint type, jstring message)
+{
+    if (!s_hub_connection)
+        return;
+    Core::GeolocationError error {
+        .type = static_cast<Core::GeolocationError::Type>(type),
+        .message = String::from_utf8_with_replacement_character(byte_string_from_jstring(env, message)),
+    };
+    s_hub_connection->async_geolocation_error(static_cast<u64>(id), error);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeNotificationEvent(JNIEnv*, jobject, jlong, jint);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeMicrophoneAuthorizationChanged(JNIEnv*, jobject, jint);
+
+// Authorizations as WebView::MicrophoneAuthorization has them.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeMicrophoneAuthorizationChanged(JNIEnv*, jobject, jint authorization)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_microphone_authorization_changed(static_cast<WebView::MicrophoneAuthorization>(authorization));
+}
+
+// What became of a notification, mirrored in SiteNotifications.kt.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeNotificationEvent(JNIEnv*, jobject, jlong id, jint event)
+{
+    if (!s_hub_connection)
+        return;
+    switch (event) {
+    case 0:
+        s_hub_connection->async_notification_shown(static_cast<u64>(id));
+        break;
+    case 1:
+        s_hub_connection->async_notification_failed(static_cast<u64>(id));
+        break;
+    case 2:
+        s_hub_connection->async_notification_clicked(static_cast<u64>(id));
+        break;
+    case 3:
+        s_hub_connection->async_notification_closed(static_cast<u64>(id), true);
+        break;
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL

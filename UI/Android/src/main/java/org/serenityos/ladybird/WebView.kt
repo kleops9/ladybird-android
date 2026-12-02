@@ -48,6 +48,14 @@ interface WebViewClient {
     fun onRequestConfirm(message: String)
     fun onRequestPrompt(message: String, default: String)
     fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
+    /** MIME types, which can end in a wildcard, or extensions such as .pdf; none for any file. */
+    fun onRequestFilePicker(types: Array<String>, multiple: Boolean)
+    fun onRequestColorPicker(color: Int)
+    /** For an input of type date, month, week, time or datetime-local, with values in the forms HTML gives them. */
+    fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String)
+    fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean)
+    /** The prompt of [onRequestPermission] is no longer wanted, as when the page went away. */
+    fun onCancelPermissionPrompt()
     fun onWebContentCrashed()
     fun onDiscardRequested()
     fun onFindInPageResult(currentIndex: Int, totalMatches: Int)

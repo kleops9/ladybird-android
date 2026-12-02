@@ -47,6 +47,16 @@ private:
     virtual void download_updated(Hub::DownloadState) override;
     virtual void media_is_any_playing_change(bool) override;
     virtual void did_upgrade_to_https(String, bool) override;
+    virtual void notification_show(u64, u64, Optional<u64>, Web::NotificationsAPI::NotificationData, String, Optional<Gfx::ShareableBitmap>) override;
+    virtual void notification_close(u64) override;
+    virtual void app_focus_view_from_notification(u64) override;
+    virtual void app_open_url_in_new_tab_from_notification(URL::URL, Optional<u64>, WebView::IsPrivate) override;
+    virtual void microphone_request_authorization() override;
+    virtual void geolocation_start() override;
+    virtual void geolocation_request_position(u64) override;
+    virtual void geolocation_cancel_position_request(u64) override;
+    virtual void geolocation_start_watching(u64) override;
+    virtual void geolocation_stop_watching(u64) override;
 
     virtual void view_install_backing_stores(u64, u64, Vector<i32>, Vector<Gfx::SharedImage>) override;
     virtual void view_add_backing_stores(u64, Vector<i32>, Vector<Gfx::SharedImage>) override;
@@ -77,6 +87,11 @@ private:
     virtual void view_request_confirm(u64, Utf16String) override;
     virtual void view_request_prompt(u64, Utf16String, Utf16String) override;
     virtual void view_request_select_dropdown(u64, Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem>) override;
+    virtual void view_request_file_picker(u64, Web::HTML::FileFilter, Web::HTML::AllowMultipleFiles) override;
+    virtual void view_request_color_picker(u64, Color) override;
+    virtual void view_request_date_picker(u64, Utf16String, Utf16String, Utf16String, Utf16String) override;
+    virtual void view_request_permission(u64, u64, WebView::PermissionPromptRequest) override;
+    virtual void view_cancel_permission_prompt(u64, WebView::PermissionPromptRequest) override;
     virtual void view_find_in_page(u64, size_t, Optional<size_t>) override;
     virtual void view_request_passkey_choice(u64, u64, WebView::PasskeyChoiceKind, String, Vector<Utf16String>) override;
     virtual void view_request_security_key_prompt(u64, u64, WebView::SecurityKeyPromptKind, String) override;

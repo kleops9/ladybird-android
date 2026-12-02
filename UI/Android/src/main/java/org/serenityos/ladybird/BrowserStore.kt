@@ -109,6 +109,11 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("showFrameRate", false)
         set(value) = prefs.edit().putBoolean("showFrameRate", value).apply()
 
+    /** Whether the settings show the developer tools, which tapping the version five times turns on. */
+    var developerTools: Boolean
+        get() = prefs.getBoolean("developerTools", false)
+        set(value) = prefs.edit().putBoolean("developerTools", value).apply()
+
     // --- History ---
 
     fun recordVisit(url: String, title: String) {
@@ -140,6 +145,12 @@ class BrowserStore(context: Context) {
 
     fun clearHistory() {
         history.clear()
+        saveHistory()
+    }
+
+    /** Forgets the pages last visited at or after [since], in milliseconds since the epoch. */
+    fun clearHistorySince(since: Long) {
+        history.removeAll { it.lastVisit >= since }
         saveHistory()
     }
 

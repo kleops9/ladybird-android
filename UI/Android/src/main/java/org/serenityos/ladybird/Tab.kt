@@ -28,6 +28,11 @@ interface TabHost {
     fun onTabConfirm(tab: Tab, message: String)
     fun onTabPrompt(tab: Tab, message: String, default: String)
     fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
+    fun onTabFilePicker(tab: Tab, types: Array<String>, multiple: Boolean)
+    fun onTabColorPicker(tab: Tab, color: Int)
+    fun onTabDatePicker(tab: Tab, type: String, value: String, minimum: String, maximum: String)
+    fun onTabPermissionRequest(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean)
+    fun onTabCancelPermissionPrompt(tab: Tab)
     fun onTabCrashed(tab: Tab)
     fun isTabActive(tab: Tab): Boolean
     fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String)
@@ -264,6 +269,14 @@ class Tab(
 
     override fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) =
         host.onTabSelectDropdown(this, labels, ids, enabled, selectedIndex)
+
+    override fun onRequestFilePicker(types: Array<String>, multiple: Boolean) = host.onTabFilePicker(this, types, multiple)
+    override fun onRequestColorPicker(color: Int) = host.onTabColorPicker(this, color)
+    override fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String) =
+        host.onTabDatePicker(this, type, value, minimum, maximum)
+    override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) =
+        host.onTabPermissionRequest(this, answerId, permission, origin, systemDenied)
+    override fun onCancelPermissionPrompt() = host.onTabCancelPermissionPrompt(this)
 
     override fun onFindInPageResult(currentIndex: Int, totalMatches: Int) = host.onTabFindResult(this, currentIndex, totalMatches)
 

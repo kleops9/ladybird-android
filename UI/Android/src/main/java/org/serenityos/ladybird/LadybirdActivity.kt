@@ -6,15 +6,21 @@
 
 package org.serenityos.ladybird
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DatePickerDialog
 import android.app.Dialog
 import android.app.DownloadManager
+import android.app.TimePickerDialog
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -29,7 +35,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.LocaleList
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -48,8 +57,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.webkit.MimeTypeMap
 import android.widget.ArrayAdapter
-import android.widget.BaseAdapter
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -58,9 +67,11 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
@@ -81,9 +92,15 @@ import com.google.android.material.shape.CornerFamily
 import com.google.android.material.shape.MaterialShapeDrawable
 import com.google.android.material.shape.ShapeAppearanceModel
 import com.google.android.material.snackbar.Snackbar
-import org.serenityos.ladybird.databinding.ActivityMainBinding
 import java.io.File
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.temporal.IsoFields
 import java.util.zip.ZipFile
+import org.json.JSONArray
+import org.serenityos.ladybird.databinding.ActivityMainBinding
 
 class LadybirdActivity : AppCompatActivity(), TabHost {
 
@@ -176,7 +193,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (!adoptTabs())
             restoreTabs()
         // A new activity for the same task still has the intent of the first one, whose page is among the tabs.
-        if (savedInstanceState == null || tabs.isEmpty())
+        if (sharedSiteNotifications?.handleClick(intent) != true && (savedInstanceState == null || tabs.isEmpty()))
             openUrlFromIntent(intent)
         if (tabs.isEmpty())
             createTab(null, activate = true)
@@ -184,6 +201,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (sharedSiteNotifications?.handleClick(intent) == true)
+            return
         openUrlFromIntent(intent)
     }
 
@@ -212,6 +231,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onResume() {
         super.onResume()
         activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
+        // The user may have changed whether the app can use the location or the microphone in Android's settings.
+        sharedGeolocation?.refresh()
+        if (nativeStarted) {
+            val microphone = microphoneAuthorization()
+            if (microphone != reportedMicrophoneAuthorization) {
+                if (reportedMicrophoneAuthorization >= 0)
+                    nativeMicrophoneAuthorizationChanged(microphone)
+                reportedMicrophoneAuthorization = microphone
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -221,7 +250,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         unregisterReceiver(downloadReceiver)
         menuPopup?.dismiss()
-        openScreen?.dismiss()
+        for ((screen, _) in openScreens.asReversed().toList())
+            screen.dismiss()
         // Pages wait for the answers to these.
         for (dialog in pageDialogs.keys.toList())
             dialog.dismiss()
@@ -341,11 +371,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
 
         // One that was just closed, such as by choosing the theme, stays closed.
-        openScreen?.takeIf { it.isShowing }?.let { screen ->
-            val reopen = reopenScreen
+        val screens = openScreens.filter { it.first.isShowing }
+        for ((screen, _) in screens.asReversed())
             screen.dismiss()
-            reopen?.invoke()
-        }
+        for ((_, reopen) in screens)
+            reopen()
         // The page doesn't notice that its dialog is another one.
         val dialogs = pageDialogs.filterKeys { it.isShowing }
         pageDialogs.keys.removeAll(dialogs.keys)
@@ -1400,14 +1430,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** The dialogs of pages, which wait until they're closed, and what shows them again. */
     private val pageDialogs = mutableMapOf<Dialog, () -> Unit>()
 
-    private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, reopen: () -> Unit) {
-        val dialog = create()
+    private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, reopen: () -> Unit) = create().showForPage(onClose, reopen)
+
+    private fun Dialog.showForPage(onClose: () -> Unit, reopen: () -> Unit): Dialog {
+        val dialog = this
         pageDialogs[dialog] = reopen
         dialog.setOnDismissListener {
             if (pageDialogs.remove(dialog) != null)
                 onClose()
         }
         dialog.show()
+        return dialog
     }
 
     private fun dialogTitle(tab: Tab) = "${BrowserStore.hostOf(tab.url)} says"
@@ -1431,6 +1464,359 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 }
             }
             .showForPage({ tab.view?.impl?.selectDropdownClosed(chosen) }) { onTabSelectDropdown(tab, labels, ids, enabled, selectedIndex) }
+    }
+
+    // --- Pickers and permissions of pages ---
+
+    /** Asks for the files of an <input type=file>. MIME types, which can end in a wildcard, or extensions such as .pdf. */
+    override fun onTabFilePicker(tab: Tab, types: Array<String>, multiple: Boolean) {
+        if (pendingFilePickerTab != null) {
+            tab.view?.impl?.filePickerClosed(emptyArray(), IntArray(0))
+            return
+        }
+        val mimeTypes = types.map {
+            if (it.startsWith(".")) MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.drop(1).lowercase()) ?: "*/*" else it.lowercase()
+        }.distinct()
+        val intent = Intent(Intent.ACTION_GET_CONTENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+        when {
+            mimeTypes.isEmpty() || "*/*" in mimeTypes -> intent.type = "*/*"
+            mimeTypes.size == 1 -> intent.type = mimeTypes[0]
+            else -> intent.setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+        }
+        pendingFilePickerTab = tab
+        try {
+            filePicker.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            pendingFilePickerTab = null
+            tab.view?.impl?.filePickerClosed(emptyArray(), IntArray(0))
+            Toast.makeText(this, "No app can pick files", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val tab = pendingFilePickerTab ?: return@registerForActivityResult
+        pendingFilePickerTab = null
+        val data = result.data
+        val uris = mutableListOf<Uri>()
+        if (result.resultCode == RESULT_OK && data != null) {
+            val clip = data.clipData
+            if (clip != null)
+                (0 until clip.itemCount).mapNotNullTo(uris) { clip.getItemAt(it).uri }
+            else
+                data.data?.let { uris.add(it) }
+        }
+        // Files of cloud storage can take a while to open, as they're fetched first.
+        val resolver = applicationContext.contentResolver
+        Thread {
+            val names = mutableListOf<String>()
+            val fds = mutableListOf<Int>()
+            for (uri in uris) {
+                try {
+                    val fd = resolver.openFileDescriptor(uri, "r")?.detachFd() ?: continue
+                    names.add(displayName(uri))
+                    fds.add(fd)
+                } catch (e: Exception) {
+                    android.util.Log.w("Ladybird", "Couldn't open a picked file: $e")
+                }
+            }
+            binding.root.post {
+                val impl = tab.view?.impl
+                if (impl == null)
+                    fds.forEach { ParcelFileDescriptor.adoptFd(it).close() }
+                else
+                    impl.filePickerClosed(names.toTypedArray(), fds.toIntArray())
+                if (fds.size < uris.size)
+                    Toast.makeText(this, "Couldn't open a file", Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    private fun displayName(uri: Uri): String {
+        try {
+            applicationContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0))
+                    return cursor.getString(0)
+            }
+        } catch (e: Exception) {
+            // The name is only nice to have.
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.ifEmpty { null } ?: "file"
+    }
+
+    override fun onTabColorPicker(tab: Tab, color: Int) {
+        var picked: Int? = null
+        var current = color or 0xff000000.toInt()
+        val preview = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(8f)
+                setColor(current)
+                setStroke(dpf(1f).toInt(), getColor(R.color.border))
+            }
+        }
+        val hex = EditText(this).apply {
+            setSingleLine()
+            inputType = EditorInfo.TYPE_CLASS_TEXT or EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            hint = "#rrggbb"
+        }
+        val sliders = mutableListOf<SeekBar>()
+        var updating = false
+        val original = current
+        var didUpdatePage = false
+        fun show(newColor: Int, fromHex: Boolean = false) {
+            current = newColor or 0xff000000.toInt()
+            (preview.background as GradientDrawable).setColor(current)
+            // The page shows the color while it's being picked, as other browsers' pickers do.
+            if (current != original || didUpdatePage) {
+                tab.view?.impl?.colorPickerUpdate(current)
+                didUpdatePage = true
+            }
+            updating = true
+            sliders[0].progress = Color.red(current)
+            sliders[1].progress = Color.green(current)
+            sliders[2].progress = Color.blue(current)
+            if (!fromHex)
+                hex.setText(String.format(java.util.Locale.ROOT, "#%06x", current and 0xffffff))
+            updating = false
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), 0)
+            addView(preview, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+            val grid = GridLayout(context).apply {
+                columnCount = 8
+                setPadding(0, dp(12), 0, dp(4))
+            }
+            for (swatch in COLOR_SWATCHES) {
+                grid.addView(View(context).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(swatch)
+                        setStroke(dpf(1f).toInt(), getColor(R.color.border))
+                    }
+                    contentDescription = String.format(java.util.Locale.ROOT, "#%06x", swatch and 0xffffff)
+                    setOnClickListener { show(swatch) }
+                }, GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED, 1f), GridLayout.spec(GridLayout.UNDEFINED, 1f)).apply {
+                    width = 0
+                    height = dp(30)
+                    setMargins(dp(3), dp(3), dp(3), dp(3))
+                })
+            }
+            addView(grid)
+            for ((index, channel) in listOf("Red", "Green", "Blue").withIndex()) {
+                val slider = SeekBar(context).apply {
+                    max = 255
+                    contentDescription = channel
+                    val tint = ColorStateList.valueOf(intArrayOf(0xffe53935.toInt(), 0xff43a047.toInt(), 0xff1e88e5.toInt())[index])
+                    progressTintList = tint
+                    thumbTintList = tint
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                            if (updating || !fromUser)
+                                return
+                            val r = if (index == 0) value else Color.red(current)
+                            val g = if (index == 1) value else Color.green(current)
+                            val b = if (index == 2) value else Color.blue(current)
+                            show(Color.rgb(r, g, b))
+                        }
+                        override fun onStartTrackingTouch(bar: SeekBar) {}
+                        override fun onStopTrackingTouch(bar: SeekBar) {}
+                    })
+                }
+                sliders.add(slider)
+                addView(slider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
+            }
+            addView(hex)
+        }
+        hex.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(text: Editable) {
+                if (updating)
+                    return
+                val value = text.toString().trim().removePrefix("#")
+                if (value.length == 6)
+                    value.toIntOrNull(16)?.let { show(it, fromHex = true) }
+            }
+            override fun beforeTextChanged(text: CharSequence, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(text: CharSequence, start: Int, before: Int, count: Int) {}
+        })
+        show(current)
+        menuDialog()
+            .setView(android.widget.ScrollView(this).apply { addView(content) })
+            .setPositiveButton(android.R.string.ok) { _, _ -> picked = current }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showForPage({
+                // A canceled picker puts back the color that the page had.
+                if (picked == null && didUpdatePage)
+                    tab.view?.impl?.colorPickerUpdate(original)
+                tab.view?.impl?.colorPickerClosed(picked)
+            }) { onTabColorPicker(tab, current) }
+    }
+
+    /** For an input of type date, month, week, time or datetime-local, in the forms HTML gives their values. */
+    override fun onTabDatePicker(tab: Tab, type: String, value: String, minimum: String, maximum: String) {
+        val close: (String?) -> Unit = { picked -> tab.view?.impl?.datePickerClosed(picked) }
+        if (type == "time") {
+            showTimePicker(value, close)
+            return
+        }
+        showDatePicker(type, value, minimum, maximum) { date ->
+            if (date.isNullOrEmpty() || type != "datetime-local") {
+                close(date)
+                return@showDatePicker
+            }
+            showTimePicker(value.substringAfter('T', "")) { time ->
+                close(if (time.isNullOrEmpty()) time else "${date}T$time")
+            }
+        }
+    }
+
+    private fun parseDate(type: String, value: String): LocalDate? = runCatching {
+        when (type) {
+            "month" -> LocalDate.parse("$value-01")
+            "week" -> {
+                val (year, week) = value.split("-W").map { it.toInt() }
+                LocalDate.of(year, 1, 4).with(IsoFields.WEEK_OF_WEEK_BASED_YEAR, week.toLong()).with(DayOfWeek.MONDAY)
+            }
+            else -> LocalDate.parse(value.take(10))
+        }
+    }.getOrNull()
+
+    private fun formatDate(type: String, date: LocalDate): String = when (type) {
+        "month" -> String.format(java.util.Locale.ROOT, "%04d-%02d", date.year, date.monthValue)
+        "week" -> String.format(java.util.Locale.ROOT, "%04d-W%02d", date.get(IsoFields.WEEK_BASED_YEAR), date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR))
+        else -> String.format(java.util.Locale.ROOT, "%04d-%02d-%02d", date.year, date.monthValue, date.dayOfMonth)
+    }
+
+    /** Answers with the date in the form of the type, an empty string to clear it, or null if nothing was picked. */
+    private fun showDatePicker(type: String, value: String, minimum: String, maximum: String, done: (String?) -> Unit) {
+        val date = parseDate(type, value) ?: LocalDate.now()
+        var picked: String? = null
+        val dialog = DatePickerDialog(this, { _, year, month, day -> picked = formatDate(type, LocalDate.of(year, month + 1, day)) }, date.year, date.monthValue - 1, date.dayOfMonth)
+        val zone = ZoneId.systemDefault()
+        parseDate(type, minimum)?.let { dialog.datePicker.minDate = it.atStartOfDay(zone).toInstant().toEpochMilli() }
+        parseDate(type, maximum)?.let {
+            val last = if (type == "month") it.withDayOfMonth(it.lengthOfMonth()) else if (type == "week") it.plusDays(6) else it
+            dialog.datePicker.maxDate = last.atStartOfDay(zone).toInstant().toEpochMilli()
+        }
+        when (type) {
+            "month" -> dialog.setTitle("Pick a day in the month")
+            "week" -> dialog.setTitle("Pick a day in the week")
+        }
+        dialog.setButton(DialogInterface.BUTTON_NEUTRAL, "Clear") { _, _ -> picked = "" }
+        dialog.showForPage({ done(picked) }) { showDatePicker(type, value, minimum, maximum, done) }
+    }
+
+    /** A time keeps the seconds that it had, which the picker doesn't show. */
+    private fun showTimePicker(value: String, done: (String?) -> Unit) {
+        val parts = value.split(":")
+        val hour = parts.getOrNull(0)?.toIntOrNull()?.takeIf { it in 0..23 }
+        val minute = parts.getOrNull(1)?.take(2)?.toIntOrNull()?.takeIf { it in 0..59 }
+        val seconds = if (hour != null && minute != null && value.length > 5) value.substring(5) else ""
+        val now = LocalTime.now()
+        var picked: String? = null
+        val dialog = TimePickerDialog(this, { _, h, m -> picked = String.format(java.util.Locale.ROOT, "%02d:%02d", h, m) + seconds },
+            hour ?: now.hour, minute ?: now.minute, android.text.format.DateFormat.is24HourFormat(this))
+        dialog.setButton(DialogInterface.BUTTON_NEUTRAL, "Clear") { _, _ -> picked = "" }
+        dialog.showForPage({ done(picked) }) { showTimePicker(value, done) }
+    }
+
+    /** The prompts of pages for permissions, by tab, which the Hub can take back. */
+    private val permissionPrompts = mutableMapOf<Tab, Dialog>()
+
+    /** What a site asks to use, in the words of the prompts. */
+    private fun permissionWords(permission: Int) = when (permission) {
+        WebViewImplementation.PERMISSION_CAMERA -> "camera"
+        WebViewImplementation.PERMISSION_MICROPHONE -> "microphone"
+        WebViewImplementation.PERMISSION_NOTIFICATIONS -> "notifications"
+        else -> "location"
+    }
+
+    /**
+     * The Android permissions that a site's permission needs. The location and the microphone are asked for when a site
+     * first uses them, as the engine says; the camera and notifications as soon as the user allows the site.
+     */
+    private fun androidPermissionsToAskFirst(permission: Int): Array<String> = when (permission) {
+        WebViewImplementation.PERMISSION_CAMERA -> arrayOf(Manifest.permission.CAMERA)
+        WebViewImplementation.PERMISSION_NOTIFICATIONS ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
+        else -> emptyArray()
+    }
+
+    override fun onTabPermissionRequest(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
+        val site = if (origin == "file") "This file" else Uri.parse(origin).host ?: origin
+        val words = permissionWords(permission)
+        var outcome = WebViewImplementation.PROMPT_DISMISSED
+        val builder = menuDialog()
+        if (systemDenied) {
+            builder.setTitle("${words.replaceFirstChar { it.uppercase() }} is off for Ladybird")
+                .setMessage("Android doesn't let Ladybird use your $words, so $site can't have it. You can allow it in Android's settings for Ladybird.")
+                .setPositiveButton("Settings") { _, _ -> openAppSettings() }
+                .setNegativeButton(android.R.string.ok, null)
+        } else {
+            val title = when (permission) {
+                WebViewImplementation.PERMISSION_NOTIFICATIONS -> "Let $site send you notifications?"
+                WebViewImplementation.PERMISSION_GEOLOCATION -> "Let $site know your location?"
+                else -> "Let $site use your $words?"
+            }
+            builder.setTitle(title)
+                .setPositiveButton("Allow") { _, _ -> outcome = WebViewImplementation.PROMPT_ALLOW_ALWAYS }
+                .setNegativeButton("Block") { _, _ -> outcome = WebViewImplementation.PROMPT_BLOCK }
+            // A notification comes when the site isn't open, so allowing it only for now would make no sense.
+            if (permission != WebViewImplementation.PERMISSION_NOTIFICATIONS)
+                builder.setNeutralButton("Only this time") { _, _ -> outcome = WebViewImplementation.PROMPT_ALLOW_ONCE }
+        }
+        lateinit var dialog: Dialog
+        dialog = builder.create().showForPage({
+            if (permissionPrompts[tab] === dialog)
+                permissionPrompts.remove(tab)
+            val allowed = outcome == WebViewImplementation.PROMPT_ALLOW_ALWAYS || outcome == WebViewImplementation.PROMPT_ALLOW_ONCE
+            if (!allowed) {
+                tab.view?.impl?.answerPermissionRequest(answerId, outcome)
+                return@showForPage
+            }
+            // Allowing the site would get it nothing if Android doesn't let the app have the feature either.
+            withAndroidPermission(androidPermissionsToAskFirst(permission)) { granted ->
+                if (!granted)
+                    Toast.makeText(applicationContext, "Ladybird isn't allowed to use your $words", Toast.LENGTH_LONG).show()
+                tab.view?.impl?.answerPermissionRequest(answerId, if (granted) outcome else WebViewImplementation.PROMPT_DISMISSED)
+            }
+        }) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
+        permissionPrompts[tab] = dialog
+    }
+
+    private fun openAppSettings() {
+        runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))) }
+    }
+
+    private val androidPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val then = pendingAndroidPermission ?: return@registerForActivityResult
+        pendingAndroidPermission = null
+        then(result.values.any { it })
+    }
+
+    /** Asks Android for the permissions unless the app has one of them already, then answers whether it has one. */
+    private fun withAndroidPermission(permissions: Array<String>, then: (Boolean) -> Unit) {
+        if (permissions.isEmpty() || permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+            then(true)
+            return
+        }
+        if (pendingAndroidPermission != null) {
+            then(false)
+            return
+        }
+        pendingAndroidPermission = then
+        androidPermissionRequest.launch(permissions)
+    }
+
+    override fun onTabCancelPermissionPrompt(tab: Tab) {
+        val dialog = permissionPrompts.remove(tab) ?: return
+        pageDialogs.remove(dialog)
+        dialog.dismiss()
+    }
+
+    private val locationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        geolocation.onPermissionResult(result.values.any { it })
     }
 
     // --- Downloads ---
@@ -1771,19 +2157,44 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     // --- Menu actions ---
 
+    /** What the page's site is allowed, and how it's connected to: from the icon by the address, and the menu. */
     private fun showPageInfo() {
         val tab = activeTab ?: return
         if (tab.url == Tab.NEW_TAB_URL)
             return
         val secure = tab.url.startsWith("https://")
+        val host = BrowserStore.hostOf(tab.url)
+        val origin = originOf(tab.url)
+        val (rows, refresh) = SettingsPage.rows(this) {
+            val settings = engineSettings
+            if (origin != null && settings.contentBlockingEnabled) {
+                toggle(R.drawable.ic_shield, "Block ads and trackers", "On this site", host !in settings.allowedSites) { block ->
+                    val allowed = engineSettings.allowedSites
+                    settings.setAllowedSites(if (block) allowed - host else allowed + host)
+                    tab.view?.impl?.reload()
+                }
+            }
+            if (origin != null) {
+                val decisions = sitePermissionDecisions().filter { it.origin == origin }.associateBy { it.permission }
+                for (permission in permissionNames) {
+                    val decision = decisions[permission] ?: continue
+                    link(permissionIcon(permission), permissionLabel(permission), decisionLabel(decision.decision)) {
+                        chooseSitePermission(origin, permission, decision.decision)
+                    }
+                }
+            }
+        }
+        settingsRefreshers.add(refresh)
         menuDialog()
             .setIcon(if (secure) R.drawable.ic_lock else R.drawable.ic_info)
-            .setTitle(BrowserStore.hostOf(tab.url))
+            .setTitle(host)
             .setMessage(
-                if (secure) "Connection is secure\n\nYour information (for example, passwords or credit card numbers) is private when it is sent to this site."
-                else "Your connection to this site is not secure\n\nYou should not enter any sensitive information on this site."
+                if (secure) "The connection is secure. What you send this site, such as passwords or card numbers, stays private."
+                else "The connection isn't secure. Don't enter passwords or card numbers on this site."
             )
+            .setView(rows)
             .setPositiveButton(android.R.string.ok, null)
+            .setOnDismissListener { settingsRefreshers.remove(refresh) }
             .show()
     }
 
@@ -1802,60 +2213,169 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
     }
 
-    private fun showSettings() {
-        fun themeName(theme: Int) = when (theme) {
-            WebViewImplementation.COLOR_SCHEME_DARK -> "Dark"
-            WebViewImplementation.COLOR_SCHEME_LIGHT -> "Light"
-            else -> "System default"
+    // --- Settings ---
+
+    /** What shows a change on the settings on screen: their pages, and the page info. */
+    private val settingsRefreshers = mutableListOf<() -> Unit>()
+
+    private fun refreshSettingsPages() = settingsRefreshers.toList().forEach { it() }
+
+    /** Shows a page of settings over what's on screen. [reopen] shows it again when the colors or text sizes change. */
+    private fun openSettingsPage(title: String, emptyText: String? = null, reopen: () -> Unit, build: SettingsPage.Builder.() -> Unit) {
+        val page = SettingsPage(this, isNight, title, emptyText, build)
+        val refresh = { page.refresh() }
+        settingsRefreshers.add(refresh)
+        page.dialog.show()
+        keepScreenOpen(page.dialog, reopen) {
+            settingsRefreshers.remove(refresh)
+            refreshSettingsPages()
         }
-        val settings = engineSettings
-        val blocking = if (settings.contentBlockingEnabled) "On · ${enabledFilterListCount(settings)} lists" else "Off"
-        val dns = settings.dnsServer?.let { dnsServerName(it) } ?: "System DNS"
-        val entries = arrayOf(
-            "Search engine\n${store.searchEngine}",
-            "Theme\n${themeName(store.theme)}",
-            "Desktop site\n${if (store.desktopSiteByDefault) "On" else "Off"}",
-            "Ad & tracker blocking\n$blocking",
-            "Privacy & security\n$dns · Global Privacy Control ${if (settings.globalPrivacyControl) "on" else "off"}",
-            "Tabs\n${unloadTabsName(settings.unloadTabsAfterMinutes)}",
-            "Site settings\nAutoplay: ${autoplayName(settings.autoplayPolicy)}",
-            "Rendering\n${if (store.cpuPainting) "CPU" else "GPU (Vulkan)"}",
-            "Show frame rate\n${if (store.showFrameRate) "On" else "Off"}",
-            "Clear browsing history",
-            "About Ladybird",
-        )
-        val icons = intArrayOf(
-            R.drawable.ic_search, R.drawable.ic_contrast, R.drawable.ic_desktop, R.drawable.ic_shield, R.drawable.ic_privacy,
-            R.drawable.ic_tab, R.drawable.ic_public, R.drawable.ic_memory, R.drawable.ic_speed, R.drawable.ic_delete, R.drawable.ic_info,
-        )
-        val dialog = menuDialog()
-            .setTitle(R.string.settings)
-            .setAdapter(settingsAdapter(settingsRows(entries, icons))) { _, which ->
-                when (which) {
-                    0 -> chooseSearchEngine()
-                    1 -> chooseTheme()
-                    2 -> {
-                        store.desktopSiteByDefault = !store.desktopSiteByDefault
-                        for (t in tabs)
-                            WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
-                        showSettings()
-                    }
-                    3 -> showContentBlockingSettings()
-                    4 -> showPrivacySettings()
-                    5 -> showTabSettings()
-                    6 -> showSiteSettings()
-                    7 -> chooseRenderer()
-                    8 -> {
-                        store.showFrameRate = !store.showFrameRate
-                        updateFrameRateOverlay()
-                        showSettings()
-                    }
-                    9 -> confirmClearHistory()
-                    10 -> showAbout()
+    }
+
+    /** Whether the settings show the advanced ones, which they fold away each time they open. */
+    private var showsAdvancedSettings = false
+    private var versionTaps = 0
+
+    private fun showSettings(advanced: Boolean = false) {
+        showsAdvancedSettings = advanced
+        versionTaps = 0
+        openSettingsPage(getString(R.string.settings), reopen = { showSettings(showsAdvancedSettings) }) {
+            val settings = engineSettings
+
+            header("General")
+            link(R.drawable.ic_search, "Search engine", store.searchEngine) { chooseSearchEngine() }
+            link(R.drawable.ic_contrast, "Theme", themeName(store.theme)) { chooseTheme() }
+            link(R.drawable.ic_play_circle, "Autoplay", autoplayName(settings.autoplayPolicy)) { chooseAutoplay() }
+            toggle(R.drawable.ic_incognito, "Open links from other apps in incognito", checked = store.openExternalLinksInIncognito) {
+                store.openExternalLinksInIncognito = it
+            }
+            toggle(R.drawable.ic_close, "Close tabs on exit", "Start without the tabs of the last time", store.closeTabsOnExit) {
+                store.closeTabsOnExit = it
+                saveTabs()
+            }
+
+            header("Privacy and security")
+            toggle(R.drawable.ic_shield, "Block ads and trackers", null, settings.contentBlockingEnabled) {
+                settings.setContentBlockingEnabled(it)
+            }
+            link(R.drawable.ic_list, "Filter lists", "${enabledFilterListCount(settings)} on · updated daily") { showFilterLists() }
+            toggle(R.drawable.ic_lock, "Use secure connections first", "Use HTTPS, and ask before going on without it", store.httpsFirst) {
+                store.httpsFirst = it
+                nativeSetUpgradesToHttps(it)
+            }
+            toggle(R.drawable.ic_privacy, "Global Privacy Control", "Tell websites not to sell or share your data", settings.globalPrivacyControl) {
+                settings.setGlobalPrivacyControl(it)
+            }
+            val dns = settings.dnsServer
+            link(R.drawable.ic_dns, "DNS server", dns?.let { dnsServerName(it) } ?: "System DNS") { chooseDnsServer() }
+            if (dns != null) {
+                toggle(null, "Check DNSSEC signatures", checked = dns.dnssec) {
+                    settings.setDnsServer(dns.copy(dnssec = it))
                 }
             }
-            .show()
-        keepScreenOpen(dialog) { showSettings() }
+            val permittedSites = sitePermissionDecisions().map { it.origin }.distinct().size
+            link(R.drawable.ic_public, "Site permissions", if (permittedSites == 0) "Camera, microphone, location, notifications" else resources.getQuantityString(R.plurals.sites, permittedSites, permittedSites)) {
+                showSitePermissions()
+            }
+            link(R.drawable.ic_delete, "Clear browsing data", "History, cookies and site data, cached files") { showClearBrowsingData() }
+
+            header("Advanced")
+            if (!showsAdvancedSettings) {
+                link(R.drawable.ic_keyboard_arrow_down, "Show advanced settings", "Sandbox, home network, certificates, new code, tabs") {
+                    showsAdvancedSettings = true
+                    refreshSettingsPages()
+                }
+            } else {
+                toggle(R.drawable.ic_shield, "Sandbox", "Keep pages from your data on this phone", store.sandbox) { store.sandbox = it }
+                toggle(R.drawable.ic_home, "Protect your home network", "Keep websites from devices on your network", store.guardLocalNetwork) {
+                    store.guardLocalNetwork = it
+                }
+                toggle(R.drawable.ic_check_circle, "Require public certificates", "Refuse certificates missing from public logs", store.certificateTransparency) {
+                    store.certificateTransparency = it
+                }
+                toggle(R.drawable.ic_code, "Block new code in pages", "Makes WebAssembly slower", store.forbidNewCode) { store.forbidNewCode = it }
+                if (nativeSupportsMemoryTagging()) {
+                    toggle(R.drawable.ic_memory, "Memory tagging (experimental)", "Closes pages that misuse memory", store.memoryTagging) {
+                        store.memoryTagging = it
+                    }
+                }
+                note("Changes to these take effect when the app is closed and opened again.")
+                link(R.drawable.ic_tab, "Unload tabs you haven't looked at", "${unloadTabsName(settings.unloadTabsAfterMinutes)}. A tab reloads when you return to it.") {
+                    chooseSetting("Unload tabs you haven't looked at", arrayOf("Never", "After 30 minutes", "After 1 hour", "After 2 hours", "After 4 hours", "After 8 hours"),
+                        listOf(0, 30, 60, 120, 240, 480), settings.unloadTabsAfterMinutes) { settings.setUnloadTabsAfterMinutes(it) }
+                }
+            }
+
+            if (store.developerTools) {
+                header("Developer tools")
+                val processes = mapOf("perTab" to "Never", "perOrigin" to "Same subdomain", "perSite" to "Same site")
+                link(R.drawable.ic_memory, "Let tabs share a process", "${processes[settings.tabProcesses] ?: settings.tabProcesses}. Shared processes use less memory, but crash together.") {
+                    chooseSetting("Let tabs share a process", processes.values.toTypedArray(), processes.keys.toList(), settings.tabProcesses) { settings.setTabProcesses(it) }
+                }
+                link(R.drawable.ic_speed, "Rendering", if (store.cpuPainting) "CPU" else "GPU (Vulkan)") { chooseRenderer() }
+                toggle(R.drawable.ic_speed, "Show frame rate", checked = store.showFrameRate) {
+                    store.showFrameRate = it
+                    updateFrameRateOverlay()
+                }
+                link(R.drawable.ic_close, "Hide developer tools") {
+                    store.developerTools = false
+                    refreshSettingsPages()
+                }
+            }
+
+            header("About")
+            link(R.drawable.ic_info, "About Ladybird", "Who makes it, and the licenses") { showAbout() }
+            link(null, "Version", "${BuildConfig.VERSION_NAME} (alpha)") { countVersionTap() }
+        }
+    }
+
+    /** Tapping the version five times shows the developer tools, as on Android itself. */
+    private var versionToast: Toast? = null
+
+    private fun countVersionTap() {
+        fun say(text: String) {
+            // Each message replaces the last, rather than waiting for it to go.
+            versionToast?.cancel()
+            versionToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
+        }
+        if (store.developerTools) {
+            say("The developer tools are on")
+            return
+        }
+        versionTaps++
+        when {
+            versionTaps >= 5 -> {
+                store.developerTools = true
+                say("The developer tools are on")
+                refreshSettingsPages()
+            }
+            versionTaps >= 2 -> say("${5 - versionTaps} more taps for the developer tools")
+        }
+    }
+
+    private fun themeName(theme: Int) = when (theme) {
+        WebViewImplementation.COLOR_SCHEME_DARK -> "Dark"
+        WebViewImplementation.COLOR_SCHEME_LIGHT -> "Light"
+        else -> "System default"
+    }
+
+    /** Asks which of [labels] a setting should be, and gives [onPick] the matching one of [values]. */
+    private fun <T> chooseSetting(title: String, labels: Array<String>, values: List<T>, current: T, onPick: (T) -> Unit) {
+        menuDialog()
+            .setTitle(title)
+            .setSingleChoiceItems(labels, values.indexOf(current)) { dialog, which ->
+                dialog.dismiss()
+                onPick(values[which])
+                refreshSettingsPages()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showAsScreen { chooseSetting(title, labels, values, current, onPick) }
+    }
+
+    private fun chooseAutoplay() {
+        val settings = engineSettings
+        chooseSetting("Autoplay", arrayOf("Allow audio and video", "Allow only muted video", "Block audio and video"),
+            listOf("allow-audio-and-video", "block-audio", "block-audio-and-video"), settings.autoplayPolicy) { settings.setAutoplayPolicy(it) }
     }
 
     /** A dialog that looks like the menu: its surface, hairline border and corners. */
@@ -1867,36 +2387,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         return MaterialAlertDialogBuilder(this).setBackground(background)
     }
-
-    /** A row of the settings: an icon, the setting, and what it's set to, as the menu's rows are laid out. */
-    private class SettingsRow(val icon: Int?, val title: String, val summary: String?)
-
-    private fun settingsAdapter(rows: List<SettingsRow>) = object : BaseAdapter() {
-        override fun getCount() = rows.size
-        override fun getItem(position: Int) = rows[position]
-        override fun getItemId(position: Int) = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val view = convertView ?: layoutInflater.inflate(R.layout.item_settings, parent, false)
-            val row = rows[position]
-            view.findViewById<ImageView>(R.id.settings_item_icon).apply {
-                isVisible = row.icon != null
-                row.icon?.let { setImageResource(it) }
-            }
-            view.findViewById<TextView>(R.id.settings_item_title).text = row.title
-            view.findViewById<TextView>(R.id.settings_item_summary).apply {
-                isVisible = row.summary != null
-                text = row.summary
-            }
-            return view
-        }
-    }
-
-    /** Rows from entries of a title and, after a line break, a summary. */
-    private fun settingsRows(entries: Array<String>, icons: IntArray?) = entries.mapIndexed { index, entry ->
-        SettingsRow(icons?.getOrNull(index), entry.substringBefore('\n'), entry.substringAfter('\n', "").ifEmpty { null })
-    }
-
-    // --- Engine settings: ad blocking, privacy, tabs, site settings ---
 
     private fun enabledFilterListCount(settings: EngineSettings) =
         settings.builtInLists.count { it.value } + settings.subscriptions.count { it.enabled }
@@ -1918,111 +2408,76 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         else -> "Muted only"
     }
 
-    private fun showSettingsList(title: String, entries: Array<String>, icons: IntArray? = null, onBack: () -> Unit = { showSettings() }, onPick: (Int) -> Unit) {
-        val dialog = menuDialog()
-            .setTitle(title)
-            .setAdapter(settingsAdapter(settingsRows(entries, icons))) { _, which -> onPick(which) }
-            .setNegativeButton("Back") { _, _ -> onBack() }
-            .show()
-        keepScreenOpen(dialog) { showSettingsList(title, entries, icons, onBack, onPick) }
-    }
+    // --- Filter lists ---
 
-    private fun showContentBlockingSettings() {
-        val settings = engineSettings
-        val on = settings.contentBlockingEnabled
-        val host = activeTab?.url?.let { BrowserStore.hostOf(it) }?.takeIf { it.isNotEmpty() && activeTab?.isNewTabPage != true }
-        val allowed = settings.allowedSites
-        val entries = mutableListOf(
-            "Block ads and trackers\n${if (on) "On" else "Off"}",
-            "Filter lists\n${enabledFilterListCount(settings)} on · downloaded and updated daily",
-            "Your own filter lists\n${settings.subscriptions.size.let { if (it == 0) "Subscribe to a list by its address" else "$it lists" }}",
-            "Your own filter rules\n${settings.customFilters.lines().count { it.isNotBlank() }.let { if (it == 0) "None" else "$it rules" }}",
-            "Sites where nothing is blocked\n${if (allowed.isEmpty()) "None" else allowed.joinToString(", ")}",
-        )
-        if (host != null)
-            entries.add(if (host in allowed) "Block on $host again" else "Don't block on $host")
-        val icons = intArrayOf(R.drawable.ic_shield, R.drawable.ic_list, R.drawable.ic_download, R.drawable.ic_code, R.drawable.ic_check_circle, R.drawable.ic_public)
-        showSettingsList("Ad & tracker blocking", entries.toTypedArray(), icons) { which ->
-            when (which) {
-                0 -> {
-                    settings.setContentBlockingEnabled(!on)
-                    showContentBlockingSettings()
+    private fun showFilterLists() {
+        openSettingsPage("Filter lists", reopen = { showFilterLists() }) {
+            val settings = engineSettings
+            header("Lists")
+            for ((identifier, name, isLanguage) in EngineSettings.BUILT_IN_LISTS) {
+                toggle(null, if (isLanguage) "Websites in $name" else name, checked = settings.builtInLists[identifier] == true) { on ->
+                    settings.setBuiltInList(identifier, on)
+                    if (on)
+                        settings.downloadFilterLists()
                 }
-                1 -> chooseFilterLists()
-                2 -> showFilterListSubscriptions()
-                3 -> editCustomFilters()
-                4 -> showAllowedSites()
-                5 -> {
-                    settings.setAllowedSites(if (host!! in allowed) allowed - host else allowed + host)
-                    activeTab?.view?.impl?.reload()
-                    showContentBlockingSettings()
+            }
+            note("Downloaded when you turn them on, and updated daily.")
+
+            header("Your own lists")
+            for (subscription in settings.subscriptions) {
+                link(R.drawable.ic_list, subscription.url, if (subscription.enabled) "On" else "Off") { changeSubscription(subscription) }
+            }
+            link(R.drawable.ic_add, "Subscribe to a list…") { subscribeToFilterList() }
+
+            header("Your own rules")
+            val rules = settings.customFilters.lines().count { it.isNotBlank() }
+            link(R.drawable.ic_code, "Your own filter rules", if (rules == 0) "None" else "$rules rules") { editCustomFilters() }
+
+            header("Sites where nothing is blocked")
+            val allowed = settings.allowedSites
+            if (allowed.isEmpty())
+                note("None. To stop blocking on a site, tap the icon by its address.")
+            for (site in allowed) {
+                link(R.drawable.ic_public, site, "Tap to block on it again") {
+                    settings.setAllowedSites(engineSettings.allowedSites - site)
+                    refreshSettingsPages()
                 }
             }
         }
     }
 
-    private fun chooseFilterLists(chosen: BooleanArray? = null) {
+    private fun subscribeToFilterList() {
         val settings = engineSettings
-        val lists = EngineSettings.BUILT_IN_LISTS
-        val current = settings.builtInLists
-        val labels = lists.map { (_, name, isLanguage) -> if (isLanguage) "Websites in $name" else name }.toTypedArray()
-        val original = lists.map { current[it.first] == true }.toBooleanArray()
-        val checked = chosen ?: original.copyOf()
+        promptForText("Subscribe to a filter list", "Address of the list (https://…)", "") { url ->
+            val trimmed = url.trim()
+            val subscriptions = settings.subscriptions
+            if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+                Toast.makeText(this, "The address must start with https://", Toast.LENGTH_LONG).show()
+            } else if (subscriptions.none { it.url == trimmed }) {
+                val identifier = "android-" + Integer.toHexString(trimmed.hashCode()).trimStart('-')
+                settings.setSubscriptions(subscriptions + EngineSettings.Subscription(identifier, trimmed, true))
+                settings.downloadFilterLists()
+            }
+            refreshSettingsPages()
+        }
+    }
+
+    private fun changeSubscription(subscription: EngineSettings.Subscription) {
+        val settings = engineSettings
         menuDialog()
-            .setTitle("Filter lists")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
-            .setPositiveButton("Done") { _, _ ->
-                var addedList = false
-                for (index in lists.indices) {
-                    if (checked[index] == original[index])
-                        continue
-                    settings.setBuiltInList(lists[index].first, checked[index])
-                    addedList = addedList || checked[index]
-                }
-                if (addedList)
+            .setTitle(subscription.url)
+            .setItems(arrayOf(if (subscription.enabled) "Turn off" else "Turn on", "Remove")) { _, action ->
+                val subscriptions = settings.subscriptions
+                settings.setSubscriptions(
+                    if (action == 0) subscriptions.map { if (it.identifier == subscription.identifier) it.copy(enabled = !it.enabled) else it }
+                    else subscriptions.filter { it.identifier != subscription.identifier }
+                )
+                if (action == 0 && !subscription.enabled)
                     settings.downloadFilterLists()
-                showContentBlockingSettings()
+                refreshSettingsPages()
             }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> showContentBlockingSettings() }
-            .showAsScreen { chooseFilterLists(checked) }
-    }
-
-    private fun showFilterListSubscriptions() {
-        val settings = engineSettings
-        val subscriptions = settings.subscriptions
-        val entries = (listOf("Subscribe to a list…") + subscriptions.map { "${it.url}\n${if (it.enabled) "On" else "Off"}" }).toTypedArray()
-        val icons = IntArray(entries.size) { if (it == 0) R.drawable.ic_add else R.drawable.ic_list }
-        showSettingsList("Your own filter lists", entries, icons, { showContentBlockingSettings() }) { which ->
-            if (which == 0) {
-                promptForText("Subscribe to a filter list", "Address of the list (https://…)", "") { url ->
-                    val trimmed = url.trim()
-                    if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
-                        Toast.makeText(this, "The address must start with https://", Toast.LENGTH_LONG).show()
-                    } else if (subscriptions.none { it.url == trimmed }) {
-                        val identifier = "android-" + Integer.toHexString(trimmed.hashCode()).trimStart('-')
-                        settings.setSubscriptions(subscriptions + EngineSettings.Subscription(identifier, trimmed, true))
-                        settings.downloadFilterLists()
-                    }
-                    showFilterListSubscriptions()
-                }
-                return@showSettingsList
-            }
-            val subscription = subscriptions[which - 1]
-            menuDialog()
-                .setTitle(subscription.url)
-                .setItems(arrayOf(if (subscription.enabled) "Turn off" else "Turn on", "Remove")) { _, action ->
-                    val updated = when (action) {
-                        0 -> subscriptions.map { if (it == subscription) it.copy(enabled = !it.enabled) else it }
-                        else -> subscriptions - subscription
-                    }
-                    settings.setSubscriptions(updated)
-                    if (action == 0 && !subscription.enabled)
-                        settings.downloadFilterLists()
-                    showFilterListSubscriptions()
-                }
-                .setNegativeButton(android.R.string.cancel) { _, _ -> showFilterListSubscriptions() }
-                .showAsScreen { showFilterListSubscriptions() }
-        }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showAsScreen { changeSubscription(subscription) }
     }
 
     private fun editCustomFilters() {
@@ -2045,91 +2500,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setView(container)
             .setPositiveButton("Save") { _, _ ->
                 settings.setCustomFilters(field.text.toString().trimEnd())
-                showContentBlockingSettings()
+                refreshSettingsPages()
             }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> showContentBlockingSettings() }
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
-    }
-
-    private fun showAllowedSites() {
-        val settings = engineSettings
-        val sites = settings.allowedSites
-        if (sites.isEmpty()) {
-            Toast.makeText(this, "Nothing is blocked only on sites you add from this menu", Toast.LENGTH_SHORT).show()
-            showContentBlockingSettings()
-            return
-        }
-        showSettingsList("Tap a site to block on it again", sites.toTypedArray(), IntArray(sites.size) { R.drawable.ic_public }, { showContentBlockingSettings() }) { which ->
-            settings.setAllowedSites(sites - sites[which])
-            showAllowedSites()
-        }
-    }
-
-    private fun showAdvancedProtection() {
-        fun onOff(on: Boolean) = if (on) "On" else "Off"
-        class Row(val text: String, val icon: Int, val action: () -> Unit)
-        val rows = listOf(
-            Row("Sandbox\nKeep pages from your data on this phone · ${onOff(store.sandbox)}", R.drawable.ic_shield) {
-                store.sandbox = !store.sandbox
-            },
-            Row("Protect your home network\nKeep websites from devices on your network · ${onOff(store.guardLocalNetwork)}", R.drawable.ic_home) {
-                store.guardLocalNetwork = !store.guardLocalNetwork
-            },
-            Row("Require public certificates\nRefuse certificates missing from public logs · ${onOff(store.certificateTransparency)}", R.drawable.ic_check_circle) {
-                store.certificateTransparency = !store.certificateTransparency
-            },
-            Row("Block new code in pages\nMakes WebAssembly slower · ${onOff(store.forbidNewCode)}", R.drawable.ic_code) {
-                store.forbidNewCode = !store.forbidNewCode
-            },
-            if (nativeSupportsMemoryTagging())
-                Row("Memory tagging (experimental)\nCloses pages that misuse memory · ${onOff(store.memoryTagging)}", R.drawable.ic_memory) {
-                    store.memoryTagging = !store.memoryTagging
-                }
-            else
-                Row("Memory tagging\nThis phone doesn't support it, or has it turned off", R.drawable.ic_memory) {},
-        )
-        val entries = rows.map { it.text }.toTypedArray()
-        showSettingsList("Advanced protection", entries, rows.map { it.icon }.toIntArray(), { showPrivacySettings() }) { which ->
-            rows[which].action()
-            Toast.makeText(this, R.string.takes_effect_on_restart, Toast.LENGTH_SHORT).show()
-            showAdvancedProtection()
-        }
-    }
-
-    private fun showPrivacySettings() {
-        val settings = engineSettings
-        val dns = settings.dnsServer
-        fun onOff(on: Boolean) = if (on) "On" else "Off"
-        class Row(val text: String, val icon: Int, val action: () -> Unit)
-        val rows = mutableListOf(
-            Row("Use secure connections first\nUse HTTPS, and ask before going on without it · ${onOff(store.httpsFirst)}", R.drawable.ic_lock) {
-                store.httpsFirst = !store.httpsFirst
-                nativeSetUpgradesToHttps(store.httpsFirst)
-                showPrivacySettings()
-            },
-            Row("Global Privacy Control\nTell websites not to sell or share your data · ${onOff(settings.globalPrivacyControl)}", R.drawable.ic_privacy) {
-                settings.setGlobalPrivacyControl(!settings.globalPrivacyControl)
-                showPrivacySettings()
-            },
-            Row("Open links from other apps in incognito\n${onOff(store.openExternalLinksInIncognito)}", R.drawable.ic_incognito) {
-                store.openExternalLinksInIncognito = !store.openExternalLinksInIncognito
-                showPrivacySettings()
-            },
-            Row("Advanced protection\nHome network, certificates, new code, memory", R.drawable.ic_shield) { showAdvancedProtection() },
-            Row("Close tabs on exit\nStart without the tabs of the last time · ${onOff(store.closeTabsOnExit)}", R.drawable.ic_close) {
-                store.closeTabsOnExit = !store.closeTabsOnExit
-                saveTabs()
-                showPrivacySettings()
-            },
-            Row("DNS server\n${dns?.let { dnsServerName(it) } ?: "System DNS"}", R.drawable.ic_dns) { chooseDnsServer() },
-        )
-        if (dns != null) {
-            rows.add(Row("Check DNSSEC signatures\n${onOff(dns.dnssec)}", R.drawable.ic_shield) {
-                settings.setDnsServer(dns.copy(dnssec = !dns.dnssec))
-                showPrivacySettings()
-            })
-        }
-        showSettingsList("Privacy & security", rows.map { it.text }.toTypedArray(), rows.map { it.icon }.toIntArray()) { rows[it].action() }
     }
 
     private fun chooseDnsServer() {
@@ -2154,71 +2528,141 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                                 val overTls = port == null || port == 853
                                 settings.setDnsServer(EngineSettings.DnsServer(server, port ?: 853, overTls, current?.dnssec ?: false))
                             }
-                            showPrivacySettings()
+                            refreshSettingsPages()
                         }
                         return@setSingleChoiceItems
                     }
                     else -> settings.setDnsServer(DNS_PRESETS[which - 1].second.copy(dnssec = current?.dnssec ?: false))
                 }
-                showPrivacySettings()
+                refreshSettingsPages()
             }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> showPrivacySettings() }
+            .setNegativeButton(android.R.string.cancel, null)
             .showAsScreen { chooseDnsServer() }
     }
 
-    private fun showTabSettings() {
-        val settings = engineSettings
-        val processes = mapOf("perTab" to "Never", "perOrigin" to "Same subdomain", "perSite" to "Same site")
-        val entries = arrayOf(
-            "Unload tabs you haven't looked at\n${unloadTabsName(settings.unloadTabsAfterMinutes)}. A tab reloads when you return to it.",
-            "Let tabs share a process\n${processes[settings.tabProcesses] ?: settings.tabProcesses}. Shared processes use less memory, but crash together.",
-        )
-        showSettingsList("Tabs", entries, intArrayOf(R.drawable.ic_tab, R.drawable.ic_memory)) { which ->
-            when (which) {
-                0 -> {
-                    val minutes = intArrayOf(0, 30, 60, 120, 240, 480)
-                    val labels = arrayOf("Never", "After 30 minutes", "After 1 hour", "After 2 hours", "After 4 hours", "After 8 hours")
-                    menuDialog()
-                        .setTitle("Unload tabs you haven't looked at")
-                        .setSingleChoiceItems(labels, minutes.indexOf(settings.unloadTabsAfterMinutes)) { dialog, picked ->
-                            dialog.dismiss()
-                            settings.setUnloadTabsAfterMinutes(minutes[picked])
-                            showTabSettings()
-                        }
-                        .setNegativeButton(android.R.string.cancel) { _, _ -> showTabSettings() }
-                        .showAsScreen { showTabSettings() }
-                }
-                1 -> {
-                    val values = processes.keys.toList()
-                    menuDialog()
-                        .setTitle("Let tabs share a process")
-                        .setSingleChoiceItems(processes.values.toTypedArray(), values.indexOf(settings.tabProcesses)) { dialog, picked ->
-                            dialog.dismiss()
-                            settings.setTabProcesses(values[picked])
-                            showTabSettings()
-                        }
-                        .setNegativeButton(android.R.string.cancel) { _, _ -> showTabSettings() }
-                        .showAsScreen { showTabSettings() }
-                }
+    // --- Site permissions ---
+
+    private data class SitePermission(val origin: String, val permission: String, val decision: String)
+
+    /** The decisions the user made for sites, as the Hub keeps them. */
+    private fun sitePermissionDecisions(): List<SitePermission> = runCatching {
+        val array = JSONArray(nativeSitePermissionDecisions())
+        (0 until array.length()).map { index ->
+            val entry = array.getJSONObject(index)
+            SitePermission(entry.getString("origin"), entry.getString("permission"), entry.getString("decision"))
+        }
+    }.getOrDefault(emptyList())
+
+    private val permissionNames = listOf("camera", "microphone", "geolocation", "notifications")
+
+    private fun permissionLabel(permission: String) = when (permission) {
+        "camera" -> "Camera"
+        "microphone" -> "Microphone"
+        "geolocation" -> "Location"
+        "notifications" -> "Notifications"
+        else -> permission
+    }
+
+    private fun permissionIcon(permission: String) = when (permission) {
+        "camera" -> R.drawable.ic_camera
+        "microphone" -> R.drawable.ic_mic
+        "geolocation" -> R.drawable.ic_location
+        "notifications" -> R.drawable.ic_notifications
+        else -> R.drawable.ic_public
+    }
+
+    private fun decisionLabel(decision: String) = when (decision) {
+        "allow" -> "Allowed"
+        "allow-once" -> "Allowed this time"
+        "block" -> "Blocked"
+        else -> "Ask every time"
+    }
+
+    /** A site's origin as the user knows it: without the scheme, unless that's all it has. */
+    private fun siteName(origin: String) = origin.substringAfter("://").ifEmpty { origin }
+
+    /** The origin of a web page's address, written the way the engine writes origins. */
+    private fun originOf(url: String): String? {
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return null
+        val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val port = uri.port.takeIf { it != -1 && it != (if (scheme == "https") 443 else 80) }
+        return "$scheme://$host${port?.let { ":$it" } ?: ""}"
+    }
+
+    private fun showSitePermissions() {
+        openSettingsPage("Site permissions", "Sites that you allow or block the camera, microphone, location or notifications for show here.", { showSitePermissions() }) {
+            val bySite = sitePermissionDecisions().groupBy { it.origin }.toSortedMap(compareBy { siteName(it) })
+            for ((origin, decisions) in bySite) {
+                header(siteName(origin))
+                for (decision in decisions.sortedBy { permissionNames.indexOf(it.permission) })
+                    link(permissionIcon(decision.permission), permissionLabel(decision.permission), decisionLabel(decision.decision)) {
+                        chooseSitePermission(origin, decision.permission, decision.decision)
+                    }
             }
         }
     }
 
-    private fun showSiteSettings() {
-        val settings = engineSettings
-        showSettingsList("Site settings", arrayOf("Autoplay\n${autoplayName(settings.autoplayPolicy)}"), intArrayOf(R.drawable.ic_play_circle)) {
-            val values = arrayOf("allow-audio-and-video", "block-audio", "block-audio-and-video")
-            val labels = arrayOf("Allow audio and video", "Allow only muted video", "Block audio and video")
-            menuDialog()
-                .setTitle("Autoplay")
-                .setSingleChoiceItems(labels, values.indexOf(settings.autoplayPolicy)) { dialog, picked ->
-                    dialog.dismiss()
-                    settings.setAutoplayPolicy(values[picked])
-                    showSiteSettings()
-                }
-                .setNegativeButton(android.R.string.cancel) { _, _ -> showSiteSettings() }
-                .showAsScreen { showSiteSettings() }
+    private fun chooseSitePermission(origin: String, permission: String, current: String) {
+        chooseSetting("${permissionLabel(permission)} on ${siteName(origin)}", arrayOf("Allow", "Block", "Ask every time"), listOf("allow", "block", ""), current) {
+            nativeSetSitePermissionDecision(origin, permission, it)
         }
+    }
+
+    // --- Clearing browsing data ---
+
+    private fun showClearBrowsingData() {
+        val ranges = listOf("Last hour" to 3_600_000L, "Last 24 hours" to 86_400_000L, "Last 7 days" to 604_800_000L, "All time" to 0L)
+        var range = ranges.lastIndex
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(4), dp(8), 0)
+        }
+        val rangeRow = layoutInflater.inflate(R.layout.item_settings, content, false)
+        rangeRow.findViewById<ImageView>(R.id.settings_item_icon).setImageResource(R.drawable.ic_history)
+        rangeRow.findViewById<TextView>(R.id.settings_item_title).text = "Time range"
+        val rangeSummary = rangeRow.findViewById<TextView>(R.id.settings_item_summary)
+        rangeSummary.text = ranges[range].first
+        rangeRow.setOnClickListener {
+            menuDialog()
+                .setTitle("Time range")
+                .setSingleChoiceItems(ranges.map { it.first }.toTypedArray(), range) { dialog, which ->
+                    dialog.dismiss()
+                    range = which
+                    rangeSummary.text = ranges[range].first
+                }
+                .show()
+        }
+        content.addView(rangeRow)
+        fun option(text: String) = CheckBox(this).apply {
+            this.text = text
+            isChecked = true
+            setTextAppearance(R.style.TextAppearance_Ladybird_Body)
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { marginStart = dp(12) }
+            content.addView(this)
+        }
+        val history = option("Browsing history")
+        val siteData = option("Cookies and site data, which signs you out of most sites")
+        val cache = option("Cached images and files")
+        menuDialog()
+            .setTitle("Clear browsing data")
+            .setView(content)
+            .setPositiveButton("Clear") { _, _ ->
+                val span = ranges[range].second
+                val since = if (span == 0L) 0L else System.currentTimeMillis() - span
+                if (history.isChecked) {
+                    if (since == 0L) store.clearHistory() else store.clearHistorySince(since)
+                    if (activeTab?.isNewTabPage == true)
+                        refreshNewTabPage()
+                }
+                if (history.isChecked || siteData.isChecked || cache.isChecked) {
+                    nativeClearBrowsingData(since, history.isChecked, cache.isChecked, siteData.isChecked)
+                    Snackbar.make(binding.content, "Browsing data cleared", Snackbar.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun promptForText(title: String, hint: String, initial: String, onDone: (String) -> Unit) {
@@ -2297,6 +2741,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 for (tab in tabs)
                     tab.discard()
                 activeTab?.let { activateTab(it) }
+                refreshSettingsPages()
                 Snackbar.make(binding.content, "Pages now render on the ${if (cpu) "CPU" else "GPU"}", Snackbar.LENGTH_SHORT).show()
             }
             .showAsScreen { chooseRenderer() }
@@ -2304,41 +2749,18 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun chooseSearchEngine() {
         val names = WebViewImplementation.searchEngineNames()
-        menuDialog()
-            .setTitle("Search engine")
-            .setSingleChoiceItems(names, names.indexOf(store.searchEngine)) { dialog, which ->
-                store.searchEngine = names[which]
-                dialog.dismiss()
-            }
-            .showAsScreen { chooseSearchEngine() }
+        chooseSetting("Search engine", names, names.toList(), store.searchEngine) { store.searchEngine = it }
     }
 
     private fun chooseTheme() {
         val labels = arrayOf("System default", "Light", "Dark")
-        val values = intArrayOf(WebViewImplementation.COLOR_SCHEME_AUTO, WebViewImplementation.COLOR_SCHEME_LIGHT, WebViewImplementation.COLOR_SCHEME_DARK)
-        menuDialog()
-            .setTitle("Theme")
-            .setSingleChoiceItems(labels, values.indexOf(store.theme)) { dialog, which ->
-                dialog.dismiss()
-                if (store.theme != values[which]) {
-                    store.theme = values[which]
-                    applyNightMode()
-                }
+        val values = listOf(WebViewImplementation.COLOR_SCHEME_AUTO, WebViewImplementation.COLOR_SCHEME_LIGHT, WebViewImplementation.COLOR_SCHEME_DARK)
+        chooseSetting("Theme", labels, values, store.theme) {
+            if (store.theme != it) {
+                store.theme = it
+                applyNightMode()
             }
-            .showAsScreen { chooseTheme() }
-    }
-
-    private fun confirmClearHistory() {
-        menuDialog()
-            .setTitle("Clear browsing history?")
-            .setMessage("This clears your history and the most visited sites on the new tab page.")
-            .setPositiveButton("Clear") { _, _ ->
-                store.clearHistory()
-                if (activeTab?.isNewTabPage == true)
-                    refreshNewTabPage()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        }
     }
 
     // --- History, bookmarks and downloads screens ---
@@ -2494,26 +2916,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.setOnShowListener { root.postDelayed(ticker, 1000) }
         }
         dialog.show()
-        keepScreenOpen(dialog) { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString()) }
+        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString()) })
     }
 
     // --- Screens that are dialogs ---
 
-    /** The list or the settings on screen, and what shows it again. */
-    private var openScreen: Dialog? = null
-    private var reopenScreen: (() -> Unit)? = null
+    /** The lists, settings and choices on screen, the one on top last, each with what shows it again. */
+    private val openScreens = mutableListOf<Pair<Dialog, () -> Unit>>()
 
     private fun MaterialAlertDialogBuilder.showAsScreen(reopen: () -> Unit) = keepScreenOpen(show(), reopen)
 
     /** Has [reopen] show [dialog] again when the colors or text sizes it was made with change. */
-    private fun keepScreenOpen(dialog: Dialog, reopen: () -> Unit) {
-        openScreen = dialog
-        reopenScreen = reopen
+    private fun keepScreenOpen(dialog: Dialog, reopen: () -> Unit, onClosed: (() -> Unit)? = null) {
+        openScreens.add(dialog to reopen)
         dialog.setOnDismissListener {
-            if (openScreen === dialog) {
-                openScreen = null
-                reopenScreen = null
-            }
+            openScreens.removeAll { it.first === dialog }
+            onClosed?.invoke()
         }
     }
 
@@ -2606,6 +3024,67 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private val hubDownloadsAnnounced = mutableSetOf<Long>()
 
+    /** One of Geolocation's REQUEST_* kinds, with the ID of the request or watch. */
+    private fun onGeolocationRequest(kind: Int, id: Long) {
+        when (kind) {
+            Geolocation.REQUEST_START -> geolocation.start()
+            Geolocation.REQUEST_POSITION -> geolocation.requestPosition(id)
+            Geolocation.REQUEST_CANCEL_POSITION -> geolocation.cancelPositionRequest(id)
+            Geolocation.REQUEST_WATCH -> geolocation.startWatching(id)
+            Geolocation.REQUEST_STOP_WATCHING -> geolocation.stopWatching(id)
+        }
+    }
+
+    private fun locationAuthorization(): Int = geolocation.authorization
+
+    /** WebView::MicrophoneAuthorization: 0 not asked yet, 1 authorized, 2 denied. */
+    private fun microphoneAuthorization(): Int = when {
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> 1
+        microphoneDeniedThisSession -> 2
+        else -> 0
+    }
+
+    /** A site that the user allowed the microphone starts to capture, which Android must allow the app as well. */
+    private fun onMicrophoneAuthorizationRequest() {
+        withAndroidPermission(arrayOf(Manifest.permission.RECORD_AUDIO)) { granted ->
+            if (!granted)
+                microphoneDeniedThisSession = true
+            val activity = current ?: this
+            reportedMicrophoneAuthorization = activity.microphoneAuthorization()
+            activity.nativeMicrophoneAuthorizationChanged(reportedMicrophoneAuthorization)
+        }
+    }
+
+    private val siteNotifications: SiteNotifications
+        get() = sharedSiteNotifications ?: SiteNotifications(applicationContext) { id, event ->
+            current?.nativeNotificationEvent(id, event)
+        }.also { sharedSiteNotifications = it }
+
+    private fun onShowNotification(id: Long, replaces: Long, title: String, body: String, attribution: String, silent: Int, renotify: Boolean, pixels: IntArray?, width: Int, height: Int) {
+        val icon = pixels?.let { Bitmap.createBitmap(it, width, height, Bitmap.Config.ARGB_8888) }
+        siteNotifications.show(id, replaces, title, body, attribution, silent, renotify, icon)
+    }
+
+    private fun onCloseNotification(id: Long) = siteNotifications.close(id)
+
+    private val geolocation: Geolocation
+        get() = sharedGeolocation ?: Geolocation(applicationContext, object : Geolocation.Callbacks {
+            override fun onAuthorizationChanged(authorization: Int) {
+                current?.nativeGeolocationAuthorizationChanged(authorization)
+            }
+            override fun onPosition(id: Long, values: DoubleArray) {
+                current?.nativeGeolocationPosition(id, values)
+            }
+            override fun onError(id: Long, type: Int, message: String) {
+                current?.nativeGeolocationError(id, type, message)
+            }
+            override fun requestPermission(): Boolean {
+                val activity = current ?: return false
+                activity.locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                return true
+            }
+        }).also { sharedGeolocation = it }
+
     private external fun initNativeCode(
         nativeLibraryDir: String, resourceDir: String, dataDir: String, cacheDir: String, downloadsDir: String,
         certificatesPath: String, tag: String, timerService: TimerExecutorService, darkMode: Boolean
@@ -2614,9 +3093,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun setDarkMode(dark: Boolean)
     private external fun nativeSettingsJson(): String
     private external fun nativeUpdateSettings(changes: String)
+    private external fun nativeSitePermissionDecisions(): String
+    private external fun nativeSetSitePermissionDecision(origin: String, permission: String, decision: String)
+    private external fun nativeClearBrowsingData(sinceMilliseconds: Long, history: Boolean, cachedFiles: Boolean, siteData: Boolean)
     private external fun nativePauseAllMedia(resumeLater: Boolean)
     private external fun nativeSetUpgradesToHttps(upgrades: Boolean)
     private external fun nativeResumePausedMedia()
+    private external fun nativeGeolocationAuthorizationChanged(authorization: Int)
+    private external fun nativeMicrophoneAuthorizationChanged(authorization: Int)
+    private external fun nativeNotificationEvent(id: Long, event: Int)
+    private external fun nativeGeolocationPosition(id: Long, values: DoubleArray)
+    private external fun nativeGeolocationError(id: Long, type: Int, message: String)
 
     /** The engine's own settings, which the Hub keeps, as on desktop. */
     private val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }
@@ -2639,6 +3126,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** The activity on screen. It's cleared when that is destroyed. */
         @SuppressLint("StaticFieldLeak")
         private var current: LadybirdActivity? = null
+        @SuppressLint("StaticFieldLeak") // It only holds the application's context.
+        private var sharedGeolocation: Geolocation? = null
+        @SuppressLint("StaticFieldLeak") // It only holds the application's context.
+        private var sharedSiteNotifications: SiteNotifications? = null
+        /** What waits for the user to answer Android's prompt for a permission. */
+        private var pendingAndroidPermission: ((Boolean) -> Unit)? = null
+        /** The user turned the app away from the microphone. Android may not ask them again, so the app doesn't. */
+        private var microphoneDeniedThisSession = false
+        private var reportedMicrophoneAuthorization = -1
+        /** The tab whose page waits for the files that the user picks. */
+        private var pendingFilePickerTab: Tab? = null
+
+        /** The colors that the color picker offers, as Material's palette has them, then grays. */
+        private val COLOR_SWATCHES = intArrayOf(
+            0xfff44336.toInt(), 0xffe91e63.toInt(), 0xff9c27b0.toInt(), 0xff673ab7.toInt(),
+            0xff3f51b5.toInt(), 0xff2196f3.toInt(), 0xff03a9f4.toInt(), 0xff00bcd4.toInt(),
+            0xff009688.toInt(), 0xff4caf50.toInt(), 0xff8bc34a.toInt(), 0xffcddc39.toInt(),
+            0xffffeb3b.toInt(), 0xffffc107.toInt(), 0xffff9800.toInt(), 0xffff5722.toInt(),
+            0xff795548.toInt(), 0xff607d8b.toInt(), 0xff000000.toInt(), 0xff424242.toInt(),
+            0xff9e9e9e.toInt(), 0xffe0e0e0.toInt(), 0xfff5f5f5.toInt(), 0xffffffff.toInt(),
+        )
 
         private external fun nativeSupportsMemoryTagging(): Boolean
         private external fun nativeSetEnvironment(name: String, value: String?)

@@ -42,6 +42,11 @@ static struct {
     jmethodID on_request_confirm;
     jmethodID on_request_prompt;
     jmethodID on_request_select_dropdown;
+    jmethodID on_request_file_picker;
+    jmethodID on_request_color_picker;
+    jmethodID on_request_date_picker;
+    jmethodID on_request_permission;
+    jmethodID on_cancel_permission_prompt;
     jmethodID on_web_content_crashed;
     jmethodID on_discard_requested;
     jmethodID on_find_in_page;
@@ -78,6 +83,11 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_request_confirm = get("onRequestConfirm", "(Ljava/lang/String;)V");
     s_methods.on_request_prompt = get("onRequestPrompt", "(Ljava/lang/String;Ljava/lang/String;)V");
     s_methods.on_request_select_dropdown = get("onRequestSelectDropdown", "([Ljava/lang/String;[I[ZI)V");
+    s_methods.on_request_file_picker = get("onRequestFilePicker", "([Ljava/lang/String;Z)V");
+    s_methods.on_request_color_picker = get("onRequestColorPicker", "(I)V");
+    s_methods.on_request_date_picker = get("onRequestDatePicker", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+    s_methods.on_request_permission = get("onRequestPermission", "(JILjava/lang/String;Z)V");
+    s_methods.on_cancel_permission_prompt = get("onCancelPermissionPrompt", "()V");
     s_methods.on_web_content_crashed = get("onWebContentCrashed", "()V");
     s_methods.on_discard_requested = get("onDiscardRequested", "()V");
     s_methods.on_find_in_page = get("onFindInPageResult", "(II)V");
@@ -267,6 +277,31 @@ void RemoteViewAndroid::prompt_closed(Optional<Utf16String> response)
 void RemoteViewAndroid::select_dropdown_closed(Optional<u32> item_id)
 {
     HubConnection::the().async_view_select_dropdown_closed(m_view_id, item_id);
+}
+
+void RemoteViewAndroid::file_picker_closed(Vector<Web::HTML::SelectedFile> files)
+{
+    HubConnection::the().async_view_file_picker_closed(m_view_id, move(files));
+}
+
+void RemoteViewAndroid::color_picker_update(Color color)
+{
+    HubConnection::the().async_view_color_picker_update(m_view_id, color, Web::HTML::ColorPickerUpdateState::Update);
+}
+
+void RemoteViewAndroid::color_picker_closed(Optional<Color> color)
+{
+    HubConnection::the().async_view_color_picker_update(m_view_id, color, Web::HTML::ColorPickerUpdateState::Closed);
+}
+
+void RemoteViewAndroid::date_picker_closed(Optional<Utf16String> value)
+{
+    HubConnection::the().async_view_date_picker_closed(m_view_id, move(value));
+}
+
+void RemoteViewAndroid::answer_permission_request(u64 answer_id, Web::Permissions::PromptOutcome outcome)
+{
+    HubConnection::the().async_view_answer_permission_request(m_view_id, answer_id, outcome);
 }
 
 void RemoteViewAndroid::commit_text(Utf16String const& text)
@@ -775,6 +810,84 @@ void RemoteViewAndroid::did_request_select_dropdown(Vector<Web::HTML::SelectItem
     jenv->DeleteLocalRef(jids);
     jenv->DeleteLocalRef(jenabled);
     jenv->DeleteLocalRef(string_class);
+}
+
+static jobjectArray java_string_array(JavaEnvironment& env, Vector<String> const& strings)
+{
+    auto* jenv = env.get();
+    auto string_class = jenv->FindClass("java/lang/String");
+    auto array = jenv->NewObjectArray(strings.size(), string_class, nullptr);
+    for (size_t i = 0; i < strings.size(); ++i) {
+        auto jstring = env.jstring_from_ak_string(strings[i]);
+        jenv->SetObjectArrayElement(array, i, jstring);
+        jenv->DeleteLocalRef(jstring);
+    }
+    jenv->DeleteLocalRef(string_class);
+    return array;
+}
+
+void RemoteViewAndroid::did_request_file_picker(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)
+{
+    // MIME types as Android's pickers take them. Kotlin turns the extensions, which start with a dot, into MIME types.
+    Vector<String> types;
+    for (auto const& filter : accepted_file_types.filters) {
+        filter.visit(
+            [&](Web::HTML::FileFilter::FileType type) {
+                switch (type) {
+                case Web::HTML::FileFilter::FileType::Audio:
+                    types.append("audio/*"_string);
+                    break;
+                case Web::HTML::FileFilter::FileType::Image:
+                    types.append("image/*"_string);
+                    break;
+                case Web::HTML::FileFilter::FileType::Video:
+                    types.append("video/*"_string);
+                    break;
+                }
+            },
+            [&](Web::HTML::FileFilter::MimeType const& mime_type) { types.append(mime_type.value.to_utf8()); },
+            [&](Web::HTML::FileFilter::Extension const& extension) { types.append(MUST(String::formatted(".{}", extension.value))); });
+    }
+
+    JavaEnvironment env(global_vm);
+    auto jtypes = java_string_array(env, types);
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_request_file_picker, jtypes, static_cast<jboolean>(allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes));
+    env.get()->DeleteLocalRef(jtypes);
+}
+
+void RemoteViewAndroid::did_request_color_picker(Color current_color)
+{
+    call_java(s_methods.on_request_color_picker, static_cast<jint>(current_color.with_alpha(255).value()));
+}
+
+void RemoteViewAndroid::did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)
+{
+    JavaEnvironment env(global_vm);
+    jstring strings[] = {
+        env.jstring_from_ak_string(input_type.to_utf8()),
+        env.jstring_from_ak_string(value.to_utf8()),
+        env.jstring_from_ak_string(minimum.to_utf8()),
+        env.jstring_from_ak_string(maximum.to_utf8()),
+    };
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_request_date_picker, strings[0], strings[1], strings[2], strings[3]);
+    for (auto string : strings)
+        env.get()->DeleteLocalRef(string);
+}
+
+// Permission names, mirrored in LadybirdActivity.kt.
+void RemoteViewAndroid::did_request_permission(u64 answer_id, WebView::PermissionPromptRequest const& request)
+{
+    auto origin = request.is_file ? "file"_string : request.top_level_origin.serialize();
+    JavaEnvironment env(global_vm);
+    auto jorigin = env.jstring_from_ak_string(origin);
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_request_permission, static_cast<jlong>(answer_id), static_cast<jint>(request.name), jorigin,
+        static_cast<jboolean>(request.kind == WebView::PermissionPromptKind::SystemDeniedNotice));
+    env.get()->DeleteLocalRef(jorigin);
+}
+
+void RemoteViewAndroid::did_cancel_permission_prompt()
+{
+    call_java(s_methods.on_cancel_permission_prompt);
 }
 
 void RemoteViewAndroid::did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count)

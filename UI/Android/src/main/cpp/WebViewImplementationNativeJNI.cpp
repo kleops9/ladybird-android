@@ -10,6 +10,7 @@
 #include "RemoteViewAndroid.h"
 #include <AK/AllOf.h>
 #include <AK/CharacterTypes.h>
+#include <LibIPC/File.h>
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/URL.h>
@@ -378,6 +379,60 @@ LADYBIRD_JNI(void, nativeSelectDropdownClosed, JNIEnv*, jobject, jlong instance,
     if (selected_id >= 0)
         value = static_cast<u32>(selected_id);
     view_from(instance).select_dropdown_closed(value);
+}
+
+// NB: Not through UTF-8, as JNI's form of it differs from the standard one.
+static Utf16String utf16_string_from_jstring(JNIEnv* env, jstring string)
+{
+    auto length = env->GetStringLength(string);
+    Vector<char16_t> code_units;
+    code_units.resize(length);
+    env->GetStringRegion(string, 0, length, reinterpret_cast<jchar*>(code_units.data()));
+    return Utf16String::from_utf16({ code_units.data(), code_units.size() });
+}
+
+// The files' names and their file descriptors, which this takes over. The Hub reads them.
+LADYBIRD_JNI(void, nativeFilePickerClosed, JNIEnv* env, jobject, jlong instance, jobjectArray names, jintArray fds)
+{
+    auto count = env->GetArrayLength(fds);
+    Vector<jint> descriptors;
+    descriptors.resize(count);
+    env->GetIntArrayRegion(fds, 0, count, descriptors.data());
+
+    Vector<Web::HTML::SelectedFile> files;
+    for (jsize i = 0; i < count; ++i) {
+        auto name = static_cast<jstring>(env->GetObjectArrayElement(names, i));
+        files.empend(utf16_string_from_jstring(env, name), IPC::File::adopt_fd(descriptors[i]));
+        env->DeleteLocalRef(name);
+    }
+    view_from(instance).file_picker_closed(move(files));
+}
+
+LADYBIRD_JNI(void, nativeColorPickerUpdate, JNIEnv*, jobject, jlong instance, jint argb)
+{
+    view_from(instance).color_picker_update(Color::from_bgra(static_cast<u32>(argb) | 0xff000000));
+}
+
+LADYBIRD_JNI(void, nativeColorPickerClosed, JNIEnv*, jobject, jlong instance, jboolean picked, jint argb)
+{
+    Optional<Color> color;
+    if (picked)
+        color = Color::from_bgra(static_cast<u32>(argb) | 0xff000000);
+    view_from(instance).color_picker_closed(color);
+}
+
+LADYBIRD_JNI(void, nativeDatePickerClosed, JNIEnv* env, jobject, jlong instance, jstring value)
+{
+    Optional<Utf16String> picked;
+    if (value)
+        picked = utf16_string_from_jstring(env, value);
+    view_from(instance).date_picker_closed(move(picked));
+}
+
+// Outcomes as Web::Permissions::PromptOutcome has them.
+LADYBIRD_JNI(void, nativeAnswerPermissionRequest, JNIEnv*, jobject, jlong instance, jlong answer_id, jint outcome)
+{
+    view_from(instance).answer_permission_request(static_cast<u64>(answer_id), static_cast<Web::Permissions::PromptOutcome>(outcome));
 }
 
 LADYBIRD_JNI(void, nativeFindInPage, JNIEnv* env, jobject, jlong instance, jstring query)

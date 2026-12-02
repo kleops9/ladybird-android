@@ -325,6 +325,104 @@ void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntPoint, i32
     FOR_VIEW(view_id, did_request_select_dropdown(items));
 }
 
+void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)
+{
+    auto* view = RemoteViewAndroid::find(view_id);
+    if (!view) {
+        async_view_file_picker_closed(view_id, {});
+        return;
+    }
+    view->did_request_file_picker(accepted_file_types, allow_multiple_files);
+}
+
+void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
+{
+    auto* view = RemoteViewAndroid::find(view_id);
+    if (!view) {
+        async_view_color_picker_update(view_id, {}, Web::HTML::ColorPickerUpdateState::Closed);
+        return;
+    }
+    view->did_request_color_picker(current_color);
+}
+
+void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum)
+{
+    auto* view = RemoteViewAndroid::find(view_id);
+    if (!view) {
+        async_view_date_picker_closed(view_id, {});
+        return;
+    }
+    view->did_request_date_picker(input_type, value, minimum, maximum);
+}
+
+void HubConnection::view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request)
+{
+    auto* view = RemoteViewAndroid::find(view_id);
+    if (!view) {
+        async_view_answer_permission_request(view_id, answer_id, Web::Permissions::PromptOutcome::Cancelled);
+        return;
+    }
+    view->did_request_permission(answer_id, request);
+}
+
+void HubConnection::view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest)
+{
+    FOR_VIEW(view_id, did_cancel_permission_prompt());
+}
+
+// Notifications are Android's, which LadybirdActivity.kt posts and reports on.
+void HubConnection::notification_show(u64 id, u64, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon)
+{
+    AndroidApplication::show_notification(id, replaces, data, attribution, icon);
+}
+
+void HubConnection::notification_close(u64 id)
+{
+    AndroidApplication::close_notification(id);
+}
+
+void HubConnection::app_focus_view_from_notification(u64 view_id)
+{
+    FOR_VIEW(view_id, did_request_activation());
+}
+
+void HubConnection::app_open_url_in_new_tab_from_notification(URL::URL url, Optional<u64>, WebView::IsPrivate is_private)
+{
+    AndroidApplication::open_url_in_new_tab(url.to_string(), true, is_private == WebView::IsPrivate::Yes);
+}
+
+// Asks the user to let the app use the microphone, once a site they allowed it starts to capture.
+void HubConnection::microphone_request_authorization()
+{
+    AndroidApplication::request_microphone_authorization();
+}
+
+// The location comes from Android's LocationManager, which LadybirdActivity.kt asks.
+void HubConnection::geolocation_start()
+{
+    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::Start, 0);
+}
+
+void HubConnection::geolocation_request_position(u64 id)
+{
+    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::Position, id);
+}
+
+void HubConnection::geolocation_cancel_position_request(u64 id)
+{
+    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::CancelPosition, id);
+}
+
+void HubConnection::geolocation_start_watching(u64 id)
+{
+    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::Watch, id);
+}
+
+void HubConnection::geolocation_stop_watching(u64 id)
+{
+    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::StopWatching, id);
+}
+
 // The UI has no prompts for passkeys and security keys, so it answers that the user chose none. Without an answer, the
 // page would wait for one.
 void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind, String, Vector<Utf16String>)

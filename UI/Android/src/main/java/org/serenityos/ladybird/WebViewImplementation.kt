@@ -107,6 +107,39 @@ class WebViewImplementation(private val view: WebView) {
     fun promptClosed(response: String?) = nativePromptClosed(nativeInstance, response)
     fun selectDropdownClosed(id: Int) = nativeSelectDropdownClosed(nativeInstance, id)
 
+    /** The files the user chose, by name, and their file descriptors, which this takes over. */
+    fun filePickerClosed(names: Array<String>, fds: IntArray) {
+        if (!isInitialized) {
+            fds.forEach { android.os.ParcelFileDescriptor.adoptFd(it).close() }
+            return
+        }
+        nativeFilePickerClosed(nativeInstance, names, fds)
+    }
+
+    /** Shows the page the color that the user is picking, which fires its input events. */
+    fun colorPickerUpdate(color: Int) {
+        if (isInitialized)
+            nativeColorPickerUpdate(nativeInstance, color)
+    }
+
+    /** The color the user picked, as an ARGB color, or null if they picked none. */
+    fun colorPickerClosed(color: Int?) {
+        if (isInitialized)
+            nativeColorPickerClosed(nativeInstance, color != null, color ?: 0)
+    }
+
+    /** The value in the form the input takes, an empty one to clear it, or null if the user picked nothing. */
+    fun datePickerClosed(value: String?) {
+        if (isInitialized)
+            nativeDatePickerClosed(nativeInstance, value)
+    }
+
+    /** One of the PROMPT_* outcomes. */
+    fun answerPermissionRequest(answerId: Long, outcome: Int) {
+        if (isInitialized)
+            nativeAnswerPermissionRequest(nativeInstance, answerId, outcome)
+    }
+
     // Functions called from native code. These need block bodies: an expression body returning `Unit?`
     // compiles to a method returning Object, which doesn't match the "...V" signatures JNI looks up.
     fun invalidateLayout() {
@@ -213,6 +246,26 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onRequestSelectDropdown(labels, ids, enabled, selectedIndex) ?: selectDropdownClosed(-1)
     }
 
+    fun onRequestFilePicker(types: Array<String>, multiple: Boolean) {
+        view.client?.onRequestFilePicker(types, multiple) ?: filePickerClosed(emptyArray(), IntArray(0))
+    }
+
+    fun onRequestColorPicker(color: Int) {
+        view.client?.onRequestColorPicker(color) ?: colorPickerClosed(null)
+    }
+
+    fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String) {
+        view.client?.onRequestDatePicker(type, value, minimum, maximum) ?: datePickerClosed(null)
+    }
+
+    fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
+        view.client?.onRequestPermission(answerId, permission, origin, systemDenied) ?: answerPermissionRequest(answerId, PROMPT_CANCELLED)
+    }
+
+    fun onCancelPermissionPrompt() {
+        view.client?.onCancelPermissionPrompt()
+    }
+
     fun onWebContentCrashed() {
         view.client?.onWebContentCrashed()
     }
@@ -252,6 +305,11 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeConfirmClosed(instance: Long, accepted: Boolean)
     private external fun nativePromptClosed(instance: Long, response: String?)
     private external fun nativeSelectDropdownClosed(instance: Long, id: Int)
+    private external fun nativeFilePickerClosed(instance: Long, names: Array<String>, fds: IntArray)
+    private external fun nativeColorPickerUpdate(instance: Long, color: Int)
+    private external fun nativeColorPickerClosed(instance: Long, picked: Boolean, color: Int)
+    private external fun nativeDatePickerClosed(instance: Long, value: String?)
+    private external fun nativeAnswerPermissionRequest(instance: Long, answerId: Long, outcome: Int)
     private external fun nativePinch(instance: Long, focusX: Float, focusY: Float, scaleDelta: Float, continuesGesture: Boolean)
     private external fun nativeFindInPage(instance: Long, query: String)
     private external fun nativeFindInPageNext(instance: Long)
@@ -283,6 +341,17 @@ class WebViewImplementation(private val view: WebView) {
         const val CONTEXT_MENU_LINK = 1
         const val CONTEXT_MENU_IMAGE = 2
         const val CONTEXT_MENU_EDITABLE = 3
+
+        // Web::Permissions::PermissionName and PromptOutcome.
+        const val PERMISSION_CAMERA = 0
+        const val PERMISSION_GEOLOCATION = 1
+        const val PERMISSION_MICROPHONE = 2
+        const val PERMISSION_NOTIFICATIONS = 3
+        const val PROMPT_ALLOW_ALWAYS = 0
+        const val PROMPT_ALLOW_ONCE = 1
+        const val PROMPT_BLOCK = 2
+        const val PROMPT_DISMISSED = 3
+        const val PROMPT_CANCELLED = 5
 
         const val COLOR_SCHEME_AUTO = 0
         const val COLOR_SCHEME_DARK = 1

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The switches of settings take their colors from here, not from the theme, which can still have those of before a
+     change to or from dark mode when the settings are made again for it. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@color/on_accent" android:state_checked="true" />
+    <item android:color="@color/text_secondary" />
+</selector>

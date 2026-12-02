@@ -50,6 +50,11 @@ public:
     void confirm_closed(bool accepted);
     void prompt_closed(Optional<Utf16String> response);
     void select_dropdown_closed(Optional<u32> item_id);
+    void file_picker_closed(Vector<Web::HTML::SelectedFile>);
+    void color_picker_update(Color);
+    void color_picker_closed(Optional<Color>);
+    void date_picker_closed(Optional<Utf16String> value);
+    void answer_permission_request(u64 answer_id, Web::Permissions::PromptOutcome);
     void commit_text(Utf16String const& text);
     void paste();
     void select_all();
@@ -99,6 +104,11 @@ public:
     void did_request_confirm(Utf16String const&);
     void did_request_prompt(Utf16String const&, Utf16String const& default_value);
     void did_request_select_dropdown(Vector<Web::HTML::SelectItem> const&);
+    void did_request_file_picker(Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles);
+    void did_request_color_picker(Color current_color);
+    void did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum);
+    void did_request_permission(u64 answer_id, WebView::PermissionPromptRequest const&);
+    void did_cancel_permission_prompt();
     void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count);
     void did_crash();
     void did_request_discard();

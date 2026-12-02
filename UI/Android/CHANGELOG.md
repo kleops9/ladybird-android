@@ -7,6 +7,20 @@ made.
 
 ## Unreleased
 
+### Added
+- Sound plays on when you leave the app or turn the screen off, with controls in the notification and on the lock
+  screen.
+- Videos play in full screen, and go on in a small window when you leave the app (picture-in-picture).
+- WebGL, which pages use for 3D graphics and maps.
+- Print or save as PDF, from the menu. It needs Android's Print Spooler, which some phones have turned off.
+- Add to home screen, from the menu: an icon that opens the page.
+
+### Security
+- Sound, the microphone and the camera run in the sandbox too.
+
+### Fixed
+- History's Clear button erased all history at once. It now asks what to clear, and from when.
+
 ## 0.2.0 (2026-12-02)
 
 ### Added

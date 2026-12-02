@@ -670,7 +670,8 @@ public:
         Visible,
         Full,
     };
-    NonnullRefPtr<Core::Promise<LexicalPath>> take_screenshot(ScreenshotType);
+    // Saves the picture to the given path, or else where the user chooses, as a download.
+    NonnullRefPtr<Core::Promise<LexicalPath>> take_screenshot(ScreenshotType, Optional<LexicalPath> destination = {});
     void take_and_save_screenshot(ScreenshotType);
     void save_screenshot(Gfx::Bitmap const&);
     NonnullRefPtr<Core::Promise<LexicalPath>> take_dom_node_screenshot(Web::UniqueNodeID);
@@ -1222,6 +1223,7 @@ protected:
     RefPtr<Core::Timer> m_repeated_crash_timer;
 
     RefPtr<Core::Promise<LexicalPath>> m_pending_screenshot;
+    Optional<LexicalPath> m_pending_screenshot_destination;
     RefPtr<Core::Promise<String>> m_pending_info_request;
 
     u64 m_next_webdriver_user_prompt_request_id { 0 };

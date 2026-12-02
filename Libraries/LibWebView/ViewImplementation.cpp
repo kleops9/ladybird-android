@@ -5625,7 +5625,7 @@ static ErrorOr<void> write_screenshot_to_path(ReadonlyBytes encoded, LexicalPath
     return {};
 }
 
-static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap const* bitmap)
+static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap const* bitmap, Optional<LexicalPath> chosen_destination = {})
 {
     if (!bitmap)
         return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("Failed to take a screenshot"));
@@ -5635,7 +5635,9 @@ static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap co
     if (encoded.is_error())
         return Core::Promise<LexicalPath>::rejected(encoded.release_error());
 
-    auto destination = [] {
+    auto destination = [&] {
+        if (chosen_destination.has_value())
+            return Core::Promise<LexicalPath>::resolved(chosen_destination.release_value());
         if (auto const& screenshot_path = Application::browser_options().screenshot_path; screenshot_path.has_value())
             return Core::Promise<LexicalPath>::resolved(LexicalPath { *screenshot_path });
 
@@ -5672,7 +5674,7 @@ static void report_saved_screenshot(Core::Promise<LexicalPath>& screenshot)
         });
 }
 
-NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(ScreenshotType type)
+NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(ScreenshotType type, Optional<LexicalPath> destination)
 {
     if (m_pending_screenshot) {
         // For simplicity, only allow taking one screenshot at a time for now. Revisit if we need
@@ -5686,7 +5688,7 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(Sc
         if (auto frame = m_backing_stores->displayed_frame(); frame.has_value() && frame->shared_image_buffer)
             visible_bitmap = frame->shared_image_buffer->bitmap_if_present();
         if (visible_bitmap)
-            return write_screenshot(visible_bitmap.ptr());
+            return write_screenshot(visible_bitmap.ptr(), move(destination));
 
         // GPU-shared backing stores have no CPU-visible pixels, so ask WebContent to paint a screenshot for us.
         break;
@@ -5698,6 +5700,7 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(Sc
 
     auto promise = Core::Promise<LexicalPath>::construct();
     m_pending_screenshot = promise;
+    m_pending_screenshot_destination = move(destination);
     page().async_take_document_screenshot();
     return promise;
 }
@@ -5725,6 +5728,7 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_dom_node_scre
     }
 
     m_pending_screenshot = promise;
+    m_pending_screenshot_destination.clear();
     page().async_take_dom_node_screenshot(node_id);
 
     return promise;
@@ -5738,7 +5742,9 @@ void ViewImplementation::did_receive_screenshot(Badge<WebContentPage>, Gfx::Shar
         return;
     }
 
-    write_screenshot(screenshot.bitmap())
+    auto destination = move(m_pending_screenshot_destination);
+    m_pending_screenshot_destination.clear();
+    write_screenshot(screenshot.bitmap(), move(destination))
         ->when_resolved([pending_screenshot = m_pending_screenshot](auto const& path) {
             pending_screenshot->resolve(path);
         })

@@ -330,6 +330,8 @@ endpoint HubServer
     view_autofill(u64 view_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) =|
     view_toggle_page_mute_state(u64 view_id) =|
     view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) =|
+    // A picture of the whole page in a file, which the UI deletes once it's done with it, as to print the page.
+    view_take_full_screenshot(u64 view_id, u64 request_id) =|
     view_request_close(u64 view_id) =|
     view_exit_fullscreen(u64 view_id) =|
     view_deny_fullscreen_window(u64 view_id) =|

@@ -13,6 +13,7 @@
 #include <Hub/Proxies.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/StandardPaths.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
@@ -1620,6 +1621,27 @@ void ConnectionFromUI::view_take_and_save_screenshot(u64 view_id, WebView::ViewI
         view->take_and_save_screenshot(screenshot_type);
         view->push_state_to_ui();
     }
+}
+
+void ConnectionFromUI::view_take_full_screenshot(u64 view_id, u64 request_id)
+{
+    auto* view = find_view(view_id);
+    if (!view) {
+        async_view_did_take_full_screenshot(view_id, request_id, {});
+        return;
+    }
+    // NB: The picture goes to the cache rather than the downloads, where the UI deletes it once it has printed it.
+    auto destination = LexicalPath::join(Core::StandardPaths::cache_directory(), ByteString::formatted("page-{}-{}.png", view_id, request_id));
+    view->take_screenshot(WebView::ViewImplementation::ScreenshotType::Full, move(destination))
+        ->when_resolved([view_id, request_id](auto const& path) {
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_did_take_full_screenshot(view_id, request_id, path.string());
+        })
+        .when_rejected([view_id, request_id](auto const& error) {
+            dbgln("Unable to picture the page: {}", error);
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_did_take_full_screenshot(view_id, request_id, {});
+        });
 }
 
 void ConnectionFromUI::view_request_close(u64 view_id)

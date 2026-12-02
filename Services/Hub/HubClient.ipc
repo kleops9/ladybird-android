@@ -386,6 +386,8 @@ endpoint HubClient
     view_activate_tab(u64 view_id) =|
     view_close(u64 view_id) =|
     view_discard(u64 view_id) =|
+    // The file of view_take_full_screenshot(), or none if the page couldn't be pictured.
+    view_did_take_full_screenshot(u64 view_id, u64 request_id, Optional<ByteString> path) =|
     view_link_hover(u64 view_id, URL::URL url) =|
     view_link_unhover(u64 view_id) =|
     view_title_change(u64 view_id, Utf16String title) =|

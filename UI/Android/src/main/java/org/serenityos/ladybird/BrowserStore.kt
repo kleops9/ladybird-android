@@ -212,18 +212,18 @@ class BrowserStore(context: Context) {
 
     // --- Open tabs ---
 
-    data class SavedTab(val url: String, val title: String)
+    data class SavedTab(val url: String, val title: String, val webAppId: String? = null)
 
     fun saveTabs(tabs: List<SavedTab>, activeIndex: Int) {
         val array = JSONArray()
-        tabs.forEach { array.put(JSONObject().put("url", it.url).put("title", it.title)) }
+        tabs.forEach { tab -> array.put(JSONObject().put("url", tab.url).put("title", tab.title).apply { tab.webAppId?.let { put("webApp", it) } }) }
         writeArray("tabs.json", array)
         prefs.edit().putInt("activeTab", activeIndex).apply()
     }
 
     fun loadTabs(): Pair<List<SavedTab>, Int> {
         val array = readArray("tabs.json") ?: return Pair(emptyList(), 0)
-        val tabs = (0 until array.length()).map { array.getJSONObject(it).let { o -> SavedTab(o.getString("url"), o.optString("title")) } }
+        val tabs = (0 until array.length()).map { array.getJSONObject(it).let { o -> SavedTab(o.getString("url"), o.optString("title"), o.optString("webApp").ifEmpty { null }) } }
         return Pair(tabs, prefs.getInt("activeTab", 0))
     }
 

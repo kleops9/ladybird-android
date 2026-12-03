@@ -7,6 +7,7 @@
 
 #include "ALooperEventLoopImplementation.h"
 #include "AndroidApplication.h"
+#include <unistd.h>
 #include "HubConnection.h"
 #include "JNIHelpers.h"
 #include "RemoteViewAndroid.h"
@@ -44,6 +45,22 @@ static jmethodID s_show_notification_method;
 static jmethodID s_close_notification_method;
 static jmethodID s_request_microphone_method;
 static jmethodID s_microphone_authorization_method;
+static jmethodID s_resolve_external_url_method;
+static jmethodID s_launch_external_url_method;
+static jmethodID s_release_external_url_method;
+static jmethodID s_confirm_external_url_method;
+static jmethodID s_translator_detect_language_method;
+static jmethodID s_translator_target_languages_method;
+static jmethodID s_translator_create_session_method;
+static jmethodID s_translator_close_session_method;
+static jmethodID s_translator_translate_method;
+static jmethodID s_translator_open_settings_method;
+static jmethodID s_has_translator_method;
+static jmethodID s_verify_user_method;
+static jmethodID s_cancel_user_verification_method;
+static jmethodID s_save_passkeys_method;
+static jmethodID s_isolated_launcher_taken_method;
+static jmethodID s_preferred_languages_method;
 static Hub::UIInfo s_ui_info;
 static u64 s_next_settings_change_id { 1 };
 
@@ -68,7 +85,145 @@ static ByteString byte_string_from_jstring(JNIEnv* env, jstring string)
     return result;
 }
 
+// NB: JNI's UTF-8 functions use Java's own form of it, in which an emoji is broken, so text goes over as UTF-16.
+static Utf16String utf16_string_from_jstring(JNIEnv* env, jstring string)
+{
+    if (!string)
+        return {};
+    auto length = env->GetStringLength(string);
+    jchar const* characters = env->GetStringChars(string, nullptr);
+    auto result = Utf16String::from_utf16(Utf16View { reinterpret_cast<char16_t const*>(characters), static_cast<size_t>(length) });
+    env->ReleaseStringChars(string, characters);
+    return result;
+}
+
+static String string_from_jstring(JNIEnv* env, jstring string)
+{
+    return utf16_string_from_jstring(env, string).to_utf8_but_should_be_ported_to_utf16();
+}
+
+static jstring jstring_from_utf16(JNIEnv* env, Utf16View const& view)
+{
+    Vector<jchar> code_units;
+    code_units.ensure_capacity(view.length_in_code_units());
+    for (size_t i = 0; i < view.length_in_code_units(); ++i)
+        code_units.unchecked_append(view.code_unit_at(i));
+    return env->NewString(code_units.data(), static_cast<jsize>(code_units.size()));
+}
+
+static jobjectArray jstring_array(JNIEnv* env, Vector<String> const& strings)
+{
+    auto string_class = env->FindClass("java/lang/String");
+    auto array = env->NewObjectArray(static_cast<jsize>(strings.size()), string_class, nullptr);
+    for (size_t i = 0; i < strings.size(); ++i) {
+        auto element = jstring_from_utf16(env, Utf16String::from_utf8(strings[i]));
+        env->SetObjectArrayElement(array, static_cast<jsize>(i), element);
+        env->DeleteLocalRef(element);
+    }
+    env->DeleteLocalRef(string_class);
+    return array;
+}
+
 namespace Ladybird {
+
+void AndroidApplication::translator_detect_language(u64 request_id, Web::TranslationLanguageSample const& sample)
+{
+    JavaEnvironment env(global_vm);
+    auto declared = sample.declared_language.has_value() ? jstring_from_utf16(env.get(), Utf16String::from_utf8(*sample.declared_language)) : nullptr;
+    auto text = jstring_from_utf16(env.get(), sample.text);
+    env.get()->CallVoidMethod(s_java_instance, s_translator_detect_language_method, static_cast<jlong>(request_id), declared, text);
+    if (declared)
+        env.get()->DeleteLocalRef(declared);
+    env.get()->DeleteLocalRef(text);
+}
+
+void AndroidApplication::translator_target_languages(u64 request_id, String const& source_language, Vector<String> const& candidates)
+{
+    JavaEnvironment env(global_vm);
+    auto source = env.jstring_from_ak_string(source_language);
+    auto jcandidates = jstring_array(env.get(), candidates);
+    env.get()->CallVoidMethod(s_java_instance, s_translator_target_languages_method, static_cast<jlong>(request_id), source, jcandidates);
+    env.get()->DeleteLocalRef(source);
+    env.get()->DeleteLocalRef(jcandidates);
+}
+
+void AndroidApplication::translator_create_session(u64 session_id, String const& source_language, String const& target_language)
+{
+    JavaEnvironment env(global_vm);
+    auto source = env.jstring_from_ak_string(source_language);
+    auto target = env.jstring_from_ak_string(target_language);
+    env.get()->CallVoidMethod(s_java_instance, s_translator_create_session_method, static_cast<jlong>(session_id), source, target);
+    env.get()->DeleteLocalRef(source);
+    env.get()->DeleteLocalRef(target);
+}
+
+void AndroidApplication::platform_authenticator_verify_user(u64 verification_id, String const& action)
+{
+    JavaEnvironment env(global_vm);
+    auto jaction = jstring_from_utf16(env.get(), Utf16String::from_utf8(action));
+    env.get()->CallVoidMethod(s_java_instance, s_verify_user_method, static_cast<jlong>(verification_id), jaction);
+    env.get()->DeleteLocalRef(jaction);
+}
+
+void AndroidApplication::platform_authenticator_cancel_user_verification(u64 verification_id)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_cancel_user_verification_method, static_cast<jlong>(verification_id));
+}
+
+void AndroidApplication::platform_authenticator_save_credentials(ByteString const& credentials_json)
+{
+    JavaEnvironment env(global_vm);
+    auto* jni = env.get();
+    auto bytes = jni->NewByteArray(static_cast<jsize>(credentials_json.length()));
+    jni->SetByteArrayRegion(bytes, 0, static_cast<jsize>(credentials_json.length()), reinterpret_cast<jbyte const*>(credentials_json.characters()));
+    jni->CallVoidMethod(s_java_instance, s_save_passkeys_method, bytes);
+    jni->DeleteLocalRef(bytes);
+}
+
+void AndroidApplication::isolated_process_launcher_taken()
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_isolated_launcher_taken_method);
+}
+
+void AndroidApplication::translator_close_session(u64 session_id)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_translator_close_session_method, static_cast<jlong>(session_id));
+}
+
+void AndroidApplication::translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit const& unit)
+{
+    JavaEnvironment env(global_vm);
+    auto* jni = env.get();
+    auto count = static_cast<jsize>(unit.runs.size());
+    auto string_class = jni->FindClass("java/lang/String");
+    auto texts = jni->NewObjectArray(count, string_class, nullptr);
+    auto tokens = jni->NewIntArray(count);
+    auto keep = jni->NewBooleanArray(count);
+    for (jsize i = 0; i < count; ++i) {
+        auto const& run = unit.runs[i];
+        auto text = jstring_from_utf16(jni, run.text);
+        jni->SetObjectArrayElement(texts, i, text);
+        jni->DeleteLocalRef(text);
+        jint token = static_cast<jint>(run.token);
+        jni->SetIntArrayRegion(tokens, i, 1, &token);
+        jboolean keep_as_is = run.keep_as_is;
+        jni->SetBooleanArrayRegion(keep, i, 1, &keep_as_is);
+    }
+    jni->CallVoidMethod(s_java_instance, s_translator_translate_method, static_cast<jlong>(request_id), static_cast<jlong>(session_id), texts, tokens, keep);
+    jni->DeleteLocalRef(string_class);
+    jni->DeleteLocalRef(texts);
+    jni->DeleteLocalRef(tokens);
+    jni->DeleteLocalRef(keep);
+}
+
+void AndroidApplication::translator_open_language_download_settings()
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_translator_open_settings_method);
+}
 
 void AndroidApplication::open_url_in_new_tab(String const& url, bool activate, bool is_private)
 {
@@ -247,6 +402,40 @@ void AndroidApplication::close_notification(u64 id)
     env.get()->CallVoidMethod(s_java_instance, s_close_notification_method, static_cast<jlong>(id));
 }
 
+void AndroidApplication::resolve_external_url_handler(u64 request_id, String const& url)
+{
+    JavaEnvironment env(global_vm);
+    auto jurl = env.jstring_from_ak_string(url);
+    env.get()->CallVoidMethod(s_java_instance, s_resolve_external_url_method, static_cast<jlong>(request_id), jurl);
+    env.get()->DeleteLocalRef(jurl);
+}
+
+void AndroidApplication::launch_external_url(u64 handler_id, u64 request_id, String const& url)
+{
+    JavaEnvironment env(global_vm);
+    auto jurl = env.jstring_from_ak_string(url);
+    env.get()->CallVoidMethod(s_java_instance, s_launch_external_url_method, static_cast<jlong>(handler_id), static_cast<jlong>(request_id), jurl);
+    env.get()->DeleteLocalRef(jurl);
+}
+
+void AndroidApplication::release_external_url_handler(u64 handler_id)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_release_external_url_method, static_cast<jlong>(handler_id));
+}
+
+void AndroidApplication::request_external_url_confirmation(u64 view_id, u64 answer_id, String const& url, String const& initiator, String const& application_name, bool is_private)
+{
+    JavaEnvironment env(global_vm);
+    auto jurl = env.jstring_from_ak_string(url);
+    auto jinitiator = env.jstring_from_ak_string(initiator);
+    auto jname = env.jstring_from_ak_string(application_name);
+    env.get()->CallVoidMethod(s_java_instance, s_confirm_external_url_method, static_cast<jlong>(view_id), static_cast<jlong>(answer_id), jurl, jinitiator, jname, static_cast<jboolean>(is_private));
+    env.get()->DeleteLocalRef(jurl);
+    env.get()->DeleteLocalRef(jinitiator);
+    env.get()->DeleteLocalRef(jname);
+}
+
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv*, jobject, jstring, jstring, jstring, jstring, jstring, jstring, jstring, jobject, jboolean);
@@ -317,6 +506,26 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_request_microphone_method = env->GetMethodID(clazz, "onMicrophoneAuthorizationRequest", "()V");
     s_microphone_authorization_method = env->GetMethodID(clazz, "microphoneAuthorization", "()I");
     VERIFY(s_show_notification_method && s_close_notification_method && s_request_microphone_method && s_microphone_authorization_method);
+    s_resolve_external_url_method = env->GetMethodID(clazz, "onResolveExternalUrl", "(JLjava/lang/String;)V");
+    s_launch_external_url_method = env->GetMethodID(clazz, "onLaunchExternalUrl", "(JJLjava/lang/String;)V");
+    s_release_external_url_method = env->GetMethodID(clazz, "onReleaseExternalUrlHandler", "(J)V");
+    s_confirm_external_url_method = env->GetMethodID(clazz, "onConfirmExternalUrl", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V");
+    VERIFY(s_resolve_external_url_method && s_launch_external_url_method && s_release_external_url_method && s_confirm_external_url_method);
+    s_translator_detect_language_method = env->GetMethodID(clazz, "onTranslatorDetectLanguage", "(JLjava/lang/String;Ljava/lang/String;)V");
+    s_translator_target_languages_method = env->GetMethodID(clazz, "onTranslatorTargetLanguages", "(JLjava/lang/String;[Ljava/lang/String;)V");
+    s_translator_create_session_method = env->GetMethodID(clazz, "onTranslatorCreateSession", "(JLjava/lang/String;Ljava/lang/String;)V");
+    s_translator_close_session_method = env->GetMethodID(clazz, "onTranslatorCloseSession", "(J)V");
+    s_translator_translate_method = env->GetMethodID(clazz, "onTranslatorTranslate", "(JJ[Ljava/lang/String;[I[Z)V");
+    s_translator_open_settings_method = env->GetMethodID(clazz, "onTranslatorOpenSettings", "()V");
+    s_has_translator_method = env->GetMethodID(clazz, "hasTranslator", "()Z");
+    s_verify_user_method = env->GetMethodID(clazz, "onPasskeyVerifyUser", "(JLjava/lang/String;)V");
+    s_cancel_user_verification_method = env->GetMethodID(clazz, "onPasskeyCancelUserVerification", "(J)V");
+    s_save_passkeys_method = env->GetMethodID(clazz, "onPasskeysSave", "([B)V");
+    s_isolated_launcher_taken_method = env->GetMethodID(clazz, "onIsolatedLauncherTaken", "()V");
+    VERIFY(s_verify_user_method && s_cancel_user_verification_method && s_save_passkeys_method && s_isolated_launcher_taken_method);
+    s_preferred_languages_method = env->GetMethodID(clazz, "preferredLanguages", "()[Ljava/lang/String;");
+    VERIFY(s_translator_detect_language_method && s_translator_target_languages_method && s_translator_create_session_method && s_translator_close_session_method);
+    VERIFY(s_translator_translate_method && s_translator_open_settings_method && s_has_translator_method && s_preferred_languages_method);
     VERIFY(s_schedule_event_loop_method && s_open_url_in_new_tab_method && s_set_clipboard_text_method && s_clipboard_text_method && s_download_changed_method);
     env->DeleteLocalRef(clazz);
 
@@ -339,7 +548,20 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_ui_info.supports_private_browsing_windows = true;
     // Flicks continue with Android's own fling, which the app reports as the momentum of the gesture.
     s_ui_info.reports_scroll_momentum = true;
-    s_ui_info.preferred_languages = { "en"_string };
+    // The languages the user set up Android with, which pages aren't offered translation from.
+    s_ui_info.preferred_languages = {};
+    if (auto languages = static_cast<jobjectArray>(env->CallObjectMethod(s_java_instance, s_preferred_languages_method))) {
+        for (jsize i = 0; i < env->GetArrayLength(languages); ++i) {
+            auto language = static_cast<jstring>(env->GetObjectArrayElement(languages, i));
+            s_ui_info.preferred_languages.append(string_from_jstring(env, language));
+            env->DeleteLocalRef(language);
+        }
+        env->DeleteLocalRef(languages);
+    }
+    if (s_ui_info.preferred_languages.is_empty())
+        s_ui_info.preferred_languages.append("en"_string);
+    // Android's translator on the device, if it has one.
+    s_ui_info.has_translator = env->CallBooleanMethod(s_java_instance, s_has_translator_method);
     // Android's location, which the app may ask the user for when a site has been allowed it.
     s_ui_info.has_location_source = true;
     // Android's microphone, which the app asks the user for once a site they allowed it starts to capture.
@@ -563,4 +785,137 @@ Java_org_serenityos_ladybird_LadybirdActivity_00024Companion_nativeSetEnvironmen
         setenv(name_string.characters(), byte_string_from_jstring(env, value).characters(), 1);
     else
         unsetenv(name_string.characters());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlHandlerResolved(JNIEnv*, jclass, jlong, jlong, jstring);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlLaunched(JNIEnv*, jclass, jlong, jboolean);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerView(JNIEnv*, jclass, jlong, jlong, jboolean);
+
+// A negative handler means that no app opens the link.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlHandlerResolved(JNIEnv* env, jclass, jlong request_id, jlong handler_id, jstring application_name)
+{
+    if (!s_hub_connection)
+        return;
+    Optional<u64> handler;
+    if (handler_id >= 0)
+        handler = static_cast<u64>(handler_id);
+    auto name = string_from_jstring(env, application_name);
+    s_hub_connection->async_external_url_handler_resolved(static_cast<u64>(request_id), handler, move(name), false);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlLaunched(JNIEnv*, jclass, jlong request_id, jboolean launched)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_external_url_launched(static_cast<u64>(request_id), launched);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguageDetected(JNIEnv*, jclass, jlong, jstring);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorTargetLanguagesReady(JNIEnv*, jclass, jlong, jobjectArray, jbooleanArray, jbooleanArray);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorTranslationFinished(JNIEnv*, jclass, jlong, jobjectArray, jintArray, jbooleanArray);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguagesChanged(JNIEnv*, jclass);
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguageDetected(JNIEnv* env, jclass, jlong request_id, jstring language)
+{
+    if (!s_hub_connection)
+        return;
+    Optional<String> detected;
+    if (language)
+        detected = string_from_jstring(env, language);
+    s_hub_connection->async_translator_language_detected(static_cast<u64>(request_id), move(detected));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorTargetLanguagesReady(JNIEnv* env, jclass, jlong request_id, jobjectArray languages, jbooleanArray needs_download, jbooleanArray downloading)
+{
+    if (!s_hub_connection)
+        return;
+    Vector<WebView::Translator::TargetLanguage> targets;
+    auto count = env->GetArrayLength(languages);
+    auto* needs = env->GetBooleanArrayElements(needs_download, nullptr);
+    auto* busy = env->GetBooleanArrayElements(downloading, nullptr);
+    for (jsize i = 0; i < count; ++i) {
+        auto language = static_cast<jstring>(env->GetObjectArrayElement(languages, i));
+        WebView::Translator::TargetLanguage target;
+        target.language = string_from_jstring(env, language);
+        target.needs_download = needs[i];
+        target.downloading = busy[i];
+        targets.append(move(target));
+        env->DeleteLocalRef(language);
+    }
+    env->ReleaseBooleanArrayElements(needs_download, needs, JNI_ABORT);
+    env->ReleaseBooleanArrayElements(downloading, busy, JNI_ABORT);
+    s_hub_connection->async_translator_target_languages_ready(static_cast<u64>(request_id), move(targets));
+}
+
+// No texts means that the unit couldn't be translated.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorTranslationFinished(JNIEnv* env, jclass, jlong request_id, jobjectArray texts, jintArray tokens, jbooleanArray keep_as_is)
+{
+    if (!s_hub_connection)
+        return;
+    Optional<Vector<Web::TranslationRun>> runs;
+    if (texts) {
+        runs = Vector<Web::TranslationRun> {};
+        auto count = env->GetArrayLength(texts);
+        auto* token_values = env->GetIntArrayElements(tokens, nullptr);
+        auto* keep_values = env->GetBooleanArrayElements(keep_as_is, nullptr);
+        for (jsize i = 0; i < count; ++i) {
+            auto text = static_cast<jstring>(env->GetObjectArrayElement(texts, i));
+            runs->append({ utf16_string_from_jstring(env, text), static_cast<u32>(token_values[i]), keep_values[i] != JNI_FALSE });
+            env->DeleteLocalRef(text);
+        }
+        env->ReleaseIntArrayElements(tokens, token_values, JNI_ABORT);
+        env->ReleaseBooleanArrayElements(keep_as_is, keep_values, JNI_ABORT);
+    }
+    s_hub_connection->async_translator_translation_finished(static_cast<u64>(request_id), move(runs));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguagesChanged(JNIEnv*, jclass)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_translator_languages_changed();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeysState(JNIEnv*, jclass, jboolean, jbyteArray);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong, jboolean);
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAddIsolatedLauncher(JNIEnv*, jclass, jint);
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeAddIsolatedLauncher(JNIEnv*, jclass, jint fd)
+{
+    Ladybird::HubConnection::give_isolated_process_launcher(fd);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeysState(JNIEnv* env, jclass, jboolean can_verify_user, jbyteArray credentials_json)
+{
+    if (!s_hub_connection)
+        return;
+    Optional<ByteString> json;
+    if (credentials_json) {
+        auto length = env->GetArrayLength(credentials_json);
+        auto bytes = env->GetByteArrayElements(credentials_json, nullptr);
+        json = ByteString { reinterpret_cast<char const*>(bytes), static_cast<size_t>(length) };
+        env->ReleaseByteArrayElements(credentials_json, bytes, JNI_ABORT);
+    }
+    s_hub_connection->async_platform_authenticator_set_state(can_verify_user, move(json));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong verification_id, jboolean is_verified)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_platform_authenticator_user_verified(static_cast<u64>(verification_id), is_verified);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerView(JNIEnv*, jclass, jlong view_id, jlong answer_id, jboolean answer)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_view_answer(static_cast<u64>(view_id), static_cast<u64>(answer_id), answer);
 }

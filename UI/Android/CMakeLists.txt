@@ -22,5 +22,9 @@ add_dependencies(ladybird generate_hub_client_defaults)
 target_include_directories(ladybird PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(ladybird PRIVATE LibFileSystem jnigraphics android)
 
+# The launcher that isolated processes load, which needs nothing of Ladybird.
+add_library(ladybird_launcher SHARED src/main/cpp/IsolatedLauncher.cpp)
+target_link_libraries(ladybird_launcher PRIVATE log)
+
 include(../cmake/AndroidExtras.cmake)
 create_ladybird_bundle(ladybird)

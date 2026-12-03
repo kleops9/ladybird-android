@@ -38,7 +38,7 @@ if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
 fi
 
 HELPERS=$(sed -n '/^set(ladybird_helper_processes/,/^)/p' Meta/CMake/ladybird_helper_processes.cmake | grep -v '[()]' | tr -d ' ')
-ninja -C "$BUILD_DIR" ladybird $HELPERS
+ninja -C "$BUILD_DIR" ladybird ladybird_launcher $HELPERS
 
 # The helpers are already in UI/Android/build/helpers/$ABI. The libraries go next to them in the APK.
 JNI_DIR="$SCRIPT_DIR/build/prebuilt-jni/$ABI"
@@ -46,6 +46,7 @@ rm -rf "$JNI_DIR"
 mkdir -p "$JNI_DIR"
 # Only the ones this build uses: the directory can hold libraries of an earlier one, under names they no longer have.
 cp "$BUILD_DIR/lib/libladybird.so" "$JNI_DIR/"
+cp "$BUILD_DIR/lib/libladybird_launcher.so" "$JNI_DIR/"
 ninja -C "$BUILD_DIR" -t inputs ladybird $HELPERS | grep -E '^lib/[^/]+\.so$' | while read -r library; do
     cp "$BUILD_DIR/$library" "$JNI_DIR/"
 done

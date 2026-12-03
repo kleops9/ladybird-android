@@ -22,8 +22,15 @@
     <string name="find_previous">Previous match</string>
     <string name="find_next">Next match</string>
     <string name="share">Share…</string>
+    <string name="share_selection">Share</string>
+    <string name="web_search">Web search</string>
     <string name="copy_link">Copy link</string>
     <string name="add_to_home_screen">Add to home screen</string>
+    <string name="open_in_browser">Open in Ladybird</string>
+    <string name="install_app">Install app</string>
+    <string name="reader_view">Reader view</string>
+    <string name="translate_page">Translate page</string>
+    <string name="show_original">Show original</string>
     <string name="print">Print or save as PDF</string>
     <string name="zoom">Zoom</string>
     <string name="desktop_site">Desktop site</string>

@@ -6,18 +6,26 @@
 
 package org.serenityos.ladybird
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.text.InputType
 import android.util.SparseArray
 import android.view.GestureDetector
+import android.view.ActionMode
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.view.ViewStructure
 import android.view.autofill.AutofillValue
 import android.view.inputmethod.BaseInputConnection
@@ -56,6 +64,10 @@ interface WebViewClient {
     fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean)
     /** The prompt of [onRequestPermission] is no longer wanted, as when the page went away. */
     fun onCancelPermissionPrompt()
+    /** A passkey sign-in or sign-up asks the user to choose one of the options, answered with the index or -1. */
+    fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>)
+    /** The prompt of [onRequestPasskeyChoice] is no longer wanted. */
+    fun onDismissPasskeyPrompt()
     fun onWebContentCrashed()
     fun onDiscardRequested()
     fun onFindInPageResult(currentIndex: Int, totalMatches: Int)
@@ -63,6 +75,10 @@ interface WebViewClient {
     fun onFullscreenWindow(enter: Boolean)
     fun onFullScreenshot(requestId: Long, path: String?)
     fun onZoomChanged(level: Float)
+    /** The user wants to look up text that they selected in the page. */
+    fun onSearchText(text: String)
+    fun onPageContent(requestId: Long, url: String?, manifestUrl: String?, title: String?, html: String?)
+    fun onTranslationStateChange(state: Tab.TranslationState)
 }
 
 /**
@@ -360,9 +376,122 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
             if (isScrolling)
                 return
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            longPress = Press(e.x, e.y, e.rawX, e.rawY)
             sendClick(e, WebViewImplementation.BUTTON_SECONDARY)
         }
     })
+
+    // --- Selecting text ---
+    //
+    // A long press on the text of a page selects its word, as a double click does, and moving the finger before it
+    // lifts selects more, as dragging the mouse does. Once it lifts, a toolbar offers to copy, share or look up the text.
+
+    private class Press(val x: Float, val y: Float, val rawX: Float, val rawY: Float)
+
+    /** The long press whose menu the page hasn't answered yet. */
+    private var longPress: Press? = null
+    private var fingerDown = false
+    private var selectionDragging = false
+    private var selectionToolbar: ActionMode? = null
+    private var selectionRequest = 0L
+    /** Where the selection was started and ended, which the toolbar keeps clear of. */
+    private var selectionStartX = 0f
+    private var selectionStartY = 0f
+    private var selectionEndX = 0f
+    private var selectionEndY = 0f
+
+    /** Starts selecting at the long press, if the finger was just pressed long on the page. */
+    fun startTextSelection(): Boolean {
+        val press = longPress ?: return false
+        longPress = null
+        selectionStartX = press.x
+        selectionStartY = press.y
+        impl.mouseEvent(WebViewImplementation.MOUSE_SELECT_DOWN, press.x, press.y, press.rawX, press.rawY, WebViewImplementation.BUTTON_PRIMARY)
+        if (fingerDown) {
+            selectionDragging = true
+        } else {
+            impl.mouseEvent(WebViewImplementation.MOUSE_SELECT_UP, press.x, press.y, press.rawX, press.rawY, WebViewImplementation.BUTTON_PRIMARY)
+            requestSelectedText(press.x, press.y)
+        }
+        return true
+    }
+
+    private fun dragSelection(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE ->
+                impl.mouseEvent(WebViewImplementation.MOUSE_SELECT_MOVE, event.x, event.y, event.rawX, event.rawY, WebViewImplementation.BUTTON_PRIMARY)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                impl.mouseEvent(WebViewImplementation.MOUSE_SELECT_UP, event.x, event.y, event.rawX, event.rawY, WebViewImplementation.BUTTON_PRIMARY)
+                selectionDragging = false
+                // The gesture detector saw the long press; it starts afresh with the next touch.
+                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                gestureDetector.onTouchEvent(cancel)
+                cancel.recycle()
+                requestSelectedText(event.x, event.y)
+            }
+        }
+    }
+
+    private fun requestSelectedText(x: Float, y: Float) {
+        selectionEndX = x
+        selectionEndY = y
+        impl.requestSelectedText(++selectionRequest)
+    }
+
+    fun onSelectedText(requestId: Long, text: String?) {
+        if (requestId != selectionRequest || text.isNullOrBlank() || fingerDown)
+            return
+        selectionToolbar?.finish()
+        selectionToolbar = startActionMode(object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, android.R.id.copy, 0, android.R.string.copy)
+                menu.add(Menu.NONE, SELECTION_SHARE, 1, R.string.share_selection)
+                menu.add(Menu.NONE, SELECTION_SEARCH, 2, R.string.web_search)
+                menu.add(Menu.NONE, android.R.id.selectAll, 3, android.R.string.selectAll)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = false
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                when (item.itemId) {
+                    android.R.id.copy -> context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
+                    SELECTION_SHARE -> {
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                        context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                    SELECTION_SEARCH -> client?.onSearchText(text)
+                    android.R.id.selectAll -> {
+                        mode.finish()
+                        impl.selectAll()
+                        // The whole page is selected, so the toolbar stays at the top.
+                        selectionStartX = width / 2f
+                        selectionStartY = 0f
+                        requestSelectedText(width / 2f, 0f)
+                        return true
+                    }
+                    else -> return false
+                }
+                mode.finish()
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                if (selectionToolbar === mode)
+                    selectionToolbar = null
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+                // A finger rests on a line of text, about 24dp high, near its middle.
+                val line = 24 * density
+                outRect.set(
+                    minOf(selectionStartX, selectionEndX).toInt() - 1,
+                    (minOf(selectionStartY, selectionEndY) - line / 2).toInt(),
+                    maxOf(selectionStartX, selectionEndX).toInt() + 1,
+                    (maxOf(selectionStartY, selectionEndY) + line / 2).toInt())
+            }
+        }, ActionMode.TYPE_FLOATING)
+    }
 
     // --- Pinch to zoom ---
     //
@@ -402,6 +531,18 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!impl.isInitialized)
             return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                fingerDown = true
+                longPress = null
+                selectionToolbar?.finish()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> fingerDown = false
+        }
+        if (selectionDragging) {
+            dragSelection(event)
+            return true
+        }
         scaleDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> touchIsMultiFinger = false
@@ -609,6 +750,8 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
     }
 
     companion object {
+        private const val SELECTION_SHARE = 1
+        private const val SELECTION_SEARCH = 2
         /** How far the finger pulls a page down to refresh it. */
         const val PULL_TO_REFRESH_DISTANCE_DP = 96f
 

@@ -47,11 +47,16 @@ static struct {
     jmethodID on_request_date_picker;
     jmethodID on_request_permission;
     jmethodID on_cancel_permission_prompt;
+    jmethodID on_request_passkey_choice;
+    jmethodID on_dismiss_passkey_prompt;
     jmethodID on_web_content_crashed;
     jmethodID on_discard_requested;
     jmethodID on_find_in_page;
     jmethodID on_fullscreen_window;
     jmethodID on_full_screenshot;
+    jmethodID on_selected_text;
+    jmethodID on_page_content;
+    jmethodID on_translation_state_change;
 } s_methods;
 
 void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
@@ -90,11 +95,16 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_request_date_picker = get("onRequestDatePicker", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     s_methods.on_request_permission = get("onRequestPermission", "(JILjava/lang/String;Z)V");
     s_methods.on_cancel_permission_prompt = get("onCancelPermissionPrompt", "()V");
+    s_methods.on_request_passkey_choice = get("onRequestPasskeyChoice", "(JILjava/lang/String;[Ljava/lang/String;)V");
+    s_methods.on_dismiss_passkey_prompt = get("onDismissPasskeyPrompt", "()V");
     s_methods.on_web_content_crashed = get("onWebContentCrashed", "()V");
     s_methods.on_discard_requested = get("onDiscardRequested", "()V");
     s_methods.on_find_in_page = get("onFindInPageResult", "(II)V");
     s_methods.on_fullscreen_window = get("onFullscreenWindow", "(Z)V");
     s_methods.on_full_screenshot = get("onFullScreenshot", "(JLjava/lang/String;)V");
+    s_methods.on_selected_text = get("onSelectedText", "(JLjava/lang/String;)V");
+    s_methods.on_translation_state_change = get("onTranslationStateChange", "(ZZ[Ljava/lang/String;[Z[ZLjava/lang/String;)V");
+    s_methods.on_page_content = get("onPageContent", "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
 }
 
 RemoteViewAndroid* RemoteViewAndroid::find(u64 view_id)
@@ -207,6 +217,11 @@ void RemoteViewAndroid::load(StringView url_string)
     HubConnection::the().async_view_load(m_view_id, *url, Web::Bindings::NavigationHistoryBehavior::Auto);
 }
 
+void RemoteViewAndroid::load_html(String const& html)
+{
+    HubConnection::the().async_view_load_html(m_view_id, html.to_byte_string());
+}
+
 void RemoteViewAndroid::reload()
 {
     HubConnection::the().async_view_reload(m_view_id, WebView::BypassCache::No);
@@ -283,6 +298,11 @@ void RemoteViewAndroid::take_full_screenshot(u64 request_id)
     HubConnection::the().async_view_take_full_screenshot(m_view_id, request_id);
 }
 
+void RemoteViewAndroid::request_selected_text(u64 request_id)
+{
+    HubConnection::the().async_view_request_selected_text(m_view_id, request_id);
+}
+
 void RemoteViewAndroid::alert_closed()
 {
     HubConnection::the().async_view_alert_closed(m_view_id);
@@ -321,6 +341,11 @@ void RemoteViewAndroid::color_picker_closed(Optional<Color> color)
 void RemoteViewAndroid::date_picker_closed(Optional<Utf16String> value)
 {
     HubConnection::the().async_view_date_picker_closed(m_view_id, move(value));
+}
+
+void RemoteViewAndroid::answer_passkey_choice(u64 answer_id, Optional<u32> index)
+{
+    HubConnection::the().async_view_answer_passkey_choice(m_view_id, answer_id, index);
 }
 
 void RemoteViewAndroid::answer_permission_request(u64 answer_id, Web::Permissions::PromptOutcome outcome)
@@ -572,6 +597,56 @@ void RemoteViewAndroid::did_change_state(Hub::ViewState state)
         call_java(s_methods.on_navigation_buttons_state_changed, m_state.can_navigate_back, m_state.can_navigate_forward);
     if (previous.input_method_state.is_enabled != m_state.input_method_state.is_enabled || previous.input_method_state.input_type != m_state.input_method_state.input_type)
         did_change_input_method_state();
+    auto targets_changed = previous.translation_targets.size() != m_state.translation_targets.size();
+    for (size_t i = 0; !targets_changed && i < m_state.translation_targets.size(); ++i) {
+        auto const& a = previous.translation_targets[i];
+        auto const& b = m_state.translation_targets[i];
+        targets_changed = a.language != b.language || a.needs_download != b.needs_download || a.downloading != b.downloading;
+    }
+    if (targets_changed || previous.translation_offered != m_state.translation_offered || previous.is_translated != m_state.is_translated || previous.translation_target_language != m_state.translation_target_language)
+        did_change_translation_state();
+}
+
+void RemoteViewAndroid::did_change_translation_state()
+{
+    JavaEnvironment env(global_vm);
+    auto* jni = env.get();
+    auto const& targets = m_state.translation_targets;
+    auto count = static_cast<jsize>(targets.size());
+    auto string_class = jni->FindClass("java/lang/String");
+    auto languages = jni->NewObjectArray(count, string_class, nullptr);
+    auto needs_download = jni->NewBooleanArray(count);
+    auto downloading = jni->NewBooleanArray(count);
+    for (jsize i = 0; i < count; ++i) {
+        auto language = env.jstring_from_ak_string(targets[i].language);
+        jni->SetObjectArrayElement(languages, i, language);
+        jni->DeleteLocalRef(language);
+        jboolean needs = targets[i].needs_download;
+        jboolean busy = targets[i].downloading;
+        jni->SetBooleanArrayRegion(needs_download, i, 1, &needs);
+        jni->SetBooleanArrayRegion(downloading, i, 1, &busy);
+    }
+    auto target = m_state.translation_target_language.has_value() ? env.jstring_from_ak_string(*m_state.translation_target_language) : nullptr;
+    call_java(s_methods.on_translation_state_change, static_cast<jboolean>(m_state.translation_offered), static_cast<jboolean>(m_state.is_translated), languages, needs_download, downloading, target);
+    for (jobject ref : { static_cast<jobject>(string_class), static_cast<jobject>(languages), static_cast<jobject>(needs_download), static_cast<jobject>(downloading), static_cast<jobject>(target) }) {
+        if (ref)
+            jni->DeleteLocalRef(ref);
+    }
+}
+
+void RemoteViewAndroid::translate_to(String const& language)
+{
+    HubConnection::the().async_view_translate_to(m_view_id, language);
+}
+
+void RemoteViewAndroid::show_original()
+{
+    HubConnection::the().async_view_show_original(m_view_id);
+}
+
+void RemoteViewAndroid::download_translation_languages(String const& language)
+{
+    HubConnection::the().async_view_download_translation_languages(m_view_id, language);
 }
 
 void RemoteViewAndroid::did_start_loading()
@@ -914,6 +989,35 @@ void RemoteViewAndroid::did_cancel_permission_prompt()
     call_java(s_methods.on_cancel_permission_prompt);
 }
 
+// Kinds of passkey choice, mirrored in LadybirdActivity.kt.
+void RemoteViewAndroid::did_request_passkey_choice(u64 answer_id, WebView::PasskeyChoiceKind kind, String const& rp_id, Vector<Utf16String> const& options)
+{
+    JavaEnvironment env(global_vm);
+    auto* jni = env.get();
+    auto jrp_id = env.jstring_from_ak_string(rp_id);
+    auto string_class = jni->FindClass("java/lang/String");
+    auto joptions = jni->NewObjectArray(static_cast<jsize>(options.size()), string_class, nullptr);
+    for (size_t i = 0; i < options.size(); ++i) {
+        auto view = options[i].utf16_view();
+        Vector<jchar> code_units;
+        code_units.ensure_capacity(view.length_in_code_units());
+        for (size_t j = 0; j < view.length_in_code_units(); ++j)
+            code_units.unchecked_append(view.code_unit_at(j));
+        auto element = jni->NewString(code_units.data(), static_cast<jsize>(code_units.size()));
+        jni->SetObjectArrayElement(joptions, static_cast<jsize>(i), element);
+        jni->DeleteLocalRef(element);
+    }
+    jni->CallVoidMethod(m_java_instance, s_methods.on_request_passkey_choice, static_cast<jlong>(answer_id), static_cast<jint>(kind), jrp_id, joptions);
+    jni->DeleteLocalRef(joptions);
+    jni->DeleteLocalRef(string_class);
+    jni->DeleteLocalRef(jrp_id);
+}
+
+void RemoteViewAndroid::did_dismiss_passkey_prompt()
+{
+    call_java(s_methods.on_dismiss_passkey_prompt);
+}
+
 void RemoteViewAndroid::did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count)
 {
     jint total = total_match_count.has_value() ? static_cast<jint>(*total_match_count) : -1;
@@ -942,6 +1046,37 @@ void RemoteViewAndroid::did_take_full_screenshot(u64 request_id, Optional<ByteSt
     call_java(s_methods.on_full_screenshot, static_cast<jlong>(request_id), jpath);
     if (jpath)
         env.get()->DeleteLocalRef(jpath);
+}
+
+void RemoteViewAndroid::did_receive_selected_text(u64 request_id, Optional<ByteString> const& text)
+{
+    JavaEnvironment env(global_vm);
+    // NB: JNI's UTF-8 functions take Java's own form of it, which an emoji would come out of broken.
+    auto jtext = text.has_value() ? env.jstring_from_ak_string(String::from_utf8_with_replacement_character(*text)) : nullptr;
+    call_java(s_methods.on_selected_text, static_cast<jlong>(request_id), jtext);
+    if (jtext)
+        env.get()->DeleteLocalRef(jtext);
+}
+
+void RemoteViewAndroid::request_page_content(u64 request_id)
+{
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_view_request_page_content(view_id(), request_id);
+}
+
+void RemoteViewAndroid::did_receive_page_content(u64 request_id, Optional<URL::URL> const& url, Optional<URL::URL> const& manifest_url, String const& title, String const& html)
+{
+    JavaEnvironment env(global_vm);
+    // NB: Without a document, the page has no address and the app gets none of this.
+    jstring jurl = url.has_value() ? env.jstring_from_ak_string(url->serialize()) : nullptr;
+    jstring jmanifest = url.has_value() && manifest_url.has_value() ? env.jstring_from_ak_string(manifest_url->serialize()) : nullptr;
+    jstring jtitle = url.has_value() ? env.jstring_from_ak_string(title) : nullptr;
+    jstring jhtml = url.has_value() ? env.jstring_from_ak_string(html) : nullptr;
+    call_java(s_methods.on_page_content, static_cast<jlong>(request_id), jurl, jmanifest, jtitle, jhtml);
+    for (auto ref : { jurl, jmanifest, jtitle, jhtml }) {
+        if (ref)
+            env.get()->DeleteLocalRef(ref);
+    }
 }
 
 void RemoteViewAndroid::did_request_discard()

@@ -13,6 +13,7 @@
 #include <LibCore/System.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <sys/socket.h>
 
 namespace Ladybird {
 
@@ -39,6 +40,35 @@ HubConnection& HubConnection::the()
 HubConnection* HubConnection::the_if_connected()
 {
     return s_the;
+}
+
+static int s_isolated_launcher_channel = -1;
+
+bool HubConnection::give_isolated_process_launcher(int fd)
+{
+    if (s_isolated_launcher_channel < 0) {
+        (void)Core::System::close(fd);
+        return false;
+    }
+    char byte = 0;
+    iovec io { &byte, 1 };
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+    msghdr message {};
+    message.msg_iov = &io;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    auto* cmsg = CMSG_FIRSTHDR(&message);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+    ssize_t sent;
+    do {
+        sent = sendmsg(s_isolated_launcher_channel, &message, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    (void)Core::System::close(fd);
+    return sent == 1;
 }
 
 ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& native_library_directory, Hub::UIInfo const& ui_info, Vector<ByteString> extra_arguments)
@@ -75,9 +105,25 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
     TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, socket_fds));
     spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = socket_fds[1], .fd = socket_fds[1] });
     TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, ByteString::formatted("ipc:{}", socket_fds[1]), Core::Environment::Overwrite::Yes));
+
+    // The connections to the isolated processes that the app keeps ready for the Hub's helpers (IsolatedHelperService.kt).
+    int launcher_fds[2] { -1, -1 };
+    if (!getenv("LADYBIRD_DISABLE_SANDBOX")) {
+        TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, launcher_fds));
+        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = launcher_fds[1], .fd = launcher_fds[1] });
+        TRY(Core::Environment::set("LADYBIRD_ISOLATED_LAUNCHERS"sv, ByteString::number(launcher_fds[1]), Core::Environment::Overwrite::Yes));
+    }
+
     auto process = Core::Process::spawn(spawn_options);
     (void)Core::Environment::unset("SOCKET_TAKEOVER"sv);
+    (void)Core::Environment::unset("LADYBIRD_ISOLATED_LAUNCHERS"sv);
     TRY(Core::System::close(socket_fds[1]));
+    if (launcher_fds[1] >= 0)
+        TRY(Core::System::close(launcher_fds[1]));
+    if (process.is_error() && launcher_fds[0] >= 0)
+        (void)Core::System::close(launcher_fds[0]);
+    if (!process.is_error())
+        s_isolated_launcher_channel = launcher_fds[0];
     if (process.is_error()) {
         (void)Core::System::close(socket_fds[0]);
         return process.release_error();
@@ -167,6 +213,83 @@ void HubConnection::media_is_any_playing_change(bool is_any_playing)
 void HubConnection::media_session_update(Optional<Web::MediaSession::MediaSessionState> state)
 {
     AndroidApplication::media_session_changed(state);
+}
+
+void HubConnection::translator_detect_language(u64 request_id, Web::TranslationLanguageSample sample)
+{
+    AndroidApplication::translator_detect_language(request_id, sample);
+}
+
+void HubConnection::translator_target_languages(u64 request_id, String source_language, Vector<String> candidates)
+{
+    AndroidApplication::translator_target_languages(request_id, source_language, candidates);
+}
+
+// NB: Android has one kind of model, so there's no higher quality to prefer.
+void HubConnection::translator_create_session(u64 session_id, String source_language, String target_language, bool)
+{
+    AndroidApplication::translator_create_session(session_id, source_language, target_language);
+}
+
+void HubConnection::translator_close_session(u64 session_id)
+{
+    AndroidApplication::translator_close_session(session_id);
+}
+
+void HubConnection::translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit)
+{
+    AndroidApplication::translator_translate(request_id, session_id, unit);
+}
+
+void HubConnection::translator_open_language_download_settings()
+{
+    AndroidApplication::translator_open_language_download_settings();
+}
+
+void HubConnection::platform_authenticator_verify_user(u64 verification_id, String action)
+{
+    AndroidApplication::platform_authenticator_verify_user(verification_id, action);
+}
+
+void HubConnection::platform_authenticator_cancel_user_verification(u64 verification_id)
+{
+    AndroidApplication::platform_authenticator_cancel_user_verification(verification_id);
+}
+
+void HubConnection::platform_authenticator_save_credentials(ByteString credentials_json)
+{
+    AndroidApplication::platform_authenticator_save_credentials(credentials_json);
+}
+
+void HubConnection::isolated_process_launcher_taken()
+{
+    AndroidApplication::isolated_process_launcher_taken();
+}
+
+void HubConnection::external_url_resolve_handler(u64 request_id, URL::URL url)
+{
+    AndroidApplication::resolve_external_url_handler(request_id, url.serialize());
+}
+
+void HubConnection::external_url_launch(u64 handler_id, u64 request_id, URL::URL url)
+{
+    AndroidApplication::launch_external_url(handler_id, request_id, url.serialize());
+}
+
+void HubConnection::external_url_release_handler(u64 handler_id)
+{
+    AndroidApplication::release_external_url_handler(handler_id);
+}
+
+void HubConnection::view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name)
+{
+    auto* view = RemoteViewAndroid::find(view_id);
+    if (!view) {
+        async_view_answer(view_id, answer_id, false);
+        return;
+    }
+    auto initiator = initiator_origin.is_opaque() ? String {} : initiator_origin.serialize();
+    AndroidApplication::request_external_url_confirmation(view_id, answer_id, url.serialize(), initiator, application_name, view->is_private());
 }
 
 #define FOR_VIEW(view_id, action)                       \
@@ -428,12 +551,22 @@ void HubConnection::geolocation_stop_watching(u64 id)
     AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::StopWatching, id);
 }
 
-// The UI has no prompts for passkeys and security keys, so it answers that the user chose none. Without an answer, the
-// page would wait for one.
-void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind, String, Vector<Utf16String>)
+void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options)
 {
-    async_view_answer_passkey_choice(view_id, answer_id, {});
+    auto* view = RemoteViewAndroid::find(view_id);
+    if (!view) {
+        async_view_answer_passkey_choice(view_id, answer_id, {});
+        return;
+    }
+    view->did_request_passkey_choice(answer_id, kind, rp_id, options);
 }
+
+void HubConnection::view_dismiss_passkey_prompt(u64 view_id)
+{
+    FOR_VIEW(view_id, did_dismiss_passkey_prompt());
+}
+
+// The engine has no security keys on Android, so these are not asked. Without an answer, the page would wait for one.
 
 void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind, String)
 {
@@ -478,6 +611,16 @@ void HubConnection::view_exit_fullscreen_window(u64 view_id)
 void HubConnection::view_did_take_full_screenshot(u64 view_id, u64 request_id, Optional<ByteString> path)
 {
     FOR_VIEW(view_id, did_take_full_screenshot(request_id, path));
+}
+
+void HubConnection::view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text)
+{
+    FOR_VIEW(view_id, did_receive_selected_text(request_id, text));
+}
+
+void HubConnection::view_page_content(u64 view_id, u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html)
+{
+    FOR_VIEW(view_id, did_receive_page_content(request_id, url, manifest_url, title, html));
 }
 
 }

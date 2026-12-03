@@ -38,7 +38,31 @@ struct AndroidApplication {
     static void show_notification(u64 id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData const&, String const& attribution, Optional<Gfx::ShareableBitmap> const& icon);
     static void close_notification(u64 id);
 
+    // Android's translator, which Kotlin's PageTranslator works.
+    static void translator_detect_language(u64 request_id, Web::TranslationLanguageSample const&);
+    static void translator_target_languages(u64 request_id, String const& source_language, Vector<String> const& candidates);
+    static void translator_create_session(u64 session_id, String const& source_language, String const& target_language);
+    static void translator_close_session(u64 session_id);
+    static void translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit const&);
+    static void translator_open_language_download_settings();
+
+    // The built-in passkey authenticator: Kotlin's Passkeys keeps the credentials with the Keystore and verifies the
+    // user with the system's prompt.
+    static void platform_authenticator_verify_user(u64 verification_id, String const& action);
+    static void platform_authenticator_cancel_user_verification(u64 verification_id);
+    static void platform_authenticator_save_credentials(ByteString const& credentials_json);
+
+    // The Hub started a helper in one of the isolated processes that the app keeps ready.
+    static void isolated_process_launcher_taken();
+
     static void request_microphone_authorization();
+
+    // Links of schemes that other apps open, such as mailto: and tel:. Answered with external_url_handler_resolved,
+    // external_url_launched and view_answer.
+    static void resolve_external_url_handler(u64 request_id, String const& url);
+    static void launch_external_url(u64 handler_id, u64 request_id, String const& url);
+    static void release_external_url_handler(u64 handler_id);
+    static void request_external_url_confirmation(u64 view_id, u64 answer_id, String const& url, String const& initiator, String const& application_name, bool is_private);
 };
 
 }

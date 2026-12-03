@@ -30,6 +30,8 @@ public:
 
     // Makes a new view in the Hub, or with a view ID, shows one that the Hub made (as for window.open()).
     RemoteViewAndroid(jobject java_instance, WebView::IsPrivate, Optional<u64> existing_view_id, double device_pixel_ratio, double refresh_rate);
+
+    bool is_private() const { return m_is_private == WebView::IsPrivate::Yes; }
     ~RemoteViewAndroid();
 
     u64 view_id() const { return m_view_id; }
@@ -37,6 +39,7 @@ public:
 
     // Calls from Kotlin.
     void load(StringView url);
+    void load_html(String const& html);
     void reload();
     void stop_loading();
     void traverse_history(int delta);
@@ -55,6 +58,7 @@ public:
     void color_picker_closed(Optional<Color>);
     void date_picker_closed(Optional<Utf16String> value);
     void answer_permission_request(u64 answer_id, Web::Permissions::PromptOutcome);
+    void answer_passkey_choice(u64 answer_id, Optional<u32> index);
     void commit_text(Utf16String const& text);
     void paste();
     void select_all();
@@ -66,6 +70,8 @@ public:
     void exit_fullscreen();
     // A picture of the whole page, which comes back to did_take_full_screenshot().
     void take_full_screenshot(u64 request_id);
+    // The text that's selected in the page, which comes back to did_receive_selected_text().
+    void request_selected_text(u64 request_id);
     void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
 
     void set_surface(ANativeWindow*);
@@ -116,12 +122,21 @@ public:
     void did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum);
     void did_request_permission(u64 answer_id, WebView::PermissionPromptRequest const&);
     void did_cancel_permission_prompt();
+    void did_request_passkey_choice(u64 answer_id, WebView::PasskeyChoiceKind, String const& rp_id, Vector<Utf16String> const& options);
+    void did_dismiss_passkey_prompt();
     void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count);
     void did_crash();
     void did_request_discard();
     void did_request_fullscreen_window();
     void did_exit_fullscreen_window();
     void did_take_full_screenshot(u64 request_id, Optional<ByteString> const& path);
+    void did_receive_selected_text(u64 request_id, Optional<ByteString> const& text);
+    void request_page_content(u64 request_id);
+    void translate_to(String const& language);
+    void show_original();
+    void download_translation_languages(String const& language);
+    void did_change_translation_state();
+    void did_receive_page_content(u64 request_id, Optional<URL::URL> const& url, Optional<URL::URL> const& manifest_url, String const& title, String const& html);
 
     // The answers to that. Keeping the state has the Hub check once more that the user would miss nothing.
     Optional<u64> keep_state_for_discarding();

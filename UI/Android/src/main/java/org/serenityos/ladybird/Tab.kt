@@ -33,12 +33,15 @@ interface TabHost {
     fun onTabDatePicker(tab: Tab, type: String, value: String, minimum: String, maximum: String)
     fun onTabPermissionRequest(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean)
     fun onTabCancelPermissionPrompt(tab: Tab)
+    fun onTabPasskeyChoice(tab: Tab, answerId: Long, kind: Int, rpId: String, options: Array<String>)
+    fun onTabDismissPasskeyPrompt(tab: Tab)
     fun onTabCrashed(tab: Tab)
     fun isTabActive(tab: Tab): Boolean
     fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String)
     fun onTabFindResult(tab: Tab, currentIndex: Int, totalMatches: Int)
     fun onTabFullscreenWindow(tab: Tab, enter: Boolean)
     fun onTabFullScreenshot(tab: Tab, requestId: Long, path: String?)
+    fun onTabSearchText(tab: Tab, text: String)
     fun configureNewView(tab: Tab, view: WebView)
     fun onTabPullToRefresh(tab: Tab, progress: Float)
     fun onTabPullToRefreshEnd(tab: Tab, refresh: Boolean)
@@ -72,6 +75,13 @@ class Tab(
     /** The page failed to load and Ladybird shows its error page (whose own URL is about:error). */
     var isErrorPage = false
     var zoomLevel = 1f
+    /** The page whose article the tab shows in reader view, while it's on the reader page. */
+    var readerOf: String? = null
+    val isReaderView get() = readerOf != null && url == ABOUT_SRCDOC
+    /** The address to share or keep: a reader page's is that of the page it was made from. */
+    val pageUrl get() = if (isReaderView) readerOf!! else url
+    /** The installed site that this tab shows as an app, without the browser's address bar. */
+    var webApp: WebApp? = null
     /** The URL of the document on screen, as opposed to [url], which may be a navigation still in progress. */
     private var committedUrl: String? = null
     /**
@@ -122,6 +132,17 @@ class Tab(
         host.onTabStateChanged(this)
     }
 
+    /** Shows the reader view of a page. */
+    fun loadReaderView(context: Context, html: String, sourceUrl: String) {
+        readerOf = sourceUrl
+        url = ABOUT_SRCDOC
+        navigatingTo = ABOUT_SRCDOC
+        ensureView(context).impl.loadHtml(html)
+        isLoading = true
+        loadProgress = 0.1f
+        host.onTabStateChanged(this)
+    }
+
     /** Takes the page off screen, for the activity that replaces this one to show it. */
     fun detach() {
         val v = view ?: return
@@ -145,6 +166,7 @@ class Tab(
             thumbnail = v.captureThumbnail(THUMBNAIL_WIDTH)
         v.dispose()
         view = null
+        failPageContentRequests()
         isLoading = false
         canGoForward = false
     }
@@ -155,6 +177,45 @@ class Tab(
             WebViewImplementation.forgetStateOfDiscardedTab(discardedStateId)
             discardedStateId = -1
         }
+    }
+
+    /** A language the page can be translated into, perhaps once Android downloads it. */
+    class TranslationTarget(val language: String, val needsDownload: Boolean, val downloading: Boolean)
+
+    /** Whether the page is offered translation, being in a language the user doesn't read, and whether it's translated. */
+    class TranslationState(val offered: Boolean, val translated: Boolean, val targets: List<TranslationTarget>, val target: String?)
+
+    var translation = TranslationState(false, false, emptyList(), null)
+
+    override fun onTranslationStateChange(state: TranslationState) {
+        translation = state
+        host.onTabStateChanged(this)
+    }
+
+    /** The page as it is now, from its document. */
+    class PageContent(val url: String, val manifestUrl: String?, val title: String, val html: String)
+
+    private val pageContentRequests = mutableMapOf<Long, (PageContent?) -> Unit>()
+    private var nextPageContentRequest = 1L
+
+    /** Asks the page for its content, which [callback] gets, or null if the page has none or goes away. */
+    fun requestPageContent(callback: (PageContent?) -> Unit) {
+        val impl = view?.impl?.takeIf { it.isInitialized } ?: return callback(null)
+        val requestId = nextPageContentRequest++
+        pageContentRequests[requestId] = callback
+        impl.requestPageContent(requestId)
+    }
+
+    override fun onPageContent(requestId: Long, url: String?, manifestUrl: String?, title: String?, html: String?) {
+        val callback = pageContentRequests.remove(requestId) ?: return
+        callback(url?.let { PageContent(it, manifestUrl, title.orEmpty(), html.orEmpty()) })
+    }
+
+    /** Those who wait for the page's content get nothing once its view is gone. */
+    private fun failPageContentRequests() {
+        val callbacks = pageContentRequests.values.toList()
+        pageContentRequests.clear()
+        callbacks.forEach { it(null) }
     }
 
     fun captureThumbnail() {
@@ -279,10 +340,14 @@ class Tab(
     override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) =
         host.onTabPermissionRequest(this, answerId, permission, origin, systemDenied)
     override fun onCancelPermissionPrompt() = host.onTabCancelPermissionPrompt(this)
+    override fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) =
+        host.onTabPasskeyChoice(this, answerId, kind, rpId, options)
+    override fun onDismissPasskeyPrompt() = host.onTabDismissPasskeyPrompt(this)
 
     override fun onFindInPageResult(currentIndex: Int, totalMatches: Int) = host.onTabFindResult(this, currentIndex, totalMatches)
     override fun onFullscreenWindow(enter: Boolean) = host.onTabFullscreenWindow(this, enter)
     override fun onFullScreenshot(requestId: Long, path: String?) = host.onTabFullScreenshot(this, requestId, path)
+    override fun onSearchText(text: String) = host.onTabSearchText(this, text)
 
     override fun onZoomChanged(level: Float) {
         zoomLevel = level
@@ -296,6 +361,7 @@ class Tab(
             return
         isCrashed = true
         isLoading = false
+        failPageContentRequests()
         view?.let {
             view = null
             // This can be called from inside the native view's own callback; free it afterwards.
@@ -329,6 +395,7 @@ class Tab(
         const val NEW_TAB_URL = "about:newtab"
         const val ABOUT_ERROR = "about:error"
         const val ABOUT_BLANK = "about:blank"
+        const val ABOUT_SRCDOC = "about:srcdoc"
         const val THUMBNAIL_WIDTH = 360
     }
 }

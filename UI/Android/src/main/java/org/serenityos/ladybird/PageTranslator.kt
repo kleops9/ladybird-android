@@ -1,0 +1,224 @@
+/*
+ * Copyright (c) 2026, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+package org.serenityos.ladybird
+
+import android.content.Context
+import android.icu.util.ULocale
+import android.os.Build
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.textclassifier.TextClassificationManager
+import android.view.textclassifier.TextLanguage
+import android.view.translation.TranslationCapability
+import android.view.translation.TranslationContext
+import android.view.translation.TranslationManager
+import android.view.translation.TranslationRequest
+import android.view.translation.TranslationRequestValue
+import android.view.translation.TranslationResponseValue
+import android.view.translation.TranslationSpec
+import android.view.translation.Translator
+import androidx.annotation.RequiresApi
+import java.util.concurrent.Executors
+import java.util.function.Consumer
+
+/**
+ * Translates pages with the translator Android has on the device (Android 12 and later), which translates without
+ * sending the text anywhere. The engine splits a page into paragraphs, each a list of runs: pieces of text in the
+ * paragraph's inline elements, such as links. Android translates plain text, so the runs are translated one by one,
+ * which keeps the elements, though a run is translated without the rest of its sentence.
+ */
+@RequiresApi(Build.VERSION_CODES.S)
+class PageTranslator(private val context: Context, private val replies: Replies) {
+    interface Replies {
+        fun languageDetected(requestId: Long, language: String?)
+        fun targetLanguagesReady(requestId: Long, languages: Array<String>, needsDownload: BooleanArray, downloading: BooleanArray)
+        fun translationFinished(requestId: Long, texts: Array<String>?, tokens: IntArray, keepAsIs: BooleanArray)
+        fun languagesChanged()
+    }
+
+    private val manager = context.getSystemService(TranslationManager::class.java)
+    private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+
+    /** A session's source and target, and the system's translator for them once it's made. */
+    private inner class Session(val source: String, val target: String) {
+        var translator: Translator? = null
+        var creating = false
+        val waiting = mutableListOf<() -> Unit>()
+        var closed = false
+        val cancellation = CancellationSignal()
+
+        fun withTranslator(action: (Translator?) -> Unit) {
+            translator?.let { return action(it) }
+            waiting.add { action(translator) }
+            if (creating)
+                return
+            creating = true
+            val translationContext = TranslationContext.Builder(spec(source), spec(target)).build()
+            manager.createOnDeviceTranslator(translationContext, worker) { created ->
+                main.post {
+                    if (closed) {
+                        created?.destroy()
+                        return@post
+                    }
+                    translator = created
+                    creating = false
+                    val pending = waiting.toList()
+                    waiting.clear()
+                    pending.forEach { it() }
+                }
+            }
+        }
+
+        fun close() {
+            closed = true
+            cancellation.cancel()
+            translator?.destroy()
+            translator = null
+        }
+    }
+
+    private val sessions = mutableMapOf<Long, Session>()
+
+    init {
+        // The system tells when a language is downloaded or removed.
+        runCatching {
+            manager.addOnDeviceTranslationCapabilityUpdateListener(worker) { main.post { replies.languagesChanged() } }
+        }
+    }
+
+    private fun spec(language: String) = TranslationSpec(ULocale.forLanguageTag(language), TranslationSpec.DATA_FORMAT_TEXT)
+
+    private fun capabilities(): Set<TranslationCapability> =
+        runCatching { manager.getOnDeviceTranslationCapabilities(TranslationSpec.DATA_FORMAT_TEXT, TranslationSpec.DATA_FORMAT_TEXT) }
+            .onFailure { Log.w(TAG, "No translation capabilities: $it") }
+            .getOrDefault(emptySet())
+
+    private fun sameLanguage(a: String, b: String) = ULocale.forLanguageTag(a).language == ULocale.forLanguageTag(b).language
+
+    fun detectLanguage(requestId: Long, declared: String?, text: String) {
+        worker.execute {
+            var detected: String? = null
+            if (text.length >= MINIMUM_SAMPLE_LENGTH) {
+                runCatching {
+                    val classifier = context.getSystemService(TextClassificationManager::class.java).textClassifier
+                    val result = classifier.detectLanguage(TextLanguage.Request.Builder(text.take(MAXIMUM_SAMPLE_LENGTH)).build())
+                    if (result.localeHypothesisCount > 0) {
+                        val locale = result.getLocale(0)
+                        if (result.getConfidenceScore(locale) >= MINIMUM_CONFIDENCE && locale.language != "und")
+                            detected = locale.toLanguageTag()
+                    }
+                }
+            }
+            val language = detected ?: declared
+            main.post { replies.languageDetected(requestId, language) }
+        }
+    }
+
+    fun targetLanguages(requestId: Long, source: String, candidates: Array<String>) {
+        worker.execute {
+            val available = capabilities()
+            val languages = mutableListOf<String>()
+            val needsDownload = mutableListOf<Boolean>()
+            val downloading = mutableListOf<Boolean>()
+            for (candidate in candidates) {
+                val capability = available.firstOrNull {
+                    sameLanguage(it.sourceSpec.locale.toLanguageTag(), source) && sameLanguage(it.targetSpec.locale.toLanguageTag(), candidate)
+                } ?: continue
+                when (capability.state) {
+                    TranslationCapability.STATE_ON_DEVICE -> { needsDownload.add(false); downloading.add(false) }
+                    TranslationCapability.STATE_AVAILABLE_TO_DOWNLOAD -> { needsDownload.add(true); downloading.add(false) }
+                    TranslationCapability.STATE_DOWNLOADING -> { needsDownload.add(true); downloading.add(true) }
+                    else -> continue
+                }
+                languages.add(candidate)
+            }
+            main.post { replies.targetLanguagesReady(requestId, languages.toTypedArray(), needsDownload.toBooleanArray(), downloading.toBooleanArray()) }
+        }
+    }
+
+    fun createSession(sessionId: Long, source: String, target: String) {
+        sessions[sessionId] = Session(source, target)
+    }
+
+    fun closeSession(sessionId: Long) {
+        sessions.remove(sessionId)?.close()
+    }
+
+    fun translate(requestId: Long, sessionId: Long, texts: Array<String>, tokens: IntArray, keepAsIs: BooleanArray) {
+        val session = sessions[sessionId] ?: return
+        session.withTranslator { translator ->
+            if (session.closed)
+                return@withTranslator
+            if (translator == null) {
+                replies.translationFinished(requestId, null, IntArray(0), BooleanArray(0))
+                return@withTranslator
+            }
+            // Each run with words goes to the translator; the others stay as they are.
+            val indices = texts.indices.filter { !keepAsIs[it] && texts[it].any { c -> c.isLetter() } }
+            val requests = indices.map { texts[it] }
+            if (requests.isEmpty()) {
+                replies.translationFinished(requestId, texts, tokens, keepAsIs)
+                return@withTranslator
+            }
+            val request = TranslationRequest.Builder()
+                .setTranslationRequestValues(requests.map { TranslationRequestValue.forText(it) })
+                .build()
+            val onResponse = Consumer<android.view.translation.TranslationResponse> { response ->
+                val values = response.translationResponseValues
+                val translated = requests.indices.map { index ->
+                    values.get(index)?.takeIf { it.statusCode == TranslationResponseValue.STATUS_SUCCESS }?.text?.toString()
+                }
+                main.post {
+                    if (session.closed)
+                        return@post
+                    if (translated.any { it == null }) {
+                        replies.translationFinished(requestId, null, IntArray(0), BooleanArray(0))
+                    } else {
+                        // Runs keep their tokens; a translated run keeps the space around it, which translators drop.
+                        val result = texts.copyOf()
+                        indices.forEachIndexed { i, index ->
+                            val original = texts[index]
+                            val leading = original.takeWhile { it.isWhitespace() }
+                            val trailing = original.takeLastWhile { it.isWhitespace() }
+                            result[index] = leading + translated[i]!!.trim() + trailing
+                        }
+                        replies.translationFinished(requestId, result, tokens, keepAsIs)
+                    }
+                }
+            }
+            runCatching { translator.translate(request, session.cancellation, worker, onResponse) }.onFailure {
+                Log.w(TAG, "Translation failed: $it")
+                replies.translationFinished(requestId, null, IntArray(0), BooleanArray(0))
+            }
+        }
+    }
+
+    /** Android's settings where the languages for translating are downloaded, if the system has such a page. */
+    fun openLanguageSettings() {
+        runCatching { manager.onDeviceTranslationSettingsActivityIntent?.send() }
+    }
+
+    companion object {
+        private const val TAG = "LadybirdTranslate"
+        private const val MINIMUM_SAMPLE_LENGTH = 25
+        private const val MAXIMUM_SAMPLE_LENGTH = 2000
+        private const val MINIMUM_CONFIDENCE = 0.7f
+
+        /** Whether Android has a translator on the device that translates text. Call off the main thread. */
+        fun isAvailable(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
+                return false
+            val manager = context.getSystemService(TranslationManager::class.java) ?: return false
+            val capabilities = runCatching { manager.getOnDeviceTranslationCapabilities(TranslationSpec.DATA_FORMAT_TEXT, TranslationSpec.DATA_FORMAT_TEXT) }.getOrNull()
+            Log.w(TAG, "Translation capabilities: ${capabilities?.size} ${capabilities?.take(5)?.joinToString { "${it.sourceSpec.locale}->${it.targetSpec.locale}:${it.state}" }}")
+            return !capabilities.isNullOrEmpty()
+        }
+    }
+}

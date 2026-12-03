@@ -8,6 +8,7 @@ package org.serenityos.ladybird
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.DatePickerDialog
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -113,6 +114,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private lateinit var binding: ActivityMainBinding
     private lateinit var resourceDir: String
     private lateinit var store: BrowserStore
+    private lateinit var webApps: WebApps
     private lateinit var downloads: Downloads
 
     private val tabs = mutableListOf<Tab>()
@@ -160,6 +162,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         extractAssetsIfNeeded()
         SystemCertificates.waitForRefresh()
         store = BrowserStore(this)
+        webApps = WebApps(this)
         setUpEngineEnvironment()
         val hubDownloads = File(cacheDir, "downloads").apply { mkdirs() }
         if (!initNativeCode(
@@ -171,6 +174,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         nativeStarted = true
         current = this
+        // The pages and the image decoders run in isolated processes, of which the Hub waits for the first while the
+        // first tab opens.
+        if (store.sandbox && isolatedProcesses == null)
+            isolatedProcesses = IsolatedHelperService.Pool(applicationContext) { fd -> nativeAddIsolatedLauncher(fd) }
+        isolatedProcesses?.fill()
         // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
         // uses what this one finds.
         SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
@@ -209,6 +217,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         super.onNewIntent(intent)
         if (sharedSiteNotifications?.handleClick(intent) == true)
             return
+        // The browser's own icon opens the browser, even where an installed site was on screen.
+        if (intent.action == Intent.ACTION_MAIN && activeTab?.webApp != null)
+            leaveWebApp()
         openUrlFromIntent(intent)
     }
 
@@ -220,8 +231,43 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val url = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
         // The user put a shortcut of their own on the home screen, which isn't a link from another app.
         val fromShortcut = intent.getBooleanExtra(EXTRA_FROM_SHORTCUT, false)
-        if (url.scheme?.lowercase() in setOf("http", "https") && !url.host.isNullOrEmpty())
-            openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito && !fromShortcut)
+        if (url.scheme?.lowercase() !in setOf("http", "https") || url.host.isNullOrEmpty())
+            return
+        // Any app can name an installed site, but only the site's own addresses open as it.
+        val webApp = intent.getStringExtra(EXTRA_WEB_APP)?.let { webApps[it] }?.takeIf { it.isInScope(url.toString()) }
+        if (webApp != null) {
+            openWebApp(webApp, url.toString())
+            return
+        }
+        openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito && !fromShortcut)
+    }
+
+    /** Shows the installed site's tab, as it was left, or opens one for it. */
+    private fun openWebApp(app: WebApp, url: String) {
+        tabs.find { it.webApp?.id == app.id }?.let {
+            hideTabSwitcherIfShown()
+            activateTab(it)
+            return
+        }
+        val tab = createTab(null, activate = false)
+        tab.webApp = app
+        tab.load(this, url)
+        hideTabSwitcherIfShown()
+        activateTab(tab)
+    }
+
+    /** Goes from an installed site to the browser: to the tab used last, or a new one. */
+    private fun leaveWebApp() {
+        val next = tabs.filter { it.webApp == null && !it.isIncognito }.maxByOrNull { it.lastActive }
+        if (next != null)
+            activateTab(next)
+        else
+            createTab(null, activate = true)
+    }
+
+    private fun hideTabSwitcherIfShown() {
+        if (binding.tabSwitcher.root.isVisible)
+            hideTabSwitcher()
     }
 
     private fun openInNewTab(url: String, incognito: Boolean = false) {
@@ -272,6 +318,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // The user may have changed whether the app can use the location or the microphone in Android's settings.
         sharedGeolocation?.refresh()
         if (nativeStarted) {
+            // The user may have set or removed the screen lock, which passkeys need.
+            givePasskeysToEngine()
             val microphone = microphoneAuthorization()
             if (microphone != reportedMicrophoneAuthorization) {
                 if (reportedMicrophoneAuthorization >= 0)
@@ -574,7 +622,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val switcherVisible = binding.tabSwitcher.root.isVisible
         val incognito = tab?.isIncognito == true
         // In dark mode, a page without a dark theme of its own is darkened, but its theme color is still the light one.
-        val themeColor = (if (!incognito && !isEditingUrl && !isFinding) tab?.themeColor else null)
+        val webApp = tab?.webApp?.takeIf { !switcherVisible }
+        val themeColor = (if (!incognito && !isEditingUrl && !isFinding) tab?.themeColor ?: webApp?.themeColor else null)
             ?.takeUnless { isNight && ColorUtils.calculateLuminance(it) >= 0.4 }
 
         val background: Int
@@ -617,7 +666,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         binding.toolbarContainer.setBackgroundColor(background)
         binding.toolbarDivider.isVisible = !incognito && themeColor == null
-        binding.omnibox.background = omnibox
+        // An installed site's bar has its name or address, but nothing to type in.
+        binding.omnibox.background = if (webApp != null && !isFinding) null else omnibox
+        updateTaskDescription(webApp, background)
         binding.findBox.background = omnibox.constantState?.newDrawable()?.mutate() ?: omnibox
         binding.urlField.setTextColor(textColor)
         binding.urlField.setHintTextColor(hintColor)
@@ -641,6 +692,26 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
+    private var taskDescription: Pair<String?, Int>? = null
+    private var taskIcon: Pair<String, Bitmap?>? = null
+
+    /** Among recent apps, an installed site shows as itself, with its name and icon. */
+    private fun updateTaskDescription(app: WebApp?, color: Int) {
+        val key = Pair(app?.id, if (app == null) 0 else color)
+        if (key == taskDescription)
+            return
+        taskDescription = key
+        if (app == null) {
+            setTaskDescription(ActivityManager.TaskDescription())
+            return
+        }
+        if (taskIcon?.first != app.id)
+            taskIcon = Pair(app.id, webApps.icon(app.id))
+        // The builder takes only icons of the app's own resources.
+        @Suppress("DEPRECATION")
+        setTaskDescription(ActivityManager.TaskDescription(app.name, taskIcon?.second, color))
+    }
+
     private fun pill(fill: Int, stroke: Int?, strokeWidthDp: Float) = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dpf(999f)
@@ -654,6 +725,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun setupOmnibox() {
         val urlField = binding.urlField
         urlField.setOnFocusChangeListener { _, hasFocus -> setEditingUrl(hasFocus) }
+        // An installed site's bar can't be typed in; it tells about the page instead.
+        urlField.setOnClickListener { if (activeTab?.webApp != null) showPageInfo() }
         urlField.setOnEditorActionListener { textView, actionId, event ->
             val isEnter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH || isEnter) {
@@ -771,7 +844,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             holder.itemView.setOnClickListener {
                 if (item.target.startsWith("search:")) {
                     val query = item.target.removePrefix("search:")
-                    val url = WebViewImplementation.sanitizeURL("$query ", store.searchEngine)
+                    val url = WebViewImplementation.searchURL(query, store.searchEngine)
                     if (url != null) {
                         stopEditingUrl()
                         (activeTab ?: createTab(null, true)).load(this@LadybirdActivity, url)
@@ -907,7 +980,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         tab.lastActive = android.os.SystemClock.elapsedRealtime()
         // A discarded tab reloads its page when it is shown again.
         if (tab.view == null && !tab.isCrashed && tab.url != Tab.NEW_TAB_URL)
-            tab.load(this, tab.url)
+            tab.load(this, tab.pageUrl)
         tab.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
         showActiveTab()
     }
@@ -979,12 +1052,24 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun updateToolbar() {
         val tab = activeTab ?: return
+        // An installed site has its own bar: its name while on its pages, else the address it went to.
+        val webApp = tab.webApp
+        binding.homeButton.isVisible = webApp == null && !isEditingUrl
+        binding.tabSwitcherButton.isVisible = webApp == null && !isEditingUrl
+        binding.urlField.isFocusableInTouchMode = webApp == null
+        binding.urlField.isFocusable = webApp == null
         if (!isEditingUrl) {
             val url = tab.url
-            binding.urlField.setText(if (url == Tab.NEW_TAB_URL) "" else displayUrl(url))
+            binding.urlField.setText(when {
+                url == Tab.NEW_TAB_URL -> ""
+                tab.isReaderView -> displayUrl(tab.pageUrl)
+                webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) -> webApp.name
+                else -> displayUrl(url)
+            })
             binding.securityIcon.setImageResource(
                 when {
                     url == Tab.NEW_TAB_URL -> if (tab.isIncognito) R.drawable.ic_incognito else R.drawable.ic_search
+                    tab.isReaderView -> R.drawable.ic_list
                     tab.isErrorPage -> R.drawable.ic_info
                     url.startsWith("https://") -> R.drawable.ic_lock
                     else -> R.drawable.ic_info
@@ -1053,7 +1138,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun reloadCrashedTab(tab: Tab) {
         tab.isCrashed = false
-        tab.load(this, tab.url)
+        tab.load(this, tab.pageUrl)
         showActiveTab()
     }
 
@@ -1062,7 +1147,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         // Incognito tabs are never written to disk.
         val normal = if (store.closeTabsOnExit) emptyList() else tabs.filter { !it.isIncognito }
-        val saved = normal.map { BrowserStore.SavedTab(it.url, it.title) }
+        val saved = normal.map { BrowserStore.SavedTab(it.pageUrl, it.title, it.webApp?.id) }
         store.saveTabs(saved, normal.indexOf(activeTab).coerceAtLeast(0))
     }
 
@@ -1072,7 +1157,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val (saved, activeIndex) = store.loadTabs()
         for (s in saved) {
             // Restored tabs stay unloaded until they are shown.
-            tabs.add(Tab(nextTabId++, this, url = s.url, title = s.title))
+            tabs.add(Tab(nextTabId++, this, url = s.url, title = s.title).apply { webApp = s.webAppId?.let { webApps[it] } })
         }
         tabs.getOrNull(activeIndex.coerceIn(0, maxOf(0, tabs.size - 1)))?.let { activateTab(it) }
     }
@@ -1116,6 +1201,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 toolbarSwipe?.velocity?.recycle()
                 toolbarSwipe = null
                 if (!::binding.isInitialized || isEditingUrl || isFinding || binding.tabSwitcher.root.isVisible || menuPopup?.isShowing == true)
+                    return false
+                if (activeTab?.webApp != null)
                     return false
                 val bounds = android.graphics.Rect()
                 if (!binding.toolbarContainer.getGlobalVisibleRect(bounds) || !bounds.contains(event.rawX.toInt(), event.rawY.toInt()))
@@ -2140,21 +2227,38 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             setBackgroundColor(getColor(R.color.divider))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { setMargins(0, dp(4), 0, dp(4)) }
         })
-        add(R.drawable.ic_add, R.string.new_tab) {
-            createTab(null, activate = true)
-            binding.urlField.requestFocus()
+        // An installed site's menu has what concerns its page, and a way to the browser.
+        val isWebApp = tab.webApp != null
+        if (isWebApp) {
+            add(R.drawable.ic_open_in_new, R.string.open_in_browser) {
+                tab.webApp = null
+                showActiveTab()
+                saveTabs()
+            }
+            divider()
+        } else {
+            add(R.drawable.ic_add, R.string.new_tab) {
+                createTab(null, activate = true)
+                binding.urlField.requestFocus()
+            }
+            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { createTab(null, activate = true, incognito = true) }
+            divider()
+            add(R.drawable.ic_history, R.string.history) { showHistory() }
+            add(R.drawable.ic_download, R.string.downloads) { showDownloads() }
+            add(R.drawable.ic_star_border, R.string.bookmarks) { showBookmarks() }
+            divider()
         }
-        add(R.drawable.ic_incognito, R.string.new_incognito_tab) { createTab(null, activate = true, incognito = true) }
-        divider()
-        add(R.drawable.ic_history, R.string.history) { showHistory() }
-        add(R.drawable.ic_download, R.string.downloads) { showDownloads() }
-        add(R.drawable.ic_star_border, R.string.bookmarks) { showBookmarks() }
-        divider()
         if (hasPage) {
             add(R.drawable.ic_find_in_page, R.string.find_in_page) { showFindBar() }
-            add(R.drawable.ic_share, R.string.share) { shareUrl(tab.url, tab.title) }
-            add(R.drawable.ic_content_copy, R.string.copy_link) { copyToClipboard(tab.url) }
-            if (!tab.isIncognito)
+            if (!tab.isReaderView)
+                add(R.drawable.ic_list, R.string.reader_view) { openReaderView(tab) }
+            if (tab.translation.translated)
+                add(R.drawable.ic_public, R.string.show_original) { tab.view?.impl?.showOriginal() }
+            else if (tab.translation.offered)
+                add(R.drawable.ic_public, R.string.translate_page) { translatePage(tab) }
+            add(R.drawable.ic_share, R.string.share) { shareUrl(tab.pageUrl, tab.title) }
+            add(R.drawable.ic_content_copy, R.string.copy_link) { copyToClipboard(tab.pageUrl) }
+            if (!tab.isIncognito && !isWebApp)
                 add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
             add(R.drawable.ic_print, R.string.print) { printPage(tab) }
 
@@ -2185,6 +2289,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             trailing.addView(percent)
             trailing.addView(zoomButton(R.drawable.ic_add, 1))
             items.addView(zoomRow)
+        }
+        if (isWebApp) {
+            popup.showAsDropDown(binding.menuButton, 0, -binding.menuButton.height + dp(4), Gravity.END)
+            return
         }
         val desktopRow = add(R.drawable.ic_desktop, R.string.desktop_site) {
             store.desktopSiteByDefault = !store.desktopSiteByDefault
@@ -2753,16 +2861,115 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             runCatching { setPictureInPictureParams(pictureInPictureParams()) }
     }
 
+    // --- Reader view ---
+
+    /** Opens the page's article in a tab of its own, which Back closes. */
+    private fun openReaderView(tab: Tab) {
+        tab.requestPageContent { content ->
+            if (content == null || content.html.isEmpty() || !BrowserStore.isRecordable(content.url)) {
+                Snackbar.make(binding.content, "This page can't be shown in reader view", Snackbar.LENGTH_LONG).show()
+                return@requestPageContent
+            }
+            if (isDestroyed)
+                return@requestPageContent
+            val reader = createTab(null, activate = true, opener = tab)
+            reader.title = content.title
+            reader.loadReaderView(this, Reader.page(this, content), content.url)
+            showActiveTab()
+        }
+    }
+
     // --- Home screen shortcuts ---
 
+    /**
+     * Puts the page on the home screen. A site with a web app manifest is installed as an app, which opens without the
+     * browser's address bar; another page gets a shortcut that opens it in a tab.
+     */
     private fun addToHomeScreen(tab: Tab) {
         val shortcuts = getSystemService(android.content.pm.ShortcutManager::class.java)
         if (shortcuts?.isRequestPinShortcutSupported != true) {
             Snackbar.make(binding.content, "Your home screen doesn't take shortcuts", Snackbar.LENGTH_LONG).show()
             return
         }
+        tab.requestPageContent { content ->
+            val manifestUrl = content?.manifestUrl
+            if (content == null || manifestUrl == null || !WebApps.isSecure(content.url)) {
+                addPageShortcut(tab, shortcuts)
+                return@requestPageContent
+            }
+            Thread {
+                val manifest = WebApps.fetchManifest(manifestUrl, content.url)
+                val icon = manifest?.let { WebApps.fetchIcon(it, content.url) }
+                runOnUiThread {
+                    if (isDestroyed)
+                        return@runOnUiThread
+                    if (manifest == null)
+                        addPageShortcut(tab, shortcuts)
+                    else
+                        installWebApp(manifest.app, icon ?: shortcutBitmap(tab), shortcuts)
+                }
+            }.start()
+        }
+    }
+
+    private fun installWebApp(app: WebApp, icon: Bitmap, shortcuts: android.content.pm.ShortcutManager) {
+        val field = EditText(this).apply {
+            setText(app.shortName)
+            hint = "Name"
+            isSingleLine = true
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(ImageView(this@LadybirdActivity).apply {
+                setImageBitmap(icon)
+                clipToOutline = true
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) = outline.setOval(0, 0, view.width, view.height)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(16) }
+            })
+            addView(field, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        menuDialog()
+            .setTitle(R.string.install_app)
+            .setMessage(BrowserStore.hostOf(app.startUrl))
+            .setView(content)
+            .setPositiveButton("Install") { _, _ ->
+                val label = field.text.toString().trim().ifBlank { app.shortName }
+                val installed = app.copy(name = if (label == app.shortName) app.name else label, shortName = label)
+                webApps.add(installed, icon)
+                val intent = Intent(this, LadybirdActivity::class.java)
+                    .setAction(Intent.ACTION_VIEW)
+                    .setData(android.net.Uri.parse(installed.startUrl))
+                    .putExtra(EXTRA_FROM_SHORTCUT, true)
+                    .putExtra(EXTRA_WEB_APP, installed.id)
+                val info = android.content.pm.ShortcutInfo.Builder(this, "app:${installed.id.hashCode()}")
+                    .setShortLabel(installed.shortName)
+                    .setLongLabel(installed.name)
+                    .setIcon(Icon.createWithAdaptiveBitmap(icon))
+                    .setIntent(intent)
+                    .build()
+                // A site installed before keeps its icon on the home screen, which gets the new name and icon.
+                if (shortcuts.pinnedShortcuts.any { it.id == info.id })
+                    shortcuts.updateShortcuts(listOf(info))
+                else
+                    shortcuts.requestPinShortcut(info, null)
+                // The tab becomes the app's, as in other browsers.
+                activeTab?.takeIf { it.webApp == null && !it.isIncognito && installed.isInScope(it.url) }?.let {
+                    it.webApp = installed
+                    showActiveTab()
+                    saveTabs()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun addPageShortcut(tab: Tab, shortcuts: android.content.pm.ShortcutManager) {
         val url = tab.url
-        val icon = shortcutIcon(tab)
+        val icon = Icon.createWithAdaptiveBitmap(shortcutBitmap(tab))
         promptForText(getString(R.string.add_to_home_screen), "Name", tab.title.ifBlank { BrowserStore.hostOf(url) }) { name ->
             val intent = Intent(this, LadybirdActivity::class.java)
                 .setAction(Intent.ACTION_VIEW)
@@ -2779,8 +2986,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
-    /** The site's icon on a plain background, or its first letter, in the shape the launcher gives icons. */
-    private fun shortcutIcon(tab: Tab): Icon {
+    /** The site's icon on a plain background, or its first letter, for the launcher to cut to its shape. */
+    private fun shortcutBitmap(tab: Tab): Bitmap {
         // Adaptive icons are 108 dp, of which the launcher shows the middle 72 dp or less.
         val size = 432
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -2803,7 +3010,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             canvas.drawText(letter, size / 2f, size / 2f - (paint.descent() + paint.ascent()) / 2, paint)
         }
-        return Icon.createWithAdaptiveBitmap(bitmap)
+        return bitmap
     }
 
     // --- Printing ---
@@ -2817,6 +3024,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         screenshotRequests[id] = tab
         Snackbar.make(binding.content, "Preparing the page…", Snackbar.LENGTH_SHORT).show()
         impl.takeFullScreenshot(id)
+    }
+
+    override fun onTabSearchText(tab: Tab, text: String) {
+        // Always a search: text that the page chose, such as a data: or file: address, must not open as one.
+        val url = WebViewImplementation.searchURL(text.take(500), store.searchEngine) ?: return
+        createTab(url, activate = true, opener = tab)
     }
 
     override fun onTabFullScreenshot(tab: Tab, requestId: Long, path: String?) {
@@ -3311,6 +3524,228 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun onCloseNotification(id: Long) = siteNotifications.close(id)
 
+    @Suppress("unused") // Called from native code.
+    private fun onIsolatedLauncherTaken() {
+        isolatedProcesses?.taken()
+    }
+
+    // --- Passkeys ---
+
+    /** Tells the engine whether the user can confirm it's them, and gives it the passkeys the first time. */
+    private fun givePasskeysToEngine() {
+        val credentials = if (passkeysGiven) null else Passkeys.load(this)
+        nativePasskeysState(Passkeys.canVerifyUser(this), credentials)
+        if (credentials != null)
+            passkeysGiven = true
+    }
+
+    @Suppress("unused") // Called from native code.
+    private fun onPasskeyVerifyUser(verificationId: Long, action: String) {
+        Passkeys.verifyUser(this, verificationId, action) { verified -> nativePasskeyUserVerified(verificationId, verified) }
+    }
+
+    @Suppress("unused") // Called from native code.
+    private fun onPasskeyCancelUserVerification(verificationId: Long) = Passkeys.cancelVerification(verificationId)
+
+    @Suppress("unused") // Called from native code.
+    private fun onPasskeysSave(credentialsJson: ByteArray) = Passkeys.save(this, credentialsJson)
+
+    private val passkeyPrompts = mutableMapOf<Tab, Dialog>()
+
+    override fun onTabPasskeyChoice(tab: Tab, answerId: Long, kind: Int, rpId: String, options: Array<String>) {
+        onTabDismissPasskeyPrompt(tab)
+        var chosen = -1
+        val builder = menuDialog()
+        val isAccountChoice = kind == PASSKEY_ACCOUNT || kind == PASSKEY_ACCOUNT_OR_SECURITY_KEY || kind == PASSKEY_ACCOUNT_FOR_FORM_CONTROL
+        if (isAccountChoice && options.isEmpty()) {
+            builder.setTitle("No passkey for $rpId")
+                .setMessage("Ladybird has no passkey for this site on this device.")
+                .setPositiveButton(android.R.string.ok, null)
+        } else {
+            val title = when (kind) {
+                PASSKEY_AUTHENTICATOR -> "Create a passkey for $rpId"
+                PASSKEY_OTHER_WAYS_TO_SIGN_IN, PASSKEY_OTHER_WAYS_TO_CREATE -> "Ladybird couldn't confirm it's you"
+                else -> "Sign in to $rpId with a passkey"
+            }
+            builder.setTitle(title)
+                .setItems(options) { dialog, which ->
+                    chosen = which
+                    dialog.dismiss()
+                }
+                .setNegativeButton(if (kind == PASSKEY_ACCOUNT_FOR_FORM_CONTROL) "Type instead" else getString(android.R.string.cancel), null)
+        }
+        lateinit var dialog: Dialog
+        dialog = builder.create().showForPage({
+            if (passkeyPrompts[tab] === dialog)
+                passkeyPrompts.remove(tab)
+            tab.view?.impl?.answerPasskeyChoice(answerId, chosen)
+        }) { onTabPasskeyChoice(tab, answerId, kind, rpId, options) }
+        passkeyPrompts[tab] = dialog
+    }
+
+    override fun onTabDismissPasskeyPrompt(tab: Tab) {
+        val dialog = passkeyPrompts.remove(tab) ?: return
+        pageDialogs.remove(dialog)
+        dialog.dismiss()
+    }
+
+    // --- Translating pages ---
+
+    /** Asked once, when the engine starts. The translator outlives the activity, as the engine does. */
+    @Suppress("unused") // Called from native code.
+    private fun hasTranslator(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !PageTranslator.isAvailable(applicationContext))
+            return false
+        if (sharedTranslator == null) {
+            sharedTranslator = PageTranslator(applicationContext, object : PageTranslator.Replies {
+                override fun languageDetected(requestId: Long, language: String?) = nativeTranslatorLanguageDetected(requestId, language)
+                override fun targetLanguagesReady(requestId: Long, languages: Array<String>, needsDownload: BooleanArray, downloading: BooleanArray) =
+                    nativeTranslatorTargetLanguagesReady(requestId, languages, needsDownload, downloading)
+                override fun translationFinished(requestId: Long, texts: Array<String>?, tokens: IntArray, keepAsIs: BooleanArray) =
+                    nativeTranslatorTranslationFinished(requestId, texts, tokens, keepAsIs)
+                override fun languagesChanged() = nativeTranslatorLanguagesChanged()
+            })
+        }
+        return true
+    }
+
+    /** The languages of Android's settings, which pages in are not offered translation. */
+    @Suppress("unused") // Called from native code.
+    private fun preferredLanguages(): Array<String> {
+        val locales = android.os.LocaleList.getDefault()
+        return Array(locales.size()) { locales[it].toLanguageTag() }
+    }
+
+    @Suppress("unused") private fun onTranslatorDetectLanguage(requestId: Long, declared: String?, text: String) {
+        val translator = sharedTranslator ?: return nativeTranslatorLanguageDetected(requestId, declared)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            translator.detectLanguage(requestId, declared, text)
+    }
+
+    @Suppress("unused") private fun onTranslatorTargetLanguages(requestId: Long, source: String, candidates: Array<String>) {
+        val translator = sharedTranslator ?: return nativeTranslatorTargetLanguagesReady(requestId, emptyArray(), BooleanArray(0), BooleanArray(0))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            translator.targetLanguages(requestId, source, candidates)
+    }
+
+    @Suppress("unused") private fun onTranslatorCreateSession(sessionId: Long, source: String, target: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            sharedTranslator?.createSession(sessionId, source, target)
+    }
+
+    @Suppress("unused") private fun onTranslatorCloseSession(sessionId: Long) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            sharedTranslator?.closeSession(sessionId)
+    }
+
+    @Suppress("unused") private fun onTranslatorTranslate(requestId: Long, sessionId: Long, texts: Array<String>, tokens: IntArray, keepAsIs: BooleanArray) {
+        val translator = sharedTranslator ?: return nativeTranslatorTranslationFinished(requestId, null, IntArray(0), BooleanArray(0))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            translator.translate(requestId, sessionId, texts, tokens, keepAsIs)
+    }
+
+    @Suppress("unused") private fun onTranslatorOpenSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            sharedTranslator?.openLanguageSettings()
+    }
+
+    private fun languageName(tag: String) = java.util.Locale.forLanguageTag(tag).let { it.getDisplayName(it).replaceFirstChar { c -> c.titlecase(it) } }
+
+    /** Translates the page into the language the user reads, after Android downloads it if it must. */
+    private fun translatePage(tab: Tab) {
+        val impl = tab.view?.impl?.takeIf { it.isInitialized } ?: return
+        val targets = tab.translation.targets
+        fun translate(target: Tab.TranslationTarget) {
+            if (!target.needsDownload) {
+                impl.translateTo(target.language)
+                return
+            }
+            menuDialog()
+                .setTitle("Download ${languageName(target.language)}?")
+                .setMessage(if (target.downloading) "Android is downloading what it needs to translate this page. Try again once it's done." else "Android needs to download the languages to translate this page on the phone. Nothing you read is sent anywhere.")
+                .setPositiveButton(if (target.downloading) "Open settings" else "Download") { _, _ ->
+                    if (target.downloading) onTranslatorOpenSettings() else impl.downloadTranslationLanguages(target.language)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+        when (targets.size) {
+            0 -> Snackbar.make(binding.content, "Android can't translate this page's language", Snackbar.LENGTH_LONG).show()
+            1 -> translate(targets[0])
+            else -> menuDialog()
+                .setTitle(R.string.translate_page)
+                .setItems(targets.map { languageName(it.language) }.toTypedArray()) { _, which -> translate(targets[which]) }
+                .show()
+        }
+    }
+
+    // --- Links that other apps open ---
+
+    private var nextExternalUrlHandler = 1L
+    private val externalUrlHandlers = mutableMapOf<Long, Intent>()
+
+    private fun onResolveExternalUrl(requestId: Long, url: String) {
+        val resolution = ExternalApps.resolve(this, url)
+        if (resolution == null) {
+            nativeExternalUrlHandlerResolved(requestId, -1, "")
+            noAppOpens(url)
+            return
+        }
+        val handler = nextExternalUrlHandler++
+        externalUrlHandlers[handler] = resolution.intent
+        nativeExternalUrlHandlerResolved(requestId, handler, resolution.applicationName ?: "another app")
+    }
+
+    private fun onLaunchExternalUrl(handler: Long, requestId: Long, url: String) {
+        val intent = externalUrlHandlers[handler] ?: ExternalApps.intentFor(this, url)
+        val launched = intent != null && runCatching { startActivity(intent) }.isSuccess
+        if (!launched)
+            noAppOpens(url)
+        nativeExternalUrlLaunched(requestId, launched)
+    }
+
+    private fun onReleaseExternalUrlHandler(handler: Long) {
+        externalUrlHandlers.remove(handler)
+    }
+
+    /** Opens the web page that an intent: link names instead, or says that no app opens the link. */
+    private fun noAppOpens(url: String) {
+        val fallback = ExternalApps.fallbackUrl(url)
+        if (fallback != null) {
+            activeTab?.load(this, fallback)
+            return
+        }
+        if (ExternalApps.intentFor(this, url) != null)
+            Snackbar.make(binding.content, "No app on this phone opens this link", Snackbar.LENGTH_LONG).show()
+    }
+
+    private fun onConfirmExternalUrl(viewId: Long, answerId: Long, url: String, initiator: String, applicationName: String, isPrivate: Boolean) {
+        val site = Uri.parse(initiator).host?.takeIf { it.isNotEmpty() }
+        val app = applicationName
+        var accepted = false
+        val message = buildString {
+            append(if (site != null) "$site wants to open " else "Open ")
+            append(when (val scheme = Uri.parse(url).scheme?.lowercase()) {
+                null -> "a link"
+                "intent" -> "an app link"
+                else -> (if (scheme.first() in "aeiou") "an " else "a ") + "$scheme: link"
+            })
+            append(" in $app.")
+            if (isPrivate)
+                append(" The app will see it outside of incognito.")
+        }
+        lateinit var dialog: Dialog
+        dialog = menuDialog()
+            .setTitle(if (app == "another app") "Open in another app?" else "Open in $app?")
+            .setMessage(message)
+            .setPositiveButton("Open") { _, _ -> accepted = true }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+            .showForPage({ nativeAnswerView(viewId, answerId, accepted) }) {
+                onConfirmExternalUrl(viewId, answerId, url, initiator, applicationName, isPrivate)
+            }
+    }
+
     private val geolocation: Geolocation
         get() = sharedGeolocation ?: Geolocation(applicationContext, object : Geolocation.Callbacks {
             override fun onAuthorizationChanged(authorization: Int) {
@@ -3381,10 +3816,46 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private var reportedMicrophoneAuthorization = -1
         /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
+        private const val EXTRA_WEB_APP = "org.serenityos.ladybird.WEB_APP"
+
+        private var sharedTranslator: PageTranslator? = null
+
+        /** The isolated processes kept ready for the Hub's helpers, which outlive the activity as the Hub does. */
+        private var isolatedProcesses: IsolatedHelperService.Pool? = null
+
+        @JvmStatic private external fun nativeAddIsolatedLauncher(fd: Int)
+
+        /** Whether the engine has the passkeys, which it keeps while it runs and so outlives the activity. */
+        private var passkeysGiven = false
+
+        // Kinds of passkey choice, mirrored from LibWebView's PasskeyChoiceKind.
+        private const val PASSKEY_ACCOUNT = 0
+        private const val PASSKEY_ACCOUNT_OR_SECURITY_KEY = 1
+        private const val PASSKEY_ACCOUNT_FOR_FORM_CONTROL = 2
+        private const val PASSKEY_AUTHENTICATOR = 3
+        private const val PASSKEY_OTHER_WAYS_TO_SIGN_IN = 4
+        private const val PASSKEY_OTHER_WAYS_TO_CREATE = 5
+
+        @JvmStatic private external fun nativePasskeysState(canVerifyUser: Boolean, credentialsJson: ByteArray?)
+        @JvmStatic private external fun nativePasskeyUserVerified(verificationId: Long, verified: Boolean)
+
+        @JvmStatic private external fun nativeTranslatorLanguageDetected(requestId: Long, language: String?)
+        @JvmStatic private external fun nativeTranslatorTargetLanguagesReady(requestId: Long, languages: Array<String>, needsDownload: BooleanArray, downloading: BooleanArray)
+        @JvmStatic private external fun nativeTranslatorTranslationFinished(requestId: Long, texts: Array<String>?, tokens: IntArray, keepAsIs: BooleanArray)
+        @JvmStatic private external fun nativeTranslatorLanguagesChanged()
 
         /** An action from Android's media controls, a MediaPlayback action, for what plays now. */
         @JvmStatic
         private external fun nativeMediaSessionAction(action: Int, seekOffset: Double, seekTime: Double)
+
+        /** Which app opens a link, as the Hub asked: a negative handler for none. */
+        @JvmStatic
+        private external fun nativeExternalUrlHandlerResolved(requestId: Long, handler: Long, applicationName: String)
+        @JvmStatic
+        private external fun nativeExternalUrlLaunched(requestId: Long, launched: Boolean)
+        /** The user's yes or no to what a view asked. */
+        @JvmStatic
+        private external fun nativeAnswerView(viewId: Long, answerId: Long, answer: Boolean)
 
         /** The tab whose page waits for the files that the user picks. */
         private var pendingFilePickerTab: Tab? = null

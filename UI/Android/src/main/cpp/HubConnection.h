@@ -27,6 +27,9 @@ public:
     static HubConnection* the_if_connected();
 
     // Starts the Hub from the APK's native library directory and connects to it.
+    // Gives the Hub the connection to the launcher of an isolated process, on the channel it got when it started.
+    static bool give_isolated_process_launcher(int fd);
+
     static ErrorOr<NonnullRefPtr<HubConnection>> launch(ByteString const& native_library_directory, Hub::UIInfo const&, Vector<ByteString> extra_arguments);
 
     Hub::InitialState const& initial_state() const { return m_initial_state; }
@@ -49,6 +52,8 @@ private:
     virtual void media_session_update(Optional<Web::MediaSession::MediaSessionState>) override;
     virtual void view_fullscreen_window(u64) override;
     virtual void view_did_take_full_screenshot(u64, u64, Optional<ByteString>) override;
+    virtual void view_selected_text(u64, u64, Optional<ByteString>) override;
+    virtual void view_page_content(u64, u64, Optional<URL::URL>, Optional<URL::URL>, String, String) override;
     virtual void view_exit_fullscreen_window(u64) override;
     virtual void did_upgrade_to_https(String, bool) override;
     virtual void notification_show(u64, u64, Optional<u64>, Web::NotificationsAPI::NotificationData, String, Optional<Gfx::ShareableBitmap>) override;
@@ -56,6 +61,21 @@ private:
     virtual void app_focus_view_from_notification(u64) override;
     virtual void app_open_url_in_new_tab_from_notification(URL::URL, Optional<u64>, WebView::IsPrivate) override;
     virtual void microphone_request_authorization() override;
+    virtual void external_url_resolve_handler(u64, URL::URL) override;
+    virtual void translator_detect_language(u64, Web::TranslationLanguageSample) override;
+    virtual void translator_target_languages(u64, String, Vector<String>) override;
+    virtual void translator_create_session(u64, String, String, bool) override;
+    virtual void translator_choose_session_model_again(u64, bool) override { }
+    virtual void translator_close_session(u64) override;
+    virtual void translator_translate(u64, u64, Web::TranslationUnit) override;
+    virtual void translator_open_language_download_settings() override;
+    virtual void platform_authenticator_verify_user(u64, String) override;
+    virtual void platform_authenticator_cancel_user_verification(u64) override;
+    virtual void platform_authenticator_save_credentials(ByteString) override;
+    virtual void isolated_process_launcher_taken() override;
+    virtual void external_url_launch(u64, u64, URL::URL) override;
+    virtual void external_url_release_handler(u64) override;
+    virtual void view_request_external_url_confirmation(u64, u64, URL::URL, URL::Origin, String) override;
     virtual void geolocation_start() override;
     virtual void geolocation_request_position(u64) override;
     virtual void geolocation_cancel_position_request(u64) override;
@@ -98,6 +118,7 @@ private:
     virtual void view_cancel_permission_prompt(u64, WebView::PermissionPromptRequest) override;
     virtual void view_find_in_page(u64, size_t, Optional<size_t>) override;
     virtual void view_request_passkey_choice(u64, u64, WebView::PasskeyChoiceKind, String, Vector<Utf16String>) override;
+    virtual void view_dismiss_passkey_prompt(u64) override;
     virtual void view_request_security_key_prompt(u64, u64, WebView::SecurityKeyPromptKind, String) override;
     virtual void view_request_security_key_pin(u64, u64, WebView::SecurityKeyPinPromptReason, String) override;
     virtual void spell_checker_find_text_replacement(u64, i64, Utf16String) override;

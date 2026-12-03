@@ -59,6 +59,12 @@ class WebViewImplementation(private val view: WebView) {
         nativeLoadURL(nativeInstance, url)
     }
 
+    /** Shows a page of the browser's own, as about:srcdoc. */
+    fun loadHtml(html: String) {
+        view.autofill.cancel()
+        nativeLoadHtml(nativeInstance, html)
+    }
+
     fun reload() {
         view.autofill.cancel()
         nativeReload(nativeInstance)
@@ -84,6 +90,11 @@ class WebViewImplementation(private val view: WebView) {
     fun denyFullscreenWindow() = nativeDenyFullscreenWindow(nativeInstance)
     fun exitFullscreen() = nativeExitFullscreen(nativeInstance)
     fun takeFullScreenshot(requestId: Long) = nativeTakeFullScreenshot(nativeInstance, requestId)
+    fun requestSelectedText(requestId: Long) = nativeRequestSelectedText(nativeInstance, requestId)
+    fun requestPageContent(requestId: Long) = nativeRequestPageContent(nativeInstance, requestId)
+    fun translateTo(language: String) = nativeTranslateTo(nativeInstance, language)
+    fun showOriginal() = nativeShowOriginal(nativeInstance)
+    fun downloadTranslationLanguages(language: String) = nativeDownloadTranslationLanguages(nativeInstance, language)
     fun allowHostWithoutHttps(host: String) = nativeAllowHostWithoutHttps(nativeInstance, host)
 
     /** Fills fields of a document of the page, which nothing happens to if it is no longer there. */
@@ -142,6 +153,12 @@ class WebViewImplementation(private val view: WebView) {
     fun answerPermissionRequest(answerId: Long, outcome: Int) {
         if (isInitialized)
             nativeAnswerPermissionRequest(nativeInstance, answerId, outcome)
+    }
+
+    /** The index of the option the user chose for [onRequestPasskeyChoice], or -1 for none. */
+    fun answerPasskeyChoice(answerId: Long, index: Int) {
+        if (isInitialized)
+            nativeAnswerPasskeyChoice(nativeInstance, answerId, index)
     }
 
     // Functions called from native code. These need block bodies: an expression body returning `Unit?`
@@ -231,6 +248,9 @@ class WebViewImplementation(private val view: WebView) {
     }
 
     fun onContextMenu(kind: Int, url: String?, x: Int, y: Int) {
+        // A long press on the text of a page selects it, rather than opening a menu.
+        if (kind == CONTEXT_MENU_PAGE && view.startTextSelection())
+            return
         view.client?.onContextMenu(kind, url, x, y)
     }
 
@@ -270,6 +290,14 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onCancelPermissionPrompt()
     }
 
+    fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) {
+        view.client?.onRequestPasskeyChoice(answerId, kind, rpId, options) ?: answerPasskeyChoice(answerId, -1)
+    }
+
+    fun onDismissPasskeyPrompt() {
+        view.client?.onDismissPasskeyPrompt()
+    }
+
     fun onWebContentCrashed() {
         view.client?.onWebContentCrashed()
     }
@@ -292,6 +320,19 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onFullScreenshot(requestId, path)
     }
 
+    fun onSelectedText(requestId: Long, text: String?) = view.onSelectedText(requestId, text)
+
+    // Called from native code.
+    fun onTranslationStateChange(offered: Boolean, translated: Boolean, languages: Array<String>, needsDownload: BooleanArray, downloading: BooleanArray, target: String?) {
+        val targets = languages.indices.map { Tab.TranslationTarget(languages[it], needsDownload[it], downloading[it]) }
+        view.client?.onTranslationStateChange(Tab.TranslationState(offered, translated, targets, target))
+    }
+
+    // Called from native code.
+    fun onPageContent(requestId: Long, url: String?, manifestUrl: String?, title: String?, html: String?) {
+        view.client?.onPageContent(requestId, url, manifestUrl, title, html)
+    }
+
     // Functions implemented in native code
     private external fun nativeObjectInit(isPrivate: Boolean, existingViewId: Long, devicePixelRatio: Float, refreshRate: Float): Long
     private external fun nativeObjectDispose(instance: Long)
@@ -308,6 +349,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeSetHasFocus(instance: Long, focus: Boolean)
     private external fun nativeSetVisible(instance: Long, visible: Boolean)
     private external fun nativeLoadURL(instance: Long, url: String)
+    private external fun nativeLoadHtml(instance: Long, html: String)
     private external fun nativeReload(instance: Long)
     private external fun nativeStopLoading(instance: Long)
     private external fun nativeTraverseHistory(instance: Long, delta: Int)
@@ -324,6 +366,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeColorPickerClosed(instance: Long, picked: Boolean, color: Int)
     private external fun nativeDatePickerClosed(instance: Long, value: String?)
     private external fun nativeAnswerPermissionRequest(instance: Long, answerId: Long, outcome: Int)
+    private external fun nativeAnswerPasskeyChoice(instance: Long, answerId: Long, index: Int)
     private external fun nativePinch(instance: Long, focusX: Float, focusY: Float, scaleDelta: Float, continuesGesture: Boolean)
     private external fun nativeFindInPage(instance: Long, query: String)
     private external fun nativeFindInPageNext(instance: Long)
@@ -336,6 +379,11 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeDenyFullscreenWindow(instance: Long)
     private external fun nativeExitFullscreen(instance: Long)
     private external fun nativeTakeFullScreenshot(instance: Long, requestId: Long)
+    private external fun nativeRequestSelectedText(instance: Long, requestId: Long)
+    private external fun nativeRequestPageContent(instance: Long, requestId: Long)
+    private external fun nativeTranslateTo(instance: Long, language: String)
+    private external fun nativeShowOriginal(instance: Long)
+    private external fun nativeDownloadTranslationLanguages(instance: Long, language: String)
     private external fun nativeAllowHostWithoutHttps(instance: Long, host: String)
     private external fun nativeAutofill(instance: Long, documentNamespaceId: Long, documentLocalId: Long, fields: LongArray, values: Array<String>)
 
@@ -345,6 +393,10 @@ class WebViewImplementation(private val view: WebView) {
         const val MOUSE_MOVE = 2
         const val MOUSE_WHEEL = 3
         const val MOUSE_DOUBLE_CLICK = 4
+        /** A double click that's held and dragged as with a mouse, which selects text. */
+        const val MOUSE_SELECT_DOWN = 5
+        const val MOUSE_SELECT_MOVE = 6
+        const val MOUSE_SELECT_UP = 7
 
         // Scroll gesture phases, mirrored in WebViewImplementationNativeJNI.cpp.
         const val SCROLL_ONGOING = 0
@@ -377,6 +429,8 @@ class WebViewImplementation(private val view: WebView) {
 
         /** Turns omnibox text into a URL (adding https:// or building a search URL), or null if it can't. */
         fun sanitizeURL(text: String, searchEngine: String): String? = nativeSanitizeURL(text, searchEngine)
+        /** The search engine's URL for the text, even if the text looks like an address, or null if it can't. */
+        fun searchURL(text: String, searchEngine: String): String? = nativeSearchURL(text, searchEngine)
         fun searchEngineNames(): Array<String> = nativeSearchEngineNames()
         fun userAgent(mobile: Boolean): String = nativeUserAgent(mobile)
         /** The user agent belongs to the browser, so this changes it for every tab. */
@@ -392,6 +446,7 @@ class WebViewImplementation(private val view: WebView) {
          */
         private external fun nativeClassInit()
         private external fun nativeSanitizeURL(text: String, searchEngine: String): String?
+        private external fun nativeSearchURL(text: String, searchEngine: String): String?
         private external fun nativeSearchEngineNames(): Array<String>
         private external fun nativeUserAgent(mobile: Boolean): String
         private external fun nativeSetMobileUserAgent(mobile: Boolean)

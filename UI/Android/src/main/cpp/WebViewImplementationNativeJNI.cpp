@@ -29,11 +29,13 @@ static RemoteViewAndroid& view_from(jlong instance)
     return *reinterpret_cast<RemoteViewAndroid*>(instance);
 }
 
+// NB: JNI's UTF-8 functions give Java's own form of it, in which an emoji would come out broken.
 static String string_from_jstring(JNIEnv* env, jstring string)
 {
-    char const* raw = env->GetStringUTFChars(string, nullptr);
-    auto result = String::from_utf8_with_replacement_character(StringView { raw, strlen(raw) });
-    env->ReleaseStringUTFChars(string, raw);
+    auto length = env->GetStringLength(string);
+    jchar const* characters = env->GetStringChars(string, nullptr);
+    auto result = Utf16View { reinterpret_cast<char16_t const*>(characters), static_cast<size_t>(length) }.to_utf8_but_should_be_ported_to_utf16();
+    env->ReleaseStringChars(string, characters);
     return result;
 }
 
@@ -60,6 +62,21 @@ LADYBIRD_JNI_STATIC(void, nativeClassInit, JNIEnv* env, jobject)
     VERIFY(local_class);
     RemoteViewAndroid::cache_java_methods(env, local_class);
     env->DeleteLocalRef(local_class);
+}
+
+// The search engine's URL for the text, whatever the text looks like.
+LADYBIRD_JNI_STATIC(jstring, nativeSearchURL, JNIEnv* env, jobject, jstring text, jstring search_engine_name)
+{
+    auto query = string_from_jstring(env, text);
+    auto engine = find_search_engine(string_from_jstring(env, search_engine_name));
+    auto trimmed = query.bytes_as_string_view().trim_whitespace();
+    if (trimmed.is_empty() || !engine.has_value())
+        return nullptr;
+    auto url = URL::Parser::basic_parse(engine->format_search_query_for_navigation(trimmed));
+    if (!url.has_value())
+        return nullptr;
+    JavaEnvironment jenv(global_vm);
+    return jenv.jstring_from_ak_string(url->to_string());
 }
 
 // Turns omnibox text into a URL to load: a URL as-is, a host name with https:// added, or a search query.
@@ -232,6 +249,11 @@ LADYBIRD_JNI(void, nativeLoadURL, JNIEnv* env, jobject, jlong instance, jstring 
     view_from(instance).load(string_from_jstring(env, url));
 }
 
+LADYBIRD_JNI(void, nativeLoadHtml, JNIEnv* env, jobject, jlong instance, jstring html)
+{
+    view_from(instance).load_html(string_from_jstring(env, html));
+}
+
 LADYBIRD_JNI(void, nativeReload, JNIEnv*, jobject, jlong instance)
 {
     view_from(instance).reload();
@@ -299,6 +321,17 @@ LADYBIRD_JNI(void, nativeMouseEvent, JNIEnv*, jobject, jlong instance, jint even
         view.mouse_event(Web::MouseEvent::Type::MouseDown, x, y, raw_x, raw_y, mouse_button, 0, 0, true, 2);
         view.mouse_event(Web::MouseEvent::Type::MouseUp, x, y, raw_x, raw_y, mouse_button, 0, 0, true, 2);
         break;
+    // Selecting text with a finger after a long press: a double click, held and dragged as a mouse does it, since the
+    // drag of a touch scrolls rather than selects.
+    case 5:
+        view.mouse_event(Web::MouseEvent::Type::MouseDown, x, y, raw_x, raw_y, Web::UIEvents::MouseButton::Primary, 0, 0, false, 2);
+        break;
+    case 6:
+        view.mouse_event(Web::MouseEvent::Type::MouseMove, x, y, raw_x, raw_y, Web::UIEvents::MouseButton::Primary, 0, 0, false, 0);
+        break;
+    case 7:
+        view.mouse_event(Web::MouseEvent::Type::MouseUp, x, y, raw_x, raw_y, Web::UIEvents::MouseButton::Primary, 0, 0, false, 2);
+        break;
     default:
         break;
     }
@@ -346,6 +379,31 @@ LADYBIRD_JNI(void, nativeExitFullscreen, JNIEnv*, jobject, jlong instance)
 LADYBIRD_JNI(void, nativeTakeFullScreenshot, JNIEnv*, jobject, jlong instance, jlong request_id)
 {
     view_from(instance).take_full_screenshot(request_id);
+}
+
+LADYBIRD_JNI(void, nativeRequestSelectedText, JNIEnv*, jobject, jlong instance, jlong request_id)
+{
+    view_from(instance).request_selected_text(request_id);
+}
+
+LADYBIRD_JNI(void, nativeTranslateTo, JNIEnv* env, jobject, jlong instance, jstring language)
+{
+    view_from(instance).translate_to(string_from_jstring(env, language));
+}
+
+LADYBIRD_JNI(void, nativeShowOriginal, JNIEnv*, jobject, jlong instance)
+{
+    view_from(instance).show_original();
+}
+
+LADYBIRD_JNI(void, nativeDownloadTranslationLanguages, JNIEnv* env, jobject, jlong instance, jstring language)
+{
+    view_from(instance).download_translation_languages(string_from_jstring(env, language));
+}
+
+LADYBIRD_JNI(void, nativeRequestPageContent, JNIEnv*, jobject, jlong instance, jlong request_id)
+{
+    view_from(instance).request_page_content(request_id);
 }
 
 LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)
@@ -453,6 +511,14 @@ LADYBIRD_JNI(void, nativeDatePickerClosed, JNIEnv* env, jobject, jlong instance,
 LADYBIRD_JNI(void, nativeAnswerPermissionRequest, JNIEnv*, jobject, jlong instance, jlong answer_id, jint outcome)
 {
     view_from(instance).answer_permission_request(static_cast<u64>(answer_id), static_cast<Web::Permissions::PromptOutcome>(outcome));
+}
+
+LADYBIRD_JNI(void, nativeAnswerPasskeyChoice, JNIEnv*, jobject, jlong instance, jlong answer_id, jint index)
+{
+    Optional<u32> chosen;
+    if (index >= 0)
+        chosen = static_cast<u32>(index);
+    view_from(instance).answer_passkey_choice(static_cast<u64>(answer_id), chosen);
 }
 
 LADYBIRD_JNI(void, nativeFindInPage, JNIEnv* env, jobject, jlong instance, jstring query)

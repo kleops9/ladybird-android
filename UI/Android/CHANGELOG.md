@@ -7,6 +7,17 @@ made.
 
 ## Unreleased
 
+### Added
+- Passkeys, confirmed with your fingerprint, face or screen lock.
+- Install sites as apps that open without the address bar, from Add to home screen.
+- Reader view, from the menu.
+- Select text on pages with a long press, then copy, share or search for it.
+- Links to other apps (phone, mail, maps…) open those apps.
+- Translate pages, on phones that offer apps a translator (not Samsung's).
+
+### Security
+- Pages and pictures are handled in isolated processes, which can't open the app's files.
+
 ## 0.2.1 (2026-12-02)
 
 ### Added

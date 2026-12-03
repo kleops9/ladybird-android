@@ -172,6 +172,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     debug_request(Web::PageId page_id, ByteString request, ByteString argument) =|
     get_source(Web::PageId page_id) =|
+    get_page_content(Web::PageId page_id, u64 request_id) =|
     inspect_dom_tree(Web::PageId page_id) =|
     inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, u64 request_id) =|
     storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) =|

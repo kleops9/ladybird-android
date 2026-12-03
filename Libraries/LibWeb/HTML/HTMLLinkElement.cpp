@@ -252,6 +252,7 @@ void HTMLLinkElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
         // the element's rel attribute must be split on ASCII whitespace.
         // The resulting tokens are the keywords for the link types that apply to that element.
         m_relationship = 0;
+        m_has_manifest_keyword = false;
         auto link_types = value.has_value() ? value->utf16_view() : u""sv;
         size_t start = 0;
         for (size_t i = 0; i <= link_types.length_in_code_units(); ++i) {
@@ -276,6 +277,8 @@ void HTMLLinkElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
                     m_relationship |= Relationship::Icon;
                 else if (token.equals_ignoring_ascii_case(u"prefetch"sv))
                     m_relationship |= Relationship::Prefetch;
+                else if (token.equals_ignoring_ascii_case(u"manifest"sv))
+                    m_has_manifest_keyword = true;
             }
 
             start = i + 1;

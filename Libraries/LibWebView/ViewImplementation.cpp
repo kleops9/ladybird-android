@@ -2318,6 +2318,11 @@ void ViewImplementation::find_in_page_end()
     page().async_find_in_page_end();
 }
 
+void ViewImplementation::request_page_content(u64 request_id)
+{
+    page().async_get_page_content(request_id);
+}
+
 void ViewImplementation::get_source()
 {
     if (!can_view_source())

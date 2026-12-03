@@ -49,6 +49,8 @@ public:
 
     bool has_loaded_icon() const;
     bool has_icon_keyword() const;
+    // Whether the link names the page's web app manifest, which the browser rather than the page fetches.
+    bool has_manifest_keyword() const { return m_has_manifest_keyword; }
     RefPtr<Gfx::Bitmap const> associated_favicon() { return m_loaded_icon; }
 
     static void load_fallback_favicon_if_needed(GC::Ref<DOM::Document>);
@@ -233,6 +235,7 @@ private:
     GC::Ptr<DOM::DOMTokenList> m_rel_list;
     GC::Ptr<DOM::DOMTokenList> m_sizes;
     unsigned m_relationship { 0 };
+    bool m_has_manifest_keyword { false };
     u64 m_current_fetch_generation { 0 };
     bool m_stylesheet_processing_pending { false };
     Optional<u64> m_fetch_generation_waiting_for_critical_subresources;

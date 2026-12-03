@@ -149,6 +149,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_accept_dialog(Web::PageId page_id) =|
     did_request_dismiss_dialog(Web::PageId page_id) =|
     did_get_highlighted_source(Web::PageId page_id, String html) =|
+    did_get_page_content(Web::PageId page_id, u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html) =|
 
     did_inspect_dom_tree(Web::PageId page_id, String dom_tree) =|
     did_inspect_storage(Web::PageId page_id, u64 request_id, String storage_items) =|

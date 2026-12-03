@@ -668,6 +668,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
             ui->async_view_theme_color_change(view_id(), arguments...);
     };
 
+    on_received_page_content = [this](auto const&... arguments) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_page_content(view_id(), arguments...);
+    };
+
     on_autofill_form_change = [this](auto const& form) {
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_autofill_form_change(view_id(), form);

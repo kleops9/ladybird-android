@@ -1297,6 +1297,14 @@ void ConnectionFromUI::view_get_source(u64 view_id)
         view->get_source();
 }
 
+void ConnectionFromUI::view_request_page_content(u64 view_id, u64 request_id)
+{
+    if (auto* view = find_view(view_id))
+        view->request_page_content(request_id);
+    else
+        async_view_page_content(view_id, request_id, Optional<URL::URL> {}, Optional<URL::URL> {}, String {}, String {});
+}
+
 void ConnectionFromUI::view_traverse_the_history_by_delta(u64 view_id, i32 delta)
 {
     if (auto* view = find_view(view_id))

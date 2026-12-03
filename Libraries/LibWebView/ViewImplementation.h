@@ -482,6 +482,8 @@ public:
 
     void get_source();
     bool can_view_source() const;
+    // Asks for the page's address, manifest, title and HTML as it is now, which on_received_page_content answers.
+    void request_page_content(u64 request_id);
     void did_start_showing_page_source();
 
     bool can_report_website_issue() const;
@@ -807,6 +809,7 @@ public:
     Function<void(JsonValue)> on_reference_test_metadata;
     Function<void(size_t current_match_index, Optional<size_t> const& total_match_count)> on_find_in_page;
     Function<void(Gfx::Color)> on_theme_color_change;
+    Function<void(u64 request_id, Optional<URL::URL> const& url, Optional<URL::URL> const& manifest_url, String const& title, String const& html)> on_received_page_content;
     Function<void(bool)> on_scrolled_to_top_change;
     Function<void(Gfx::Color)> on_page_background_color_change;
     Function<void(Web::ScreenWakeLockState)> on_screen_wake_lock_state_changed;

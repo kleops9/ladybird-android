@@ -70,6 +70,8 @@
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
+#include <LibWeb/HTML/HTMLLinkElement.h>
+#include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
@@ -1517,6 +1519,38 @@ void ConnectionFromClient::get_source(Web::PageId page_id)
             async_did_get_highlighted_source(page_id, move(html));
         }
     }
+}
+
+void ConnectionFromClient::get_page_content(Web::PageId page_id, u64 request_id)
+{
+    GC::Ptr<Web::DOM::Document> document;
+    if (auto page = this->page(page_id); page.has_value())
+        document = page->page().local_traversable()->active_document();
+    if (!document) {
+        async_did_get_page_content(page_id, request_id, Optional<URL::URL> {}, Optional<URL::URL> {}, String {}, String {});
+        return;
+    }
+
+    // https://w3c.github.io/manifest/#using-a-link-element-to-link-to-a-manifest
+    // The manifest is the one that the first link element in tree order with the manifest keyword names.
+    Optional<URL::URL> manifest_url;
+    document->for_each_in_subtree_of_type<Web::HTML::HTMLLinkElement>([&](Web::HTML::HTMLLinkElement& link) {
+        if (!link.has_manifest_keyword())
+            return Web::TraversalDecision::Continue;
+        if (auto href = link.get_attribute(Web::HTML::AttributeNames::href); href.has_value() && !href->is_empty())
+            manifest_url = document->encoding_parse_url(href->utf16_view());
+        return Web::TraversalDecision::Break;
+    });
+
+    // NB: The page as it is now, scripts' changes included, for the browser to show in a simpler form. Pages too large to
+    //     send whole are left out.
+    static constexpr size_t maximum_html_length = 16 * MiB;
+    auto html = Web::HTML::HTMLParser::serialize_html_fragment(*document, Web::HTML::HTMLParser::SerializableShadowRoots::No, {});
+    String html_utf8;
+    if (html.length_in_code_units() <= maximum_html_length)
+        html_utf8 = html.to_utf8();
+
+    async_did_get_page_content(page_id, request_id, document->url(), move(manifest_url), document->title().to_utf8(), move(html_utf8));
 }
 
 void ConnectionFromClient::inspect_dom_tree(Web::PageId page_id)

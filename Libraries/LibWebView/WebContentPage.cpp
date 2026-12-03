@@ -3761,6 +3761,13 @@ void WebContentPage::did_request_media_context_menu(Web::HTML::CrossProcessId lo
         target->view.did_request_media_context_menu({}, *this, target->position, move(menu), move(verified_navigation));
 }
 
+void WebContentPage::did_get_page_content(u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html)
+{
+    // NB: Whoever asked waits for an answer, so the page answers even if another one is showing by now.
+    if (view().on_received_page_content)
+        view().on_received_page_content(request_id, url, manifest_url, title, html);
+}
+
 void WebContentPage::did_get_highlighted_source(String html)
 {
     // NB: The source belongs to this page, so the new tab must have its privacy, whichever tab is active by now.

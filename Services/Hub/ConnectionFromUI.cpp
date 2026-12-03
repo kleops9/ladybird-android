@@ -361,6 +361,17 @@ void ConnectionFromUI::translator_languages_changed()
         translator->on_languages_changed();
 }
 
+void ConnectionFromUI::platform_authenticator_set_state(bool can_verify_user, Optional<ByteString> credentials_json)
+{
+    PlatformAuthenticatorInUI::set_state(can_verify_user, move(credentials_json));
+}
+
+void ConnectionFromUI::platform_authenticator_user_verified(u64 verification_id, bool is_verified)
+{
+    if (auto* authenticator = PlatformAuthenticatorInUI::the())
+        authenticator->did_verify_user(verification_id, is_verified);
+}
+
 void ConnectionFromUI::spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors)
 {
     if (auto* spell_checker = SpellCheckerInUI::the())

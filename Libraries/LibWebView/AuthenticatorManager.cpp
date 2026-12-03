@@ -26,10 +26,19 @@ using Web::WebAuthentication::MakeCredentialRequest;
 using Web::WebAuthentication::ResidentKeyRequirement;
 using Web::WebAuthentication::UserVerificationRequirement;
 
+static PlatformAuthenticatorBackend::Factory s_platform_authenticator_backend_factory = nullptr;
+
+void PlatformAuthenticatorBackend::set_factory(Factory factory)
+{
+    s_platform_authenticator_backend_factory = factory;
+}
+
 #if !defined(AK_OS_MACOS)
 // FIXME: Keep the credentials with the Secret Service on Linux, and with the platform of the other systems.
 OwnPtr<PlatformAuthenticatorBackend> PlatformAuthenticatorBackend::create()
 {
+    if (s_platform_authenticator_backend_factory)
+        return s_platform_authenticator_backend_factory();
     return {};
 }
 #endif

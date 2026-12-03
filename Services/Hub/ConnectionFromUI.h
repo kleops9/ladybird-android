@@ -150,6 +150,8 @@ private:
     virtual void translator_target_languages_ready(u64 request_id, Vector<WebView::Translator::TargetLanguage> target_languages) override;
     virtual void translator_translation_finished(u64 request_id, Optional<Vector<Web::TranslationRun>> runs) override;
     virtual void translator_languages_changed() override;
+    virtual void platform_authenticator_set_state(bool can_verify_user, Optional<ByteString> credentials_json) override;
+    virtual void platform_authenticator_user_verified(u64 verification_id, bool is_verified) override;
     virtual void spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) override;
     virtual void spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) override;
     virtual void spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) override;

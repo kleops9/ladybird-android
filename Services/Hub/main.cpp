@@ -126,6 +126,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         // NB: Translating and finding the location need a run loop on macOS, and the UI is the process that has one.
         if (application->ui_has_translator())
             application->set_translator(make<Hub::TranslatorInUI>());
+#if defined(AK_OS_ANDROID)
+        // NB: Only the app's Java side reaches the Keystore and the system's prompt for the user.
+        WebView::PlatformAuthenticatorBackend::set_factory([]() -> OwnPtr<WebView::PlatformAuthenticatorBackend> {
+            return make<Hub::PlatformAuthenticatorInUI>();
+        });
+#endif
         if (auto const* info = application->ui_info(); info && info->has_spell_checker)
             application->set_spell_checker(make<Hub::SpellCheckerInUI>(info->spell_checker_learns_for_every_tag, info->spell_checker_can_suggest));
         Core::GeolocationProvider::set_provider_functions(

@@ -25,6 +25,11 @@ public:
     // The backend of this platform, or nothing where there is none yet.
     static OwnPtr<PlatformAuthenticatorBackend> create();
 
+    // Makes the backend where this library has none for the platform, such as one that the UI process serves. It is
+    // set before the first ceremony.
+    using Factory = OwnPtr<PlatformAuthenticatorBackend> (*)();
+    static void set_factory(Factory);
+
     virtual ~PlatformAuthenticatorBackend() = default;
 
     // Whether the platform can verify the user, with a biometric or with the password of the device.

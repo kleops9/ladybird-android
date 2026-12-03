@@ -295,6 +295,9 @@ endpoint HubClient
     translator_close_session(u64 session_id) =|
     translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) =|
     translator_open_language_download_settings() =|
+    platform_authenticator_verify_user(u64 verification_id, String action) =|
+    platform_authenticator_cancel_user_verification(u64 verification_id) =|
+    platform_authenticator_save_credentials(ByteString credentials_json) =|
     microphone_request_authorization() =|
     default_browser_make_default() =|
     gamepad_start(bool ignore_system_gamepads) =|

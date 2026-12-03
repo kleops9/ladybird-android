@@ -8,12 +8,13 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Debug.h>
-#include <AK/FlyString.h>
 #include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Utf16FlyString.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Resource.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibJS/Runtime/NativeFunction.h>
@@ -26,7 +27,6 @@
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWeb/Fetch/Response.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -39,15 +39,14 @@
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Parser/IncrementalDocumentParser.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XML/XMLDocumentBuilder.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibXML/Parser/Parser.h>
 
@@ -96,18 +95,18 @@ static void convert_to_xml_error_document(DOM::Document& document, Utf16String e
 }
 
 // https://www.rfc-editor.org/rfc/rfc7303#section-3.2
-static StringView determine_xml_encoding(ReadonlyBytes data, Optional<StringView> content_encoding)
+StringView determine_xml_encoding(ReadonlyBytes data, Optional<StringView> content_encoding)
 {
     // NB: A BOM takes precedence over the transport charset, followed by the XML declaration. Return canonical
-    //     encoding labels so that these views do not refer to the temporary sniffing results.
+    //     encoding labels, which outlive this call.
     if (auto bom_encoding = HTML::run_bom_sniff(data); bom_encoding.has_value())
-        return TextCodec::get_standardized_encoding(*bom_encoding).value();
+        return *bom_encoding;
     if (content_encoding.has_value()) {
         if (auto encoding = TextCodec::get_standardized_encoding(*content_encoding); encoding.has_value())
             return *encoding;
     }
     if (auto xml_encoding = HTML::get_an_xml_encoding(data); xml_encoding.has_value())
-        return TextCodec::get_standardized_encoding(*xml_encoding).value();
+        return *xml_encoding;
 
     // https://www.w3.org/TR/xml/#charencoding
     // [...] it is a fatal error [...] for an entity which begins with neither a Byte Order Mark nor an encoding
@@ -491,7 +490,7 @@ static GC::Ref<DOM::Document> load_pdf_document(HTML::NavigationParams const& na
     auto policy_container = HTML::PolicyContainer::create();
     if (navigation_params.navigable->parent()) {
         auto container_state = navigation_params.navigable->container_state();
-        policy_container->inherit_insecure_requests_policy(container_state.document_insecure_requests_policy, container_state.document_upgrade_insecure_navigations_set);
+        policy_container->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
     }
     document->set_policy_container(policy_container);
 

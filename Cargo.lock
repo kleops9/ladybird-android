@@ -1990,6 +1990,7 @@ dependencies = [
  "libc",
  "libipc_rust_macros",
  "rustc-demangle",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2236,6 +2237,7 @@ dependencies = [
  "ak",
  "cbindgen",
  "chardetng",
+ "encoding_rs",
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "ladybird_allocator",
@@ -2246,6 +2248,7 @@ dependencies = [
  "libipc_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
+ "libxml_rust",
  "rayon",
  "rustc-demangle",
  "serde_json",

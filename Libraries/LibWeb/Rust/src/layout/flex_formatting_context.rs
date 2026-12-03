@@ -323,6 +323,8 @@ struct FlexContainerConstants<'pass> {
     is_legacy_webkit_box: bool,
     used_flex_wrap: u8,
     is_direction_reverse: bool,
+    /// Whether the writing mode puts the start of the main axis at its high end, as `direction: rtl` does in a row.
+    main_axis_writing_mode_start_is_reverse: bool,
     cross_axis_is_reverse: bool,
     /// How the container aligns its items along the main axis and its lines along the cross axis.
     justify_content: ContentAlignment,
@@ -414,6 +416,7 @@ impl<'pass> FlexContainerConstants<'pass> {
             is_legacy_webkit_box,
             used_flex_wrap,
             is_direction_reverse,
+            main_axis_writing_mode_start_is_reverse,
             cross_axis_is_reverse,
             justify_content: justify_content.resolve(justify_content_safety, main_axis_directions),
             align_content: align_content.resolve(align_content_safety, cross_axis_directions),
@@ -1216,7 +1219,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             if facts.is_box() {
                 let skip = self.run.pass.can_skip_is_anonymous_text_run(child);
                 // Skip any "out-of-flow" children
-                if !skip && !facts.is_absolutely_positioned() {
+                if !skip && !facts.is_absolutely_positioned() && !facts.is_svg_resource_box() {
                     // Flex inhibits floating, so only absolute positioning is out of flow here.
                     debug_assert!(
                         node_facts::has_flag(facts.data(), NodeFlag::IsFlexItem),
@@ -3323,6 +3326,15 @@ impl<'pass> FlexFormattingContext<'pass> {
             sizing: RootSizingDirectives::default(),
             participation: ParticipationInParentFormattingContext::Item,
         };
+        // A grid sizes its tracks against the block size it was flexed to, even when that size isn't definite for the
+        // percentages of its content: https://github.com/w3c/csswg-drafts/issues/4852
+        if !self.main_axis_is_parallel_to_inline_axis_of_item(index)
+            && self.flex_items[index].main_size.is_some()
+            && input.available_space.block_size == AvailableSize::Indefinite
+            && self.style(self.flex_items[index].box_).display().is_grid_inside()
+        {
+            input.available_space.block_size = AvailableSize::definite(cells.content_block_size());
+        }
         // https://drafts.csswg.org/css-flexbox-1/#flex-items
         // In the case of flex items with display: table, the table wrapper box becomes the flex item,
         // so the align-self property applies to it.
@@ -4589,6 +4601,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             let facts = self.facts(child);
             if facts.is_box()
                 && !facts.is_absolutely_positioned()
+                && !facts.is_svg_resource_box()
                 && !self.run.pass.can_skip_is_anonymous_text_run(child)
             {
                 let index = self.index_of_flex_item(child)?;
@@ -4627,12 +4640,14 @@ impl<'pass> FlexFormattingContext<'pass> {
         // 2. Otherwise, the flex container's first (last) main-axis baseline set is generated from the alignment
         //    baseline of the startmost (endmost) flex item. If that item has no alignment baseline, then one is first
         //    synthesized from its border edges.
-        // INTEROP: Chrome takes the startmost and endmost items in physical order, also for reversed directions.
-        let item = participating.or_else(|| match baseline_set {
-            formatting_context::BaselineSet::First => {
+        // INTEROP: Other engines take the startmost and endmost items in the writing mode's order along the main axis,
+        //         also when flex-direction reverses it.
+        let takes_lowest_offset = (baseline_set == formatting_context::BaselineSet::First)
+            != self.container.main_axis_writing_mode_start_is_reverse;
+        let item = participating.or_else(|| {
+            if takes_lowest_offset {
                 items.iter().min_by_key(|&index| self.flex_items[index].main_offset)
-            }
-            formatting_context::BaselineSet::Last => {
+            } else {
                 items.iter().max_by_key(|&index| self.flex_items[index].main_offset)
             }
         })?;

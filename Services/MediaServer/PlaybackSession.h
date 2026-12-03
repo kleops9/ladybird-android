@@ -47,6 +47,9 @@ public:
     void reserve_video_sink(u64 seek_request_id, Media::Track const&, Media::VideoSinkHandle, bool resume_ended_playback);
     void disable_video_sink(u64 seek_request_id, Media::VideoSinkHandle);
 
+    // While reporting, the manager's description of the playback is sent to the renderer at an interval.
+    void set_reports_debug_info(bool);
+
     // Whether the ID has been used for a live source, which an ended source's ID still counts as.
     bool has_live_source(u64 source_id) const { return m_live_sources.contains(source_id) || m_ended_live_sources.contains(source_id); }
     // The sources that have not ended.
@@ -54,7 +57,7 @@ public:
     // Every source the session has had, ended or not.
     size_t live_source_id_count() const { return m_live_sources.size() + m_ended_live_sources.size(); }
     void add_live_audio_source(u64 source_id, Audio::SampleSpecification, Utf16String const& label);
-    void add_live_video_source(u64 source_id, Utf16String const& label);
+    void add_live_video_source(u64 source_id, Utf16String const& label, Gfx::IntSize);
     // These answer whether the source exists and holds that kind of media.
     bool add_to_live_audio_source(u64 source_id, ReadonlyBytes interleaved_samples);
     bool add_to_live_video_source(u64 source_id, Media::CodecID, bool is_key_frame, AK::Duration source_timestamp, ReadonlyBytes data);
@@ -62,6 +65,7 @@ public:
 
     void create_source_buffer(u64 source_buffer_id);
     void destroy_source_buffer(u64 source_buffer_id);
+    void remove_source_buffer_media_source(u64 seek_request_id, u64 source_buffer_id);
     void set_source_buffer_content_type(u64 source_buffer_id, StringView subtype);
     void add_to_source_buffer_input(u64 source_buffer_id, ReadonlyBytes);
     void run_source_buffer_append(u64 source_buffer_id, u64 append_generation);
@@ -80,6 +84,7 @@ private:
     enum class TrackAdditionOutcome {
         Added,
         Failed,
+        Abandoned,
     };
 
     struct HeldMessage {
@@ -98,6 +103,7 @@ private:
         AppendOutcome append_outcome { AppendOutcome::Pending };
         u64 append_generation { 0 };
         bool has_parser { false };
+        RefPtr<Media::Demuxer> demuxer_in_playback {};
 
         // Until the manager has added the first initialization segment's tracks, the renderer's messages wait, so
         // that it knows the tracks before it processes the segment.

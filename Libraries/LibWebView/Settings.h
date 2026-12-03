@@ -37,6 +37,7 @@ enum class ShowBookmarksBar : u8 {
     Always,
     Never,
     OnHover,
+    OnNewTabPage,
 };
 
 // Whether something follows the system's light or dark appearance, or always uses one of them.
@@ -221,6 +222,7 @@ public:
     virtual void config_variable_changed(ConfigVariableID) { }
     virtual void background_networking_settings_changed() { }
     virtual void content_blocker_settings_changed() { }
+    virtual void save_failure_changed() { }
 
 private:
     WeakPtr<Settings> m_settings;
@@ -293,6 +295,8 @@ public:
     static void apply_changes(JsonObject& settings, JsonObject const& changes);
 
     bool first_run_complete() const { return m_first_run_complete; }
+
+    bool last_save_failed() const { return m_last_save_failed; }
     ErrorOr<void> complete_first_run();
 
     static WindowSettings parse_window_settings(JsonValue const&);
@@ -420,8 +424,10 @@ private:
     void load_from_json(JsonValue const&);
 
     void persist_settings();
+    ErrorOr<void> write_settings_file(JsonValue const&);
 
     ByteString m_settings_path;
+    bool m_last_save_failed { false };
     bool m_dns_override_by_command_line { false };
 
     Vector<SettingsObserver&> m_observers;

@@ -55,6 +55,7 @@ SUPPORTED_TYPE_EXTENDED_ATTRIBUTES = {
 
 # The integer types, with the Rust type of their values.
 INTEGER_TYPES = {
+    "octet": "u8",
     "short": "i16",
     "unsigned short": "u16",
     "long": "i32",
@@ -87,6 +88,7 @@ RUNTIME_UNION_TYPES = {"ArrayBufferView": "ArrayBufferView", "BufferSource": "Bu
 SHARED_UNNAMED_UNIONS = {
     "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
     "NodeOrDOMString": "crate::bindings::dom_node",
+    "TrustedScriptURLOrUSVString": "crate::trusted_types::trusted_script_url",
 }
 
 # The shared unions whose node members the bindings always hold as DomNode handles (see dom_node_handles()). The IDL
@@ -145,10 +147,15 @@ def is_member_implemented_in_rust(member) -> bool:
 
 
 def is_stringifier_implemented_in_rust(interface: Interface) -> bool:
-    """Whether the stringifier of an interface implemented in C++ is [ImplementedIn=Rust], which only one that is no
-    attribute can be: the Rust bindings define its toString()."""
+    """Whether the stringifier of an interface implemented in C++ is implemented in Rust: one that is no attribute where
+    it is [ImplementedIn=Rust], and one that is an attribute where the attribute is. The Rust bindings define its
+    toString()."""
     stringifier = interface.stringifier
-    return stringifier is not None and stringifier.attribute is None and is_member_implemented_in_rust(stringifier)
+    if stringifier is None:
+        return False
+    if stringifier.attribute is not None:
+        return is_member_implemented_in_rust(stringifier.attribute)
+    return is_member_implemented_in_rust(stringifier)
 
 
 def rust_member_definition_entry_point(interface: Interface, member) -> str:
@@ -172,7 +179,9 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
 
     def without_implemented_in(member):
         extended_attributes = dict(member.extended_attributes)
-        del extended_attributes["ImplementedIn"]
+        # NB: A stringifier that is an attribute is implemented where the attribute is, which carries the extended
+        #     attribute.
+        extended_attributes.pop("ImplementedIn", None)
         return replace(member, extended_attributes=extended_attributes)
 
     return replace(
@@ -200,7 +209,7 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
 
 # The interfaces implemented in C++ that an interface implemented in Rust can inherit from
 # (Libraries/LibWeb/Bindings/RustEventTarget.h).
-CPP_PARENT_INTERFACES = ("EventTarget", "Event", "MouseEvent")
+CPP_PARENT_INTERFACES = ("EventTarget", "Event", "UIEvent")
 
 
 def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[Interface]:
@@ -614,7 +623,10 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
         if is_result:
             return "Gc<FunctionObject>"
         return "PromiseCallbackFunction" if is_promise_type(callback_function.return_type) else "CallbackFunction"
-    if is_callback_interface(idl_type, context) and not is_result:
+    if is_callback_interface(idl_type, context):
+        # NB: A callback interface value that the implementation returns is the object that it represents.
+        if is_result:
+            return "Gc<Object>"
         return callback_interface_rust_type()
     interface = rust_interface(idl_type, context)
     if interface is not None:
@@ -698,11 +710,11 @@ def holds_cells(
 
 
 def is_sequence_of_cells(idl_type: IDLType, context: GenerationContext) -> bool:
-    """Whether the type is a sequence whose elements are or can hold cells, which the bindings gather in a MarkedVec
-    for a parameter."""
+    """Whether the type is a sequence, or a frozen array, whose elements are or can hold cells, which the bindings
+    gather in a MarkedVec for a parameter or the value of an attribute setter."""
     return (
         isinstance(idl_type, IDLParameterizedType)
-        and idl_type.name == "sequence"
+        and idl_type.name in ("sequence", "FrozenArray")
         and not idl_type.nullable
         and holds_cells(idl_type.parameters[0], context)
     )

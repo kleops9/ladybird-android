@@ -566,16 +566,17 @@ void HubConnection::view_dismiss_passkey_prompt(u64 view_id)
     FOR_VIEW(view_id, did_dismiss_passkey_prompt());
 }
 
-// The engine has no security keys on Android, so these are not asked. Without an answer, the page would wait for one.
+// The engine has no security keys or phones to sign in with on Android, and the passkeys that the app keeps are confirmed
+// with the system's prompt, not a PIN, so these are not asked. Without an answer, the page would wait for one.
 
-void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind, String)
+void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind, String, ByteBuffer)
 {
     async_view_answer(view_id, answer_id, false);
 }
 
-void HubConnection::view_request_security_key_pin(u64 view_id, u64 answer_id, WebView::SecurityKeyPinPromptReason, String)
+void HubConnection::view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason, String)
 {
-    async_view_answer_security_key_pin(view_id, answer_id, {});
+    async_view_answer_pin(view_id, answer_id, {});
 }
 
 void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64, Utf16String)

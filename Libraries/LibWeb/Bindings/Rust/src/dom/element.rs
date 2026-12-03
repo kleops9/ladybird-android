@@ -61,6 +61,11 @@ impl CppElement {
         Self(unsafe { CppCell::from_raw(element) })
     }
 
+    /// The pointer to the element, for C++.
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
     fn cell(&self) -> &NodeCell {
         // SAFETY: The cell is a live Element, which is a node.
         unsafe { &*self.0.as_ptr().cast::<NodeCell>() }
@@ -85,6 +90,18 @@ impl CppElement {
         unsafe { attributes::element_set_attribute_value(self.cell(), name, value) };
     }
 
+    /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+    pub(crate) fn set_attribute_value_ns(
+        &self,
+        name: &Utf16FlyString,
+        value: Utf16String,
+        prefix: &Utf16FlyString,
+        namespace: &Utf16FlyString,
+    ) {
+        // SAFETY: The element is live, and this runs on the main thread.
+        unsafe { attributes::element_set_attribute_value_ns(self.cell(), name, value, prefix, namespace) };
+    }
+
     /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
     pub(crate) fn remove_attribute(&self, name: &Utf16FlyString) {
         // SAFETY: The element is live, and this runs on the main thread.
@@ -98,6 +115,12 @@ impl CppElement {
         for (name, value) in unsafe { attributes::element_attributes(self.cell()) } {
             callback(&name, &value);
         }
+    }
+
+    /// The value of the attribute whose qualified name is `name`, https://dom.spec.whatwg.org/#dom-element-getattribute
+    pub(crate) fn get_attribute(&self, name: &Utf16FlyString) -> Option<Utf16String> {
+        // SAFETY: The element is live, and this runs on the main thread.
+        unsafe { attributes::element_get_attribute_by_fly_name(self.cell(), name) }
     }
 
     /// https://dom.spec.whatwg.org/#concept-element-attributes-get-value

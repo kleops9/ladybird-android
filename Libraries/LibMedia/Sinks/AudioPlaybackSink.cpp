@@ -357,10 +357,10 @@ void AudioPlaybackSink::create_playback_stream()
             MutexLocker locker { self->m_output_thread_data->m_output_mutex };
             self->m_output_thread_data->m_playback_stream = stream;
         }
-        stream->on_output_lost = [weak_self = self->make_weak_ref()] {
+        stream->set_on_output_lost([weak_self = self->make_weak_ref()] {
             if (auto self = weak_self.strong_ref())
                 self->reopen_playback_stream_after_loss();
-        };
+        });
         self->set_volume(self->m_volume);
 
         if (self->m_seek_target_awaiting_discard.has_value()) {
@@ -646,6 +646,15 @@ void AudioPlaybackSink::reopen_playback_stream_after_loss()
     // With no stream this only records the target; the new stream seeks there once it opens, and plays on if we were.
     seek(m_time_reader.current_time());
     create_playback_stream();
+}
+
+AudioOutputDebugInfo AudioPlaybackSink::debug_info() const
+{
+    MutexLocker locker { m_output_thread_data->m_output_mutex };
+    auto const& stream = m_output_thread_data->m_playback_stream;
+    if (stream == nullptr)
+        return {};
+    return { MUST(String::from_utf8(stream->name())), stream->sample_specification(), {} };
 }
 
 bool AudioPlaybackSink::playback_stream_is_current(Audio::PlaybackStream const& stream) const

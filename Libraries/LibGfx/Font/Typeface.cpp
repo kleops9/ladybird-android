@@ -43,7 +43,7 @@ Optional<String> Typeface::postscript_name() const
     return face_name(harfbuzz_typeface(), HB_OT_NAME_ID_POSTSCRIPT_NAME);
 }
 
-FlyString const& Typeface::family() const
+Utf16FlyString const& Typeface::family() const
 {
     return description().family();
 }
@@ -270,6 +270,7 @@ FontSynthesis Typeface::synthesis_for(FontSynthesisRequest const& request, FontV
 {
     auto style = style_for_variations(variations.to_sorted_list());
     FontSynthesis synthesis;
+    synthesis.allows_small_caps = request.allows_small_caps;
     // A face that is lighter than bold is drawn bolder for a bold request. A variable face whose weight axis stops
     // short of the weight asked for is drawn at the end of its axis instead, as its designer made it.
     if (request.allows_weight && request.weight >= 600 && style.weight < 600 && !description().has_axis(FourCC("wght").to_u32()))

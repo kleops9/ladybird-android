@@ -288,6 +288,11 @@ endif()
 qt_add_executable(ladybird main.cpp ladybird.qrc)
 target_link_libraries(ladybird PRIVATE ladybird_impl)
 
+if (LINUX AND TARGET TestUIQt)
+    # TestUIQt also launches the browser offscreen. Static Qt needs the plugin in both executables.
+    ladybird_import_qt_plugin(ladybird QOffscreenIntegrationPlugin)
+endif()
+
 if (LINUX AND NOT BUILD_SHARED_LIBS AND NOT (ENABLE_ADDRESS_SANITIZER OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER OR ENABLE_UNDEFINED_SANITIZER))
     target_link_options(ladybird PRIVATE "LINKER:--exclude-libs=ALL")
 endif()
@@ -295,7 +300,7 @@ endif()
 create_ladybird_bundle(ladybird)
 
 if (WIN32)
-    ladybird_windows_bin(ladybird CONSOLE)
+    ladybird_windows_bin(ladybird MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird.manifest")
     qt_generate_deploy_script(
         TARGET ladybird
         OUTPUT_SCRIPT ladybird_deploy_script

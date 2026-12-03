@@ -21,7 +21,7 @@ use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::paint_read::{GeometryRead, PaintSource};
 use crate::painting::vector_image_cache::{FfiVectorImageKey, VectorImageKey};
 use crate::painting::vector_image_records::{VectorImageRecords, display_list_holding_vector_image_records};
-use crate::painting::visual_context::{SpatialData, VisualContextTree, WorldTransforms};
+use crate::painting::visual_context::{SpatialData, SpatialNodeTransforms, VisualContextTree, WorldTransforms};
 use crate::render_state::DocumentHost;
 use libcompositing_rust::display_list::raster_inside_context::RasterInsideContext;
 use libcompositing_rust::ipc_types::Compositing_DisplayListProperties;
@@ -187,7 +187,7 @@ pub(crate) fn rasterize(
     };
     let chunks_in_paint_order = chunks.iter().map(|chunk| chunk.id).collect();
     let Some(display_list) = poster.share_display_list(chunks_in_paint_order, &chunks, properties, None) else {
-        eprintln!(
+        ak::warnln!(
             "WebContent: Could not place a {} byte display list to rasterize in shared memory",
             display_list.bytes.len()
         );

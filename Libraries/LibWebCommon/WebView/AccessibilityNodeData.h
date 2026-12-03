@@ -6,12 +6,12 @@
 
 #pragma once
 
-#include <AK/FlyString.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/String.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -89,9 +89,13 @@ struct WEBCOMMON_API AccessibilityNodeDetails {
     i32 column_span { 1 };
     i32 row_span { 1 };
 
-    // For AtkTableCell: 0-based column index of this cell within its row, col_span summed. -1 for non-cells. (The row
-    // index isn't serialized: the bridges derive it from the row's position in the tree.)
+    // For AtkTableCell: 0-based column index of this cell within its row, col_span summed. -1 for non-cells.
     i32 cell_column_index { -1 };
+
+    // For the rows of an HTML table: the row's index in the table's rows collection (HTMLTableRowElement.rowIndex),
+    // which counts the rows the accessibility tree leaves out, so the bridges can place row spans across them. -1 for
+    // other nodes.
+    i32 table_row_index { -1 };
 
     // For AtkTable: row/column counts of this table. -1 for non-tables.
     i32 table_row_count { -1 };
@@ -179,7 +183,7 @@ struct WEBCOMMON_API AccessibilityNodeData {
     Vector<i64> child_ids;
 
     // OPTIMIZATION: Interned, since a handful of roles is all the nodes of a tree have between them.
-    FlyString role;
+    Utf16FlyString role;
     String name;
 
     // The node's box in CSS pixels (getBoundingClientRect). A text leaf's is the union of its rendered lines, or its
@@ -232,8 +236,6 @@ struct WEBCOMMON_API AccessibilityNodeData {
     bool is_visited { false }; // Visited links
 
     // Caret position within this node's text, as a Unicode character offset. -1 if the caret is not in this node.
-    // Populated from the DOM Selection for the node containing the selection focus (or the collapsed-selection caret —
-    // that is, no text selected and cursor positioned here).
     i32 caret_offset { -1 };
 
     // Text-selection range within this node's text, as Unicode character offsets. Both are -1 if there is no selection

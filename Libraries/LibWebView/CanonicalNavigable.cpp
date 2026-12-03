@@ -69,12 +69,16 @@ static Utf16String generate_a_random_uuid()
 
 RefPtr<WebContentPage> CanonicalNavigation::worker() const
 {
-    return state.visit([&](auto const& state) { return state.runs_in == RunsIn::Worker ? page : nullptr; });
+    return state.visit(
+        [&](Populating const& populating) -> RefPtr<WebContentPage> { return populating.loader->page_to_populate() ? nullptr : page; },
+        [&](auto const& state) -> RefPtr<WebContentPage> { return state.runs_in == RunsIn::Worker ? page : nullptr; });
 }
 
 RefPtr<WebContentPage> CanonicalNavigation::host() const
 {
-    return state.visit([&](auto const& state) { return state.runs_in == RunsIn::Host ? page : nullptr; });
+    return state.visit(
+        [&](Populating const& populating) { return populating.loader->page_to_populate(); },
+        [&](auto const& state) -> RefPtr<WebContentPage> { return state.runs_in == RunsIn::Host ? page : nullptr; });
 }
 
 RefPtr<NavigationLoader> CanonicalNavigation::loader() const
@@ -85,6 +89,13 @@ RefPtr<NavigationLoader> CanonicalNavigation::loader() const
         else
             return nullptr;
     });
+}
+
+URL::URL const& CanonicalNavigation::current_url() const
+{
+    if (auto loader = this->loader())
+        return loader->request().history_entry.url;
+    return url;
 }
 
 // A navigation made again from the same source — one the user stopped, or a crash cut short — as a GET: A retry
@@ -113,6 +124,7 @@ Web::HTML::PreparedNavigationDescriptor prepare_navigation_to_retry(Web::HTML::N
         .source_snapshot_params = request.source_snapshot_params,
         .initiator_origin_snapshot = request.initiator_origin,
         .initiator_base_url_snapshot = request.initiator_base_url.value_or(URL::about_blank()),
+        .source_page_id = {},
     });
 }
 
@@ -179,6 +191,7 @@ Web::HTML::PreparedNavigationDescriptor CanonicalNavigable::prepare_navigation(U
         .source_snapshot_params = move(source_snapshot_params),
         .initiator_origin_snapshot = move(initiator_origin_snapshot),
         .initiator_base_url_snapshot = move(initiator_base_url_snapshot),
+        .source_page_id = {},
     };
 }
 
@@ -302,6 +315,11 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
     // NB: The page hosting navigable's active document, or standing in for it, runs the unload check and population's
     //     first steps.
     auto worker = traversable.page_hosting(*this);
+    // NB: The source of a navigation another page requested is in the process of that page. A navigation that fetches
+    //     without a source the UI process found makes no request.
+    Optional<WebContentPage::SourceOfNavigation> source;
+    if (auto const& fetch_client = navigation.source_snapshot_params.fetch_client; fetch_client.has_value() && worker)
+        source = WebContentPage::find_source_of_navigation(source_page ? source_page->client() : worker->client(), *fetch_client);
     if (!worker || !worker->is_open()) {
         clear_ongoing_navigation();
         if (auto* webdriver_bidi = WebDriverBiDi::the())
@@ -331,14 +349,15 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         .directive_state_value = {},
     };
     auto retry = prepare_navigation_to_retry(start_request);
+    if (source.has_value())
+        retry.source_page_id = source->page->id();
     set_ongoing_navigation({
         .url = url,
         .navigation_id = navigation_id,
         .retry = move(retry),
         .sequence_number = traversable.next_sequence_number(),
-        .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request) },
+        .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request), move(source) },
         .page = worker,
-        .source_page = move(source_page),
     });
     worker->async_set_ongoing_navigation(id(), navigation_id);
     worker->begin_navigation_unload_check(*this, navigation_id);
@@ -431,7 +450,6 @@ NonnullRefPtr<CanonicalDocument> CanonicalNavigable::create_and_initialize_a_doc
         auto requests_oac = navigation_params.requests_oac;
 
         // 3. If navigationParams's reserved environment is a non-secure context, then set requestsOAC to false.
-        // NB: Derive this from canonical navigation state, since WebContent supplies the reserved environment.
         auto reserved_top_level_creation_url = m_parent ? m_parent->active_document().relevant_global_object().relevant_settings_object().top_level_creation_url().value() : creation_url;
         if (reserved_top_level_creation_url.scheme() == "data"sv
             || Web::SecureContexts::is_url_potentially_trustworthy(reserved_top_level_creation_url) == Web::SecureContexts::Trustworthiness::NotTrustworthy)
@@ -486,6 +504,11 @@ NonnullRefPtr<CanonicalDocument> CanonicalNavigable::create_and_initialize_a_doc
     document->set_opener_policy(navigation_params.opener_policy);
     document->set_embedder_policy(navigation_params.embedder_policy);
     document->set_permissions_policy(permissions_policy.release_value());
+
+    // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
+    //     objects list creation steps given document and navigationParams's iframe element referrer policy.
+    // NB: The process hosting the document runs those steps. Other processes rebuild the list from this policy.
+    document->set_iframe_referrer_policy(navigation_params.iframe_element_referrer_policy);
 
     // 22. Return document.
     return document;
@@ -1086,11 +1109,11 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
     return page;
 }
 
-ErrorOr<CanonicalNavigable::PageToPopulateDocument> CanonicalNavigable::obtain_page_to_populate_document(CanonicalSessionHistoryEntry& entry, NavigationLoader& loader, WebContentPage& page_that_created_navigation_params)
+ErrorOr<CanonicalNavigable::PageToPopulateDocument> CanonicalNavigable::obtain_page_to_populate_document(CanonicalSessionHistoryEntry& entry, NavigationLoader& loader, WebContentPage& population_page)
 {
     auto response_document = loader.response_document();
     if (!response_document.has_value())
-        return PageToPopulateDocument { page_that_created_navigation_params, nullptr };
+        return PageToPopulateDocument { population_page, nullptr };
 
     NonnullRefPtr document_state = entry.document_state;
     response_document->document_id = Application::the().allocate_ui_process_cross_process_id();
@@ -1098,9 +1121,8 @@ ErrorOr<CanonicalNavigable::PageToPopulateDocument> CanonicalNavigable::obtain_p
     loader.set_document(*document, *this);
     populate_document(document_state, document, loader.result().inline_content_origin, loader.result().pdf_viewer_origin);
 
-    // A document created for inline content stands in for the resource the process that fetched it could not load; that
-    // process hosts it.
-    NonnullRefPtr<WebContentPage> host = page_that_created_navigation_params;
+    // The population page hosts a child navigable's document for inline content.
+    NonnullRefPtr<WebContentPage> host = population_page;
     if (!response_document->is_inline_content || is_top_level_traversable()) {
         auto host_or_error = obtain_page_to_host(*document, document_state->initiator_origin);
         if (host_or_error.is_error()) {
@@ -1202,6 +1224,9 @@ void CanonicalNavigable::did_create_populated_document_with_an_origin_of_its_own
         .opener_policy = {},
         .embedder_policy = {},
         .final_sandboxing_flag_set = sandboxing_flags,
+        // NB: A document for inline content is created with the empty string as its iframe element referrer policy. The
+        //     PDF viewer keeps the one of the navigation params.
+        .iframe_element_referrer_policy = is_inline_content ? Web::ReferrerPolicy::ReferrerPolicy::EmptyString : populated_document->document->iframe_referrer_policy(),
         .environment_id = environment_id,
         .document_id = document_id,
     };
@@ -1356,7 +1381,7 @@ void CanonicalNavigable::update_container_state(Web::HTML::ReplicatedContainerSt
         return;
     if (m_container_document) {
         state.document_active_sandboxing_flag_set = m_container_document->active_sandboxing_flag_set();
-        state.document_embedder_policy = m_container_document->embedder_policy();
+        state.document_policy_container.embedder_policy = m_container_document->embedder_policy();
         state.document_permissions_policy = m_container_document->permissions_policy();
     }
     m_hosted_state->container = state;
@@ -1416,6 +1441,7 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
         .active_document_url = active_document_url(),
         .active_document_origin = active_document().origin(),
         .active_document_sandboxing_flag_set = active_document().active_sandboxing_flag_set(),
+        .active_document_iframe_referrer_policy = active_document().iframe_referrer_policy(),
         .active_document_is_fully_active = hosted_state.active_document_is_fully_active,
         .active_window_has_sticky_activation = active_document().relevant_global_object().has_sticky_activation(),
         .top_level_creation_url = active_document().relevant_global_object().relevant_settings_object().top_level_creation_url().value(),
@@ -1746,6 +1772,7 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
     // 3. Set navigable's ongoing navigation to newValue.
     m_ongoing_navigation = move(value);
     notify_view_of_ongoing_navigation();
+    top_level_traversable().ongoing_navigation_changed(*this);
 
     if (superseded_navigation && superseded_navigation->ends_when_superseded())
         end_navigation(*superseded_navigation);
@@ -1826,9 +1853,13 @@ void CanonicalNavigable::end_navigation(CanonicalNavigation& navigation)
     VERIFY(index.has_value());
     auto ended_navigation = m_navigations.take(*index);
 
-    // The page checking if unloading is canceled holds the navigation until it is told to continue it.
-    if (auto worker = navigation.worker(); worker && worker->is_open() && navigation.state.has<CanonicalNavigation::CheckingIfUnloadingIsCanceled>())
+    // The page that started the navigation holds it until it is told to continue it, or that it creates no document.
+    auto waits_for_navigation_params = navigation.state.has<CanonicalNavigation::CheckingIfUnloadingIsCanceled>()
+        || navigation.state.has<CanonicalNavigation::Populating>();
+    if (auto worker = navigation.worker(); worker && worker->is_open() && waits_for_navigation_params)
         worker->async_cancel_navigation_params_creation(id(), navigation.navigation_id);
+    if (auto* populating = navigation.state.get_pointer<CanonicalNavigation::Populating>())
+        populating->loader->cancel();
 
     // The document populated for an ended navigation is not going to be activated.
     if (navigation.history_entry)

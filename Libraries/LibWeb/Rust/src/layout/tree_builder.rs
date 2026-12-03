@@ -103,8 +103,16 @@ pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDispla
     // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
     // If the computed outer display type is inline, the fieldset is expected to behave as inline-block.
     // Otherwise, it is expected to behave as flow-root. This does not change the computed value.
-    if kind == NodeKind::FieldSetBox && display.is_flow_inside() {
-        return FfiDisplay::outside_and_inside(display.outside, display_inside::FLOW_ROOT, false);
+    // NB: A flex or grid fieldset keeps its display, as its anonymous content box takes that layout. A legacy
+    //     -webkit-box fieldset is not a flex one, which matches other engines.
+    let keeps_display = (display.is_flex_inside() && !display.is_webkit_box_inside()) || display.is_grid_inside();
+    if kind == NodeKind::FieldSetBox && !keeps_display && !display.is_none() {
+        let outside = if display.is_inline_outside() {
+            display_outside::INLINE
+        } else {
+            display_outside::BLOCK
+        };
+        return FfiDisplay::outside_and_inside(outside, display_inside::FLOW_ROOT, false);
     }
     if flags & NodeFlag::IsReplacedElement as u32 == 0 {
         return display;
@@ -1792,7 +1800,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
                 return TraversalDecision::Continue;
             }
             let data = host.data(node);
-            if is_marker_content(data) || node_is_out_of_flow(host, node) {
+            if is_marker_content(data)
+                || node_is_out_of_flow(host, node)
+                || node_facts::kind_is_svg_resource_box(data.kind.get())
+            {
                 return TraversalDecision::SkipChildrenAndContinue;
             }
             if node_facts::kind_is_text(data.kind.get()) {
@@ -1825,7 +1836,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
     while !child.is_invalid() {
         let data = host.data(child);
         let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
-        if is_marker_content(data) || node_is_out_of_flow(host, child) {
+        if is_marker_content(data)
+            || node_is_out_of_flow(host, child)
+            || node_facts::kind_is_svg_resource_box(data.kind.get())
+        {
             child = host.next_sibling(child);
             continue;
         }

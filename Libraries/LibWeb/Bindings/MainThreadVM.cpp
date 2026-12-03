@@ -16,6 +16,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/ThreadEventQueue.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
 #include <LibGC/CellAllocator.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
@@ -38,19 +39,15 @@
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/MutationRecord.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/WindowExposedInterfaces.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/KeywordSources.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/RootedNodeList.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
@@ -81,11 +78,12 @@
 #include <LibWeb/Platform/ThreadPoolWork.h>
 #include <LibWeb/ServiceWorker/Job.h>
 #include <LibWeb/ServiceWorker/Registration.h>
-#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/TrustedTypes/TrustedScript.h>
 #include <LibWeb/WebAssembly/WebAssembly.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
 namespace Web::Bindings {
@@ -866,7 +864,6 @@ void shut_down_agent()
     // What the agent keeps outside its heap refers to cells in it, so that goes while the heap is alive.
     Platform::discard_thread_pool_completions();
     Fetch::Fetching::disarm_all_body_stream_wakes();
-    ServiceWorker::clear_service_worker_container_ready_promise_caches();
     FileAPI::forget_blob_url_store_of_this_agent();
     Fetch::Fetching::clear_http_memory_cache();
     ServiceWorker::forget_job_queues_of_this_agent();

@@ -18,16 +18,12 @@
 #include <LibWeb/EventTiming/EventTiming.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLAnchorElement.h>
-#include <LibWeb/HTML/HTMLButtonElement.h>
-#include <LibWeb/HTML/HTMLLabelElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
-#include <LibWeb/UIEvents/TouchEvent.h>
+#include <LibWeb/UIEvents/Touch.h>
 
 namespace Web::DOM {
 
@@ -115,43 +111,6 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
         listener_window->set_current_event(current_event);
 }
 
-static bool button_submits_or_resets_its_form(HTML::HTMLButtonElement const& button)
-{
-    return button.form() && (button.is_submit_button() || button.type_state() == HTML::HTMLButtonElement::TypeAttributeState::Reset);
-}
-
-static GC::Ptr<EventTarget> link_activation_target_above_button(Event const& event, HTML::HTMLButtonElement const& button)
-{
-    bool passed_button = false;
-    GC::Ptr<EventTarget> intervening_activation_target;
-    for (auto const& entry : event.path()) {
-        auto& invocation_target = *entry.invocation_target;
-        if (&invocation_target == &button) {
-            passed_button = true;
-            continue;
-        }
-        if (!passed_button || !invocation_target.has_activation_behavior())
-            continue;
-
-        // INTEROP: An intervening form-associated submit or reset button consumes activation
-        //          before it can reach the link, even when its form action is canceled.
-        if (auto* ancestor_button = as_if<HTML::HTMLButtonElement>(invocation_target); ancestor_button
-            && ancestor_button->enabled() && button_submits_or_resets_its_form(*ancestor_button)) {
-            if (!intervening_activation_target)
-                intervening_activation_target = ancestor_button;
-            continue;
-        }
-
-        if (is<HTML::HTMLAnchorElement>(invocation_target))
-            return intervening_activation_target ? intervening_activation_target : GC::Ptr<EventTarget> { invocation_target };
-
-        // NB: Keep other intervening activation behaviors, such as labels, as boundaries.
-        //     The link fallback must not bypass them just because the clicked button is plain.
-        return {};
-    }
-    return {};
-}
-
 // The callbacks of the dispatch in libweb_rust, see Rust/src/dom/dispatch.rs.
 struct RustEventHooks {
     static void run_listener(Event* event, DOMEventListener* listener, bool invocation_target_in_shadow_tree, bool* legacy_output_did_listeners_throw)
@@ -187,45 +146,22 @@ struct RustEventHooks {
     static void set_touch_target_list(Event* event, ReadonlySpan<GC::Member<EventTarget>> touch_targets)
     {
         event->set_touch_target_list(touch_targets);
-        if (auto* touch_event = as_if<UIEvents::TouchEvent>(*event))
-            touch_event->retarget_touch_lists();
+        UIEvents::retarget_touch_lists(*event);
     }
 
     static void set_target_of_coalesced_events(Event* event)
     {
-        as<UIEvents::PointerEvent>(*event).set_target_of_coalesced_events(event->target());
+        UIEvents::set_target_of_coalesced_events(*event);
     }
 
-    static bool run_legacy_pre_activation_behavior(EventTarget* activation_target, EventTarget* activation_event_target)
+    static void run_legacy_pre_activation_behavior(EventTarget* activation_target)
     {
-        // NB: Keep the original interactive ancestry if listeners remove or reparent the clicked node.
-        bool is_interactive_label_descendant = false;
-        if (auto* label = as_if<HTML::HTMLLabelElement>(*activation_target))
-            is_interactive_label_descendant = label->is_interactive_descendant_event_target(activation_event_target);
-
         activation_target->legacy_pre_activation_behavior();
-        return is_interactive_label_descendant;
     }
 
-    static EventTarget* activation_target_after_listeners(Event* event, EventTarget* activation_target)
+    static void run_activation_behavior(Event* event, EventTarget* activation_target)
     {
-        if (auto* button = as_if<HTML::HTMLButtonElement>(*activation_target); button && event->bubbles()) {
-            if (auto link_activation_target = link_activation_target_above_button(*event, *button); link_activation_target
-                && button->enabled() && !button_submits_or_resets_its_form(*button)
-                && !button->get_the_attribute_associated_element(HTML::AttributeNames::commandfor, button->command_for_element())
-                && !HTML::PopoverTargetAttributes::get_the_popover_target_element(*button)) {
-                return link_activation_target.ptr();
-            }
-        }
-        return activation_target;
-    }
-
-    static void run_activation_behavior(Event* event, EventTarget* activation_target, bool is_interactive_label_descendant)
-    {
-        if (auto* label = as_if<HTML::HTMLLabelElement>(*activation_target))
-            label->activation_behavior(*event, is_interactive_label_descendant);
-        else
-            activation_target->activation_behavior(*event);
+        activation_target->activation_behavior(*event);
         activation_target->legacy_cancelled_activation_behavior_was_not_called();
     }
 
@@ -245,7 +181,6 @@ static constexpr RustFFI::EventHooks s_rust_event_hooks {
     .set_touch_target_list = RustEventHooks::set_touch_target_list,
     .set_target_of_coalesced_events = RustEventHooks::set_target_of_coalesced_events,
     .run_legacy_pre_activation_behavior = RustEventHooks::run_legacy_pre_activation_behavior,
-    .activation_target_after_listeners = RustEventHooks::activation_target_after_listeners,
     .run_activation_behavior = RustEventHooks::run_activation_behavior,
     .run_legacy_canceled_activation_behavior = RustEventHooks::run_legacy_canceled_activation_behavior,
 };
@@ -309,7 +244,7 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
     u8 flags = 0;
     // 4. Let isActivationEvent be true, if event is a MouseEvent object and event's type attribute is "click";
     //    otherwise false.
-    bool is_mouse_event = is<UIEvents::MouseEvent>(event);
+    bool is_mouse_event = event.is_mouse_event();
     if (is_mouse_event && event.type() == HTML::EventNames::click)
         flags |= RustFFI::DISPATCH_IS_ACTIVATION_EVENT;
     if (event.type() == HTML::EventNames::load)
@@ -318,7 +253,7 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
         && (event.type() == UIEvents::EventNames::mousedown || event.type() == UIEvents::EventNames::mouseup
             || event.type() == UIEvents::EventNames::click || event.type() == UIEvents::EventNames::dblclick))
         flags |= RustFFI::DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL;
-    if (event.is_trusted() && is<UIEvents::PointerEvent>(event))
+    if (event.is_trusted() && event.is_pointer_event())
         flags |= RustFFI::DISPATCH_IS_TRUSTED_POINTER_EVENT;
 
     auto const* last_target = RustFFI::rust_dom_dispatch(&event, target.ptr(), target_override.ptr(), event.touch_target_list().span(), type_bits, event.type().raw_identity(), legacy_event_type.has_value() ? legacy_event_type->raw_identity() : 0, flags, &legacy_output_did_listeners_throw);

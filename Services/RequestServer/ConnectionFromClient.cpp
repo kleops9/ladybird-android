@@ -7,8 +7,10 @@
 #include <AK/AllOf.h>
 #include <AK/IDAllocator.h>
 #include <AK/Math.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/WeakPtr.h>
+#include <AK/kmalloc.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Socket.h>
 #include <LibHTTP/Cache/DiskCache.h>
@@ -172,17 +174,35 @@ ConnectionFromClient::~ConnectionFromClient()
     s_client_ids.deallocate(client_id());
 }
 
+// NB: The heap is shared by all connections, and requests often complete one right after another, so the collection
+//     waits until no connection has drained for a while instead of running on every drain.
+static void schedule_idle_memory_collection()
+{
+    static constexpr auto idle_memory_collection_delay = AK::Duration::from_seconds(1);
+    static NeverDestroyed<RefPtr<Core::Timer>> s_timer;
+    if (!*s_timer)
+        *s_timer = Core::Timer::create_single_shot(idle_memory_collection_delay, [] { ak_kmalloc_collect(); });
+    (*s_timer)->restart();
+}
+
 void ConnectionFromClient::request_complete(Badge<Request>, Request const& request)
 {
     if (request.has_transfer_lease())
         return;
 
-    Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id = request.request_id(), type = request.type()] {
+    remove_completed_request_later(request.request_id(), request.type());
+}
+
+void ConnectionFromClient::remove_completed_request_later(u64 request_id, RequestType type)
+{
+    Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id, type] {
         if (auto self = weak_self.strong_ref()) {
             if (type == RequestType::BackgroundRevalidation)
                 self->m_active_revalidation_requests.remove(request_id);
             else
                 self->m_active_requests.remove(request_id);
+            if (self->m_active_requests.is_empty() && self->m_active_revalidation_requests.is_empty())
+                schedule_idle_memory_collection();
         }
     });
 }
@@ -232,16 +252,48 @@ void ConnectionFromClient::die()
         Core::EventLoop::current().quit(0);
 }
 
-void ConnectionFromClient::bind_to_site(Badge<ControlConnectionFromClient>, Utf16String const& top_level_site, Optional<Utf16String> const& frame_site)
+void ConnectionFromClient::bind_to_site(Badge<ControlConnectionFromClient>, Utf16String const& top_level_site, Optional<Utf16String> const& frame_site, bool may_be_without_cross_site_ancestor, bool may_be_same_site)
 {
     m_bound_top_level_sites.set(top_level_site);
     if (frame_site.has_value())
         m_bound_sites.set({ top_level_site, *frame_site });
+    if (may_be_without_cross_site_ancestor)
+        m_top_level_sites_without_cross_site_ancestor.set(top_level_site);
+    if (may_be_same_site)
+        m_top_level_sites_with_same_site_requests.set(top_level_site);
+}
+
+// A request without a cross-site ancestor uses the unpartitioned cookies of its top-level site, and a same-site request
+// gets its SameSite=Strict and SameSite=Lax cookies. So a client may not claim either on its own word. The UI process
+// grants them with the binding of a process that hosts, or is about to host, a document under the top-level site that
+// has no cross-site ancestor, or whose site for cookies is the top-level site:
+// - A top-level document, and a subframe whose ancestors are all of the top-level site, have both.
+// - A document of another site, or with an opaque origin, always has a cross-site ancestor, and so has every document
+//   below it. So has its process, unless it hosts another document that has none.
+// - A document of another site has a null site for cookies, and so has every document below it. A document sandboxed
+//   into an opaque origin keeps the site of its URL for this, so a sandboxed frame of the top-level site can make
+//   same-site requests with a cross-site ancestor.
+// - A top-level document with an opaque origin, such as one sandboxed by a CSP header, has no top-level site. Its
+//   requests carry no network isolation key, so they get no cookies at all.
+// - A worker is bound to the sites of its owner's process, grants included.
+// - Navigation requests come from the UI process, which grants its own navigation clients both.
+// A request that its client's bindings do not grant is made as one with a cross-site ancestor, or as a cross-site one
+// that navigates no top-level traversable.
+void ConnectionFromClient::restrict_to_the_grants_of_its_bindings(HTTP::NetworkIsolationKey& key, HTTP::Cookie::SameSiteContext& same_site_context) const
+{
+    if (m_site_binding == SiteBinding::Unrestricted)
+        return;
+    if (!m_top_level_sites_without_cross_site_ancestor.contains(key.top_level_site))
+        key.has_cross_site_ancestor = true;
+    if (!m_top_level_sites_with_same_site_requests.contains(key.top_level_site)) {
+        same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
+        same_site_context.is_top_level_navigation = false;
+    }
 }
 
 // A bound client may use only the network isolation keys of the documents that the UI process has its process host, so a
 // compromised process cannot reach the cache entries of another site.
-bool ConnectionFromClient::may_use_network_isolation_key(HTTP::NetworkIsolationKey const& key, URL::URL const* request_url) const
+bool ConnectionFromClient::may_use_network_isolation_key(HTTP::NetworkIsolationKey const& key) const
 {
     if (m_site_binding == SiteBinding::Unrestricted)
         return true;
@@ -249,20 +301,6 @@ bool ConnectionFromClient::may_use_network_isolation_key(HTTP::NetworkIsolationK
     // A site's RequestServer makes no requests under any other top-level site.
     if (auto const& site = process_top_level_site(); site.has_value() && key.top_level_site != *site)
         return false;
-
-    // FIXME: The process of the document that starts a navigation makes the navigation's requests, not the process that
-    //        will host the new document. Until the UI process makes navigation requests itself, a client may make a
-    //        request whose key is that of a navigation to the request's URL. Such keys only reach the partitions of
-    //        navigations, never the one a site's own documents use for their subresources.
-    if (request_url) {
-        auto url_site = URL::Site::serialize_for_partitioning(request_url->origin());
-        if (url_site.has_value() && key.frame_site == url_site) {
-            if (!key.is_subframe_document && key.is_cross_site_main_frame_navigation && key.top_level_site == *url_site)
-                return true;
-            if (key.is_subframe_document && m_bound_top_level_sites.contains(key.top_level_site))
-                return true;
-        }
-    }
 
     if (!key.frame_site.has_value())
         return m_bound_top_level_sites.contains(key.top_level_site);
@@ -336,11 +374,13 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
         return;
     }
 
-    if (network_isolation_key.has_value() && !may_use_network_isolation_key(*network_isolation_key, &url)) {
+    if (network_isolation_key.has_value() && !may_use_network_isolation_key(*network_isolation_key)) {
         dbgln("RequestServer: Client {} is not bound to the network isolation key of its request for {}", client_id(), url);
         async_request_finished(request_id, 0, {}, Requests::NetworkError::Unknown);
         return;
     }
+    if (network_isolation_key.has_value())
+        restrict_to_the_grants_of_its_bindings(*network_isolation_key, same_site_context);
 
     if constexpr (REQUESTSERVER_WIRE_DEBUG) {
         auto now = MonotonicTime::now();
@@ -380,14 +420,14 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     auto may_adopt = [&] {
         if (!transfer_lease.has_value())
             return false;
-        // The UI process adopts from the owner it names, or from itself when it names the client it designated. A bound
-        // client adopts only what it was designated for.
+        // The UI process adopts from the owner it names, or from the lease's owner when it names the client it
+        // designated, which has not adopted it. A bound client adopts only what it was designated for.
         if (m_site_binding == SiteBinding::Unrestricted) {
             if (!owner_client_id.has_value())
                 return false;
             if (*owner_client_id == transfer_lease->owner->client_id())
                 return true;
-            return transfer_lease->owner.ptr() == this && transfer_lease->adopter_client_id == *owner_client_id;
+            return transfer_lease->adopter_client_id == *owner_client_id;
         }
         return transfer_lease->adopter_client_id == client_id();
     }();
@@ -423,6 +463,7 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     }
 
     auto should_remove_after_transfer = (*request)->is_complete() && !preserve_transfer_lease;
+    auto request_type = (*request)->type();
     m_active_requests.set(target_request_id, request.release_value());
     if (preserve_transfer_lease) {
         transfer_lease->owner = *this;
@@ -431,12 +472,8 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     } else {
         m_request_transfer_leases.remove(lease_key);
     }
-    if (should_remove_after_transfer) {
-        Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), target_request_id] {
-            if (auto self = weak_self.strong_ref())
-                self->m_active_requests.remove(target_request_id);
-        });
-    }
+    if (should_remove_after_transfer)
+        remove_completed_request_later(target_request_id, request_type);
 }
 
 void ConnectionFromClient::release_request_transfer_lease(int source_client_id, u64 source_request_id)
@@ -454,12 +491,8 @@ void ConnectionFromClient::release_request_transfer_lease(int source_client_id, 
         return;
 
     (*request)->release_transfer_lease();
-    if ((*request)->is_complete()) {
-        Core::deferred_invoke([weak_owner = owner->make_weak_ptr<ConnectionFromClient>(), request_id] {
-            if (auto owner = weak_owner.strong_ref())
-                owner->m_active_requests.remove(request_id);
-        });
-    }
+    if ((*request)->is_complete())
+        owner->remove_completed_request_later(request_id, (*request)->type());
 }
 
 void ConnectionFromClient::start_revalidation_request(Badge<Request>, HTTP::NetworkIsolationKey network_isolation_key, ByteString method, URL::URL url, NonnullRefPtr<HTTP::HeaderList> request_headers, ByteBuffer request_body, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context)
@@ -827,12 +860,8 @@ Messages::RequestServer::ExportRequestResponse ConnectionFromClient::export_requ
         m_request_transfer_leases.remove(*transfer_lease);
 
     // A finished transfer has nothing left to do here once its outcome is on its way.
-    if ((*request)->is_complete()) {
-        Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id] {
-            if (auto self = weak_self.strong_ref())
-                self->m_active_requests.remove(request_id);
-        });
-    }
+    if ((*request)->is_complete())
+        remove_completed_request_later(request_id, (*request)->type());
 
     return exported.release_value();
 }
@@ -936,7 +965,7 @@ size_t ConnectionFromClient::total_websocket_count() const
     return count;
 }
 
-void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context)
+void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials)
 {
     if (m_pending_websockets.contains(websocket_id) || m_websockets.contains(websocket_id)) {
         did_misbehave("reused live WebSocket ID");
@@ -973,6 +1002,8 @@ void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Opt
         fail_websocket(websocket_id, Requests::WebSocket::Error::CouldNotEstablishConnection);
         return;
     }
+    if (network_isolation_key.has_value())
+        restrict_to_the_grants_of_its_bindings(*network_isolation_key, same_site_context);
 
     // The handshake carries the user's cookies for the URL, which we retrieve from the UI process ourselves. The client
     // does not get to choose them.
@@ -983,6 +1014,12 @@ void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Opt
     m_pending_websockets.set(websocket_id);
     if (auto guard = LocalNetworkGuard::create(url, network_isolation_key, is_unrestricted() ? LocalNetworkGuard::CausedBy::Browser : LocalNetworkGuard::CausedBy::Page))
         m_websocket_local_network_guards.set(websocket_id, guard.release_nonnull());
+
+    // NB: A WebSocket of the browser itself can be to a service that must not learn who the user is.
+    if (include_credentials == HTTP::Cookie::IncludeCredentials::No) {
+        connect_websocket(websocket_id, originating_page_id, move(url), move(origin), move(protocols), move(extensions), move(additional_request_headers));
+        return;
+    }
 
     auto control_connection = ControlConnectionFromClient::the();
     if (!control_connection.has_value()) {

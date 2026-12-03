@@ -40,12 +40,21 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "AttributeCallbackName",
     "CachedAccessor",
     "CEReactions",
+    # NB: The setter converts the value of an attribute of an integer type with [Clamp] or [EnforceRange] as it does a
+    #     parameter with it.
+    "Clamp",
     "DirectGetter",
+    "EnforceRange",
     "Experimental",
     "Exposed",
     "FIXME",
     "ImplementedAs",
+    # NB: A member of a mixin is [ImplementedIn=Rust] for the C++ interfaces that include the mixin, which says nothing
+    #     more for an interface implemented in Rust.
+    "ImplementedIn",
     "LegacyNullToEmptyString",
+    # NB: The member is exposed only in that navigator compatibility mode.
+    "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
     "PutForwards",
@@ -63,6 +72,9 @@ SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "Exposed",
     "FIXME",
     "ImplementedAs",
+    # NB: See SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES.
+    "ImplementedIn",
+    "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
     "SameObject",
@@ -78,15 +90,25 @@ SUPPORTED_STRINGIFIER_EXTENDED_ATTRIBUTES = {"Exposed"}
 MEMBER_EXPOSURE_CONDITIONS = {
     "Window": "realm_is_window(realm)",
     "(Window,Worker)": "window_or_worker_global_scope_from_global_object(realm.global_object()).is_some()",
+    "DedicatedWorker": "is_dedicated_worker_global_scope(realm.global_object())",
 }
 
 
 def member_exposure_condition(extended_attributes: dict) -> Optional[str]:
-    """The condition on the realm under which a member is exposed, if it names the globals that expose it."""
+    """The condition on the realm under which a member is exposed, if it names the globals that expose it or the
+    navigator compatibility mode that exposes it."""
+    conditions = []
     exposure = extended_attributes.get("Exposed")
-    if exposure is None:
+    if exposure is not None:
+        condition = MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+        if condition is not None:
+            conditions.append(condition)
+    mode = extended_attributes.get("NavigatorCompatibilityMode")
+    if mode is not None:
+        conditions.append(f"navigator_compatibility_mode_is(NavigatorCompatibilityMode::{mode})")
+    if not conditions:
         return None
-    return MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+    return " && ".join(conditions)
 
 
 def experimental_member_name(interface: Interface, member_name: str, extended_attributes: dict) -> Optional[str]:
@@ -186,11 +208,14 @@ class RustOperationSet:
 
     name: str
     overloads: List[RustOperation]
+    # NB: A static operation can share its identifier with a regular one, so its function is named apart.
+    is_static: bool = False
 
     @property
     def function(self) -> str:
-        """The generated native function that the prototype holds."""
-        return f"{generated_function_stem(rust_identifier(self.name))}_function"
+        """The generated native function that the prototype or the interface object holds."""
+        prefix = "static_" if self.is_static else ""
+        return f"{prefix}{generated_function_stem(rust_identifier(self.name))}_function"
 
     @property
     def length(self) -> int:
@@ -312,7 +337,7 @@ class RustMaplike:
 
 @dataclass
 class RustAsyncIterator:
-    """The value asynchronously iterable declaration of an interface, https://webidl.spec.whatwg.org/#idl-async-iterable,
+    """The asynchronously iterable declaration of an interface, https://webidl.spec.whatwg.org/#idl-async-iterable,
     whose asynchronous iterator initialization steps the implementation runs through its method
     asynchronous_iterator_initialization_steps, and whose other steps it gives through its implementation of
     AsyncIterable."""
@@ -320,9 +345,15 @@ class RustAsyncIterator:
     parameters: List[OperationParameter]
     # Whether the asynchronous iterator prototype object has a "return" method: [DefinesAsyncIteratorReturn].
     defines_return: bool
+    # Whether the declaration is a pair asynchronously iterable declaration.
+    is_pair: bool
 
-    function = "values_function"
     method = "asynchronous_iterator_initialization_steps"
+
+    @property
+    def function_names(self) -> List[str]:
+        """The asynchronous iteration methods of the interface prototype object."""
+        return ["entries", "keys", "values"] if self.is_pair else ["values"]
 
     @property
     def length(self) -> int:
@@ -397,7 +428,7 @@ class RustMembers:
         if self.maplike is not None:
             names.extend(self.maplike.function_names + self.maplike.writable_operations)
         if self.async_iterator is not None:
-            names.append("values")
+            names.extend(self.async_iterator.function_names)
         names.extend(constant.name for constant in self.constants)
         return names
 
@@ -444,14 +475,14 @@ def rust_members(interface: Interface) -> RustMembers:
         event_type = attribute.name.removeprefix("on")
         return RustAttribute(attribute, rust_identifier(attribute.name), setter_method, event_type)
 
-    if interface.async_iterable is not None and interface.async_iterable.key_type is not None:
-        fail("it has a pair asynchronously iterable declaration")
     has_value_iterator = interface.iterable is not None and interface.iterable.key_type is None
 
     members = RustMembers()
     if interface.async_iterable is not None:
         members.async_iterator = RustAsyncIterator(
-            interface.async_iterable.parameters, "DefinesAsyncIteratorReturn" in interface.extended_attributes
+            interface.async_iterable.parameters,
+            "DefinesAsyncIteratorReturn" in interface.extended_attributes,
+            interface.async_iterable.key_type is not None,
         )
     if interface.iterable is not None and interface.iterable.key_type is not None:
         members.pair_iterator = RustPairIterator(interface.iterable.key_type, interface.iterable.value_type)
@@ -554,7 +585,7 @@ def rust_members(interface: Interface) -> RustMembers:
         if exposure.replace(" ", "") not in MEMBER_EXPOSURE_CONDITIONS:
             fail(
                 f"{member_name} is [Exposed={exposure}], and the Rust bindings only handle [Exposed=Window], "
-                "[Exposed=(Window,Worker)], or the exposure of the interface on members"
+                "[Exposed=(Window,Worker)], [Exposed=DedicatedWorker], or the exposure of the interface on members"
             )
 
     if interface.stringifier is not None:
@@ -701,7 +732,7 @@ def rust_members(interface: Interface) -> RustMembers:
                     overload.omitted_parameter = long_parameters[index]
                     overload.omitted_parameter_index = index
                     overload.implementation_parameters = long_parameters
-            sets.append(RustOperationSet(name, overloads))
+            sets.append(RustOperationSet(name, overloads, is_static=static))
         if static and any("FIXME" in operation.extended_attributes for operation in operations_of_interface):
             fail("it has static operations marked [FIXME], which the Rust bindings do not record yet")
         if not static:

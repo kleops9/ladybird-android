@@ -22,6 +22,7 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ParentNode.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -34,8 +35,6 @@
 #include <LibWeb/WebDriver/BiDi/BindingsGlue.h>
 #include <LibWeb/WebDriver/BiDi/BrowsingContext.h>
 #include <LibWeb/WebDriver/BiDi/RemoteValue.h>
-#include <LibWeb/XPath/XPath.h>
-#include <LibWeb/XPath/XPathResult.h>
 
 namespace Web::WebDriver::BiDi {
 
@@ -96,26 +95,22 @@ static ErrorOr<void, Error> locate_nodes_using_xpath(NodeList const& context_nod
         //    selector, context node, null, ORDERED_NODE_SNAPSHOT_TYPE, and null. If this throws a "SyntaxError"
         //    DOMException, return error with error code invalid selector; otherwise, if this throws any other exception
         //    return error with error code unknown error.
-        auto evaluate_result = XPath::evaluate(Utf16String::from_utf8(selector), context_node, nullptr, XPath::XPathResult::ORDERED_NODE_SNAPSHOT_TYPE, nullptr);
-        if (evaluate_result.is_exception()) {
-            auto exception = evaluate_result.exception();
-            if (auto* dom_exception = exception.get_pointer<GC::Ref<WebIDL::DOMException>>(); dom_exception && (*dom_exception)->name() == "SyntaxError"sv)
-                return invalid_selector("The selector is not a valid XPath expression"sv);
+        // NB: libweb_rust evaluates the expression, and gives the nodes of the snapshot in order.
+        DOM::RootedNodeList nodes;
+        auto outcome = DOM::RustFFI::rust_dom_xpath_locate_nodes(context_node.ptr(), selector.bytes().data(), selector.bytes().size(), &nodes.core());
+        if (outcome == DOM::RustFFI::LocateNodesOutcome::SyntaxError)
+            return invalid_selector("The selector is not a valid XPath expression"sv);
+        if (outcome == DOM::RustFFI::LocateNodesOutcome::OtherError)
             return Error::from_code(ErrorCode::UnknownError, "Unable to evaluate the XPath expression"sv);
-        }
-        auto result = evaluate_result.release_value();
 
         // 2. Let index be 0.
         // 3. Let length be the result of getting the snapshotLength property from evaluate result.
-        auto nodes = result->nodes();
-        auto length = nodes.size();
+        auto length = nodes.nodes().size();
 
         // 4. Repeat, while index is less than length:
         for (size_t index = 0; index < length; ++index) {
             // 1. Let node be the result of calling snapshotItem with evaluate result as this and index as the argument.
-            auto node = nodes[index];
-            if (!node)
-                continue;
+            auto node = nodes.nodes()[index];
 
             // 2. Append node to returned nodes.
             returned_nodes.append(*node);
@@ -1019,9 +1014,10 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
 
         // 11. Let source x be rect's x coordinate multiplied by ratio, and let source y be rect's y coordinate multiplied
         //     by ratio.
-        // NB: The compositor captures the viewport, so the source rectangle is measured from the viewport's origin.
-        // FIXME: Paint the parts of the document outside the viewport that the "document" origin includes, which are
-        //        left blank.
+        // NB: The compositor paints the document from the viewport's origin, so the source rectangle is measured from
+        //     there.
+        // FIXME: Paint the parts of the document above and to the left of the viewport that the "document" origin
+        //        includes, which are left blank.
         auto viewport_rect = get_the_origin_rectangle(document, "viewport"sv);
         auto source_x = (rect.x - viewport_rect.x) * ratio;
         auto source_y = (rect.y - viewport_rect.y) * ratio;
@@ -1049,22 +1045,22 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
         if (viewport_device_rect.is_empty())
             return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "The viewport is empty"sv));
 
-        auto framebuffer = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, viewport_device_rect.size());
+        // NB: The compositor paints only the source rectangle, with its top left corner at the framebuffer's.
+        auto framebuffer_size = source_rectangle.size();
+        if (framebuffer_size.width() > MAXIMUM_FRAMEBUFFER_DIMENSION || framebuffer_size.height() > MAXIMUM_FRAMEBUFFER_DIMENSION)
+            return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The screenshot is too large"sv));
+
+        auto framebuffer = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, framebuffer_size);
         if (framebuffer.is_error())
             return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "Unable to allocate the screenshot"sv));
 
         auto bitmap = framebuffer.release_value();
-        HTML::PaintConfig paint_config { .canvas_fill_rect = Gfx::IntRect { {}, viewport_device_rect.size() } };
-        navigable->render_screenshot(bitmap, paint_config, [state, framebuffer = bitmap, source_rectangle, destination_size, format_type = move(format_type), format_quality](auto result) mutable {
+        HTML::PaintConfig paint_config { .canvas_fill_rect = source_rectangle };
+        auto on_screenshot = [state, framebuffer = bitmap, destination_size, format_type = move(format_type), format_quality](auto result) mutable {
             if (result == Compositor::ScreenshotResult::Failed)
                 return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The compositor did not take the screenshot"sv));
 
-            auto cropped = framebuffer->cropped(source_rectangle);
-            // NB: A screenshot too large to allocate is an unsupported operation.
-            if (cropped.is_error())
-                return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The screenshot is too large"sv));
-
-            auto canvas = scale_bitmap(cropped.value(), destination_size);
+            auto canvas = scale_bitmap(framebuffer, destination_size);
             if (canvas.is_error())
                 return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "Unable to scale the screenshot"sv));
 
@@ -1081,7 +1077,8 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
 
             // 17. Return success with data body.
             state->complete(JsonValue { move(body) });
-        });
+        };
+        navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), source_rectangle.location());
     }));
     document->page().client().request_frame();
 }

@@ -31,8 +31,6 @@ class WEB_API SVGElement
     WEB_WRAPPABLE(SVGElement, DOM::Element);
 
 public:
-    virtual CSS::ElementBoxKind box_kind() const override;
-
     // ^EventTarget
     virtual bool is_focusable() const override;
 
@@ -63,11 +61,14 @@ public:
     virtual bool is_presentational_hint(Utf16FlyString const&) const final override;
     virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const final override;
     virtual bool publishes_presentational_hints_on_arrival() const final override { return true; }
+    Vector<CSS::StyleProperty> const& presentation_attribute_style() const;
+    void publish_presentation_attribute_style();
 
     virtual SVGFitToViewBox const* fit_to_view_box() const { return nullptr; }
 
     void register_resource_box_referencing_element(Badge<DOM::CommitMessages>, DOM::Element&);
     void mark_resource_box_referencing_elements_for_content_change();
+    void update_boxes_clipped_by_enclosing_clip_path_after_style_change(Layout::BegunRead const&, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style);
     void note_svg_paint_resource_description_may_have_changed();
 
     RefPtr<CSS::StyleValue const> parse_presentation_attribute(CSS::PropertyID, Utf16View) const;
@@ -96,9 +97,7 @@ private:
     // ^HTML::GlobalEventHandlers
     virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) override { return *this; }
 
-    Vector<CSS::StyleProperty> const& presentation_attribute_style() const;
     void update_presentation_attribute_style(Utf16FlyString const& name, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
-    void publish_presentation_attribute_style();
 
     enum class ElementInstancesToInvalidate {
         All,

@@ -262,7 +262,7 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
     if options.dump_feedback && !executable.has_dumped_feedback() {
         executable.set_has_dumped_feedback();
         if let Some(description) = super::feedback_dump::describe_feedback(&executable) {
-            eprintln!("{description}");
+            ak::warnln!("{description}");
         }
     }
 
@@ -421,7 +421,7 @@ fn finish_compile(
                 vm.jit.count_coverage(format_args!("compile-failure.{reason}"));
             }
             if options.dump_ir || options.dump_passes || options.dump_asm {
-                eprintln!(
+                ak::warnln!(
                     "LIBJS_JIT: Not compiling {}: {failure:?}",
                     super::describe_executable(&executable)
                 );
@@ -435,7 +435,7 @@ fn finish_compile(
         vm.jit.count_coverage(key);
     }
     if let Some(dump) = compiled.dump() {
-        eprintln!("JIT code for {}:\n{dump}", super::describe_executable(&executable));
+        ak::warnln!("JIT code for {}:\n{dump}", super::describe_executable(&executable));
     }
     if let Some(memory) = memory {
         install(
@@ -607,10 +607,18 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
     let codes: Vec<&[u8]> = installed()
         .map(|(_, result)| &result.as_ref().expect("the compile succeeded").code[..])
         .collect();
-    let names: Vec<String> = installed()
-        .map(|(job, _)| super::describe_executable(&job.executable))
-        .collect();
-    let name_views: Vec<&str> = names.iter().map(String::as_str).collect();
+    let names: Vec<String> = if vm.jit.options.perf_map {
+        installed()
+            .map(|(job, _)| super::describe_executable(&job.executable))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let name_views: Vec<&str> = if vm.jit.options.perf_map {
+        names.iter().map(String::as_str).collect()
+    } else {
+        vec![""; codes.len()]
+    };
     let mut memories =
         ExecutableMemory::allocate(vm.jit.code_allocator(), &codes, &name_views, vm.jit.options.perf_map).into_iter();
 

@@ -1,6 +1,12 @@
 set(SOURCES
     Clipboard/SystemClipboard.cpp
+    ContentSecurityPolicy/Directives/Directive.cpp
+    ContentSecurityPolicy/Directives/KeywordSources.cpp
+    ContentSecurityPolicy/Directives/Names.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
+    ContentSecurityPolicy/Directives/SourceExpression.cpp
+    ContentSecurityPolicy/Policy.cpp
+    ContentSecurityPolicy/PolicyList.cpp
     ContentSecurityPolicy/SerializedPolicy.cpp
     CSS/PreferredColorScheme.cpp
     CSS/StyleSheetIdentifier.cpp
@@ -11,10 +17,12 @@ set(SOURCES
     Fetch/Infrastructure/URL.cpp
     FileAPI/BlobURLStore.cpp
     FileAPI/SerializedBlobURLEntry.cpp
+    FileSystem/FileSystemRequest.cpp
     Gamepad/GamepadInput.cpp
     Gamepad/GamepadSharedState.cpp
     Gamepad/GamepadSnapshot.cpp
     Gamepad/GamepadStateBuffer.cpp
+    HighResolutionTime/Clocks.cpp
     HTML/AutoplayPolicy.cpp
     NotificationsAPI/NotificationData.cpp
     HTML/BroadcastChannelMessage.cpp
@@ -28,6 +36,7 @@ set(SOURCES
     HTML/NavigationParamsDescriptor.cpp
     HTML/NavigationPopulationRequest.cpp
     HTML/NavigationSourceSnapshot.cpp
+    HTML/PolicyContainers.cpp
     HTML/PostedMessageDescriptor.cpp
     HTML/POSTResource.cpp
     HTML/PreparedNavigationDescriptor.cpp
@@ -48,6 +57,7 @@ set(SOURCES
     HTML/URLRewriting.cpp
     HTML/WebViewHints.cpp
     HTML/WorkerAgentTypes.cpp
+    HTML/XFrameOptions.cpp
     Infra/Strings.cpp
     Loader/ContentBlocking.cpp
     Loader/DownloadFilename.cpp
@@ -73,6 +83,7 @@ set(SOURCES
     SecureContexts/AbstractOperations.cpp
     StorageAPI/StorageEndpoint.cpp
     StorageAPI/StorageKey.cpp
+    UIEvents/PhysicalKey.cpp
     UpgradeInsecureRequests/InsecureRequestsPolicy.cpp
     WebDriver/BiDi.cpp
     WebDriver/Capabilities.cpp
@@ -123,6 +134,7 @@ invoke_py_generator(
 )
 
 compile_ipc(ContentSecurityPolicy/RemoteViolationDirective.ipc ContentSecurityPolicy/RemoteViolationDirectiveCodecs.h)
+compile_ipc(Fetch/Engine/NetworkActivity.ipc Fetch/Engine/NetworkActivityCodecs.h)
 compile_ipc(HTML/NavigationResponse.ipc HTML/NavigationResponseCodecs.h)
 compile_ipc(MixedContent/ProhibitsMixedSecurityContexts.ipc MixedContent/ProhibitsMixedSecurityContextsCodecs.h)
 compile_ipc(Page/AsyncScrollNodeStableID.ipc Page/AsyncScrollNodeStableIDCodecs.h)
@@ -175,7 +187,7 @@ endif()
 ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT)
 # NB: The enumerations of LibWeb's IDL modules are generated into LibWebCommon along with LibWeb's bindings.
 add_dependencies(LibWebCommon generate_bindings)
-target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibGfx LibHTTP LibIPC LibRequests LibURL)
+target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibGfx LibHTTP LibIPC LibRequests LibTextCodec LibURL)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEATURES allocator FFI_HEADER RustFFI.h)
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)

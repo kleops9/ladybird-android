@@ -60,35 +60,17 @@ static_assert(Event::Phase::AtTarget == RustFFI::EVENT_PHASE_AT_TARGET);
 static_assert(Event::Phase::BubblingPhase == RustFFI::EVENT_PHASE_BUBBLING);
 
 // https://dom.spec.whatwg.org/#concept-event-create
-GC::Ref<Event> Event::create(JS::Object const& relevant_global_object, FlyString const& event_name, EventInit const& event_init)
+GC::Ref<Event> Event::create(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, EventInit const& event_init)
 {
     return create(event_name, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object));
 }
 
-GC::Ref<Event> Event::create(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, EventInit const& event_init)
-{
-    return create(FlyString { event_name.to_utf16_string().to_utf8() }, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object));
-}
-
 // https://dom.spec.whatwg.org/#concept-event-create
-GC::Ref<Event> Event::create(FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+GC::Ref<Event> Event::create(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
     auto event = GC::Heap::the().allocate<Event>(event_name, time_stamp);
     // 4. Initialize event’s isTrusted attribute to true.
     event->m_event_core.is_trusted = true;
-    return event;
-}
-
-GC::Ref<Event> Event::create(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return create(FlyString { event_name.to_utf16_string().to_utf8() }, time_stamp);
-}
-
-GC::Ref<Event> Event::create_bubbling_composed(FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    auto event = create(event_name, time_stamp);
-    event->set_bubbles(true);
-    event->set_composed(true);
     return event;
 }
 
@@ -101,7 +83,7 @@ GC::Ref<Event> Event::create_bubbling_composed(Utf16FlyString const& event_name,
 }
 
 // https://dom.spec.whatwg.org/#concept-event-create
-GC::Ref<Event> Event::create(FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+GC::Ref<Event> Event::create(Utf16FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
     auto event = GC::Heap::the().allocate<Event>(event_name, event_init, time_stamp);
     // 4. Initialize event’s isTrusted attribute to true.
@@ -109,17 +91,12 @@ GC::Ref<Event> Event::create(FlyString const& event_name, EventInit const& event
     return event;
 }
 
-GC::Ref<Event> Event::create(Utf16FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return create(FlyString { event_name.to_utf16_string().to_utf8() }, event_init, time_stamp);
-}
-
-GC::Ref<Event> Event::create_for_constructor(FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+GC::Ref<Event> Event::create_for_constructor(Utf16FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
     return GC::Heap::the().allocate<Event>(event_name, event_init, time_stamp);
 }
 
-GC::Ref<Event> Event::create_for_constructor(FlyString const& event_name, Bindings::EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+GC::Ref<Event> Event::create_for_constructor(Utf16FlyString const& event_name, Bindings::EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
     return GC::Heap::the().allocate<Event>(event_name, event_init, time_stamp);
 }
@@ -130,8 +107,8 @@ GC::Ref<Event> Event::create_for_constructor(Utf16String const& event_name, Bind
 }
 
 // https://dom.spec.whatwg.org/#inner-event-creation-steps
-Event::Event(FlyString const& type, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : m_type(Utf16FlyString::from_utf8(type))
+Event::Event(Utf16FlyString const& type, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+    : m_type(type)
     , m_time_stamp(time_stamp)
 {
     // NB: libweb_rust finds the core of an event at this offset into the event's cell.
@@ -144,18 +121,9 @@ Event::Event(FlyString const& type, HighResolutionTime::DOMHighResTimeStamp time
     m_event_core.is_trusted = true;
 }
 
-Event::Event(Utf16FlyString const& type, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : Bindings::GCAllocatedWrappable()
-    , m_type(type)
-    , m_time_stamp(time_stamp)
-{
-    m_event_core.initialized = true;
-    m_event_core.is_trusted = true;
-}
-
 // https://dom.spec.whatwg.org/#inner-event-creation-steps
-Event::Event(FlyString const& type, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : m_type(Utf16FlyString::from_utf8(type))
+Event::Event(Utf16FlyString const& type, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+    : m_type(type)
     , m_time_stamp(time_stamp)
 {
     m_event_core.bubbles = event_init.bubbles;
@@ -226,118 +194,14 @@ void Event::init_event(Utf16FlyString const& type, bool bubbles, bool cancelable
 // https://dom.spec.whatwg.org/#dom-event-composedpath
 Vector<GC::Root<EventTarget>> Event::composed_path() const
 {
-    // 1. Let composedPath be an empty list.
     Vector<GC::Root<EventTarget>> composed_path;
-
-    // 2. Let path be this’s path. (NOTE: Not necessary)
-
-    // 3. If path is empty, then return composedPath.
-    auto path = this->path();
-    if (path.is_empty())
-        return composed_path;
-
-    // 4. Let currentTarget be this’s currentTarget attribute value. (NOTE: Not necessary)
-
-    // 5. Assert: currentTarget is an EventTarget object.
-    VERIFY(m_event_core.current_target);
-
-    // 6. Append currentTarget to composedPath.
-    // NOTE: If path is not empty, then the event is being dispatched and will have a currentTarget.
-    composed_path.append(const_cast<EventTarget*>(m_event_core.current_target.ptr()));
-
-    // 7. Let currentTargetIndex be 0.
-    size_t current_target_index = 0;
-
-    // 8. Let currentTargetHiddenSubtreeLevel be 0.
-    size_t current_target_hidden_subtree_level = 0;
-
-    // 9. Let index be path’s size − 1.
-    // 10. While index is greater than or equal to 0:
-    for (ssize_t index = path.size() - 1; index >= 0; --index) {
-        auto& path_entry = path[index];
-
-        // 1. If path[index]'s root-of-closed-tree is true, then increase currentTargetHiddenSubtreeLevel by 1.
-        if (path_entry.root_of_closed_tree)
-            ++current_target_hidden_subtree_level;
-
-        // 2. If path[index]'s invocation target is currentTarget, then set currentTargetIndex to index and break.
-        if (path_entry.invocation_target.ptr() == m_event_core.current_target.ptr()) {
-            current_target_index = index;
-            break;
-        }
-
-        // 3. If path[index]'s slot-in-closed-tree is true, then decrease currentTargetHiddenSubtreeLevel by 1.
-        if (path_entry.slot_in_closed_tree)
-            --current_target_hidden_subtree_level;
-
-        // 4. Decrease index by 1.
-    }
-
-    // 11. Let currentHiddenLevel and maxHiddenLevel be currentTargetHiddenSubtreeLevel.
-    size_t current_hidden_level = current_target_hidden_subtree_level;
-    size_t max_hidden_level = current_target_hidden_subtree_level;
-
-    // 12. Set index to currentTargetIndex − 1.
-    // 13. While index is greater than or equal to 0:
-    for (ssize_t index = current_target_index - 1; index >= 0; --index) {
-        auto& path_entry = path[index];
-
-        // 1. If path[index]'s root-of-closed-tree is true, then increase currentHiddenLevel by 1.
-        if (path_entry.root_of_closed_tree)
-            ++current_hidden_level;
-
-        // 2. If currentHiddenLevel is less than or equal to maxHiddenLevel, then prepend path[index]'s invocation target to composedPath.
-        if (current_hidden_level <= max_hidden_level) {
-            VERIFY(path_entry.invocation_target);
-            composed_path.prepend(const_cast<EventTarget*>(path_entry.invocation_target.ptr()));
-        }
-
-        // 3. If path[index]'s slot-in-closed-tree is true, then:
-        if (path_entry.slot_in_closed_tree) {
-            // 1. Decrease currentHiddenLevel by 1.
-            --current_hidden_level;
-
-            // 2. If currentHiddenLevel is less than maxHiddenLevel, then set maxHiddenLevel to currentHiddenLevel.
-            if (current_hidden_level < max_hidden_level)
-                max_hidden_level = current_hidden_level;
-        }
-
-        // 4. Decrease index by 1.
-    }
-
-    // 14. Set currentHiddenLevel and maxHiddenLevel to currentTargetHiddenSubtreeLevel.
-    current_hidden_level = current_target_hidden_subtree_level;
-    max_hidden_level = current_target_hidden_subtree_level;
-
-    // 15. Set index to currentTargetIndex + 1.
-    // 16. While index is less than path’s size:
-    for (size_t index = current_target_index + 1; index < path.size(); ++index) {
-        auto& path_entry = path[index];
-
-        // 1. If path[index]'s slot-in-closed-tree is true, then increase currentHiddenLevel by 1.
-        if (path_entry.slot_in_closed_tree)
-            ++current_hidden_level;
-
-        // 2. If currentHiddenLevel is less than or equal to maxHiddenLevel, then append path[index]'s invocation target to composedPath.
-        if (current_hidden_level <= max_hidden_level) {
-            VERIFY(path_entry.invocation_target);
-            composed_path.append(const_cast<EventTarget*>(path_entry.invocation_target.ptr()));
-        }
-
-        // 3. If path[index]'s root-of-closed-tree is true, then:
-        if (path_entry.root_of_closed_tree) {
-            // 1. Decrease currentHiddenLevel by 1.
-            --current_hidden_level;
-
-            // 2. If currentHiddenLevel is less than maxHiddenLevel, then set maxHiddenLevel to currentHiddenLevel.
-            if (current_hidden_level < max_hidden_level)
-                max_hidden_level = current_hidden_level;
-        }
-
-        // 4. Increase index by 1.
-    }
-
-    // 17. Return composedPath.
+    RustFFI::rust_dom_event_composed_path(this, &composed_path, [](void* composed_path, EventTarget* target, RustFFI::ComposedPathPosition position) {
+        auto& path = *static_cast<Vector<GC::Root<EventTarget>>*>(composed_path);
+        if (position == RustFFI::ComposedPathPosition::Prepend)
+            path.prepend(target);
+        else
+            path.append(target);
+    });
     return composed_path;
 }
 

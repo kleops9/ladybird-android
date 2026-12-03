@@ -23,9 +23,10 @@ use core::ptr::NonNull;
 
 use super::attr;
 use super::collection::collection_attributes_changed;
+use super::element_core::ELEMENT_EXTRA_HAS_CLASS_LIST;
 use super::element_core::ELEMENT_IS_CUSTOM;
 use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
-use super::element_core::ELEMENT_REFLECTION_HAS_CLASS_LIST;
+use super::element_steps;
 use super::hooks;
 use super::hooks::ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION;
 use super::hooks::ATTRIBUTE_CHANGE_NEW_VALUE_IS_NULL;
@@ -427,6 +428,10 @@ pub(super) fn handle_attribute_changes(
         steps |= ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION;
     }
 
+    // NB: The style engine hears of a change to an attribute of an element that is connected or that it styles, which
+    //     the attribute change steps tell it of where they run.
+    let style_engine_hears = element.is_connected() || element.core().style_node_id().is_some();
+
     // 3. Run the attribute change steps with element, attribute's local name, oldValue, newValue, and attribute's
     //    namespace.
     // NB: The attribute change steps of every element keep the element's ID, see set_id(), which C++ reads. A
@@ -442,14 +447,16 @@ pub(super) fn handle_attribute_changes(
             id_map::element_id_changing(main_thread, element, old_value, new_value);
         }
         // NB: Setting the ID an element already has, as an empty value does where it had none, moves nothing.
-        let new_id = element.element_core().expect("only an element has an ID").id();
-        if old_id.as_ref().map(ak::Utf16FlyString::raw_identity) != new_id.map(FlyStringField::raw_identity) {
-            let element_read = element
-                .read(main_thread)
-                .as_element()
-                .expect("only an element has an ID");
-            if dom_inputs::record_element_id_change(element_read) {
-                hooks::style_engine_staged_first_input(main_thread, element.document());
+        if style_engine_hears {
+            let new_id = element.element_core().expect("only an element has an ID").id();
+            if old_id.as_ref().map(ak::Utf16FlyString::raw_identity) != new_id.map(FlyStringField::raw_identity) {
+                let element_read = element
+                    .read(main_thread)
+                    .as_element()
+                    .expect("only an element has an ID");
+                if dom_inputs::record_element_id_change(element_read) {
+                    hooks::style_engine_staged_first_input(main_thread, element.document());
+                }
             }
         }
     }
@@ -459,24 +466,26 @@ pub(super) fn handle_attribute_changes(
         && parts.namespace().is_none()
         && matches!(parts.local_name().units(), Utf16StringUnits::Ascii(b"class"))
     {
-        let core = element.element_core().expect("only an element has classes");
-        // SAFETY: Nothing borrows the element's classes across the change.
-        let old_classes = unsafe { core.class_names().take() };
-        set_classes(element, new_value);
-        let element_read = element
-            .read(main_thread)
-            .as_element()
-            .expect("only an element has classes");
-        let staged_first_input = dom_inputs::record_element_class_change(element_read, old_classes.as_slice());
-        drop(old_classes);
-        if staged_first_input {
-            hooks::style_engine_staged_first_input(main_thread, element.document());
+        if style_engine_hears {
+            let core = element.element_core().expect("only an element has classes");
+            // SAFETY: Nothing borrows the element's classes across the change.
+            let old_classes = unsafe { core.class_names().take() };
+            set_classes(element, new_value);
+            let element_read = element
+                .read(main_thread)
+                .as_element()
+                .expect("only an element has classes");
+            let staged_first_input = dom_inputs::record_element_class_change(element_read, old_classes.as_slice());
+            drop(old_classes);
+            if staged_first_input {
+                hooks::style_engine_staged_first_input(main_thread, element.document());
+            }
+        } else {
+            set_classes(element, new_value);
         }
     }
-    // NB: The style engine hears of a change to an attribute of an element that is connected or that it styles, which
-    //     the attribute change steps tell it of where they run.
-    let style_engine_hears = element.is_connected() || element.core().style_node_id().is_some();
-    let has_own_steps = has_own_attribute_change_steps(element, element_flags);
+    let class_has_steps = element.class_id().steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0;
+    let has_own_steps = class_has_steps && has_own_cxx_attribute_change_steps(element);
     if !style_engine_hears
         && !has_own_steps
         && parts.namespace().is_none()
@@ -505,6 +514,13 @@ pub(super) fn handle_attribute_changes(
             new_value.unwrap_or(0),
             steps,
         );
+    }
+    // OPTIMIZATION: Only a class with attribute change steps of its own can have some in Rust, as every form-associated
+    //               class does, and a form-associated custom element.
+    if class_has_steps || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0 {
+        // SAFETY: The caller holds a reference to the old value.
+        let old_value = old_value.map(|old_value| unsafe { BorrowedString::from_raw(old_value) });
+        element_steps::run_attribute_change_steps(main_thread, element, parts, old_value, value_changed);
     }
 
     // NB: The attribute change steps of every element that C++ does not run: those of slots and slottables, which
@@ -542,7 +558,7 @@ fn run_core_attribute_change_steps(element: NodeRef, local_name: Utf16StringUnit
     let core = element.element_core().expect("only an element has attributes");
     match ascii {
         b"id" => true,
-        b"class" => core.reflection_flags() & ELEMENT_REFLECTION_HAS_CLASS_LIST == 0,
+        b"class" => core.extra_flags() & ELEMENT_EXTRA_HAS_CLASS_LIST == 0,
         _ => false,
     }
 }
@@ -693,12 +709,11 @@ fn bump_dom_tree_version_for_attribute_change(main_thread: &mut MainThread<'_>, 
     }
 }
 
-/// Whether `element`, whose element flags are `element_flags`, has attribute change steps beyond those of every
-/// element and every HTML element: those of its class, or those of a form-associated custom element.
+/// Whether `element`, whose class has attribute change steps, has some in C++ beyond those of every element and every
+/// HTML element: those of its C++ class, which overrides attribute_changed().
 #[inline(always)]
-fn has_own_attribute_change_steps(element: NodeRef, element_flags: u8) -> bool {
-    element.class_id().steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0
-        || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0
+fn has_own_cxx_attribute_change_steps(element: NodeRef) -> bool {
+    element.class_id().cxx_steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0
 }
 
 /// Whether the attribute change steps for a change to the attribute named `name` of an element, which changes its
@@ -848,7 +863,7 @@ pub(super) fn qualified_name_to_set(element: NodeRef, qualified_name: &ak::Utf16
 /// "Set an attribute value". `local_name` is the raw word of a live interned string, `prefix` and `namespace_uri` those
 /// of live interned strings or 0.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
-pub(super) fn set_an_attribute_value(
+pub(crate) fn set_an_attribute_value(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     local_name: usize,
@@ -906,7 +921,7 @@ pub unsafe extern "C" fn rust_dom_set_an_attribute_value(
 
 /// "Remove an attribute by name", answering whether there was an attribute to remove.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
-pub(super) fn remove_an_attribute_by_name(
+pub(crate) fn remove_an_attribute_by_name(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     qualified_name: BorrowedString,
@@ -944,7 +959,7 @@ pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_name(element: &NodeCell
 /// "Remove an attribute by namespace and local name", answering whether there was an attribute to remove. The namespace
 /// and the local name are interned strings.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-namespace
-pub(super) fn remove_an_attribute_by_namespace_and_local_name(
+pub(crate) fn remove_an_attribute_by_namespace_and_local_name(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     namespace_uri: Option<BorrowedString>,
@@ -1191,12 +1206,31 @@ pub unsafe fn element_get_attribute_ns(
 ///
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_get_attribute(element: &NodeCell, qualified_name: &ak::Utf16String) -> Option<ak::Utf16String> {
+    // SAFETY: Guaranteed by the caller, who lends the string for the call.
+    unsafe { element_get_attribute_by_raw_name(element, qualified_name.raw_identity()) }
+}
+
+/// The value of the element's attribute whose qualified name is the fly string `qualified_name`, as
+/// element_get_attribute() gives it.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_get_attribute_by_fly_name(
+    element: &NodeCell,
+    qualified_name: &ak::Utf16FlyString,
+) -> Option<ak::Utf16String> {
+    // SAFETY: Guaranteed by the caller, who lends the string for the call.
+    unsafe { element_get_attribute_by_raw_name(element, qualified_name.raw_identity()) }
+}
+
+unsafe fn element_get_attribute_by_raw_name(element: &NodeCell, qualified_name: usize) -> Option<ak::Utf16String> {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
     // SAFETY: The caller lends the string for the call.
-    let qualified_name = unsafe { BorrowedString::from_raw(qualified_name.raw_identity()) };
+    let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     // 1. Let attr be the result of getting an attribute given qualifiedName and this.
     // 2. If attr is null, return null.
     let index = get_an_attribute_by_name(&mut main_thread, element, qualified_name)?;
@@ -1223,6 +1257,31 @@ fn attribute_value_at(element: NodeRef, index: usize) -> ak::Utf16String {
 pub unsafe fn element_set_attribute_value(element: &NodeCell, local_name: &ak::Utf16FlyString, value: ak::Utf16String) {
     // SAFETY: Guaranteed by the caller, who lends the local name for the call and passes the value.
     unsafe { rust_dom_set_an_attribute_value(element, local_name.raw_identity(), value.into_raw(), 0, 0) }
+}
+
+/// "Set an attribute value" with the element, `local_name`, `value`, `prefix` and `namespace_uri`.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_set_attribute_value_ns(
+    element: &NodeCell,
+    local_name: &ak::Utf16FlyString,
+    value: ak::Utf16String,
+    prefix: &ak::Utf16FlyString,
+    namespace_uri: &ak::Utf16FlyString,
+) {
+    // SAFETY: Guaranteed by the caller, who lends the names for the call and passes the value.
+    unsafe {
+        rust_dom_set_an_attribute_value(
+            element,
+            local_name.raw_identity(),
+            value.into_raw(),
+            prefix.raw_identity(),
+            namespace_uri.raw_identity(),
+        );
+    }
 }
 
 /// "Remove an attribute by name" with `qualified_name` and the element.

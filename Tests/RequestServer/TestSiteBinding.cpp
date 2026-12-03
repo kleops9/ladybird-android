@@ -87,10 +87,10 @@ struct TestServer {
         VERIFY(!MUST(static_cast<RequestServerControlEndpoint::Stub&>(*control_connection).handle(move(message))));
     }
 
-    void bind_to_site(StringView top_level_site, Optional<StringView> frame_site)
+    void bind_to_site(StringView top_level_site, Optional<StringView> frame_site, bool may_be_without_cross_site_ancestor = true, bool may_be_same_site = true)
     {
         auto message = make<Messages::RequestServerControl::BindClientToSite>(
-            connection->client_id(), Utf16String::from_utf8(top_level_site), frame_site.map([](auto site) { return Utf16String::from_utf8(site); }));
+            connection->client_id(), Utf16String::from_utf8(top_level_site), frame_site.map([](auto site) { return Utf16String::from_utf8(site); }), may_be_without_cross_site_ancestor, may_be_same_site);
         auto response = MUST(static_cast<RequestServerControlEndpoint::Stub&>(*control_connection).handle(move(message)));
         VERIFY(response);
     }
@@ -163,6 +163,58 @@ TEST_CASE(bound_client_uses_only_the_network_isolation_keys_of_its_sites)
     EXPECT(can_use_key(key("https://a.example"sv, "https://b.example"sv)));
 }
 
+TEST_CASE(bound_client_claims_only_what_its_bindings_grant)
+{
+    TestServer server;
+
+    struct Claim {
+        bool has_cross_site_ancestor { false };
+        bool is_same_site { false };
+        bool is_top_level_navigation { false };
+    };
+    auto restrict = [&](Optional<StringView> frame_site) {
+        auto network_isolation_key = key("https://a.example"sv, frame_site);
+        auto same_site_context = HTTP::Cookie::SameSiteContext::same_site();
+        same_site_context.is_top_level_navigation = true;
+        server.connection->restrict_to_the_grants_of_its_bindings(network_isolation_key, same_site_context);
+        return Claim {
+            .has_cross_site_ancestor = network_isolation_key.has_cross_site_ancestor,
+            .is_same_site = same_site_context.status == HTTP::Cookie::SameSiteStatus::SameSite,
+            .is_top_level_navigation = same_site_context.is_top_level_navigation,
+        };
+    };
+    Array<Optional<StringView>, 2> const frame_sites { "https://a.example"sv, OptionalNone {} };
+
+    // A process hosting only documents with a cross-site ancestor and a null site for cookies under the top-level site
+    // claims neither, whether its document has the top-level site or an opaque origin.
+    server.bind_to_site("https://a.example"sv, "https://a.example"sv, false, false);
+    server.bind_to_site("https://a.example"sv, {}, false, false);
+    for (auto frame_site : frame_sites) {
+        auto claim = restrict(frame_site);
+        EXPECT(claim.has_cross_site_ancestor);
+        EXPECT(!claim.is_same_site);
+        EXPECT(!claim.is_top_level_navigation);
+    }
+
+    // A sandboxed frame of the top-level site has a cross-site ancestor, but makes same-site requests.
+    server.bind_to_site("https://a.example"sv, {}, false, true);
+    for (auto frame_site : frame_sites) {
+        auto claim = restrict(frame_site);
+        EXPECT(claim.has_cross_site_ancestor);
+        EXPECT(claim.is_same_site);
+        EXPECT(claim.is_top_level_navigation);
+    }
+
+    // Once it hosts a document under the top-level site without a cross-site ancestor, its claims stand.
+    server.bind_to_site("https://a.example"sv, "https://a.example"sv, true, true);
+    for (auto frame_site : frame_sites) {
+        auto claim = restrict(frame_site);
+        EXPECT(!claim.has_cross_site_ancestor);
+        EXPECT(claim.is_same_site);
+        EXPECT(claim.is_top_level_navigation);
+    }
+}
+
 TEST_CASE(bound_client_requests_only_for_its_sites)
 {
     TestServer server;
@@ -176,22 +228,12 @@ TEST_CASE(bound_client_requests_only_for_its_sites)
     server.start_request(2, "http://localhost:2/"sv, key("https://b.example"sv, "https://c.example"sv));
     EXPECT(server.wait_for_request_finished(2) == Requests::NetworkError::Unknown);
 
-    // A cross-site navigation request may be made for the site of its URL, as the process of the navigating document
-    // makes it.
+    // Neither a cross-site navigation request nor a child navigable's navigation request for the site of its URL may
+    // be made outside the bound keys, as the UI process makes navigation requests.
     server.start_request(3, "http://127.0.0.1:2/"sv, key("http://127.0.0.1"sv, "http://127.0.0.1"sv, Navigation::CrossSiteTopLevel));
-    EXPECT(server.wait_for_request_finished(3) == Requests::NetworkError::UnableToConnect);
-
-    // ...but a key without the cross-site flag, which the site's own documents use for their subresources, is refused.
-    server.start_request(6, "http://127.0.0.1:2/"sv, key("http://127.0.0.1"sv, "http://127.0.0.1"sv, Navigation::TopLevel));
-    EXPECT(server.wait_for_request_finished(6) == Requests::NetworkError::Unknown);
-
-    // A child navigable's navigation request may be made under a bound top-level site, for the site of its URL.
+    EXPECT(server.wait_for_request_finished(3) == Requests::NetworkError::Unknown);
     server.start_request(4, "http://127.0.0.1:2/"sv, key("http://localhost"sv, "http://127.0.0.1"sv, Navigation::Subframe));
-    EXPECT(server.wait_for_request_finished(4) == Requests::NetworkError::UnableToConnect);
-
-    // ...but not under a top-level site the client is not bound to.
-    server.start_request(5, "http://127.0.0.1:2/"sv, key("https://b.example"sv, "http://127.0.0.1"sv, Navigation::Subframe));
-    EXPECT(server.wait_for_request_finished(5) == Requests::NetworkError::Unknown);
+    EXPECT(server.wait_for_request_finished(4) == Requests::NetworkError::Unknown);
 }
 
 TEST_CASE(site_of_a_request_server_arrives_before_any_client)

@@ -5,16 +5,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapHashTable.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Namespace.h>
@@ -498,11 +497,6 @@ bool SVGUseElement::would_create_circular_reference_impl(
 GC::Ptr<SVGElement> SVGUseElement::instance_root() const
 {
     return const_cast<DOM::ShadowRoot&>(*shadow_root()).first_child_of_type<SVGElement>();
-}
-
-CSS::ElementBoxKind SVGUseElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgGraphics;
 }
 
 }

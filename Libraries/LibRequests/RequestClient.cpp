@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Atomic.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibRequests/Request.h>
@@ -12,15 +11,8 @@
 
 namespace Requests {
 
-static u64 take_transport_epoch()
-{
-    static Atomic<u64> s_next_transport_epoch { 1 };
-    return s_next_transport_epoch.fetch_add(1);
-}
-
 RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport)
     : IPC::ConnectionToServer<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport))
-    , m_transport_epoch(take_transport_epoch())
 {
     m_request_server_client_id = send_sync<Messages::RequestServer::GetClientId>()->client_id();
 }
@@ -28,7 +20,6 @@ RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport)
 RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport, int client_id)
     : IPC::ConnectionToServer<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport))
     , m_request_server_client_id(client_id)
-    , m_transport_epoch(take_transport_epoch())
 {
 }
 
@@ -204,11 +195,19 @@ void RequestClient::request_upload_progress(u64 request_id, u64 bytes_sent)
     }
 }
 
+// NB: RequestServer may send a message for a request that this client already let go of, as when it stops a request
+//     while the message is on its way. Only an ID that this client never gave out is worth a warning.
+static bool is_unknown_request_id(u64 request_id, u64 next_request_id)
+{
+    return request_id >= next_request_id;
+}
+
 void RequestClient::request_started(u64 request_id, IPC::File response_file)
 {
     auto request = m_requests.get(request_id);
     if (!request.has_value()) {
-        warnln("Received response for non-existent request {}", request_id);
+        if (is_unknown_request_id(request_id, m_next_request_id))
+            warnln("Received response for non-existent request {}", request_id);
         return;
     }
 
@@ -220,7 +219,8 @@ void RequestClient::request_body_file_available(u64 request_id, IPC::File respon
 {
     auto request = m_requests.get(request_id);
     if (!request.has_value()) {
-        warnln("Received response body file for non-existent request {}", request_id);
+        if (is_unknown_request_id(request_id, m_next_request_id))
+            warnln("Received response body file for non-existent request {}", request_id);
         return;
     }
 
@@ -232,7 +232,8 @@ void RequestClient::request_cached_body_file_available(u64 request_id, IPC::File
 {
     auto request = m_requests.get(request_id);
     if (!request.has_value()) {
-        warnln("Received cached response body file for non-existent request {}", request_id);
+        if (is_unknown_request_id(request_id, m_next_request_id))
+            warnln("Received cached response body file for non-existent request {}", request_id);
         return;
     }
 
@@ -262,7 +263,7 @@ void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vecto
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
         request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
-    else
+    else if (is_unknown_request_id(request_id, m_next_request_id))
         warnln("Received headers for non-existent request {}", request_id);
 }
 
@@ -275,10 +276,10 @@ void RequestClient::request_transferred(u64 request_id)
     (*request)->did_transfer({});
 }
 
-RefPtr<WebSocket> RequestClient::websocket_connect(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context)
+RefPtr<WebSocket> RequestClient::websocket_connect(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials)
 {
     auto websocket_id = m_next_websocket_id++;
-    IPCProxy::async_websocket_connect(websocket_id, url, network_isolation_key, origin, protocols, extensions, request_headers.headers(), originating_page_id, same_site_context);
+    IPCProxy::async_websocket_connect(websocket_id, url, network_isolation_key, origin, protocols, extensions, request_headers.headers(), originating_page_id, same_site_context, include_credentials);
     auto connection = WebSocket::create_from_id({}, *this, websocket_id);
     m_websockets.set(websocket_id, connection);
     return connection;

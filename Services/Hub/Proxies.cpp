@@ -325,7 +325,7 @@ static Optional<Vector<WebView::PublicKeyCredentialSource>> s_platform_credentia
 static bool s_platform_can_verify_user = false;
 static PlatformAuthenticatorInUI* s_platform_authenticator = nullptr;
 
-static JsonObject serialize_credential(WebView::PublicKeyCredentialSource const& credential)
+static JsonObject credential_to_json(WebView::PublicKeyCredentialSource const& credential)
 {
     JsonObject object;
     object.set("id"sv, MUST(encode_base64url(credential.id, AK::OmitPadding::Yes)));
@@ -346,7 +346,7 @@ static JsonObject serialize_credential(WebView::PublicKeyCredentialSource const&
     return object;
 }
 
-static Optional<WebView::PublicKeyCredentialSource> deserialize_credential(JsonObject const& object)
+static Optional<WebView::PublicKeyCredentialSource> credential_from_json(JsonObject const& object)
 {
     auto decode_member = [&](StringView key) -> Optional<ByteBuffer> {
         auto encoded = object.get_string(key);
@@ -398,7 +398,7 @@ static Optional<Vector<WebView::PublicKeyCredentialSource>> parse_credentials(St
     for (auto const& item : value.value().as_array().values()) {
         if (!item.is_object())
             continue;
-        if (auto credential = deserialize_credential(item.as_object()); credential.has_value())
+        if (auto credential = credential_from_json(item.as_object()); credential.has_value())
             credentials.append(credential.release_value());
     }
     return credentials;
@@ -431,7 +431,7 @@ bool PlatformAuthenticatorInUI::can_verify_user()
     return s_platform_can_verify_user && ConnectionFromUI::the();
 }
 
-u64 PlatformAuthenticatorInUI::verify_user(String const& action, Function<void(bool)> on_complete)
+u64 PlatformAuthenticatorInUI::verify_user(String const& action, RequestPin, Function<void(bool)> on_complete)
 {
     // NB: The user answers one prompt at a time. A page in another tab does not get to take away the prompt that the
     //     user is looking at, so a new user verification fails while one is open.
@@ -511,7 +511,7 @@ void PlatformAuthenticatorInUI::save_credentials()
 {
     JsonArray array;
     for (auto const& credential : *s_platform_credentials)
-        array.must_append(serialize_credential(credential));
+        array.must_append(credential_to_json(credential));
     if (auto* ui = ConnectionFromUI::the())
         ui->async_platform_authenticator_save_credentials(array.serialized().to_byte_string());
 }

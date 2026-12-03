@@ -17,6 +17,7 @@
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
@@ -54,6 +55,11 @@ public:
     // https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
     Web::HTML::SandboxingFlagSet active_sandboxing_flag_set() const { return m_active_sandboxing_flag_set; }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
+    // allows downloading: false if sourceDocument's active sandboxing flag set has the sandboxed downloads browsing
+    //                     context flag set; otherwise true
+    bool allows_downloading() const { return !has_flag(m_active_sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxedDownloads); }
+
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool is_initial_about_blank() const { return m_is_initial_about_blank == IsInitialAboutBlank::Yes; }
 
@@ -70,6 +76,12 @@ public:
     Web::PermissionsPolicy::PermissionsPolicy const& permissions_policy() const { return m_permissions_policy; }
     void set_permissions_policy(Web::PermissionsPolicy::PermissionsPolicy permissions_policy) { m_permissions_policy = move(permissions_policy); }
     bool is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
+
+    // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
+    // The iframe referrer policy that the process hosting the document creates its internal ancestor origin objects
+    // list with. Processes that host a descendant of the document but not the document itself rebuild the list from it.
+    Web::ReferrerPolicy::ReferrerPolicy iframe_referrer_policy() const { return m_iframe_referrer_policy; }
+    void set_iframe_referrer_policy(Web::ReferrerPolicy::ReferrerPolicy policy) { m_iframe_referrer_policy = policy; }
 
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
@@ -123,6 +135,7 @@ private:
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
+    Web::ReferrerPolicy::ReferrerPolicy m_iframe_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
     bool m_completely_loaded { false };
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };

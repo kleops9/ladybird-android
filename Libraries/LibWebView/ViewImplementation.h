@@ -42,6 +42,7 @@
 #include <LibRequests/NetworkError.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/Bindings/Navigation.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestPriority.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
@@ -50,6 +51,7 @@
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/MuteState.h>
+#include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SelectItem.h>
@@ -252,11 +254,18 @@ public:
         MemoryPressure,
         // The tab was hidden for long, without doing anything the user could notice.
         Inactivity,
+        // The user asked to unload the tab.
+        UserRequest,
     };
     bool may_be_discarded(DiscardReason, AK::Duration minimum_time_hidden, MonotonicTime now) const;
     DiscardBlockers discard_blockers(DiscardReason, MonotonicTime now) const;
     // Whether discarding the view would let a process exit, which is how its memory comes back.
     bool discarding_ends_a_process() const;
+    // If the user may unload this tab, the views of the other tabs that the process hosting its top-level document
+    // hosts too, which the user unloads along with it, so that the process can exit. None, if something keeps the
+    // process anyway, such as a tab that the user sees.
+    Optional<Vector<u64>> other_tabs_to_unload_by_user(MonotonicTime now) const;
+    void unload_by_user();
     void set_pinned(bool pinned);
     void set_current_tab_of_window(bool current_tab_of_window);
     // When the user last stopped seeing the view, if they don't see it now.
@@ -271,6 +280,10 @@ public:
     // in GPU memory that the view would have to read back for every frame.
     void set_presents_from_cpu_memory(bool);
     bool presents_from_cpu_memory() const { return m_presents_from_cpu_memory; }
+
+    // Whether a test turned on the disk cache for the navigations the UI process fetches for this view.
+    bool disk_cache_enabled_for_navigations_for_testing() const { return m_disk_cache_enabled_for_navigations_for_testing; }
+    void set_disk_cache_enabled_for_navigations_for_testing(bool enabled) { m_disk_cache_enabled_for_navigations_for_testing = enabled; }
     // Whether the UI shows the view's frames in a remote layer, which the Compositor commits them into itself, rather
     // than in backing stores the view receives.
     void set_hosts_remote_layer(bool);
@@ -396,6 +409,10 @@ public:
 
     void did_insert_clipboard_item_written_by(URL::Origin, Web::Clipboard::SystemClipboardItem);
     bool is_clipboard_data_written_by(Web::Clipboard::SystemClipboardItem const&, URL::Origin const&) const;
+
+    void request_paste_confirmation(URL::Origin const& reading_origin, Function<void(bool)> on_answer);
+    // Answers the next popup once this many reads wait on it, since the reads arrive over another connection.
+    void set_paste_confirmation_answer_for_testing(bool paste, u32 reads);
     // Consumes the activation of the earliest input giving the page activation that the page has yet to finish
     // handling, which leaves the input queued behind it the activation it gives.
     void consume_user_activation_of_input_in_flight_to(Badge<WebContentPage>, WebContentPage const&);
@@ -445,6 +462,13 @@ public:
     void listen_for_host_cookie_changes(DevTools::DevToolsDelegate::OnHostCookieChange);
     void stop_listening_for_host_cookie_changes();
     void notify_indexed_database_changed(JsonObject);
+
+    // Tells DevTools what happened to a RequestServer request of a navigation the UI process fetches for the view,
+    // under the id the view allocated for it.
+    u64 allocate_ui_process_network_request_id() { return m_next_ui_process_network_request_id++; }
+    bool has_devtools_client() const { return m_devtools_connected; }
+    static bool is_ui_process_network_request_id(u64 request_id) { return request_id >= s_first_ui_process_network_request_id; }
+    void did_receive_network_activity(u64 request_id, Web::Fetch::Engine::Event::TransportActivity const&);
     u64 add_indexed_database_change_listener(DevTools::DevToolsDelegate::OnIndexedDatabaseChange);
     void remove_indexed_database_change_listener(u64 listener_id);
     ErrorOr<Core::SharedVersionIndex> ensure_document_cookie_version_index(Badge<WebContentPage>, String const&);
@@ -493,7 +517,7 @@ public:
     void inspect_storage(Web::StorageAPI::StorageEndpointType, u64 request_id);
     void inspect_accessibility_tree();
     void request_accessibility_tree();
-    void perform_accessibility_action(i64 node_id, String action);
+    void perform_accessibility_action(i64 node_id, String action, Optional<double> value = {});
     void perform_accessibility_text_action(i64 node_id, String action, i32 offset_start, i32 offset_end, String text);
     void get_hovered_node_id();
     void start_node_picker(DevTools::DevToolsDelegate::OnNodePickerEvent);
@@ -782,19 +806,25 @@ public:
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_stop_geolocation_position_watch;
     Function<void(PermissionPromptRequest const&, PermissionPromptCallback)> on_request_permission;
     Function<void(PermissionPromptRequest const&)> on_cancel_permission_prompt;
+    Function<void(Function<void(bool)>)> on_request_paste_confirmation;
+    Function<void()> on_cancel_paste_confirmation;
     // Asks the user to choose among the options of a WebAuthn ceremony for the Relying Party: the accounts of the
     // passkeys to sign in with, or the authenticators to create a passkey on. The answer is the index of one, or
     // nothing when the user chooses none. With no accounts, there is no passkey for the Relying Party, which the
     // user is told before the answer of nothing.
     Function<void(PasskeyChoiceKind, String const& rp_id, Vector<Utf16String> const& options, PasskeyChoiceCallback)> on_request_passkey_choice;
     // Tells the user to connect and touch a security key, until the prompt is dismissed. The answer comes only when
-    // the user cancels.
-    Function<void(SecurityKeyPromptKind, String const& rp_id, Function<void()> on_cancel)> on_request_security_key_prompt;
+    // the user cancels. With a QR code, which has a byte for each module of its square, the user can scan the code
+    // with a phone instead.
+    Function<void(SecurityKeyPromptKind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel)> on_request_security_key_prompt;
+    // Tells the user in that prompt how far the ceremony is with a phone.
+    Function<void(PhonePromptState)> on_update_phone_prompt;
     // Takes away what the user is being shown or asked for a WebAuthn ceremony, when it went on or ended without the
     // user. A question that is open then has no answer. A message stays.
     Function<void()> on_dismiss_passkey_prompt;
-    // Asks the user for the PIN of their security key. The answer is nothing when the user gives none.
-    Function<void(SecurityKeyPinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> on_request_security_key_pin;
+    // Asks the user for the PIN that the reason names, of their security key or of the passkeys that the browser
+    // keeps. The answer is nothing when the user gives none.
+    Function<void(PinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> on_request_pin;
     Function<void(PasskeyMessage, String const& rp_id)> on_show_passkey_message;
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
@@ -916,6 +946,9 @@ protected:
     void report_permission_presence();
     void update_location_in_use();
     void ignore_pending_permission_prompts();
+    void settle_paste_confirmation(u64 id, bool accepted);
+    void cancel_paste_confirmation();
+    void answer_paste_confirmation_if_ready_for_testing();
     void set_title(Utf16String);
     void set_favicon(Optional<Gfx::Bitmap const&>);
     bool shows_background_activity() const;
@@ -1054,6 +1087,11 @@ protected:
     Optional<BrowserUILoad> m_browser_ui_load;
     URL::URL m_displayed_url { URL::about_blank() };
     bool m_text_fragment_indication_is_visible { false };
+    bool m_disk_cache_enabled_for_navigations_for_testing { false };
+    // RequestServer request ids count up from 0 for each client, and DevTools sends ids as i64, so the requests the UI
+    // process reports to DevTools take ids from 2^62 up.
+    static constexpr u64 s_first_ui_process_network_request_id = Web::HTML::first_ui_process_network_request_id;
+    u64 m_next_ui_process_network_request_id { s_first_ui_process_network_request_id };
     Utf16String m_title;
 
     struct CrashState {
@@ -1342,6 +1380,19 @@ protected:
         bool shown { false };
     };
     Vector<PendingPermissionPrompt> m_pending_permission_prompts;
+
+    struct PendingPasteConfirmation {
+        u64 id { 0 };
+        URL::Origin reading_origin;
+        Vector<Function<void(bool)>> waiters;
+    };
+    Optional<PendingPasteConfirmation> m_pending_paste_confirmation;
+    u64 m_next_paste_confirmation_id { 1 };
+    struct PasteConfirmationAnswerForTesting {
+        bool paste { false };
+        u32 reads { 1 };
+    };
+    Optional<PasteConfirmationAnswerForTesting> m_paste_confirmation_answer_for_testing;
 
     struct PermissionPromptOutcomeForTesting {
         Web::Permissions::PromptOutcome outcome;

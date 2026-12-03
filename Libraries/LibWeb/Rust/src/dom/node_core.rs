@@ -18,6 +18,7 @@ use super::id_map::IdMapField;
 use super::strings::FlyStringField;
 use super::strings::StringField;
 use super::weak_cells::WeakCellRegistryField;
+use super::weak_cells::WeakCoreListField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
 use crate::render_state::DocumentHost;
@@ -57,7 +58,7 @@ pub struct NodeMember(Cell<u32>);
 
 impl NodeMember {
     #[inline(always)]
-    pub(super) const fn null() -> Self {
+    pub(crate) const fn null() -> Self {
         Self(Cell::new(0))
     }
 
@@ -68,7 +69,7 @@ impl NodeMember {
 
     /// Stores `node`, or null, as GC::Member's assignment does, through the write barrier hook.
     #[inline(always)]
-    pub(super) fn set(&self, node: Option<NodePointer>) {
+    pub(crate) fn set(&self, node: Option<NodePointer>) {
         let compressed = node.map_or(0, NodePointer::compressed);
         write_barrier(self.0.as_ptr(), compressed);
         self.0.set(compressed);
@@ -368,7 +369,7 @@ impl DocumentFragmentCore {
 
     /// Sets the host, as a shadow root is attached to its host or detached from it.
     #[inline(always)]
-    pub(super) fn set_host(&self, host: Option<NodePointer>) {
+    pub(crate) fn set_host(&self, host: Option<NodePointer>) {
         self.host.set(host);
     }
 
@@ -402,7 +403,8 @@ pub const DOCUMENT_HAS_EDITING_HISTORY: u8 = 1 << 6;
 /// selection, which C++ sets while it dispatches the input event of an editing command.
 pub const DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT: u8 = 1 << 7;
 
-// The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps.
+// The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps but
+// where noted.
 
 /// Whether the document's style engine may have deferred a style change transaction for a geometry read, which the
 /// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
@@ -412,6 +414,10 @@ pub const DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT: u8 = 1 << 0;
 /// the document's mode changes.
 /// https://dom.spec.whatwg.org/#concept-document-quirks
 pub const DOCUMENT_STYLE_IN_QUIRKS_MODE: u8 = 1 << 1;
+/// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
+/// layer only where it has members, such as as an element is removed.
+/// https://drafts.csswg.org/css-position-4/#document-top-layer
+pub const DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS: u8 = 1 << 2;
 
 /// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
 /// of it.
@@ -434,11 +440,10 @@ pub struct DocumentCore {
     /// https://dom.spec.whatwg.org/#concept-live-range
     #[gc(untraced = "the document holds its live ranges weakly")]
     live_ranges: WeakCellRegistryField,
-    /// The NodeIterator objects whose root's node document is the document, as its DOM::WeakCellRegistry of them
-    /// mirrors them.
+    /// The NodeIterator objects whose root's node document is the document, see traversal.rs.
     /// https://dom.spec.whatwg.org/#nodeiterator
     #[gc(untraced = "the document holds its NodeIterators weakly")]
-    node_iterators: WeakCellRegistryField,
+    node_iterators: WeakCoreListField,
     /// The stamp of the last change to the children of a node whose node document is the document, see
     /// tree_version.rs.
     node_tree_version: Cell<u64>,
@@ -476,7 +481,7 @@ impl DocumentCore {
             style_flags: Cell::new(0),
             window: WindowMember(EventTargetMember::null()),
             live_ranges: WeakCellRegistryField::empty(),
-            node_iterators: WeakCellRegistryField::empty(),
+            node_iterators: WeakCoreListField::empty(),
             node_tree_version: Cell::new(0),
             element_tree_version: Cell::new(0),
             collection_attribute_versions: Default::default(),
@@ -486,13 +491,15 @@ impl DocumentCore {
         }
     }
 
-    /// Releases the document's map of elements by ID, as LibGC destroys the document.
+    /// Releases the document's map of elements by ID and its NodeIterators, as LibGC destroys the document.
     ///
     /// # Safety
     ///
-    /// The core must be that of a document that is being destroyed, and nothing may read the map after.
+    /// The core must be that of a document that is being destroyed, and nothing may read the map or the NodeIterators
+    /// after.
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
         self.ids.release(main_thread);
+        self.node_iterators.release();
     }
 
     /// The DOCUMENT_* flags.
@@ -512,6 +519,17 @@ impl DocumentCore {
     #[inline(always)]
     pub(super) fn may_have_deferred_style_change_event(&self) -> bool {
         self.style_flags.get() & DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT != 0
+    }
+
+    /// Sets whether the document's top layer contains an element, see DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS.
+    #[inline(always)]
+    pub(super) fn set_has_top_layer_elements(&self, value: bool) {
+        let flags = self.style_flags.get();
+        self.style_flags.set(if value {
+            flags | DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS
+        } else {
+            flags & !DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS
+        });
     }
 
     /// The host of the style engine that tracks the document's tree, or none while none tracks it.
@@ -556,7 +574,7 @@ impl DocumentCore {
     }
 
     #[inline(always)]
-    pub fn node_iterators(&self) -> &WeakCellRegistryField {
+    pub fn node_iterators(&self) -> &WeakCoreListField {
         &self.node_iterators
     }
 

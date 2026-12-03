@@ -116,7 +116,9 @@ def rust_to_idl_value(
             )
         inner = rust_to_idl_value(inner_type, parameter_attributes, value, identifier, context, what)
         return f"if {value}.is_nullish() {{ Ok(None) }} else {{ {inner}.map(Some) }}"
-    if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "sequence":
+    # NB: A frozen array converts as a sequence does, https://webidl.spec.whatwg.org/#js-frozen-array, and the
+    #     implementation gets the values instead of the array.
+    if isinstance(idl_type, IDLParameterizedType) and idl_type.name in ("sequence", "FrozenArray"):
         if keeps_cells_alive and is_sequence_of_cells(idl_type, context):
             element = rust_to_idl_value(idl_type.parameters[0], {}, "value", identifier, context, what)
             return f"sequence_from_js(vm, {value}, MarkedVec::new(vm), |value| {element})"
@@ -361,7 +363,7 @@ def rust_numeric_literal(literal: Optional[str], idl_type_name: str) -> Optional
 
 def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: str) -> Optional[str]:
     """The Rust expression of a string of the IDL, if the default value is one, as a value of the string type."""
-    if idl_type_name not in STRING_TYPES or idl_type_name == "ByteString":
+    if idl_type_name not in STRING_TYPES:
         return None
     if default_value is None or not default_value.startswith('"'):
         return None
@@ -370,6 +372,8 @@ def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: 
         raise UnsupportedByRustBindings(f"{what} has the default value {default_value}")
     if idl_type_name == "USVString":
         return f'UsvString::from_ascii(b"{string}")'
+    if idl_type_name == "ByteString":
+        return f'ByteString::from_bytes(b"{string}".to_vec())'
     return f'Utf16String::from_ascii(b"{string}")'
 
 

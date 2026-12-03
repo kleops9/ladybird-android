@@ -119,8 +119,8 @@ private:
     virtual void view_find_in_page(u64, size_t, Optional<size_t>) override;
     virtual void view_request_passkey_choice(u64, u64, WebView::PasskeyChoiceKind, String, Vector<Utf16String>) override;
     virtual void view_dismiss_passkey_prompt(u64) override;
-    virtual void view_request_security_key_prompt(u64, u64, WebView::SecurityKeyPromptKind, String) override;
-    virtual void view_request_security_key_pin(u64, u64, WebView::SecurityKeyPinPromptReason, String) override;
+    virtual void view_request_security_key_prompt(u64, u64, WebView::SecurityKeyPromptKind, String, ByteBuffer) override;
+    virtual void view_request_pin(u64, u64, WebView::PinPromptReason, String) override;
     virtual void spell_checker_find_text_replacement(u64, i64, Utf16String) override;
     virtual void view_discard(u64) override;
     virtual void view_web_content_crashed(u64, WebView::ViewImplementation::WebContentCrashReason) override;

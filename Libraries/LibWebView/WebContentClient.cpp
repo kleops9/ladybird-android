@@ -34,6 +34,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
@@ -52,6 +53,20 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
+
+Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentClient::did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
+{
+    if (auto* page = this->page(page_id))
+        return page->did_request_file_system_operation(move(environment_id), move(request));
+
+    // NB: A document that is unloaded because its page was closed releases its locks once the page is closed here.
+    //     The locks are those of this connection, whatever the storage key of the environment is.
+    if (request.operation == Web::FileSystem::Operation::ReleaseEnvironment) {
+        if (auto* store = session().file_system_store.ptr())
+            return store->handle_request({}, bit_cast<FlatPtr>(this), environment_id, request);
+    }
+    return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+}
 
 Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentClient::did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
 {
@@ -199,6 +214,9 @@ void WebContentClient::connect_test_endpoint(NonnullOwnPtr<IPC::Transport> trans
 void WebContentClient::remove_blob_url_entries()
 {
     m_session->blob_url_store->remove_entries_added_by(WeakPtr<WebContentClient> { *this });
+    // NB: The locks that the process took on file entries go with it as well.
+    if (m_session->file_system_store)
+        m_session->file_system_store->release_handles_owned_by(bit_cast<FlatPtr>(this));
 }
 
 HashTable<WebContentClient*>& WebContentClient::clients()
@@ -236,6 +254,7 @@ WebContentClient::~WebContentClient()
     StorageAreaRegistry::the().remove_listener(*this);
     WorkerAgentManager::the().remove_web_content_owner(*this);
     GamepadManager::the().client_disconnected(*this);
+    forget_webdriver_bidi_observed_fetches();
     clients().remove(this);
 }
 
@@ -408,7 +427,7 @@ WebContentPage& WebContentClient::open_initial_page_for_new_top_level_traversabl
 
     // A tab's first process creates its traversable, in the page that displays the tab.
     VERIFY(m_initial_top_level_history_entry.has_value());
-    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id);
+    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id, m_initial_top_level_environment_id.release_value());
     auto& page = open_page_for_new_top_level_traversable(initial_page_id, traversable);
     page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
     return page;
@@ -684,6 +703,7 @@ void WebContentClient::did_lose_process()
 {
     // Removing pages can release the last reference to this client.
     RefPtr self = this;
+    forget_webdriver_bidi_observed_fetches();
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
     auto requested_close = m_requested_close;
 
@@ -856,7 +876,7 @@ Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvaila
     auto* view = page ? page->view_if_exists() : nullptr;
     if (!view)
         return false;
-    return AuthenticatorManager::the().is_user_verifying_platform_authenticator_available(view->view_id());
+    return AuthenticatorManager::the().is_user_verifying_platform_authenticator_available(view->view_id(), !!view->on_request_pin);
 }
 
 // Runs a command of the WebAuthn WebDriver extension for a test, on the virtual authenticators of the test's view, and
@@ -908,6 +928,13 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentClient::did_reque
     HTTP::Cookie::VersionedCookie cookie;
     cookie.cookie = m_session->cookie_jar->get_cookie(url, source, {}, HTTP::Cookie::SameSiteContext::same_site());
     return cookie;
+}
+
+Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentClient::did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
+{
+    if (auto* page = this->page(page_id))
+        return page->did_request_media_device_salt(move(environment_id));
+    return ByteString {};
 }
 
 Messages::WebContentClient::DidRequestStorageUsageResponse WebContentClient::did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
@@ -991,10 +1018,10 @@ Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentCli
     return Optional<u64> {};
 }
 
-Messages::WebContentClient::DidStartDownloadResponse WebContentClient::did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response)
+Messages::WebContentClient::DidStartDownloadResponse WebContentClient::did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response)
 {
     if (auto* page = this->page(page_id))
-        return page->did_start_download(navigable_id, move(navigation_id), move(url), move(suggested_filename), total_size, same_site_context, request_server_client_id, request_server_request_id, move(initial_data), move(network_response));
+        return page->did_start_download(navigable_id, move(navigation_id), move(url), move(suggested_filename), total_size, request_server_client_id, request_server_request_id, move(initial_data), move(network_response));
 
     return Optional<u64> {};
 }
@@ -1036,6 +1063,149 @@ void WebContentClient::did_close_browsing_context(Web::PageId page_id)
     close_server_if_unused();
 }
 
+bool WebContentClient::hosts_or_populates_navigable(Web::HTML::CrossProcessId navigable_id) const
+{
+    for (auto const& [page_id, page] : m_pages) {
+        if (page->is_open() && page->has_traversable() && page->hosted_or_populating_navigable(navigable_id).has_value())
+            return true;
+    }
+    return false;
+}
+
+WebContentClient::WebDriverBiDiObservedFetch& WebContentClient::ensure_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken controller, Optional<u64> request, Web::HTML::CrossProcessId navigable_id)
+{
+    auto& entry = m_webdriver_bidi_observed_fetches.ensure(controller.serial(), [&] {
+        auto fetch = BiDiObservedFetch::create({
+            .resolve_network_interception = [weak_this = make_weak_ptr<WebContentClient>(), controller](auto interception, auto decision, auto on_answered) {
+                if (weak_this)
+                    weak_this->resolve_webdriver_bidi_network_interception(controller, interception, move(decision), move(on_answered));
+                else if (on_answered)
+                    on_answered(false); },
+        });
+        return WebDriverBiDiObservedFetch { .fetch = move(fetch), .navigable_id = navigable_id };
+    });
+
+    // NB: The fetches of a request share its state, for a request of the same navigable.
+    if (!entry.fetch->bidi_request && request.has_value()) {
+        if (auto shared = m_webdriver_bidi_network_requests.get(*request); shared.has_value() && (*shared)->navigable_id == navigable_id)
+            entry.fetch->bidi_request = *shared;
+    }
+    return entry;
+}
+
+// A fetch's requests belong to the navigable of its first report.
+bool WebContentClient::reports_webdriver_bidi_network_navigable(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::HTML::CrossProcessId navigable_id) const
+{
+    if (!hosts_or_populates_navigable(navigable_id))
+        return false;
+    auto entry = m_webdriver_bidi_observed_fetches.get(controller.serial());
+    return !entry.has_value() || entry->navigable_id == navigable_id;
+}
+
+static Optional<Web::Fetch::Engine::ContinuationId> interception_of(Web::Fetch::Engine::Event::FetchNetworkActivity const& activity)
+{
+    return activity.activity.visit(
+        [](OneOf<Web::Fetch::Engine::Event::FetchNetworkActivity::BeforeRequestSent, Web::Fetch::Engine::Event::FetchNetworkActivity::ResponseStarted, Web::Fetch::Engine::Event::FetchNetworkActivity::AuthRequired> auto const& phase) { return phase.interception; },
+        [](auto const&) -> Optional<Web::Fetch::Engine::ContinuationId> { return {}; });
+}
+
+void WebContentClient::did_observe_webdriver_bidi_network_activity(Web::Fetch::Infrastructure::FetchControllerToken controller, Optional<u64> request, Web::Fetch::Engine::Event::FetchNetworkActivity activity, double end_time)
+{
+    // NB: Only the requests of a navigable this process hosts or populates count, and never with a navigation.
+    auto* bidi = WebDriverBiDi::the();
+    auto navigable_id = activity.request.navigable_id;
+    if (!bidi || !navigable_id.has_value() || !reports_webdriver_bidi_network_navigable(controller, *navigable_id)) {
+        if (auto interception = interception_of(activity); interception.has_value())
+            resolve_webdriver_bidi_network_interception(controller, *interception, Web::Fetch::Engine::ContinueFetch {}, {});
+        return;
+    }
+    activity.request.navigation_id = {};
+
+    auto fetch = ensure_webdriver_bidi_observed_fetch(controller, request, *navigable_id).fetch;
+    bidi->receive_network_activity(*fetch, activity, end_time);
+    share_webdriver_bidi_network_request(request, *fetch);
+}
+
+void WebContentClient::share_webdriver_bidi_network_request(Optional<u64> request, BiDiObservedFetch const& fetch)
+{
+    if (request.has_value() && fetch.bidi_request && !m_webdriver_bidi_network_requests.contains(*request))
+        m_webdriver_bidi_network_requests.set(*request, *fetch.bidi_request);
+}
+
+void WebContentClient::did_stop_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken controller, Optional<u64> request_id, Optional<Web::Fetch::Engine::Event::ObservedRequest> request, bool request_is_done, String error_text, double end_time)
+{
+    auto* bidi = WebDriverBiDi::the();
+    if (!bidi)
+        return;
+    if (request.has_value()) {
+        if (!request->navigable_id.has_value() || !reports_webdriver_bidi_network_navigable(controller, *request->navigable_id))
+            request = {};
+        else
+            request->navigation_id = {};
+    }
+
+    auto existing = m_webdriver_bidi_observed_fetches.find(controller.serial());
+    if (existing == m_webdriver_bidi_observed_fetches.end() && !request.has_value())
+        return;
+    auto& entry = existing != m_webdriver_bidi_observed_fetches.end() ? existing->value : ensure_webdriver_bidi_observed_fetch(controller, request_id, *request->navigable_id);
+    auto fetch = entry.fetch;
+    bidi->network_fetch_stopped(*fetch, request, request_is_done, error_text, end_time);
+    share_webdriver_bidi_network_request(request_id, *fetch);
+}
+
+void WebContentClient::did_forget_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken controller)
+{
+    auto entry = m_webdriver_bidi_observed_fetches.take(controller.serial());
+    if (!entry.has_value())
+        return;
+    if (auto* bidi = WebDriverBiDi::the())
+        bidi->network_fetch_forgotten(*entry->fetch);
+}
+
+void WebContentClient::did_forget_webdriver_bidi_network_request(u64 request)
+{
+    m_webdriver_bidi_network_requests.remove(request);
+}
+
+void WebContentClient::resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId interception, Web::Fetch::Engine::NetworkDecision decision, Function<void(bool was_taken)> on_answered)
+{
+    if (!on_answered) {
+        async_resolve_webdriver_bidi_network_interception(controller, interception, move(decision), {});
+        return;
+    }
+    if (!is_open()) {
+        on_answered(false);
+        return;
+    }
+    auto answer_id = m_next_webdriver_bidi_network_interception_answer_id++;
+    m_unacknowledged_webdriver_bidi_network_interception_answers.set(answer_id, move(on_answered));
+    async_resolve_webdriver_bidi_network_interception(controller, interception, move(decision), answer_id);
+}
+
+void WebContentClient::did_answer_webdriver_bidi_network_interception(u64 answer_id, bool was_taken)
+{
+    auto on_answered = m_unacknowledged_webdriver_bidi_network_interception_answers.take(answer_id);
+    if (!on_answered.has_value()) {
+        did_misbehave("did_answer_webdriver_bidi_network_interception"sv, "unknown answer"sv);
+        return;
+    }
+    (*on_answered)(was_taken);
+}
+
+void WebContentClient::forget_webdriver_bidi_observed_fetches()
+{
+    if (auto* bidi = WebDriverBiDi::the()) {
+        for (auto const& [serial, observed] : m_webdriver_bidi_observed_fetches)
+            bidi->network_fetch_forgotten(*observed.fetch);
+    }
+    m_webdriver_bidi_observed_fetches.clear();
+    m_webdriver_bidi_network_requests.clear();
+
+    auto unacknowledged_answers = move(m_unacknowledged_webdriver_bidi_network_interception_answers);
+    for (auto& [answer_id, on_answered] : unacknowledged_answers)
+        on_answered(false);
+}
+
 void WebContentClient::did_update_cookie(HTTP::Cookie::Cookie cookie)
 {
     if (Application::web_content_options().is_test_mode == IsTestMode::Yes) {
@@ -1064,28 +1234,12 @@ void WebContentClient::did_update_cookie(HTTP::Cookie::Cookie cookie)
 
 Messages::WebContentClient::DidLoseRequestServerConnectionResponse WebContentClient::did_lose_request_server_connection(Optional<Utf16String> top_level_site)
 {
-    bool navigation_authorized = false;
-    if (top_level_site.has_value() && !m_request_server_site_bindings.client_id_for(top_level_site).has_value()) {
-        ViewImplementation::for_each_view([&](ViewImplementation& view) {
-            if (!view.has_traversable())
-                return IterationDecision::Continue;
-            auto& traversable = view.traversable();
-            auto navigation = traversable.uncommitted_navigation();
-            if (navigation && navigation->state.has<CanonicalNavigation::CreatingNavigationParams>()
-                && navigation->worker() && &navigation->worker()->client() == this
-                && URL::Site::serialize_for_partitioning(navigation->url.origin()) == *top_level_site)
-                navigation_authorized = true;
-            if (traversable.client_populates_a_history_entry_for_site(*this, *top_level_site))
-                navigation_authorized = true;
-            return navigation_authorized ? IterationDecision::Break : IterationDecision::Continue;
-        });
-    }
-    if (!m_request_server_site_bindings.client_id_for(top_level_site).has_value() && !navigation_authorized) {
-        did_misbehave("did_lose_request_server_connection"sv, "site has neither an existing client nor an authorized navigation"sv);
+    if (!m_request_server_site_bindings.client_id_for(top_level_site).has_value()) {
+        did_misbehave("did_lose_request_server_connection"sv, "site has no existing client"sv);
         return OptionalNone {};
     }
 
-    auto connection = m_request_server_site_bindings.replace_client(top_level_site, navigation_authorized);
+    auto connection = m_request_server_site_bindings.replace_client(top_level_site);
     if (connection.is_error()) {
         warnln("Unable to connect a replacement RequestServer client: {}", connection.error());
         return OptionalNone {};

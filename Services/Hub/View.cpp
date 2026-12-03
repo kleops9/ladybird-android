@@ -181,9 +181,9 @@ void View::did_get_passkey_choice(u64 answer_id, Optional<u32> index)
         (*on_choice)(index);
 }
 
-void View::did_get_security_key_pin(u64 answer_id, Optional<String> pin)
+void View::did_get_pin(u64 answer_id, Optional<String> pin)
 {
-    if (auto on_pin = m_pending_security_key_pins.take(answer_id); on_pin.has_value())
+    if (auto on_pin = m_pending_pins.take(answer_id); on_pin.has_value())
         (*on_pin)(move(pin));
 }
 
@@ -261,7 +261,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
             ui->async_view_request_permission(view_id(), answer_id, request);
         };
 
-        on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, Function<void()> on_cancel) {
+        on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
             auto* ui = ConnectionFromUI::the();
             if (!ui) {
                 on_cancel();
@@ -274,7 +274,12 @@ void View::forward_callbacks_to_ui(bool is_tab)
             m_security_key_prompt_answer_id = answer_id;
             m_pending_answers.set(answer_id, [on_cancel = move(on_cancel)](bool) { on_cancel(); });
             push_state_to_ui();
-            ui->async_view_request_security_key_prompt(view_id(), answer_id, kind, rp_id);
+            ui->async_view_request_security_key_prompt(view_id(), answer_id, kind, rp_id, MUST(ByteBuffer::copy(qr_code)));
+        };
+
+        on_update_phone_prompt = [this](WebView::PhonePromptState state) {
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_update_phone_prompt(view_id(), state);
         };
 
         on_dismiss_passkey_prompt = [this] {
@@ -285,16 +290,16 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 ui->async_view_dismiss_passkey_prompt(view_id());
         };
 
-        on_request_security_key_pin = [this](WebView::SecurityKeyPinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
+        on_request_pin = [this](WebView::PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
             auto* ui = ConnectionFromUI::the();
             if (!ui) {
                 on_pin({});
                 return;
             }
             auto answer_id = m_next_answer_id++;
-            m_pending_security_key_pins.set(answer_id, move(on_pin));
+            m_pending_pins.set(answer_id, move(on_pin));
             push_state_to_ui();
-            ui->async_view_request_security_key_pin(view_id(), answer_id, reason, rp_id);
+            ui->async_view_request_pin(view_id(), answer_id, reason, rp_id);
         };
 
         on_show_passkey_message = [this](WebView::PasskeyMessage message, String const& rp_id) {
@@ -621,6 +626,23 @@ void View::forward_callbacks_to_ui(bool is_tab)
             push_state_to_ui();
             ui->async_view_cancel_permission_prompt(view_id(), arguments...);
         }
+    };
+
+    on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
+        auto* ui = ConnectionFromUI::the();
+        if (!ui) {
+            on_answer(false);
+            return;
+        }
+        auto answer_id = m_next_answer_id++;
+        m_pending_answers.set(answer_id, move(on_answer));
+        push_state_to_ui();
+        ui->async_view_request_paste_confirmation(view_id(), answer_id);
+    };
+
+    on_cancel_paste_confirmation = [this] {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_cancel_paste_confirmation(view_id());
     };
 
     on_tab_indicator_change = [this](auto const&... arguments) {

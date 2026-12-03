@@ -22,8 +22,8 @@ class SkImage;
 
 // NB: Android's drawing buffers are read back too, as ANGLE draws through the system's OpenGL ES there, which can't share
 //     them with Skia's Vulkan.
-#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
-#    define ENABLE_WEBGL_CPU_PAINTING_SURFACE
+#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
+#    define ENABLE_WEBGL
 #endif
 
 namespace Compositor {
@@ -105,7 +105,7 @@ private:
 #if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
     void create_texture_from_egl_image(ColorBuffer&);
 #endif
-#if defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
+#ifdef ENABLE_WEBGL
     void allocate_cpu_painting_surface(ColorBuffer&);
     void copy_default_framebuffer_to_cpu_painting_surface();
 #endif

@@ -52,7 +52,6 @@ void style_engine_set_top_layer_elements(DocumentHost const*, ReadonlySpan<Style
 void style_engine_set_node_dom_paint_facts(DocumentHost const*, StyleNodeID node, u8 facts);
 void style_engine_set_element_unique_node_id(DocumentHost const*, StyleNodeID node, u64 unique_node_id);
 void style_engine_set_element_table_spans(DocumentHost const*, StyleNodeID node, u32 column_span, u32 row_span);
-void style_engine_set_element_frameset_layout(DocumentHost const*, StyleNodeID node, ReadonlySpan<FfiFrameSetDimension> columns, ReadonlySpan<FfiFrameSetDimension> rows, ReadonlySpan<FfiFrameSetBorder> borders, u32 border_thickness);
 void style_engine_set_shadow_root(DocumentHost const*, StyleNodeID shadow_host, StyleNodeID shadow_root);
 void style_engine_record_environment_change(DocumentHost const*, u8 changes);
 void style_engine_record_custom_property_registration_change(DocumentHost const*);
@@ -105,8 +104,6 @@ bool style_engine_begin_style_trace(DocumentHost const*, BegunRead const*);
 bool style_engine_end_style_trace(DocumentHost const*, BegunRead const*);
 u32 style_engine_style_trace_size(DocumentHost const*, BegunRead const*, StyleNodeID root);
 u64 style_engine_style_trace_entry(DocumentHost const*, BegunRead const*, StyleNodeID root, u32 index);
-u32 style_engine_layer_index(DocumentHost const*, BegunRead const*, TreeScopeID tree_scope, u32 layer);
-u64 style_engine_ensure_random_base_value(DocumentHost const*, BegunRead const*, StyleNodeID node, ReadonlySpan<u16> name, bool element_shared);
 }
 
 // A view of the code units of a string, Latin-1 or UTF-16 as it stores them, which the engine copies if it keeps them.
@@ -129,7 +126,7 @@ class FontComputer;
 class StyleComputer;
 class StyleUpdateInputs;
 class RustDeclarationBlock;
-struct StyleProperty;
+struct PresentationalHint;
 
 // A style sheet's resource context as a rule's cascaded values read it, keyed by its native
 // sheet: an imported sheet has its own.
@@ -194,7 +191,7 @@ public:
     // specified values and their authored aliases, and whether the inventory has complete
     // continuation semantics.
     void set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const*);
-    void set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind, ReadonlySpan<StyleProperty>);
+    void set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind, ReadonlySpan<PresentationalHint>);
     // Install the record of a style the host made outside the engine, such as a layout node's, which holds every
     // computed group. Nothing holds the record until the caller pins it.
     [[nodiscard]] StyleRecordID install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store);
@@ -379,6 +376,8 @@ public:
     // since.
     bool may_have_waiting_children() const { return m_may_have_waiting_children; }
     void set_may_have_waiting_children(bool value) { m_may_have_waiting_children = value; }
+    // Whether no pending arrival can affect the style of an element in the chain, given by its elements' style nodes.
+    [[nodiscard]] bool pending_arrivals_cannot_affect_chain(Layout::BegunRead const&, ReadonlySpan<u32> chain_style_nodes) const;
     // A rule a style update compiled can move the keys the waiting children were looked at against, and the
     // children have to be looked at again before the update ends.
     void note_waiting_arrivals_if_keys_moved(Layout::BegunRead const&);

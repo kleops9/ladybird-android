@@ -63,6 +63,7 @@ public:
     virtual ~PlaybackStreamAAudio() override { m_state->exit(); }
 
     virtual SampleSpecification sample_specification() const override { return { SAMPLE_RATE, ChannelMap::stereo() }; }
+    virtual StringView name() const override { return "AAudio"sv; }
 
     virtual NonnullRefPtr<Core::ThreadedPromise<void>> resume() override { return m_state->enqueue(Command::Type::Resume); }
     virtual NonnullRefPtr<Core::ThreadedPromise<void>> drain_buffer_and_suspend() override { return m_state->enqueue(Command::Type::DrainAndSuspend); }
@@ -71,6 +72,8 @@ public:
 
     // Data is requested for every period while playing, whether or not there was any for the last one.
     virtual void notify_data_available() override { }
+    // NB: The stream itself opens the output again when Android moves it to another device.
+    virtual void set_on_output_lost(Function<void()>) override { }
 
 private:
     struct Command {

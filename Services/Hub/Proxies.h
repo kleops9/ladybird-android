@@ -212,7 +212,7 @@ public:
 
 private:
     virtual bool can_verify_user() override;
-    virtual u64 verify_user(String const& action, Function<void(bool is_verified)> on_complete) override;
+    virtual u64 verify_user(String const& action, RequestPin, Function<void(bool is_verified)> on_complete) override;
     virtual void cancel_user_verification(u64 user_verification_id) override;
     virtual Optional<Vector<WebView::PublicKeyCredentialSource>> load_credentials() override;
     virtual bool store_credential(WebView::PublicKeyCredentialSource const&) override;

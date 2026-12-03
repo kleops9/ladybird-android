@@ -11,6 +11,7 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/Autofill.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
+#include <LibWeb/HTML/HTMLFormElementInlines.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/Page.h>
@@ -64,7 +65,7 @@ static AutofillForm autofill_form_for(DOM::Document& document, HTMLFormElement* 
     };
 
     if (form) {
-        for (auto const& element : form->get_submittable_elements())
+        for (auto const& element : form_submittable_elements(*form))
             add(*element);
     } else {
         document.for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {

@@ -20,6 +20,7 @@
 #include <LibWeb/Animations/Animatable.h>
 #include <LibWeb/Bindings/Element.h>
 #include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/DOM/AttributeList.h>
@@ -85,9 +86,7 @@ WEB_API JS::Value element(JS::Realm&, GC::Ref<DOM::Element>);
 WEB_API DOM::Element* element_from_value(JS::Value);
 WEB_API GC::Ref<Geometry::DOMRect> get_bounding_client_rect(DOM::Element const&);
 WEB_API GC::Ref<Geometry::DOMRectList> get_client_rects(DOM::Element const&);
-WEB_API GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, FlyString const&);
 WEB_API GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
-WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, FlyString const&, GC::Ptr<JS::Array>);
 WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&, GC::Ptr<JS::Array>);
 WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array>, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const&);
 WEB_API GC::Ref<WebIDL::Promise> request_pointer_lock(DOM::Element&, Optional<PointerLockOptions> const&);
@@ -230,12 +229,11 @@ public:
 
     bool cannot_navigate() const;
 
-    HTML::HTMLHyperlinkElementUtils const* created_hyperlink() const;
     bool creates_a_hyperlink() const;
+    Utf16String hyperlink_href() const;
     void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
     void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
-    void activate_the_hyperlink(Event const&);
 
     Utf16String advisory_information() const;
 
@@ -244,7 +242,6 @@ public:
     void invalidate_lang_value();
     void invalidate_lang_value_of_inclusive_ancestors();
 
-    void set_attribute_value(FlyString const& local_name, String const& value, Optional<FlyString> const& prefix = {}, Optional<FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
 
@@ -344,11 +341,15 @@ public:
     // https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
     virtual bool supports_dimension_attributes() const { return false; }
 
-    virtual bool is_presentational_hint(Utf16FlyString const&) const { return false; }
-    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const;
+    // https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
+    // Whether the attribute whose qualified name is `name` is a presentational hint for this element.
+    bool attribute_is_presentational_hint(Utf16FlyString const& name) const;
+    bool has_presentational_hint_attribute() const;
+    // Appends the hints the element's attributes map to, as its class maps them, in order.
+    void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
     virtual bool publishes_presentational_hints_on_arrival() const { return false; }
-    bool presentational_hint_properties_need_publication(ReadonlySpan<CSS::StyleProperty>) const;
-    void did_publish_presentational_hint_properties(ReadonlySpan<CSS::StyleProperty>);
+    bool presentational_hint_properties_need_publication(ReadonlySpan<CSS::PresentationalHint>) const;
+    void did_publish_presentational_hint_properties(ReadonlySpan<CSS::PresentationalHint>);
 
     enum class AttributeValueChanged : bool {
         No,
@@ -560,10 +561,9 @@ public:
     RequestFullscreenError is_element_allowed_to_enter_fullscreen(FullscreenRequester) const;
     bool is_element_ready_for_fullscreen() const;
 
-    void set_fullscreen_flag(bool is_fullscreen);
-    bool is_fullscreen_element() const { return m_fullscreen_flag; }
-    void set_fullscreen_request_type(Fullscreen::RequestType);
-    Fullscreen::RequestType fullscreen_request_type() const;
+    // https://fullscreen.spec.whatwg.org/#fullscreen-flag
+    bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
+    Fullscreen::RequestType fullscreen_request_type() const { return (m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST) ? Fullscreen::RequestType::WebKit : Fullscreen::RequestType::Standard; }
 
     GC::Ptr<WebIDL::CallbackType> onfullscreenchange();
     void set_onfullscreenchange(GC::Ptr<WebIDL::CallbackType>);
@@ -609,7 +609,7 @@ public:
     // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
     // pseudo-element's own animations sample.
     [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
-    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const { return m_published_presentational_hint_properties.capacity() * sizeof(CSS::StyleProperty); }
+    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const { return m_published_presentational_hint_properties.capacity() * sizeof(CSS::PresentationalHint); }
 
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
@@ -686,13 +686,13 @@ public:
     // The same, with the compositor's animations sampled at the time, as the screen shows them then.
     [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean(Layout::BegunRead const& read, MonotonicTime visual_animation_sample_time) const;
 
-    // Which principal box this element asks for, before its computed style has a say.
-    virtual CSS::ElementBoxKind box_kind() const;
-
     virtual void did_receive_focus() { }
     virtual void did_lose_focus() { }
     bool should_indicate_focus() const;
     virtual bool is_focusable() const override;
+
+    // https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
+    virtual Optional<URL::Origin> extract_an_origin() const override;
 
     Layout::NodeWithStyle* pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
     Layout::NodeWithStyle* pseudo_element_unsafe_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
@@ -798,23 +798,26 @@ public:
 
     bool check_visibility(CheckVisibilityOptions const&);
 
-    void register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
-    void unregister_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
     // Whether an intersection observer of any document observes the element.
     bool is_intersection_observation_target() const;
 
-    void register_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
-    void unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
+    // The intersection observers that observe the element, a cell of the Rust implementation of IntersectionObserver,
+    // or null.
+    GC::Ptr<GC::ForeignCell> intersection_observer_registrations() const;
+    void set_intersection_observer_registrations(GC::Ref<GC::ForeignCell>);
+
+    // The resize observers that observe the element, a cell of the Rust implementation of ResizeObserver, or null.
+    GC::Ptr<GC::ForeignCell> resize_observer_registrations() const;
+    void set_resize_observer_registrations(GC::Ref<GC::ForeignCell>);
 
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
     void store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
     u8 last_relative_scroll_direction() const;
     void set_last_relative_scroll_direction(u8);
 
-    enum class TranslationMode {
-        TranslateEnabled,
-        NoTranslate
-    };
+    // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
+    // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.
+    using TranslationMode = RustFFI::TranslationMode;
     TranslationMode translation_mode() const;
 
     enum class Dir {
@@ -831,7 +834,6 @@ public:
     };
     Directionality directionality() const;
     Optional<Directionality> directionality_unless_from_parent() const;
-    bool is_auto_directionality_form_associated_element() const;
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.id; }
     Optional<Utf16FlyString> name() const;
@@ -841,15 +843,17 @@ public:
         return nullptr;
     }
 
+    // https://drafts.csswg.org/css-position-4/#in-the-top-layer
     // An element el is in the top layer if el is contained in its node document’s top layer
     // but not contained in its node document’s pending top layer removals.
-    void set_in_top_layer(bool in_top_layer) { m_in_top_layer = in_top_layer; }
-    bool in_top_layer() const { return m_in_top_layer; }
+    // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
+    bool in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_IN_TOP_LAYER; }
 
+    // https://drafts.csswg.org/css-position-4/#render-in-the-top-layer
     // An element el is rendered in the top layer if el is contained in its node document’s top layer,
     // FIXME: and el has overlay: auto.
-    void set_rendered_in_top_layer(bool rendered_in_top_layer);
-    bool rendered_in_top_layer() const { return m_rendered_in_top_layer; }
+    // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
+    bool rendered_in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER; }
 
     ProximityToTheViewport proximity_to_the_viewport() const;
     void determine_proximity_to_the_viewport(Layout::BegunRead const& read);
@@ -934,10 +938,24 @@ public:
     // Unregisters the anchor names this element registered in the tree scope `tree_root` is the root of.
     void unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root);
 
+    // The state the element's class keeps in its core, which libweb_rust reads and writes, see
+    // Rust/src/dom/element_core.rs.
+    u8 class_state() const { return m_element_core.class_state; }
+
 protected:
+    // The presentational hints of the classes whose steps are in C++, see Rust/src/dom/element_steps.rs, which
+    // attribute_is_presentational_hint() and append_presentational_hints() run.
+    virtual bool is_presentational_hint(Utf16FlyString const&) const { return false; }
+    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const { }
+    // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
+    // say, see Rust/src/dom/element_steps.rs, which CSS::box_kind_for_layout() asks.
+    virtual CSS::ElementBoxKind box_kind() const;
+
     explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
+
+    void set_class_state(u8 state) { m_element_core.class_state = state; }
 
     bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
     void set_element_core_flag(u8 flag, bool value) { m_element_core.flags = static_cast<u8>(value ? (m_element_core.flags | flag) : (m_element_core.flags & ~flag)); }
@@ -973,9 +991,11 @@ protected:
 
     struct RareData;
 
+public:
+    void bump_dom_tree_version_for_attribute_change();
+
 private:
     void publish_implicit_anchor_element();
-    void bump_dom_tree_version_for_attribute_change();
     void clear_custom_highlight_styles();
 
     void install_custom_property_data(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
@@ -998,17 +1018,12 @@ private:
     PseudoElementData* pseudo_element_data();
     PseudoElementData const* pseudo_element_data() const;
 
-    void exit_fullscreen_on_element_removal();
     void apply_computed_style_to_layout_node_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
     void apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
     void update_anchor_name_registry(CSS::ComputedValues const* old_computed_values, CSS::ComputedValues const& new_computed_values);
     void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
 
     void enqueue_an_element_on_the_appropriate_element_queue();
-
-    Optional<Directionality> auto_directionality() const;
-    Optional<Directionality> contained_text_auto_directionality(bool can_exclude_root) const;
-    Directionality parent_directionality() const;
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.
@@ -1027,7 +1042,7 @@ private:
     CSS::InstalledStyle m_installed_style;
     u64 m_animation_style_generation { 0 };
     u64 m_animation_subtree_style_generation { 0 };
-    Vector<CSS::StyleProperty> m_published_presentational_hint_properties;
+    Vector<CSS::PresentationalHint> m_published_presentational_hint_properties;
 
     void register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element);
     SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;
@@ -1036,11 +1051,10 @@ private:
     friend class NamedNodeMap;
     friend struct RustAttributeHooks;
     friend struct RustElementObjectHooks;
+    friend class RustDOMHooks;
 
     bool m_is_being_activated : 1 { false };
     bool m_is_marked_on_focus_within_chain : 1 { false };
-    bool m_in_top_layer : 1 { false };
-    bool m_rendered_in_top_layer : 1 { false };
     // Authoritative dependency marks left by this element's latest style computation.
     bool m_style_uses_attr_css_function : 1 { false };
     bool m_style_uses_if_css_function : 1 { false };
@@ -1051,7 +1065,6 @@ private:
     bool m_is_style_query_container : 1 { false };
     bool m_is_size_query_container : 1 { false };
     bool m_style_uses_tree_counting_function : 1 { false };
-    bool m_fullscreen_flag : 1 { false };
     bool m_has_name : 1 { false };
     bool m_is_in_set_of_elements_with_rendered_text : 1 { false };
     // Whether the style attribute was set while the element was not connected, so that whether Content Security

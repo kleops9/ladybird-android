@@ -1146,10 +1146,13 @@ void TabBar::paintEvent(QPaintEvent*)
 
     // Titles are shaped once and kept for as long as some tab shows them, since resizing the window repaints the tab
     // bar on every step without changing any title.
+    // NB: QFont equality ignores the DPI, so the titles are also shaped again when the tab bar moves to a screen of
+    //     another DPI.
     auto title_font = ChromeStyle::chrome_title_font(font());
-    if (m_tab_title_texts_font != title_font) {
+    if (m_tab_title_texts_font != title_font || m_tab_title_texts_dpi != logicalDpiY()) {
         m_tab_title_texts.clear();
         m_tab_title_texts_font = title_font;
+        m_tab_title_texts_dpi = logicalDpiY();
     }
     QHash<QString, QStaticText> title_texts;
     HashTable<Tab const*> tabs_with_cut_titles;
@@ -1303,7 +1306,9 @@ void TabBar::paintEvent(QPaintEvent*)
         auto favicon_shrink = tab_for_index ? tab_for_index->loading_favicon_shrink() : 0;
         auto favicon_opacity = tab_for_index && !tab_for_index->is_loaded() ? UNLOADED_TAB_FAVICON_OPACITY : 1.0;
         auto paint_icon = [&](QRect const& icon_rect, Optional<QRect> favicon_clip = {}) {
-            if (ring_opacity > 0) {
+            if (tab_for_index && !tab_for_index->is_loaded()) {
+                ChromeStyle::paint_unloaded_ring(painter, Theme::chrome_palette(*this), QRectF(icon_rect).center());
+            } else if (ring_opacity > 0) {
                 painter.save();
                 painter.setOpacity(ring_opacity);
                 ChromeStyle::paint_loading_ring(painter, Theme::chrome_palette(*this), QRectF(icon_rect).center(), ChromeStyle::LoadingRingSize::Favicon, tab_for_index && tab_for_index->is_waiting_for_response() ? ChromeStyle::LoadingPhase::WaitingForResponse : ChromeStyle::LoadingPhase::Receiving);
@@ -1470,6 +1475,11 @@ void TabBar::paintEvent(QPaintEvent*)
                 // NB: Round up, so the image covers all of the fade at a fractional pixel ratio. It is clipped to it.
                 QImage fade_image(QSize(ceil(fade_rect.width() * device_pixel_ratio), ceil(fade_rect.height() * device_pixel_ratio)), QImage::Format_ARGB32_Premultiplied);
                 fade_image.setDevicePixelRatio(device_pixel_ratio);
+                // NB: An image takes Qt's default DPI, which can differ from this tab bar's, and a painter lays static
+                //     text out again for a font of another DPI. Give the image this tab bar's DPI, or the glyphs of the
+                //     fading end land at other places than those of the rest of the title.
+                fade_image.setDotsPerMeterX(qRound(logicalDpiX() / 0.0254));
+                fade_image.setDotsPerMeterY(qRound(logicalDpiY() / 0.0254));
                 fade_image.fill(Qt::transparent);
                 {
                     QPainter fade_painter(&fade_image);

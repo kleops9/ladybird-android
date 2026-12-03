@@ -403,6 +403,12 @@ void ConnectionFromClient::set_volume(u64 session_id, double volume)
         session->manager().set_volume(volume);
 }
 
+void ConnectionFromClient::set_playback_session_reports_debug_info(u64 session_id, bool reports)
+{
+    if (auto* session = find_playback_session(session_id))
+        session->set_reports_debug_info(reports);
+}
+
 void ConnectionFromClient::set_playback_rate(u64 session_id, float rate)
 {
     if (!isfinite(rate) || rate < 0) {
@@ -487,7 +493,7 @@ void ConnectionFromClient::add_live_audio_source(u64 session_id, u64 source_id, 
     session->add_live_audio_source(source_id, Audio::SampleSpecification(sample_rate, channel_map), label);
 }
 
-void ConnectionFromClient::add_live_video_source(u64 session_id, u64 source_id, Utf16String label)
+void ConnectionFromClient::add_live_video_source(u64 session_id, u64 source_id, Utf16String label, Gfx::IntSize size)
 {
     auto* session = find_playback_session(session_id);
     if (!session)
@@ -496,7 +502,7 @@ void ConnectionFromClient::add_live_video_source(u64 session_id, u64 source_id, 
         did_misbehave("Invalid live source ID");
         return;
     }
-    session->add_live_video_source(source_id, label);
+    session->add_live_video_source(source_id, label, size);
 }
 
 void ConnectionFromClient::add_to_live_audio_source(u64 session_id, u64 source_id, ByteBuffer interleaved_samples)
@@ -545,6 +551,12 @@ void ConnectionFromClient::destroy_source_buffer(u64 session_id, u64 source_buff
 {
     if (auto* session = find_playback_session(session_id))
         session->destroy_source_buffer(source_buffer_id);
+}
+
+void ConnectionFromClient::remove_source_buffer_media_source(u64 session_id, u64 seek_request_id, u64 source_buffer_id)
+{
+    if (auto* session = find_playback_session(session_id))
+        session->remove_source_buffer_media_source(seek_request_id, source_buffer_id);
 }
 
 void ConnectionFromClient::set_source_buffer_content_type(u64 session_id, u64 source_buffer_id, String subtype)

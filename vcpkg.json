@@ -51,6 +51,10 @@
         "zlib",
         "ladybird-components",
         {
+          "name": "vaapi",
+          "platform": "linux"
+        },
+        {
           "name": "vulkan",
           "platform": "linux"
         }
@@ -103,10 +107,6 @@
     },
     "libyuv",
     "llvm-libc",
-    {
-      "name": "mman",
-      "platform": "windows"
-    },
     {
       "name": "mimalloc",
       "features": [
@@ -430,10 +430,6 @@
       "version": "2.2.7#1"
     },
     {
-      "name": "mman",
-      "version": "git-f5ff813#5"
-    },
-    {
       "name": "nghttp2",
       "version": "1.71.0#0"
     },
@@ -479,7 +475,7 @@
     },
     {
       "name": "skia",
-      "version": "148#0"
+      "version": "148#2"
     },
     {
       "name": "sparkle",

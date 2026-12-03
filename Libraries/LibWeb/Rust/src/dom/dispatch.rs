@@ -14,6 +14,8 @@
 use core::cell::UnsafeCell;
 use core::ops::ControlFlow;
 
+use super::element_steps;
+use super::element_steps::ActivationBehaviorStep;
 use super::event::EVENT_PHASE_AT_TARGET;
 use super::event::EVENT_PHASE_BUBBLING;
 use super::event::EVENT_PHASE_CAPTURING;
@@ -36,8 +38,17 @@ use super::event_target::NullableEventTargetRef;
 use super::event_target::RawEventTargetRef;
 use super::event_target::RawNullableEventTargetRef;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
+use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use crate::dom::element_core::BUTTON_TYPE_STATE_RESET;
+use crate::html::attr_associated::ReflectedElementAttribute;
+use crate::html::attr_associated::get_the_attr_associated_element;
+use crate::html::button::popover_target_element;
+use crate::html::form_controls::is_disabled_form_control as is_disabled_form_control_element;
+use crate::html::form_controls::is_submit_button;
+use crate::html::form_owner::form_owner;
+use crate::html::label;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -102,17 +113,9 @@ pub struct EventHooks {
     /// See [`set_target_of_coalesced_events`].
     pub set_target_of_coalesced_events: unsafe extern "C" fn(event: RawEventRef),
     /// See [`run_legacy_pre_activation_behavior`].
-    pub run_legacy_pre_activation_behavior:
-        unsafe extern "C" fn(activation_target: RawEventTargetRef, activation_event_target: RawEventTargetRef) -> bool,
-    /// See [`activation_target_after_listeners`].
-    pub activation_target_after_listeners:
-        unsafe extern "C" fn(event: RawEventRef, activation_target: RawEventTargetRef) -> RawEventTargetRef,
+    pub run_legacy_pre_activation_behavior: unsafe extern "C" fn(activation_target: RawEventTargetRef),
     /// See [`run_activation_behavior`].
-    pub run_activation_behavior: unsafe extern "C" fn(
-        event: RawEventRef,
-        activation_target: RawEventTargetRef,
-        is_interactive_label_descendant: bool,
-    ),
+    pub run_activation_behavior: unsafe extern "C" fn(event: RawEventRef, activation_target: RawEventTargetRef),
     /// See [`run_legacy_canceled_activation_behavior`].
     pub run_legacy_canceled_activation_behavior: unsafe extern "C" fn(activation_target: RawEventTargetRef),
 }
@@ -240,6 +243,46 @@ fn set_target_of_coalesced_events(main_thread: &mut MainThread<'_>, event: Event
     unsafe { (hooks(main_thread).set_target_of_coalesced_events)(event) }
 }
 
+/// An activation target of an event, with the activation behavior that Rust has for its class, if any, which the
+/// dispatch runs without asking C++ of the target's activation behavior: an element of such a class has no
+/// legacy-pre-activation or legacy-canceled-activation behavior.
+#[derive(Clone, Copy)]
+struct ActivationTarget {
+    target: EventTargetRef,
+    rust_activation_behavior: Option<ActivationBehaviorStep>,
+}
+
+/// `target` as an activation target, if it has activation behavior, asking C++ only for a node whose class can have it,
+/// and does not have it in Rust.
+// OPTIMIZATION: The dispatch asks this of every target in an event path until one has activation behavior, and of most
+//               only the bit of their class, which is checked inline.
+#[inline(always)]
+fn as_activation_target(main_thread: &mut MainThread<'_>, target: EventTargetRef) -> Option<ActivationTarget> {
+    if target.class_id().steps() & NODE_CLASS_HAS_ACTIVATION_BEHAVIOR == 0 {
+        return None;
+    }
+    as_activation_target_of_class_with_activation_behavior(main_thread, target)
+}
+
+/// `target`, whose class can have activation behavior, as an activation target, if it has activation behavior.
+#[inline(never)]
+fn as_activation_target_of_class_with_activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    target: EventTargetRef,
+) -> Option<ActivationTarget> {
+    if element_steps::activation_behavior(target.class_id()).is_none() {
+        return has_activation_behavior(main_thread, target).then_some(ActivationTarget {
+            target,
+            rust_activation_behavior: None,
+        });
+    }
+    let node = target.as_node().expect("only a node has activation behavior in Rust");
+    element_steps::activation_behavior_of(main_thread, node).map(|activation_behavior| ActivationTarget {
+        target,
+        rust_activation_behavior: Some(activation_behavior),
+    })
+}
+
 /// Step 6.12 of dispatching `event`: runs `activation_target`'s legacy-pre-activation behavior, if it has one. Before
 /// that, answers whether the clicked target, `activation_event_target`, is an interactive descendant of an activation
 /// target that is a label, which the label's activation behavior needs after listeners may have moved it.
@@ -247,11 +290,87 @@ fn set_target_of_coalesced_events(main_thread: &mut MainThread<'_>, event: Event
 /// Can run script, allocate and change the tree.
 fn run_legacy_pre_activation_behavior(
     main_thread: &mut MainThread<'_>,
-    activation_target: EventTargetRef,
+    activation_target: ActivationTarget,
     activation_event_target: EventTargetRef,
 ) -> bool {
-    // SAFETY: The callback is called on the main thread with live targets.
-    unsafe { (hooks(main_thread).run_legacy_pre_activation_behavior)(activation_target, activation_event_target) }
+    if activation_target.rust_activation_behavior.is_some() {
+        // NB: Keep the original interactive ancestry if listeners remove or reparent the clicked node.
+        let Some(label) = activation_target
+            .target
+            .as_node()
+            .filter(|node| node.class_id() == NodeClassId::HTMLLabelElement)
+        else {
+            return false;
+        };
+        return label::is_interactive_descendant_event_target(main_thread, label, activation_event_target.as_node());
+    }
+    // SAFETY: The callback is called on the main thread with a live target.
+    unsafe { (hooks(main_thread).run_legacy_pre_activation_behavior)(activation_target.target) };
+    false
+}
+
+/// Whether `button`, a button element, has a form owner that it submits or resets as it is activated.
+fn button_submits_or_resets_its_form(main_thread: &MainThread<'_>, button: NodeRef) -> bool {
+    form_owner(button).is_some()
+        && (is_submit_button(main_thread, button)
+            || button
+                .element_core()
+                .expect("a button element is an element")
+                .class_state()
+                == BUTTON_TYPE_STATE_RESET)
+}
+
+/// The link above `button`, a button element, in the path of `event`, as the activation target that the button leaves
+/// the activation to, if any: the link, or an enabled button between them that submits or resets its form.
+///
+/// Runs no script, and leaves the tree as it is.
+fn link_activation_target_above_button(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    button: NodeRef,
+) -> Option<ActivationTarget> {
+    // SAFETY: The event's path keeps the targets of its items alive.
+    let targets: Vec<EventTargetRef> = event
+        .core()
+        .path()
+        .items()
+        .iter()
+        .map(|item| unsafe { item.invocation_target() })
+        .collect();
+    let mut passed_button = false;
+    let mut intervening_activation_target = None;
+    for invocation_target in targets {
+        let node = invocation_target.as_node();
+        if node == Some(button) {
+            passed_button = true;
+            continue;
+        }
+        if !passed_button {
+            continue;
+        }
+        let Some(activation_target) = as_activation_target(main_thread, invocation_target) else {
+            continue;
+        };
+
+        // INTEROP: An intervening form-associated submit or reset button consumes activation before it can reach the
+        //          link, even when its form action is canceled.
+        if let Some(ancestor_button) = node.filter(|node| node.class_id() == NodeClassId::HTMLButtonElement)
+            && !is_disabled_form_control_element(main_thread, ancestor_button)
+            && button_submits_or_resets_its_form(main_thread, ancestor_button)
+        {
+            intervening_activation_target.get_or_insert(activation_target);
+            continue;
+        }
+
+        if node.is_some_and(|node| node.class_id() == NodeClassId::HTMLAnchorElement) {
+            return Some(intervening_activation_target.unwrap_or(activation_target));
+        }
+
+        // NB: Keep other intervening activation behaviors, such as labels, as boundaries. The link fallback must not
+        //     bypass them just because the clicked button is plain.
+        return None;
+    }
+    None
 }
 
 /// The activation target of `event` once its listeners have run, for `activation_target`: a link that contains a
@@ -261,10 +380,29 @@ fn run_legacy_pre_activation_behavior(
 fn activation_target_after_listeners(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
-    activation_target: EventTargetRef,
-) -> EventTargetRef {
-    // SAFETY: The callback is called on the main thread with a live event and target.
-    unsafe { (hooks(main_thread).activation_target_after_listeners)(event, activation_target) }
+    activation_target: ActivationTarget,
+) -> ActivationTarget {
+    let Some(button) = activation_target
+        .target
+        .as_node()
+        .filter(|node| node.class_id() == NodeClassId::HTMLButtonElement)
+    else {
+        return activation_target;
+    };
+    if !event.core().bubbles() {
+        return activation_target;
+    }
+    let Some(link_activation_target) = link_activation_target_above_button(main_thread, event, button) else {
+        return activation_target;
+    };
+    if is_disabled_form_control_element(main_thread, button)
+        || button_submits_or_resets_its_form(main_thread, button)
+        || get_the_attr_associated_element(main_thread, button, ReflectedElementAttribute::CommandFor).is_some()
+        || popover_target_element(main_thread, button).is_some()
+    {
+        return activation_target;
+    }
+    link_activation_target
 }
 
 /// Step 12.1 of dispatching `event`: runs `activation_target`'s activation behavior with `event`.
@@ -273,21 +411,30 @@ fn activation_target_after_listeners(
 fn run_activation_behavior(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
-    activation_target: EventTargetRef,
+    activation_target: ActivationTarget,
     is_interactive_label_descendant: bool,
 ) {
-    // SAFETY: The callback is called on the main thread with a live event and target.
-    unsafe {
-        (hooks(main_thread).run_activation_behavior)(event, activation_target, is_interactive_label_descendant);
+    if let Some(activation_behavior) = activation_target.rust_activation_behavior {
+        let node = activation_target
+            .target
+            .as_node()
+            .expect("only a node has activation behavior in Rust");
+        activation_behavior(main_thread, node, event, is_interactive_label_descendant);
+        return;
     }
+    // SAFETY: The callback is called on the main thread with a live event and target.
+    unsafe { (hooks(main_thread).run_activation_behavior)(event, activation_target.target) };
 }
 
 /// Step 12.2 of dispatching an event: runs `activation_target`'s legacy-canceled-activation behavior, if it has one.
 ///
 /// Can run script, allocate and change the tree.
-fn run_legacy_canceled_activation_behavior(main_thread: &mut MainThread<'_>, activation_target: EventTargetRef) {
+fn run_legacy_canceled_activation_behavior(main_thread: &mut MainThread<'_>, activation_target: ActivationTarget) {
+    if activation_target.rust_activation_behavior.is_some() {
+        return;
+    }
     // SAFETY: The callback is called on the main thread with a live target.
-    unsafe { (hooks(main_thread).run_legacy_canceled_activation_behavior)(activation_target) }
+    unsafe { (hooks(main_thread).run_legacy_canceled_activation_behavior)(activation_target.target) }
 }
 
 /// What dispatch reads of the event that does not change while its path is built.
@@ -433,11 +580,6 @@ fn append_to_an_event_path(
     );
 }
 
-/// Whether `target` has activation behavior, asking C++ only for a node whose class can have it.
-fn target_has_activation_behavior(main_thread: &mut MainThread<'_>, target: EventTargetRef) -> bool {
-    target.class_id().steps() & NODE_CLASS_HAS_ACTIVATION_BEHAVIOR != 0 && has_activation_behavior(main_thread, target)
-}
-
 /// Whether `target` is an element that is a disabled form control.
 fn target_is_disabled_form_control(main_thread: &mut MainThread<'_>, target: EventTargetRef) -> bool {
     target.as_node().is_some_and(NodeRef::is_element) && is_disabled_form_control(main_thread, target)
@@ -468,7 +610,7 @@ pub(crate) fn dispatch(
     // NB: C++ works out targetOverride.
 
     // 3. Let activationTarget be null.
-    let mut activation_target: Option<EventTargetRef> = None;
+    let mut activation_target: Option<ActivationTarget> = None;
     // NB: Labels need the click target relative to their tree, even after dispatch retargets or clears event.target.
     let mut activation_event_target = target;
     let mut is_interactive_label_descendant = false;
@@ -556,8 +698,8 @@ pub(crate) fn dispatch(
         // NB: C++ tells whether it is, see DISPATCH_IS_ACTIVATION_EVENT.
 
         // 5. If isActivationEvent is true and target has activation behavior, then set activationTarget to target.
-        if is_activation_event && target_has_activation_behavior(main_thread, target) {
-            activation_target = Some(target);
+        if is_activation_event && let Some(target_as_activation_target) = as_activation_target(main_thread, target) {
+            activation_target = Some(target_as_activation_target);
             activation_event_target = target;
         }
 
@@ -626,9 +768,9 @@ pub(crate) fn dispatch(
                 if is_activation_event
                     && event.core().bubbles()
                     && activation_target.is_none()
-                    && target_has_activation_behavior(main_thread, current_parent)
+                    && let Some(parent_as_activation_target) = as_activation_target(main_thread, current_parent)
                 {
-                    activation_target = Some(current_parent);
+                    activation_target = Some(parent_as_activation_target);
                     activation_event_target = target;
                 }
 
@@ -656,9 +798,9 @@ pub(crate) fn dispatch(
                 //    set activationTarget to target.
                 if is_activation_event
                     && activation_target.is_none()
-                    && target_has_activation_behavior(main_thread, target)
+                    && let Some(target_as_activation_target) = as_activation_target(main_thread, target)
                 {
-                    activation_target = Some(target);
+                    activation_target = Some(target_as_activation_target);
                     activation_event_target = target;
                 }
 
@@ -1123,6 +1265,171 @@ pub unsafe extern "C" fn rust_dom_dispatch(
         legacy_output_did_listeners_throw,
     )
     .as_ptr()
+}
+
+/// Where C++ puts a target of the composed path of an event: before or after the targets it already has.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum ComposedPathPosition {
+    Prepend,
+    Append,
+}
+
+/// Hands each target of the composed path of `event` to `add`, which puts it at `position` in `composed_path`.
+/// https://dom.spec.whatwg.org/#dom-event-composedpath
+///
+/// # Safety
+///
+/// The event must be live, `add` must not run script or change the event, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_event_composed_path(
+    event: &EventCell,
+    composed_path: *mut core::ffi::c_void,
+    add: unsafe extern "C" fn(
+        composed_path: *mut core::ffi::c_void,
+        target: RawEventTargetRef,
+        position: ComposedPathPosition,
+    ),
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(event, &main_thread) };
+    // NB: Each target is read from the path anew before it is handed to C++, which keeps it alive in the composed path.
+    let add = |target: EventTargetRef, position: ComposedPathPosition| {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { add(composed_path, target, position) };
+    };
+    // SAFETY: The event is alive, which keeps the targets of its path alive.
+    let invocation_target = |index: usize| unsafe { event.core().path().items()[index].invocation_target() };
+
+    // 1. Let composedPath be an empty list.
+    // 2. Let path be this’s path.
+    let path_size = event.core().path().items().len();
+
+    // 3. If path is empty, then return composedPath.
+    if path_size == 0 {
+        return;
+    }
+
+    // 4. Let currentTarget be this’s currentTarget attribute value.
+    // 5. Assert: currentTarget is an EventTarget object.
+    // NB: If path is not empty, then the event is being dispatched and will have a currentTarget.
+    // SAFETY: The event is alive, which keeps its currentTarget alive.
+    let current_target = unsafe { event.core().current_target() }.expect("an event with a path has a currentTarget");
+
+    // 6. Append currentTarget to composedPath.
+    add(current_target, ComposedPathPosition::Append);
+
+    // 7. Let currentTargetIndex be 0.
+    let mut current_target_index = 0;
+
+    // 8. Let currentTargetHiddenSubtreeLevel be 0.
+    // NB: The levels wrap as C++'s size_t did.
+    let mut current_target_hidden_subtree_level: usize = 0;
+
+    // 9. Let index be path’s size − 1.
+    // 10. While index is greater than or equal to 0:
+    for index in (0..path_size).rev() {
+        let (root_of_closed_tree, slot_in_closed_tree) = {
+            let item = &event.core().path().items()[index];
+            (item.root_of_closed_tree(), item.slot_in_closed_tree())
+        };
+
+        // 1. If path[index]'s root-of-closed-tree is true, then increase currentTargetHiddenSubtreeLevel by 1.
+        if root_of_closed_tree {
+            current_target_hidden_subtree_level = current_target_hidden_subtree_level.wrapping_add(1);
+        }
+
+        // 2. If path[index]'s invocation target is currentTarget, then set currentTargetIndex to index and break.
+        if invocation_target(index).as_ptr() == current_target.as_ptr() {
+            current_target_index = index;
+            break;
+        }
+
+        // 3. If path[index]'s slot-in-closed-tree is true, then decrease currentTargetHiddenSubtreeLevel by 1.
+        if slot_in_closed_tree {
+            current_target_hidden_subtree_level = current_target_hidden_subtree_level.wrapping_sub(1);
+        }
+
+        // 4. Decrease index by 1.
+    }
+
+    // 11. Let currentHiddenLevel and maxHiddenLevel be currentTargetHiddenSubtreeLevel.
+    let mut current_hidden_level = current_target_hidden_subtree_level;
+    let mut max_hidden_level = current_target_hidden_subtree_level;
+
+    // 12. Set index to currentTargetIndex − 1.
+    // 13. While index is greater than or equal to 0:
+    for index in (0..current_target_index).rev() {
+        let (root_of_closed_tree, slot_in_closed_tree) = {
+            let item = &event.core().path().items()[index];
+            (item.root_of_closed_tree(), item.slot_in_closed_tree())
+        };
+
+        // 1. If path[index]'s root-of-closed-tree is true, then increase currentHiddenLevel by 1.
+        if root_of_closed_tree {
+            current_hidden_level = current_hidden_level.wrapping_add(1);
+        }
+
+        // 2. If currentHiddenLevel is less than or equal to maxHiddenLevel, then prepend path[index]'s invocation
+        //    target to composedPath.
+        if current_hidden_level <= max_hidden_level {
+            add(invocation_target(index), ComposedPathPosition::Prepend);
+        }
+
+        // 3. If path[index]'s slot-in-closed-tree is true, then:
+        if slot_in_closed_tree {
+            // 1. Decrease currentHiddenLevel by 1.
+            current_hidden_level = current_hidden_level.wrapping_sub(1);
+
+            // 2. If currentHiddenLevel is less than maxHiddenLevel, then set maxHiddenLevel to currentHiddenLevel.
+            if current_hidden_level < max_hidden_level {
+                max_hidden_level = current_hidden_level;
+            }
+        }
+
+        // 4. Decrease index by 1.
+    }
+
+    // 14. Set currentHiddenLevel and maxHiddenLevel to currentTargetHiddenSubtreeLevel.
+    current_hidden_level = current_target_hidden_subtree_level;
+    max_hidden_level = current_target_hidden_subtree_level;
+
+    // 15. Set index to currentTargetIndex + 1.
+    // 16. While index is less than path’s size:
+    for index in current_target_index + 1..path_size {
+        let (root_of_closed_tree, slot_in_closed_tree) = {
+            let item = &event.core().path().items()[index];
+            (item.root_of_closed_tree(), item.slot_in_closed_tree())
+        };
+
+        // 1. If path[index]'s slot-in-closed-tree is true, then increase currentHiddenLevel by 1.
+        if slot_in_closed_tree {
+            current_hidden_level = current_hidden_level.wrapping_add(1);
+        }
+
+        // 2. If currentHiddenLevel is less than or equal to maxHiddenLevel, then append path[index]'s invocation
+        //    target to composedPath.
+        if current_hidden_level <= max_hidden_level {
+            add(invocation_target(index), ComposedPathPosition::Append);
+        }
+
+        // 3. If path[index]'s root-of-closed-tree is true, then:
+        if root_of_closed_tree {
+            // 1. Decrease currentHiddenLevel by 1.
+            current_hidden_level = current_hidden_level.wrapping_sub(1);
+
+            // 2. If currentHiddenLevel is less than maxHiddenLevel, then set maxHiddenLevel to currentHiddenLevel.
+            if current_hidden_level < max_hidden_level {
+                max_hidden_level = current_hidden_level;
+            }
+        }
+
+        // 4. Increase index by 1.
+    }
+
+    // 17. Return composedPath.
 }
 
 /// The "get the parent" of `target` given an event that is not being dispatched, whose path's first invocation target

@@ -1,6 +1,7 @@
 #include <AK/Time.h>
 #include <LibAudio/PlaybackGroupId.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibGfx/Size.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMediaCodecs/CodecID.h>
 #include <LibMediaCodecs/DecoderCapabilities.h>
@@ -39,6 +40,8 @@ endpoint MediaServer
     seek(u64 session_id, u64 seek_request_id, AK::Duration timestamp, Media::SeekMode mode) =|
     set_volume(u64 session_id, double volume) =|
     set_playback_rate(u64 session_id, float rate) =|
+    // While reporting, the session sends playback_session_debug_info_reported at an interval.
+    set_playback_session_reports_debug_info(u64 session_id, bool reports) =|
     set_audio_group(u64 session_id, Audio::PlaybackGroupId audio_group) =|
     set_duration(u64 session_id, AK::Duration duration) =|
     set_live_seekable_range(u64 session_id, Optional<Media::TimeRanges::Range> range) =|
@@ -48,15 +51,16 @@ endpoint MediaServer
     set_video_sink_ticking(u64 session_id, Media::VideoSinkHandle handle, bool ticking) =|
 
     // A live source is one track of media that the renderer provides as it is produced. Its audio is interleaved
-    // 32-bit float PCM.
+    // 32-bit float PCM. The video size is empty until known from its frames.
     add_live_audio_source(u64 session_id, u64 source_id, u32 sample_rate, u8 channel_count, Utf16String label) =|
-    add_live_video_source(u64 session_id, u64 source_id, Utf16String label) =|
+    add_live_video_source(u64 session_id, u64 source_id, Utf16String label, Gfx::IntSize size) =|
     add_to_live_audio_source(u64 session_id, u64 source_id, ByteBuffer interleaved_samples) =|
     add_to_live_video_source(u64 session_id, u64 source_id, Media::CodecID codec_id, bool is_key_frame, AK::Duration source_timestamp, ByteBuffer data) =|
     end_live_source(u64 session_id, u64 source_id) =|
 
     create_source_buffer(u64 session_id, u64 source_buffer_id) =|
     destroy_source_buffer(u64 session_id, u64 source_buffer_id) =|
+    remove_source_buffer_media_source(u64 session_id, u64 seek_request_id, u64 source_buffer_id) =|
     set_source_buffer_content_type(u64 session_id, u64 source_buffer_id, String subtype) =|
     add_to_source_buffer_input(u64 session_id, u64 source_buffer_id, ByteBuffer data) =|
     run_source_buffer_append(u64 session_id, u64 source_buffer_id, u64 append_generation) =|

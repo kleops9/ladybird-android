@@ -17,6 +17,7 @@
 #include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/ContextRasterTargets.h>
+#include <Compositor/Direct3DCompletionFence.h>
 #include <Compositor/DisplayListPlayerSkia.h>
 #include <Compositor/Forward.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -89,7 +90,7 @@ public:
     IPC::RawMessage::OutcomeInRust handle_message_from_render_clock(WebContentClientId, IPC::RawMessage&);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
     // Paints once the video sinks that the screenshot draws have frames following their clocks, and tells the client.
-    void request_screenshot(ConnectionFromWebContent&, Web::CompositorContextId, Compositing::ScreenshotRequestId, Gfx::ShareableBitmap);
+    void request_screenshot(ConnectionFromWebContent&, Web::CompositorContextId, Compositing::ScreenshotRequestId, Gfx::ShareableBitmap, Gfx::IntPoint origin);
     // Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
     // it, and tells the requester once every one of them has handed over its frames, or gone away.
     void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId, u64 request_id);
@@ -225,7 +226,12 @@ private:
     double m_maximum_display_refresh_rate { 60.0 };
     HashTable<u64> m_gpu_work_in_flight;
     u64 m_next_gpu_work_token { 1 };
+    Optional<u64> m_frame_being_submitted;
+    Optional<u64> m_frame_submitted_with_no_gpu_work_in_flight;
     RefPtr<Core::Timer> m_gpu_completion_timer;
+#ifdef USE_DIRECTX
+    OwnPtr<Direct3DCompletionFence> m_gpu_completion_fence;
+#endif
     // The contexts that draw a video sink with a new frame, while the video sinks are updated for a display tick.
     Vector<u64>* m_contexts_with_new_video_frames { nullptr };
 
@@ -256,6 +262,7 @@ private:
         Web::CompositorContextId context_id;
         Compositing::ScreenshotRequestId request_id;
         Gfx::ShareableBitmap target_bitmap;
+        Gfx::IntPoint origin;
         Vector<ScreenshotSink> sinks;
         RefPtr<Core::Timer> deadline;
     };

@@ -44,12 +44,6 @@ extern "C" {
 #    include <wrl/client.h>
 #endif
 
-// Enable WebGL if we're on macOS and can use Metal, if Linux can use ANGLE's OpenGL backend for CPU-painting tests,
-// if Windows can use ANGLE's Direct3D 11 backend, or if we can use shareable Vulkan images.
-#if defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE) || defined(USE_VULKAN_DMABUF_IMAGES)
-#    define ENABLE_WEBGL 1
-#endif
-
 namespace Compositor {
 
 using namespace Compositing::WebGL;
@@ -242,12 +236,8 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #ifdef ENABLE_WEBGL
 #    if defined(AK_OS_ANDROID)
     bool use_cpu_painting_surface = true;
-#    elif defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
-    bool use_cpu_painting_surface = !skia_backend_context;
 #    else
-    if (!skia_backend_context)
-        return {};
-    bool use_cpu_painting_surface = false;
+    bool use_cpu_painting_surface = !skia_backend_context;
 #    endif
 
 #    if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
@@ -578,7 +568,7 @@ bool OpenGLContext::allocate_vkimage_color_buffer(ColorBuffer& color_buffer, Gfx
 }
 #endif
 
-#if defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
+#ifdef ENABLE_WEBGL
 void OpenGLContext::allocate_cpu_painting_surface(ColorBuffer& color_buffer)
 {
     color_buffer.painting_surface = Gfx::PaintingSurface::create_with_size(
@@ -700,7 +690,6 @@ void OpenGLContext::allocate_painting_surface_if_needed()
     VERIFY(!m_size.is_empty());
 
     auto& color_buffer = m_impl->color_buffers[m_impl->drawing_color_buffer_index];
-#    if defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
     // A driver can offer to share a drawing buffer with Skia and still fail to allocate one (an unsupported format or
     // modifier, or a failed import), so the context falls back to a CPU painting surface.
     if (!m_impl->uses_cpu_painting_surface && !allocate_color_buffer(color_buffer)) {
@@ -709,9 +698,6 @@ void OpenGLContext::allocate_painting_surface_if_needed()
     }
     if (m_impl->uses_cpu_painting_surface)
         allocate_cpu_painting_surface(color_buffer);
-#    else
-    (void)allocate_color_buffer(color_buffer);
-#    endif
     VERIFY(color_buffer.is_allocated());
     VERIFY(eglGetCurrentContext() == m_impl->context);
 
@@ -777,10 +763,8 @@ void OpenGLContext::flush_drawing_buffer()
     glFinish();
 #    endif
 
-#    if defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
     if (m_impl->uses_cpu_painting_surface)
         copy_default_framebuffer_to_cpu_painting_surface();
-#    endif
 #endif
 }
 

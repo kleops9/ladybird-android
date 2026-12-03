@@ -150,7 +150,7 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16, u8 s
     return {};
 }
 
-Optional<FlyString> resolve_generic_family(StringView, u16, u8)
+Optional<Utf16FlyString> resolve_generic_family(StringView, u16, u8)
 {
     // FIXME: fonts.xml names the families of 'sans-serif', 'serif' and 'monospace', but the NDK leaves the names out.
     //        Until then, the font plugin picks them from its own list, in which Android's are.

@@ -98,6 +98,8 @@ private:
     virtual Messages::HubServer::ViewKeepStateForDiscardingResponse view_keep_state_for_discarding(u64 view_id) override;
     virtual void view_restore_state_of_discarded_tab(u64 view_id, u64 discarded_tab_state_id) override;
     virtual void view_decline_discard(u64 view_id) override;
+    virtual Messages::HubServer::ViewUnloadByUserCheckResponse view_unload_by_user_check(u64 view_id) override;
+    virtual void view_unload_by_user(u64 view_id) override;
     virtual void forget_state_of_discarded_tab(u64 discarded_tab_state_id) override;
     virtual Messages::HubServer::ViewHistoryStepAtDeltaResponse view_history_step_at_delta(u64 view_id, i32 delta) override;
     virtual Messages::HubServer::ViewLookUpSelectedTextAtResponse view_look_up_selected_text_at(u64 view_id, Gfx::IntPoint position) override;
@@ -172,7 +174,7 @@ private:
     virtual void view_answer(u64 view_id, u64 answer_id, bool answer) override;
     virtual void view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) override;
     virtual void view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) override;
-    virtual void view_answer_security_key_pin(u64 view_id, u64 answer_id, Optional<String> pin) override;
+    virtual void view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) override;
     virtual void destroy_view(u64 view_id) override;
     virtual void view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) override;
     virtual void view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) override;
@@ -236,7 +238,7 @@ private:
     virtual void view_find_in_page_end(u64 view_id) override;
     virtual void view_report_website_issue(u64 view_id) override;
     virtual void view_request_accessibility_tree(u64 view_id) override;
-    virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action) override;
+    virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value) override;
     virtual void view_clear_node_picker(u64 view_id) override;
     virtual void view_node_picker_hover(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) override;

@@ -502,8 +502,6 @@ enum class ElementOpenFacts : u16 {
 AK_ENUM_BITWISE_OPERATORS(ElementOpenFacts);
 
 static ElementOpenFacts element_open_facts(DOM::Element const&);
-static u32 kind_style_adjustment_facts(DOM::Element const&);
-static u32 kind_construction_facts(DOM::Element const&);
 static u32 open_style_adjustment_facts(DOM::Element const&, ElementOpenFacts);
 static u32 open_construction_facts(DOM::Element const&, ElementOpenFacts, bool is_in_user_agent_shadow_tree);
 
@@ -520,10 +518,11 @@ struct ElementKind {
 
 static ElementKind element_kind_of(DOM::Element const& element)
 {
+    auto kind_facts = DOM::RustFFI::rust_dom_element_kind_facts(&element);
     return ElementKind {
         .name = element.qualified_name_identity(),
-        .adjustment_facts = kind_style_adjustment_facts(element),
-        .construction_facts = kind_construction_facts(element),
+        .adjustment_facts = kind_facts.adjustment_facts,
+        .construction_facts = kind_facts.construction_facts,
         .open_facts = element_open_facts(element),
         .state_questions = SelectorMatching::element_state_questions(element),
         .is_slot = is<HTML::HTMLSlotElement>(element),
@@ -731,8 +730,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
             dom_order_arrivals.append(*element);
             ++element_count;
             if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
-                slot->assign_slottables_if_needed();
-                for (auto const& slottable : slot->assigned_nodes_internal()) {
+                HTML::assign_slottables_if_needed(*slot);
+                for (auto const& slottable : HTML::assigned_nodes_internal(*slot)) {
                     if (auto* assigned = as_if<DOM::Element>(*slottable); assigned && assigned->style_node_id() != no_style_node)
                         slottables_identified_earlier.append(*assigned);
                 }
@@ -792,8 +791,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
                 element->set_style_node_id(identity);
                 style_computer.register_style_node(identity, *element);
                 Layout::publish_table_spans(*element);
-                if (auto* frameset = as_if<HTML::HTMLFrameSetElement>(*element))
-                    frameset->publish_layout_data();
+                if (is<HTML::HTMLFrameSetElement>(*element))
+                    DOM::RustFFI::rust_html_frameset_element_publish_layout_data(element);
                 if (element->is_size_query_container() || element->style_depends_on_size_container_query())
                     element->publish_size_container_query_facts();
             } else {
@@ -1113,7 +1112,9 @@ CSS::ElementBoxKind box_kind_for_layout(DOM::Element const& element)
     //     will not be rendered.
     if (auto const* svg_graphics_element = as_if<SVG::SVGGraphicsElement>(element); svg_graphics_element && !svg_graphics_element->conditional_processing_attributes_evaluate_to_true())
         return CSS::ElementBoxKind::NoBox;
-    return element.box_kind();
+    if (element.local_name() == HTML::TagNames::noscript && element.document().is_scripting_enabled())
+        return CSS::ElementBoxKind::NoBox;
+    return static_cast<CSS::ElementBoxKind>(DOM::RustFFI::rust_dom_element_box_kind(&element));
 }
 
 void record_waiting_children_may_be_revealed(DOM::Element& element)
@@ -1145,8 +1146,9 @@ static void publish_element_selector_features(StyleEngine& style_engine, DOM::El
     auto& custom_states = publication.custom_states();
     auto custom_states_before = custom_states.size();
     if (auto states = element.custom_state_set()) {
-        for (auto const& state : states->states())
+        states->for_each_state([&](Utf16FlyString const& state) {
             custom_states.append(style_engine.intern_atom(state).value());
+        });
     }
     auto custom_state_count = custom_states.size() - custom_states_before;
     // NB: Reading the attribute list also writes a style attribute whose declarations changed since, so that the
@@ -1196,7 +1198,7 @@ static void publish_element_selector_features(StyleEngine& style_engine, DOM::El
 
     u8 heading_level = 0;
     if (has_flag(kind.open_facts, ElementOpenFacts::Heading))
-        heading_level = static_cast<u8>(min(as<HTML::HTMLHeadingElement>(element).heading_level(), 255u));
+        heading_level = static_cast<u8>(min(as<HTML::HTMLElement>(element).computed_heading_level(), 255u));
 
     publication.append_row(element, {
                                         .element = &element,
@@ -1258,154 +1260,42 @@ static bool element_has_presentational_hints_to_publish(DOM::Element const& elem
         && (element.matches_link_pseudo_class() || element.matches_visited_pseudo_class())
         && (element.document().normal_link_color().has_value() || element.document().visited_link_color().has_value() || element.document().active_link_color().has_value()))
         return true;
-    return any_of(element.attribute_list(), [&](auto const& attribute) { return element.is_presentational_hint(attribute.name.as_string()); });
+    return element.has_presentational_hint_attribute();
 }
 
 // The element facts the style computation's box-type transformation and element style adjustments
-// read of the DOM. Mirrors Rust `element_adjustment_fact`.
+// read of the DOM. Mirrors Rust `element_adjustment_fact`, but for the facts that an element's class
+// decides, which Rust/src/dom/element_kind_facts.rs holds.
 enum ElementStyleAdjustmentFact : u32 {
-    IsBr = 1 << 0,
-    IsWbr = 1 << 1,
     DisallowDisplayContents = 1 << 2,
     RewriteInlineFlow = 1 << 3,
-    IsButton = 1 << 4,
-    ForceLineHeightNormal = 1 << 5,
     CheckInputLineHeight = 1 << 6,
     HideAudioWithoutControls = 1 << 7,
-    IsTable = 1 << 8,
     ForcePositionStatic = 1 << 9,
     ForceSymbolDisplayInline = 1 << 10,
-    IsMathML = 1 << 11,
-    IsMathMLMtable = 1 << 12,
-    IsMathMLMtr = 1 << 13,
-    IsMathMLMtd = 1 << 14,
-    IsTh = 1 << 15,
     IsDocumentElement = 1 << 16,
     HasAnimations = 1 << 17,
-    // An SVG graphics element folds its own transform into its SVG container's layout, which the
-    // style engine's damage for the element's record moves reads.
-    IsSvgGraphicsElement = 1 << 18,
     // The element stands for an element-reference pseudo-element of its shadow host, whose style
     // it takes.
     IsShadowHostPseudoElement = 1 << 19,
-    // An HTML <body>. The first one among an HTML <html> root's children propagates its style to the
-    // viewport, which layout and the style engine's damage for the element's record moves read.
-    IsHtmlBodyElement = 1 << 20,
-    // The element types layout tree construction branches on. An element's type is fixed when it is
-    // created, so the store holds these rather than the tree builder asking the DOM for them.
-    IsSvgElement = 1 << 21,
-    IsSvgSwitchElement = 1 << 22,
-    IsSvgContainer = 1 << 23,
-    RequiresSvgContainer = 1 << 24,
-    IsSvgForeignObjectElement = 1 << 25,
-    IsSvgMaskElement = 1 << 26,
-    IsSvgClipPathElement = 1 << 27,
-    IsSvgPatternElement = 1 << 28,
-    // Whether the element is rendered in the top layer. Unlike the type facts above it moves during
+    // Whether the element is rendered in the top layer. Unlike the facts of its class it moves during
     // the element's lifetime, and every move is recorded where the element's flag is set.
     RenderedInTopLayer = 1 << 29,
-    // An HTML <html>, whose first <body> child propagates its overflow to the viewport when it is
-    // the root.
-    IsHtmlHtmlElement = 1 << 30,
-    // An HTML <frameset>, which is the document's body in place of a <body>.
-    IsHtmlFramesetElement = 1u << 31,
 };
 // What a layout row records about the element it is built for at the moment it is allocated, published so that the
-// tree build can read it out of the mirror rather than off the DOM node. Mirrors Rust `element_construction_fact`.
+// tree build can read it out of the mirror rather than off the DOM node. Mirrors Rust `element_construction_fact`, but
+// for the facts that an element's class decides, which Rust/src/dom/element_kind_facts.rs holds.
 enum ElementConstructionFact : u32 {
-    IsHtmlInputElement = 1 << 0,
-    // This and ConstructedAsDocumentElement are also ElementStyleAdjustmentFact bits. A row is built out of this word
-    // alone, so they are published into both rather than read across two.
-    ConstructedAsHtmlHtmlElement = 1 << 1,
     IsInUserAgentShadowTree = 1 << 2,
     UsesButtonLayout = 1 << 3,
     IsEditingHost = 1 << 4,
     IsBody = 1 << 5,
+    // This is also an ElementStyleAdjustmentFact bit. A row is built out of this word alone, so it is published into
+    // both rather than read across two.
     ConstructedAsDocumentElement = 1 << 6,
     IsSvgResourceElement = 1 << 7,
-    IsSvgGeometryElement = 1 << 8,
-    IsHtmlSelectElement = 1 << 9,
-    IsHtmlProgressOrMeterElement = 1 << 10,
-    // The element's default block-start or block-end margin is one a quirks-mode body or table cell ignores where it
-    // collapses into the cell's or the body's own start or end.
-    HasQuirkyBlockStartMargin = 1 << 11,
-    HasQuirkyBlockEndMargin = 1 << 12,
-    // The layout algorithm a MathML element's tag name selects, as a MathMLLayoutKind in these bits.
-    MathMLLayoutKindShift = 16,
-    MathMLLayoutKindMask = 0x1f << MathMLLayoutKindShift,
 };
 
-// The layout algorithm a MathML element's tag name selects when its display is block math or inline math.
-// Mirrors Rust `MathLayoutKind`.
-enum class MathMLLayoutKind : u32 {
-    NotMathML,
-    Mrow,
-    Math,
-    Token,
-    Mo,
-    Mspace,
-    Mfrac,
-    Msqrt,
-    Mroot,
-    Msub,
-    Msup,
-    Msubsup,
-    Munder,
-    Mover,
-    Munderover,
-    Mmultiscripts,
-    Mprescripts,
-    None,
-    Mpadded,
-    Mtext,
-};
-
-static MathMLLayoutKind mathml_layout_kind(DOM::Element const& element)
-{
-    if (element.namespace_uri() != Namespace::MathML)
-        return MathMLLayoutKind::NotMathML;
-    namespace TagNames = MathML::TagNames;
-    auto const& name = element.local_name();
-    if (name == TagNames::math)
-        return MathMLLayoutKind::Math;
-    if (name == TagNames::mtext)
-        return MathMLLayoutKind::Mtext;
-    if (first_is_one_of(name, TagNames::mi, TagNames::mn, TagNames::ms, TagNames::annotation, TagNames::annotation_xml))
-        return MathMLLayoutKind::Token;
-    if (name == TagNames::mo)
-        return MathMLLayoutKind::Mo;
-    if (name == TagNames::mspace)
-        return MathMLLayoutKind::Mspace;
-    if (name == TagNames::mfrac)
-        return MathMLLayoutKind::Mfrac;
-    if (name == TagNames::msqrt)
-        return MathMLLayoutKind::Msqrt;
-    if (name == TagNames::mroot)
-        return MathMLLayoutKind::Mroot;
-    if (name == TagNames::msub)
-        return MathMLLayoutKind::Msub;
-    if (name == TagNames::msup)
-        return MathMLLayoutKind::Msup;
-    if (name == TagNames::msubsup)
-        return MathMLLayoutKind::Msubsup;
-    if (name == TagNames::munder)
-        return MathMLLayoutKind::Munder;
-    if (name == TagNames::mover)
-        return MathMLLayoutKind::Mover;
-    if (name == TagNames::munderover)
-        return MathMLLayoutKind::Munderover;
-    if (name == TagNames::mmultiscripts)
-        return MathMLLayoutKind::Mmultiscripts;
-    if (name == TagNames::mprescripts)
-        return MathMLLayoutKind::Mprescripts;
-    if (name == "none"sv)
-        return MathMLLayoutKind::None;
-    if (name == TagNames::mpadded)
-        return MathMLLayoutKind::Mpadded;
-    // https://w3c.github.io/mathml-core/#new-display-math-value
-    // Unknown MathML elements behave the same as the <mrow> element.
-    return MathMLLayoutKind::Mrow;
-}
 static ElementOpenFacts element_open_facts(DOM::Element const& element)
 {
     bool is_html_element = element.namespace_uri() == Namespace::HTML;
@@ -1432,52 +1322,6 @@ static ElementOpenFacts element_open_facts(DOM::Element const& element)
     set(is_body || is_input || element.publishes_presentational_hints_on_arrival() || element.supports_dimension_attributes()
             || (is_html_element && first_is_one_of(local_name, HTML::TagNames::td, HTML::TagNames::th, HTML::TagNames::img)),
         ElementOpenFacts::PresentationalHints);
-    return facts;
-}
-
-// The box-type adjustment facts every element of a name shares.
-static u32 kind_box_type_adjustment_facts(DOM::Element const& element)
-{
-    bool is_html_element = element.namespace_uri() == Namespace::HTML;
-    bool is_svg_element = element.namespace_uri() == Namespace::SVG;
-    bool is_mathml_element = element.namespace_uri() == Namespace::MathML;
-    auto local_name = element.local_name();
-
-    bool display_contents_computes_to_none = false;
-
-    // https://drafts.csswg.org/css-display-3/#unbox-svg
-    // - All other SVG container elements that are also renderable elements
-    // - SVG text content child elements
-    // - <use>
-    //     display: contents strips the element from the formatting tree, and hoists its contents up to display in its
-    //     place. These contents include the shadow-DOM content for use.
-    // - any other SVG elements
-    //     display: contents computes to display: none.
-    display_contents_computes_to_none |= is_svg_element
-        && !first_is_one_of(local_name, "a"sv, "g"sv, "svg"sv, "switch"sv, "textPath"sv, "tspan"sv, "use"sv);
-
-    // https://drafts.csswg.org/css-display-3/#unbox-mathml
-    // For all MathML elements, display: contents computes to display: none.
-    display_contents_computes_to_none |= is_mathml_element;
-
-    u32 facts = 0;
-    auto set = [&](bool condition, ElementStyleAdjustmentFact fact) {
-        if (condition)
-            facts |= fact;
-    };
-    set(is<HTML::HTMLBRElement>(element), ElementStyleAdjustmentFact::IsBr);
-    set(is_html_element && local_name == HTML::TagNames::wbr, ElementStyleAdjustmentFact::IsWbr);
-    set(display_contents_computes_to_none || (is_html_element && first_is_one_of(local_name, HTML::TagNames::textarea, HTML::TagNames::audio, HTML::TagNames::video, HTML::TagNames::canvas, HTML::TagNames::object, HTML::TagNames::iframe, HTML::TagNames::progress, HTML::TagNames::embed, HTML::TagNames::frame, HTML::TagNames::meter, HTML::TagNames::frameset, HTML::TagNames::img)), ElementStyleAdjustmentFact::DisallowDisplayContents);
-    set(is_html_element && first_is_one_of(local_name, HTML::TagNames::textarea, HTML::TagNames::audio, HTML::TagNames::video, HTML::TagNames::select), ElementStyleAdjustmentFact::RewriteInlineFlow);
-    set(is_html_element && local_name == HTML::TagNames::button, ElementStyleAdjustmentFact::IsButton);
-    set(is_html_element && local_name == HTML::TagNames::select, ElementStyleAdjustmentFact::ForceLineHeightNormal);
-    set(is_html_element && local_name == HTML::TagNames::table, ElementStyleAdjustmentFact::IsTable);
-    set(is_svg_element && local_name != "svg"sv, ElementStyleAdjustmentFact::ForcePositionStatic);
-    set(is_mathml_element, ElementStyleAdjustmentFact::IsMathML);
-    set(is_mathml_element && local_name == MathML::TagNames::mtable, ElementStyleAdjustmentFact::IsMathMLMtable);
-    set(local_name.equals_ignoring_ascii_case("mtr"sv), ElementStyleAdjustmentFact::IsMathMLMtr);
-    set(local_name.equals_ignoring_ascii_case("mtd"sv), ElementStyleAdjustmentFact::IsMathMLMtd);
-    set(is_html_element && local_name.equals_ignoring_ascii_case(HTML::TagNames::th), ElementStyleAdjustmentFact::IsTh);
     return facts;
 }
 
@@ -1539,39 +1383,7 @@ static u32 open_box_type_adjustment_facts(DOM::Element const& element, ElementOp
 
 u32 element_box_type_adjustment_facts(DOM::Element const& element)
 {
-    return kind_box_type_adjustment_facts(element) | open_box_type_adjustment_facts(element, element_open_facts(element));
-}
-
-// The construction facts every element of a name shares.
-static u32 kind_construction_facts(DOM::Element const& element)
-{
-    u32 facts = 0;
-    auto set = [&](bool condition, ElementConstructionFact fact) {
-        if (condition)
-            facts |= fact;
-    };
-    auto const* html_element = as_if<HTML::HTMLElement>(element);
-    auto is_input = is<HTML::HTMLInputElement>(element);
-    set(is_input, ElementConstructionFact::IsHtmlInputElement);
-    set(element.is_html_html_element(), ElementConstructionFact::ConstructedAsHtmlHtmlElement);
-    set(!is_input && html_element && html_element->uses_button_layout(), ElementConstructionFact::UsesButtonLayout);
-    set(element.is_svg_geometry_element(), ElementConstructionFact::IsSvgGeometryElement);
-    set(is<HTML::HTMLSelectElement>(element), ElementConstructionFact::IsHtmlSelectElement);
-    set(is<HTML::HTMLProgressElement>(element) || is<HTML::HTMLMeterElement>(element), ElementConstructionFact::IsHtmlProgressOrMeterElement);
-    // https://html.spec.whatwg.org/multipage/rendering.html#concept-rendering-elements-with-margins
-    // The elements with default margins are the following elements: blockquote, dir, dl, h1, h2, h3, h4, h5, h6,
-    // listing, menu, ol, p, plaintext, pre, ul, xmp.
-    // AD-HOC: Only the block-end margins of p, and of the elements laid out as preformatted text, are quirky. See
-    //         https://github.com/whatwg/html/issues/10296.
-    if (html_element) {
-        auto const& local_name = element.local_name();
-        set(first_is_one_of(local_name, HTML::TagNames::blockquote, HTML::TagNames::dir, HTML::TagNames::dl, HTML::TagNames::h1, HTML::TagNames::h2, HTML::TagNames::h3, HTML::TagNames::h4, HTML::TagNames::h5, HTML::TagNames::h6, HTML::TagNames::listing, HTML::TagNames::menu, HTML::TagNames::ol, HTML::TagNames::p, HTML::TagNames::plaintext, HTML::TagNames::pre, HTML::TagNames::ul, HTML::TagNames::xmp),
-            ElementConstructionFact::HasQuirkyBlockStartMargin);
-        set(first_is_one_of(local_name, HTML::TagNames::listing, HTML::TagNames::p, HTML::TagNames::plaintext, HTML::TagNames::pre, HTML::TagNames::xmp),
-            ElementConstructionFact::HasQuirkyBlockEndMargin);
-    }
-    facts |= to_underlying(mathml_layout_kind(element)) << ElementConstructionFact::MathMLLayoutKindShift;
-    return facts;
+    return DOM::RustFFI::rust_dom_element_kind_facts(&element).box_type_adjustment_facts | open_box_type_adjustment_facts(element, element_open_facts(element));
 }
 
 // The construction facts that hang on the element itself or on where it stands.
@@ -1595,34 +1407,7 @@ static u32 open_construction_facts(DOM::Element const& element, ElementOpenFacts
 static u32 element_construction_facts(DOM::Element const& element)
 {
     auto shadow_root = element.containing_shadow_root();
-    return kind_construction_facts(element) | open_construction_facts(element, element_open_facts(element), shadow_root && shadow_root->is_user_agent_internal());
-}
-
-// The style adjustment facts every element of a name shares.
-static u32 kind_style_adjustment_facts(DOM::Element const& element)
-{
-    auto facts = kind_box_type_adjustment_facts(element);
-    auto set = [&](bool condition, ElementStyleAdjustmentFact fact) {
-        if (condition)
-            facts |= fact;
-    };
-    set(element.is_html_html_element(), ElementStyleAdjustmentFact::IsHtmlHtmlElement);
-    set(is<HTML::HTMLBodyElement>(element), ElementStyleAdjustmentFact::IsHtmlBodyElement);
-    if (is<SVG::SVGElement>(element)) {
-        facts |= ElementStyleAdjustmentFact::IsSvgElement;
-        set(is<SVG::SVGGraphicsElement>(element), ElementStyleAdjustmentFact::IsSvgGraphicsElement);
-        set(is<SVG::SVGSwitchElement>(element), ElementStyleAdjustmentFact::IsSvgSwitchElement);
-        // NB: An <svg> element is the container every other SVG element requires.
-        auto is_svg_svg_element = element.is_svg_svg_element();
-        set(is_svg_svg_element, ElementStyleAdjustmentFact::IsSvgContainer);
-        set(!is_svg_svg_element, ElementStyleAdjustmentFact::RequiresSvgContainer);
-        set(element.is_svg_foreign_object_element(), ElementStyleAdjustmentFact::IsSvgForeignObjectElement);
-        set(is<SVG::SVGMaskElement>(element), ElementStyleAdjustmentFact::IsSvgMaskElement);
-        set(is<SVG::SVGClipPathElement>(element), ElementStyleAdjustmentFact::IsSvgClipPathElement);
-        set(is<SVG::SVGPatternElement>(element), ElementStyleAdjustmentFact::IsSvgPatternElement);
-    }
-    set(is<HTML::HTMLFrameSetElement>(element), ElementStyleAdjustmentFact::IsHtmlFramesetElement);
-    return facts;
+    return DOM::RustFFI::rust_dom_element_kind_facts(&element).construction_facts | open_construction_facts(element, element_open_facts(element), shadow_root && shadow_root->is_user_agent_internal());
 }
 
 // The style adjustment facts that hang on the element itself or on where it stands.
@@ -1644,7 +1429,7 @@ static u32 open_style_adjustment_facts(DOM::Element const& element, ElementOpenF
 
 static u32 element_style_adjustment_facts(DOM::Element const& element)
 {
-    return kind_style_adjustment_facts(element) | open_style_adjustment_facts(element, element_open_facts(element));
+    return DOM::RustFFI::rust_dom_element_kind_facts(&element).adjustment_facts | open_style_adjustment_facts(element, element_open_facts(element));
 }
 
 void record_element_adjustment_facts(DOM::Element& element)
@@ -1769,7 +1554,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
             break;
         }
         auto number_size = input->number_input_size_in_characters();
-        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value());
+        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value(), input->should_apply_middle_ellipsis());
         return;
     }
     if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {
@@ -2029,7 +1814,7 @@ void record_slot_assignment_changed(HTML::HTMLSlotElement& slot)
     if (slot.style_node_id() == no_style_node || !slot.document().style_engine_tracks_tree())
         return;
 
-    auto const& assigned = slot.assigned_nodes_internal();
+    auto const& assigned = HTML::assigned_nodes_internal(slot);
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(assigned.size());
     for (auto const& slottable : assigned) {
@@ -2052,14 +1837,15 @@ void record_top_layer_changed(DOM::Document& document)
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(members.size());
     auto& style_engine = document.style_computer().style_engine();
-    for (auto const& member : members) {
-        if (member->style_node_id() != no_style_node) {
-            identities.unchecked_append(member->style_node_id());
+    for (auto const& node : members) {
+        auto& member = as<DOM::Element>(*node);
+        if (member.style_node_id() != no_style_node) {
+            identities.unchecked_append(member.style_node_id());
             continue;
         }
         // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
-        if (member->is_connected())
-            release_waiting_children_holding(*member, style_engine);
+        if (member.is_connected())
+            release_waiting_children_holding(member, style_engine);
     }
     StyleEngineFFI::style_engine_set_top_layer_elements(document.style_computer().style_engine().host(), identities.span());
 }
@@ -2077,7 +1863,7 @@ static void republish_assigned_slots_of(ReadonlySpan<GC::Ref<DOM::Node>> nodes)
     };
     for (auto const& node : nodes) {
         if (auto slot = DOM::assigned_slot_for_node(node)) {
-            slot->assign_slottables_if_needed();
+            HTML::assign_slottables_if_needed(*slot);
             add_slot(*slot);
         }
         if (auto* slot = as_if<HTML::HTMLSlotElement>(*node))
@@ -2099,8 +1885,8 @@ static void record_element_disconnecting(DOM::Element& element, StyleEngine::Pre
     // old slot by then. If another slot takes over, the ordinary assignment path publishes the
     // subsequent arrival.
     if (auto* slot = as_if<HTML::HTMLSlotElement>(element)) {
-        slot->assign_slottables_if_needed();
-        for (auto const& slottable : slot->assigned_nodes_internal()) {
+        HTML::assign_slottables_if_needed(*slot);
+        for (auto const& slottable : HTML::assigned_nodes_internal(*slot)) {
             auto* assigned_element = as_if<DOM::Element>(*slottable);
             if (!assigned_element || assigned_element->style_node_id() == no_style_node)
                 continue;
@@ -2148,8 +1934,6 @@ static void record_element_heading_level(DOM::Element& element)
         return;
 
     auto const* heading = as_if<HTML::HTMLHeadingElement>(element);
-    // Attribute invalidation runs before the document tree version is bumped, so the DOM-facing
-    // heading_level() cache can still hold the value from before a headingoffset mutation.
     auto level = heading ? heading->computed_heading_level() : 0;
     StyleEngineFFI::style_engine_set_element_heading_level(style_engine->host(), element.style_node_id(), static_cast<u8>(min(level, 255u)));
 }
@@ -2205,8 +1989,9 @@ void record_element_custom_states_changed(DOM::Element& element)
 
     Vector<StyleAtomID> atoms;
     if (auto states = element.custom_state_set()) {
-        for (auto const& state : states->states())
+        states->for_each_state([&](Utf16FlyString const& state) {
             atoms.append(style_engine->intern_atom(state));
+        });
     }
     StyleEngineFFI::style_engine_set_element_custom_states(style_engine->host(), element.style_node_id(), atoms);
 }
@@ -2315,7 +2100,7 @@ static void record_element_inline_style_properties(DOM::Element& element)
 
 // The hints an element's attributes map to, published at its arrival, wherever what they are mapped
 // from moves, and from where the cascade collects them.
-bool record_element_presentational_hint_properties(DOM::Element& element, ReadonlySpan<StyleProperty> hints)
+bool record_element_presentational_hint_properties(DOM::Element& element, ReadonlySpan<PresentationalHint> hints)
 {
     auto* style_engine = style_engine_for_published(element);
     if (!style_engine)
@@ -2510,7 +2295,12 @@ static void publish_layer_order_for_sheet(StyleSheetState const& sheet, DOM::Doc
     });
 }
 
-static void compile_rules_into(RuleCompilationContext const& context, StyleSheetState const& sheet, u64 rule_identity = 0, Parser::ValueParserFFI::NativeCompilationPurpose purpose = Parser::ValueParserFFI::NativeCompilationPurpose::Rules)
+enum class MayNameLayers : u8 {
+    No,
+    Yes,
+};
+
+static void compile_rules_into(RuleCompilationContext const& context, StyleSheetState const& sheet, u64 rule_identity = 0, Parser::ValueParserFFI::NativeCompilationPurpose purpose = Parser::ValueParserFFI::NativeCompilationPurpose::Rules, MayNameLayers may_name_layers = MayNameLayers::Yes)
 {
     Parser::ValueParserFFI::NativeStylePublication publication {
         .host = context.style_engine.host(),
@@ -2532,7 +2322,9 @@ static void compile_rules_into(RuleCompilationContext const& context, StyleSheet
         return true;
     };
     visit_compilation(sheet, rule_identity, *context.document, purpose, visit, publication);
-    if (purpose == Parser::ValueParserFFI::NativeCompilationPurpose::Rules)
+    // OPTIMIZATION: The layer order is made from every rule of every sheet of the scope. Rules that name no layer
+    //               leave it as it is.
+    if (purpose == Parser::ValueParserFFI::NativeCompilationPurpose::Rules && may_name_layers == MayNameLayers::Yes)
         publish_layer_order_for_sheet(sheet, *context.document);
 }
 
@@ -2711,7 +2503,7 @@ bool stop_sharing_compiled_style_sheet(StyleSheetState& sheet)
 
 // A rule arrived in one document's engine. Compile it, and everything it brings with it, into the
 // position it holds there.
-static void record_style_rule_inserted_in(u64 identity, bool changes_environment, StyleSheetState& sheet, DOM::Document& document)
+static void record_style_rule_inserted_in(u64 identity, bool changes_environment, MayNameLayers may_name_layers, StyleSheetState& sheet, DOM::Document& document)
 {
     document.flush_deferred_style_change_event();
     auto& style_computer = document.style_computer();
@@ -2729,7 +2521,7 @@ static void record_style_rule_inserted_in(u64 identity, bool changes_environment
         document,
         style_computer
     };
-    compile_rules_into(context, sheet, identity);
+    compile_rules_into(context, sheet, identity, Parser::ValueParserFFI::NativeCompilationPurpose::Rules, may_name_layers);
 }
 
 // A rule arrived. Compile it, and everything it brings with it, into the position it holds.
@@ -2739,24 +2531,25 @@ void record_style_rule_inserted(CSSRule& rule)
         record_style_rule_inserted(rule.native_rule(), *source_sheet);
 }
 
-static void record_style_rule_inserted(u64 identity, bool changes_environment, StyleSheetState& source_sheet)
+static void record_style_rule_inserted(u64 identity, bool changes_environment, MayNameLayers may_name_layers, StyleSheetState& source_sheet)
 {
     auto* sheet = owning_compiled_sheet(&source_sheet);
     if (!sheet || stop_sharing_compiled_style_sheet(*sheet))
         return;
     for_each_document_with_engine_copy(*sheet, [&](DOM::Document& document) {
-        record_style_rule_inserted_in(identity, changes_environment, *sheet, document);
+        record_style_rule_inserted_in(identity, changes_environment, may_name_layers, *sheet, document);
     });
 }
 
 void record_style_rule_inserted(RustRule const& rule, StyleSheetState& source_sheet)
 {
-    record_style_rule_inserted(rule.identity(), rule_change_needs_style_environment_bump(rule), source_sheet);
+    auto may_name_layers = rule.is_style_rule_without_child_rules() ? MayNameLayers::No : MayNameLayers::Yes;
+    record_style_rule_inserted(rule.identity(), rule_change_needs_style_environment_bump(rule), may_name_layers, source_sheet);
 }
 
 void record_imported_style_sheet_loaded(u64 import_rule_identity, StyleSheetState& source_sheet)
 {
-    record_style_rule_inserted(import_rule_identity, true, source_sheet);
+    record_style_rule_inserted(import_rule_identity, true, MayNameLayers::Yes, source_sheet);
 }
 
 // A rule left. Retire the identities it compiled into, so nothing it decided keeps deciding.
@@ -3298,8 +3091,8 @@ void record_element_attribute_changed(DOM::Element& element, Utf16FlyString cons
         || (is<HTML::HTMLInputElement>(element) && first_is_one_of(name, HTML::AttributeNames::size, HTML::AttributeNames::type, HTML::AttributeNames::min, HTML::AttributeNames::max, HTML::AttributeNames::step))
         || (is<HTML::HTMLCanvasElement>(element) && (name == HTML::AttributeNames::width || name == HTML::AttributeNames::height)))
         record_element_replaced_content_input(element);
-    // A table's border attribute moves its cells' border hints.
-    if (name == HTML::AttributeNames::border && is<HTML::HTMLTableElement>(element)) {
+    // A table's border and cellpadding attributes move its cells' border and padding hints.
+    if ((name == HTML::AttributeNames::border || name == HTML::AttributeNames::cellpadding) && is<HTML::HTMLTableElement>(element)) {
         element.for_each_in_subtree_of_type<HTML::HTMLTableCellElement>([](auto& cell) {
             republish_presentational_hints(cell);
             return TraversalDecision::Continue;

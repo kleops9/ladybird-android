@@ -4,15 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Engine/EngineCommand.h>
+#include <LibFetch/Fetch/Engine/EngineEvent.h>
+#include <LibFetch/Fetch/Engine/FetchExecutor.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibGC/Heap.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/VM.h>
-#include <LibWeb/Fetch/Engine/EngineCommand.h>
-#include <LibWeb/Fetch/Engine/EngineEvent.h>
-#include <LibWeb/Fetch/Engine/FetchExecutor.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -56,7 +56,6 @@ void FetchController::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_report_timing_steps);
     if (m_awaited_end_of_body.has_value())
         visitor.visit(m_awaited_end_of_body->steps);
-    visitor.visit(m_next_manual_redirect_steps);
     visitor.visit(m_algorithms);
     visitor.visit(m_task_destination);
     visitor.visit(m_page);
@@ -67,6 +66,7 @@ void FetchController::finalize()
 {
     // A discarded response can leave an ongoing controller without a stop or end-of-body task.
     end_rendering_pending_operation(this);
+    WebDriver::BiDi::network_fetch_finalized(*this);
     Base::finalize();
     if (m_registry)
         m_registry->remove({}, m_token);
@@ -92,11 +92,6 @@ void FetchController::retarget(TaskDestination task_destination, Engine::BodyInt
     m_control_block->set_body_intent(body_intent);
 }
 
-NonnullRefPtr<NetworkObservation> FetchController::cors_preflight_network_observation(Engine::CorsPreflightId cors_preflight_id)
-{
-    return m_cors_preflight_network_observations.ensure(cors_preflight_id, [] { return NetworkObservation::create(); });
-}
-
 NonnullRefPtr<Request> FetchController::request() const
 {
     VERIFY(m_request);
@@ -120,11 +115,6 @@ void FetchController::set_report_timing_steps(GC::Ref<GC::Function<void(JS::Obje
     m_report_timing_steps = report_timing_steps;
 }
 
-void FetchController::set_next_manual_redirect_steps(GC::Ref<GC::Function<void()>> next_manual_redirect_steps)
-{
-    m_next_manual_redirect_steps = next_manual_redirect_steps;
-}
-
 // https://fetch.spec.whatwg.org/#finalize-and-report-timing
 void FetchController::report_timing(JS::Object& global) const
 {
@@ -133,31 +123,6 @@ void FetchController::report_timing(JS::Object& global) const
 
     // 2. Call this’s report timing steps with global.
     m_report_timing_steps->function()(global);
-}
-
-// https://fetch.spec.whatwg.org/#fetch-controller-process-the-next-manual-redirect
-void FetchController::process_next_manual_redirect() const
-{
-    // 1. Assert: controller’s next manual redirect steps are not null.
-    VERIFY(m_next_manual_redirect_steps);
-
-    // 2. Call controller’s next manual redirect steps.
-    m_next_manual_redirect_steps->function()();
-}
-
-void FetchController::resolve_redirect(Engine::Command::ResolveRedirect::Resolution resolution)
-{
-    auto continuation_id = exchange(m_redirect_continuation_id, {});
-    if (!continuation_id.has_value())
-        return;
-
-    VERIFY(m_started_fetch.has_value());
-    Engine::Command::ResolveRedirect resolve {
-        .fetch_id = m_started_fetch->fetch_id,
-        .continuation_id = *continuation_id,
-        .resolution = move(resolution),
-    };
-    m_started_fetch->fetch_executor->post(move(resolve));
 }
 
 void FetchController::resolve_network_interception(Engine::ContinuationId continuation_id, Engine::NetworkDecision decision)

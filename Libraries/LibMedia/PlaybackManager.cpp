@@ -92,6 +92,8 @@ DecoderErrorOr<void> PlaybackManager::prepare_playback_from_demuxer(WeakPlayback
     main_thread_event_loop.deferred_invoke([self, demuxer, video_tracks = move(supported_video_tracks), video_track_datas = move(supported_video_track_datas), preferred_video_track, audio_tracks = move(supported_audio_tracks), audio_track_datas = move(supported_audio_track_datas), preferred_audio_track, duration, start_time_realtime, earliest_possible_position, promise = move(promise)] mutable {
         if (!self)
             return;
+        if (!self->finish_media_source_addition(*promise))
+            return;
 
         for (auto const& existing_track : self->m_video_tracks) {
             if (video_tracks.contains_slow(existing_track)) {
@@ -110,6 +112,12 @@ DecoderErrorOr<void> PlaybackManager::prepare_playback_from_demuxer(WeakPlayback
         auto first_new_audio_index = self->m_audio_tracks.size();
 
         self->m_video_tracks.extend(move(video_tracks));
+        if (self->m_debug_info_reporter) {
+            for (auto const& track_data : video_track_datas)
+                track_data.producer->set_reports_debug_info(true);
+            for (auto const& track_data : audio_track_datas)
+                track_data.producer->set_reports_debug_info(true);
+        }
         self->m_video_track_datas.extend(move(video_track_datas));
         self->m_audio_tracks.extend(move(audio_tracks));
         self->m_audio_track_datas.extend(move(audio_track_datas));
@@ -161,6 +169,7 @@ DecoderErrorOr<void> PlaybackManager::prepare_playback_from_demuxer(WeakPlayback
                 if (!self)
                     return;
                 dbgln("Audio output initialization failed with error: {}", error);
+                self->m_audio_disabled_reason = MUST(String::formatted("{}", error));
                 self->disable_audio();
             };
             if (self->m_started)
@@ -219,8 +228,15 @@ void PlaybackManager::reject_media_source(WeakPlaybackManager self, NonnullRefPt
     main_thread_event_loop.deferred_invoke([self = move(self), promise = move(promise), error = move(error)] mutable {
         if (!self)
             return;
+        if (!self->finish_media_source_addition(*promise))
+            return;
         promise->reject(move(error));
     });
+}
+
+bool PlaybackManager::finish_media_source_addition(AddMediaSourcePromise const& promise)
+{
+    return m_media_sources_being_added.remove_first_matching([&](auto const& source) { return source.promise == &promise; });
 }
 
 NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media_source(NonnullRefPtr<MediaStream> const& stream)
@@ -228,6 +244,7 @@ NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media
     auto self = weak();
     auto& main_thread_event_loop = Core::EventLoop::current();
     auto promise = AddMediaSourcePromise::construct();
+    m_media_sources_being_added.append({ .promise = promise.ptr(), .demuxer = nullptr });
 
     // The promise's reference count is not atomic, so it must only be moved to and from the thread.
     auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), stream, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
@@ -252,6 +269,7 @@ NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media
     auto self = weak();
     auto& main_thread_event_loop = Core::EventLoop::current();
     auto promise = AddMediaSourcePromise::construct();
+    m_media_sources_being_added.append({ .promise = promise.ptr(), .demuxer = demuxer });
 
     // The promise's reference count is not atomic, so it must only be moved to and from the thread.
     auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), demuxer, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
@@ -263,6 +281,55 @@ NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media
     thread->start();
     thread->detach();
     return promise;
+}
+
+void PlaybackManager::remove_media_source(Demuxer const& demuxer)
+{
+    m_live_sources.remove_all_matching([&](auto const& live_source) { return live_source.ptr() == &demuxer; });
+
+    auto was_being_added = m_media_sources_being_added.remove_first_matching([&](auto const& source) { return source.demuxer.ptr() == &demuxer; });
+    if (was_being_added)
+        return;
+
+    auto demuxer_index = m_demuxers.find_first_index_if([&](auto const& added_demuxer) { return added_demuxer.ptr() == &demuxer; });
+    if (!demuxer_index.has_value())
+        return;
+
+    for (auto const& track_data : m_audio_track_datas) {
+        if (track_data.demuxer.ptr() == &demuxer && track_data.enabled)
+            disable_an_audio_track(track_data.track);
+    }
+    for (auto const& track_data : m_video_track_datas) {
+        if (track_data.demuxer.ptr() == &demuxer && track_data.handle.has_value())
+            disable_video_sink_by_handle(track_data.handle.value());
+    }
+
+    auto remove_track = [&](auto& tracks, auto& preferred_track, auto const& track_data) {
+        track_data.producer->set_error_handler(nullptr);
+        track_data.producer->set_read_unblocked_handler(nullptr);
+        tracks.remove_first_matching([&](auto const& track) { return track == track_data.track; });
+        if (preferred_track == track_data.track)
+            preferred_track = {};
+    };
+    m_audio_track_datas.remove_all_matching([&](auto const& track_data) {
+        if (track_data.demuxer.ptr() != &demuxer)
+            return false;
+        remove_track(m_audio_tracks, m_preferred_audio_track, track_data);
+        return true;
+    });
+    m_video_track_datas.remove_all_matching([&](auto const& track_data) {
+        if (track_data.demuxer.ptr() != &demuxer)
+            return false;
+        remove_track(m_video_tracks, m_preferred_video_track, track_data);
+        return true;
+    });
+
+    m_demuxers[demuxer_index.value()]->set_scan_state_change_handler(nullptr);
+    m_demuxers.remove(demuxer_index.value());
+
+    update_duration_from_scan_states();
+    update_pipeline_state();
+    dispatch_buffered_ranges_change();
 }
 
 WeakPlaybackManager PlaybackManager::weak()
@@ -516,6 +583,53 @@ void PlaybackManager::set_clock(NonnullRefPtr<MediaClock> const& clock)
     clock->set_playback_rate(m_playback_rate);
     if (is_playing())
         clock->resume();
+}
+
+void PlaybackManager::set_debug_info_reporter(DebugInfoReporter reporter)
+{
+    m_debug_info_reporter = move(reporter);
+    auto reports = static_cast<bool>(m_debug_info_reporter);
+    for (auto const& track_data : m_video_track_datas)
+        track_data.producer->set_reports_debug_info(reports);
+    for (auto const& track_data : m_audio_track_datas)
+        track_data.producer->set_reports_debug_info(reports);
+
+    if (!reports) {
+        m_debug_info_timer = nullptr;
+        return;
+    }
+    if (m_debug_info_timer)
+        return;
+    static constexpr auto debug_info_interval = AK::Duration::from_milliseconds(500);
+    m_debug_info_timer = Core::Timer::create_repeating(debug_info_interval, [self = weak()] {
+        if (self && self->m_debug_info_reporter)
+            self->m_debug_info_reporter(self->debug_info());
+    });
+    m_debug_info_timer->start();
+    m_debug_info_reporter(debug_info());
+}
+
+PlaybackDebugInfo PlaybackManager::debug_info() const
+{
+    PlaybackDebugInfo info;
+    Vector<Demuxer const*> demuxers_of_info;
+    auto info_of_demuxer = [&](Demuxer const& demuxer) -> DemuxerDebugInfo& {
+        if (auto index = demuxers_of_info.find_first_index(&demuxer); index.has_value())
+            return info.demuxers[*index];
+        demuxers_of_info.append(&demuxer);
+        info.demuxers.append({ demuxer.name(), demuxer.scan_state(), {}, {} });
+        return info.demuxers.last();
+    };
+    for (auto const& track_data : m_video_track_datas)
+        info_of_demuxer(track_data.demuxer).video_tracks.append(track_data.producer->debug_info());
+    for (auto const& track_data : m_audio_track_datas)
+        info_of_demuxer(track_data.demuxer).audio_tracks.append(track_data.producer->debug_info());
+
+    if (m_audio_sink != nullptr)
+        info.audio_output = m_audio_sink->debug_info();
+    else if (m_audio_disabled_reason.has_value() && !m_audio_track_datas.is_empty())
+        info.audio_output = AudioOutputDebugInfo { {}, {}, m_audio_disabled_reason };
+    return info;
 }
 
 void PlaybackManager::disable_audio()

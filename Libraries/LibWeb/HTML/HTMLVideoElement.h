@@ -96,12 +96,9 @@ private:
     virtual bool is_shown_elsewhere() const override;
     virtual HTMLMediaElement& media_element_for_controls() override;
 
-    virtual CSS::ElementBoxKind box_kind() const override;
-
     WebIDL::ExceptionOr<void> determine_element_poster_frame(Optional<Utf16String> const& poster);
     void run_disable_picture_in_picture_steps();
 
-    GC::Ptr<HTML::VideoTrack> m_video_track;
     VideoFrame m_current_frame;
     Optional<Gfx::DecodedImageFrame> m_poster_frame;
 

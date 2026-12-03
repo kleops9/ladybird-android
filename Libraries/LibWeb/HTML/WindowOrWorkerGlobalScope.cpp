@@ -16,6 +16,7 @@
 #include <AK/Vector.h>
 #include <LibCompositing/CanvasColorSpace.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
@@ -36,7 +37,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
 #include <LibWeb/Fetch/BindingsGlue.h>
-#include <LibWeb/Fetch/FetchMethod.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -62,7 +62,6 @@
 #include <LibWeb/IndexedDB/IDBFactory.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/LargestContentfulPaint/LargestContentfulPaint.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/PaintTiming/PerformancePaintTiming.h>
@@ -1091,16 +1090,6 @@ void WindowOrWorkerGlobalScopeMixin::close_all_idb_connections()
     IndexedDB::close_all_database_connections(relevant_realm(*this));
 }
 
-void WindowOrWorkerGlobalScopeMixin::register_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.append(web_socket);
-}
-
-void WindowOrWorkerGlobalScopeMixin::unregister_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.remove(web_socket);
-}
-
 void WindowOrWorkerGlobalScopeMixin::set_has_pending_activity(DOM::EventTarget& object, bool has_pending_activity)
 {
     if (has_pending_activity)
@@ -1114,16 +1103,15 @@ bool WindowOrWorkerGlobalScopeMixin::has_pending_activity(DOM::EventTarget const
     return m_objects_with_pending_activity.contains(const_cast<DOM::EventTarget&>(object));
 }
 
+// Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
+extern "C" bool web_web_socket_make_disappear_all(JSVM*, void* realm);
+
 WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeMixin::make_disappear_all_web_sockets()
 {
-    auto affected_any_web_sockets = AffectedAnyWebSockets::No;
-
-    for (auto& web_socket : m_registered_web_sockets) {
-        web_socket.make_disappear();
-        affected_any_web_sockets = AffectedAnyWebSockets::Yes;
-    }
-
-    return affected_any_web_sockets;
+    // NB: The WebSockets of the realm are in Rust, which makes them disappear.
+    if (web_web_socket_make_disappear_all(JS::HostABI::vm_to_abi(JS::VM::the()), &relevant_realm(*this)))
+        return AffectedAnyWebSockets::Yes;
+    return AffectedAnyWebSockets::No;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
@@ -1481,7 +1469,7 @@ GC::Ref<Crypto::Crypto> WindowOrWorkerGlobalScopeMixin::crypto()
 GC::Ref<ServiceWorker::CacheStorage> WindowOrWorkerGlobalScopeMixin::caches()
 {
     if (!m_cache_storage)
-        m_cache_storage = GC::Heap::the().allocate<ServiceWorker::CacheStorage>();
+        m_cache_storage = ServiceWorker::CacheStorage::create();
     return GC::Ref { *m_cache_storage };
 }
 
@@ -1543,16 +1531,6 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(EnvironmentSe
     auto origin = settings.creation_url.origin();
     auto top_level_origin = settings.top_level_origin.value_or(origin);
     return current_loader_config()->config.exposes_experimental_interface(top_level_origin, origin, name);
-}
-
-}
-
-namespace Web::Bindings {
-
-WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> fetch(JS::Realm& realm, HTML::WindowOrWorkerGlobalScopeMixin& global_scope, Fetch::RequestInfo const& input, RequestInit const& init)
-{
-    (void)global_scope;
-    return Fetch::fetch(realm, input, init);
 }
 
 }

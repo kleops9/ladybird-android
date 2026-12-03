@@ -25,7 +25,6 @@ use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::prefix::EventTargetPrefix;
 use super::range::RangeCore;
-use super::traversal::{NodeIteratorCore, TreeWalkerCore};
 
 /// The start of the cell a GC::Member names, or none for null.
 #[inline(always)]
@@ -79,6 +78,34 @@ macro_rules! fields_without_cells {
 
 pub(super) use fields_without_cells;
 pub(super) use member_fields;
+
+/// A field that holds a GC-allocated wrappable that is no node, such as a DOMTokenList, or null, laid out as C++'s
+/// GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
+#[repr(transparent)]
+pub(crate) struct WrappableMember(core::cell::Cell<u32>);
+
+member_fields!(WrappableMember);
+
+impl WrappableMember {
+    #[inline(always)]
+    pub(crate) const fn null() -> Self {
+        Self(core::cell::Cell::new(0))
+    }
+
+    /// The start of the cell the field holds, if any.
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<NonNull<c_void>> {
+        member_cell_address(self.0.get())
+    }
+
+    /// Stores the cell that starts at `cell`, as GC::Member's assignment does, through the write barrier hook.
+    #[inline(always)]
+    pub(crate) fn set(&self, cell: NonNull<c_void>) {
+        let compressed = libgc_api::member::compress(heap_region_base(), cell.as_ptr().expose_provenance());
+        libgc_api::member::write_barrier(self.0.as_ptr(), compressed);
+        self.0.set(compressed);
+    }
+}
 
 /// Traces the fields Rust defines of the event target `cell` that is no node: those of its EventTargetPrefix. Every
 /// node is an object Rust defines, whose trace traces its prefixes before it calls into the C++ visit_edges() that calls
@@ -135,28 +162,6 @@ pub unsafe extern "C" fn rust_dom_trace_event_core(core: &EventCore, visitor: *m
 /// See trace_core().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_trace_range_core(core: &RangeCore, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { trace_core(core, visitor) };
-}
-
-/// Traces the fields of a NodeIteratorCore, see the module.
-///
-/// # Safety
-///
-/// See trace_core().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_trace_node_iterator_core(core: &NodeIteratorCore, visitor: *mut GCVisitor) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { trace_core(core, visitor) };
-}
-
-/// Traces the fields of a TreeWalkerCore, see the module.
-///
-/// # Safety
-///
-/// See trace_core().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_trace_tree_walker_core(core: &TreeWalkerCore, visitor: *mut GCVisitor) {
     // SAFETY: Guaranteed by the caller.
     unsafe { trace_core(core, visitor) };
 }

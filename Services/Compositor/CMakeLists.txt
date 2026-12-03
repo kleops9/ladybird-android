@@ -51,8 +51,6 @@ if (LINUX OR ANDROID)
     target_sources(Compositor PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(Compositor PRIVATE SandboxMacOS.cpp)
-else()
-    target_sources(Compositor PRIVATE SandboxUnimplemented.cpp)
 endif()
 
 target_include_directories(compositorservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
@@ -76,6 +74,10 @@ if (HAS_FONTCONFIG)
     target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
 endif()
 
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp)
+endif()
+
 if (HAS_VULKAN)
     target_sources(compositorservice PRIVATE SkiaVulkanMemoryAllocator.cpp)
     target_link_libraries(compositorservice PRIVATE Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator)
@@ -91,6 +93,7 @@ if (APPLE)
 endif()
 
 if (WIN32)
+    target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
     ladybird_windows_bin(Compositor CONSOLE)
 endif()
 

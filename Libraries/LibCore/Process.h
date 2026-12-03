@@ -81,6 +81,15 @@ public:
     };
     static ErrorOr<void> terminate_process(pid_t, TerminationMode);
 
+#if defined(AK_OS_ANDROID)
+    // A process that another process started for this one: on Android, a helper in an isolated process, which has a
+    // user of its own.
+    static Process adopt_started_elsewhere(pid_t pid) { return Process { pid }; }
+    // Ends such a process, which this one may not signal. It answers nothing for a process that it does not know.
+    using TerminatorForProcessesStartedElsewhere = Optional<ErrorOr<void>> (*)(pid_t, TerminationMode);
+    static void set_terminator_for_processes_started_elsewhere(TerminatorForProcessesStartedElsewhere);
+#endif
+
     static void wait_for_debugger_and_break();
     static ErrorOr<bool> is_being_debugged();
 

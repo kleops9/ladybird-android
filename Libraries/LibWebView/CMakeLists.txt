@@ -128,6 +128,10 @@ elseif (LINUX)
     list(APPEND SOURCES AudioDaemonSocket.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp)
 endif()
 
+if (ANDROID)
+    list(APPEND SOURCES IsolatedProcessesAndroid.cpp)
+endif()
+
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 endif()

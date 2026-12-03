@@ -298,6 +298,7 @@ endpoint HubClient
     platform_authenticator_verify_user(u64 verification_id, String action) =|
     platform_authenticator_cancel_user_verification(u64 verification_id) =|
     platform_authenticator_save_credentials(ByteString credentials_json) =|
+    isolated_process_launcher_taken() =|
     microphone_request_authorization() =|
     default_browser_make_default() =|
     gamepad_start(bool ignore_system_gamepads) =|

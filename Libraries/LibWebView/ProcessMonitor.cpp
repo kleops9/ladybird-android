@@ -6,6 +6,9 @@
 
 #include <LibCore/EventLoop.h>
 #include <LibWebView/ProcessMonitor.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibWebView/IsolatedProcessesAndroid.h>
+#endif
 #if !defined(AK_OS_WINDOWS)
 #    include <LibCore/System.h>
 #endif
@@ -28,6 +31,13 @@ ProcessMonitor::ProcessMonitor(Function<void(pid_t, Optional<int> exit_status)> 
             }
             result = Core::System::waitpid(-1, WNOHANG);
         }
+    });
+#endif
+#if defined(AK_OS_ANDROID)
+    // No SIGCHLD comes for a helper in an isolated process, as its launcher is its parent.
+    IsolatedProcesses::set_exit_handler([this](pid_t pid, int status) {
+        if (m_monitored_processes.remove(pid))
+            m_on_process_exit(pid, status);
     });
 #endif
 }

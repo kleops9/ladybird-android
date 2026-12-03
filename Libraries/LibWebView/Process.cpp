@@ -17,6 +17,9 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Process.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibWebView/IsolatedProcessesAndroid.h>
+#endif
 #include <LibWebView/ProcessManager.h>
 
 #include <fcntl.h>
@@ -239,6 +242,13 @@ static bool is_sandboxed_on_android(ProcessType type)
         || type == ProcessType::MediaServer || type == ProcessType::VideoDecoderServer || type == ProcessType::Compositor
         || type == ProcessType::AudioServer || type == ProcessType::CameraServer;
 }
+
+// Helpers that need neither the network nor the system's devices and services run in isolated processes, whose user
+// can't open the app's files or reach the other helpers' memory. Their file broker opens what their sandbox allows.
+static bool is_isolated_on_android(ProcessType type)
+{
+    return is_sandboxed_on_android(type) && (type == ProcessType::WebContent || type == ProcessType::ImageDecoder);
+}
 #endif
 
 // The lifetime, environment and input that every helper is spawned with, whether or not it is connected to over IPC.
@@ -379,7 +389,19 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     }
 #    endif
 
-    process = TRY(Core::Process::spawn(spawn_options));
+#    if defined(AK_OS_ANDROID)
+    // Of the paths that the helper is looked for at, only one exists. The others fail here as without isolation, as the
+    // isolated process could only find out after it has been used up.
+    if (is_isolated_on_android(type) && IsolatedProcesses::are_available() && !Core::System::access(spawn_options.executable, X_OK).is_error()) {
+        auto isolated = IsolatedProcesses::spawn(spawn_options);
+        if (isolated.is_error())
+            warnln("Could not start {} in an isolated process, so it runs as the app's user: {}", process_name_from_type(type), isolated.error());
+        else
+            process = isolated.release_value();
+    }
+    if (!process.has_value())
+#    endif
+        process = TRY(Core::Process::spawn(spawn_options));
 
 #    if defined(AK_OS_ANDROID)
     if (file_broker) {

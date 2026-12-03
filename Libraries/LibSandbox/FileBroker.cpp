@@ -969,9 +969,27 @@ static Optional<Vector<ResolvedPathRule>> receive_rules(int socket)
         auto resolved_length = strnlen(message.resolved_path, sizeof(message.resolved_path));
         if (requested_length == 0)
             return rules;
-        if (requested_length == sizeof(message.requested_path) || resolved_length == sizeof(message.resolved_path) || message.resolved_path[0] != '/' || message.access > to_underlying(PathRule::Access::ReadWrite))
+        if (requested_length == sizeof(message.requested_path) || resolved_length == sizeof(message.resolved_path) || message.access > to_underlying(PathRule::Access::ReadWrite))
             return {};
-        rules.append({ ByteString { message.requested_path, requested_length }, ByteString { message.resolved_path, resolved_length }, static_cast<PathRule::Access>(message.access), message.is_directory != 0 });
+        ByteString requested_path { message.requested_path, requested_length };
+        if (resolved_length == 0) {
+            // The helper runs as a user that may not look into this path (an isolated process's), so it is resolved
+            // here, where it is opened. Only absolute paths outside /proc are, as /proc/self here would be the Hub.
+            if (requested_path[0] != '/')
+                return {};
+            char resolved_path[PATH_MAX];
+            struct stat statbuf;
+            if (realpath(requested_path.characters(), resolved_path) == nullptr || stat(resolved_path, &statbuf) < 0)
+                continue;
+            StringView resolved_view { resolved_path, strlen(resolved_path) };
+            if (resolved_view == "/proc"sv || resolved_view.starts_with("/proc/"sv))
+                continue;
+            rules.append({ move(requested_path), ByteString { resolved_view }, static_cast<PathRule::Access>(message.access), S_ISDIR(statbuf.st_mode) });
+            continue;
+        }
+        if (message.resolved_path[0] != '/')
+            return {};
+        rules.append({ move(requested_path), ByteString { message.resolved_path, resolved_length }, static_cast<PathRule::Access>(message.access), message.is_directory != 0 });
     }
 }
 
@@ -1020,8 +1038,12 @@ ErrorOr<void> start_file_broker(ReadonlySpan<PathRule> rules)
         if (rule.path.length() >= sizeof(message.requested_path))
             return Error::from_errno(ENAMETOOLONG);
         memcpy(message.requested_path, rule.path.characters(), rule.path.length());
-        if (realpath(rule.path.characters(), message.resolved_path) == nullptr)
-            return Error::from_syscall("realpath"sv, errno);
+        // A path that this process may not look into is left for the broker to resolve (see receive_rules()).
+        if (realpath(rule.path.characters(), message.resolved_path) == nullptr) {
+            if ((errno != EACCES && errno != ENOENT) || rule.path.is_empty() || rule.path[0] != '/')
+                return Error::from_syscall("realpath"sv, errno);
+            memset(message.resolved_path, 0, sizeof(message.resolved_path));
+        }
         message.access = to_underlying(rule.access);
         message.is_directory = rule.is_directory ? 1 : 0;
         TRY(send_message());

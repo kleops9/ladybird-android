@@ -533,8 +533,23 @@ void Process::terminate_immediately(int status)
     VERIFY_NOT_REACHED();
 }
 
+#if defined(AK_OS_ANDROID)
+static Process::TerminatorForProcessesStartedElsewhere s_terminator_for_processes_started_elsewhere = nullptr;
+
+void Process::set_terminator_for_processes_started_elsewhere(TerminatorForProcessesStartedElsewhere terminator)
+{
+    s_terminator_for_processes_started_elsewhere = terminator;
+}
+#endif
+
 ErrorOr<void> Process::terminate_process(pid_t pid, TerminationMode mode)
 {
+#if defined(AK_OS_ANDROID)
+    if (s_terminator_for_processes_started_elsewhere) {
+        if (auto result = s_terminator_for_processes_started_elsewhere(pid, mode); result.has_value())
+            return result.release_value();
+    }
+#endif
     return System::kill(pid, mode == TerminationMode::Graceful ? SIGTERM : SIGKILL);
 }
 

@@ -13,6 +13,9 @@
 #include <LibMain/Main.h>
 #include <LibThreading/Thread.h>
 #include <LibWebView/BrowserProcess.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibWebView/IsolatedProcessesAndroid.h>
+#endif
 
 #if defined(AK_OS_MACOS) || defined(AK_OS_BSD_GENERIC)
 #    include <sys/event.h>
@@ -127,6 +130,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         if (application->ui_has_translator())
             application->set_translator(make<Hub::TranslatorInUI>());
 #if defined(AK_OS_ANDROID)
+        // The UI makes another isolated process ready for each that a helper takes.
+        WebView::IsolatedProcesses::set_launcher_taken_handler([] {
+            if (auto* ui = Hub::ConnectionFromUI::the())
+                ui->async_isolated_process_launcher_taken();
+        });
         // NB: Only the app's Java side reaches the Keystore and the system's prompt for the user.
         WebView::PlatformAuthenticatorBackend::set_factory([]() -> OwnPtr<WebView::PlatformAuthenticatorBackend> {
             return make<Hub::PlatformAuthenticatorInUI>();

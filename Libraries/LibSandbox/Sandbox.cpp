@@ -90,13 +90,25 @@ ErrorOr<void> add_path_if_exists(Vector<PathRule>& paths, StringView path, PathR
     auto path_bytes = path.to_byte_string();
 
     struct stat statbuf;
+    bool is_directory = false;
     if (stat(path_bytes.characters(), &statbuf) < 0) {
+#    if defined(AK_OS_ANDROID)
+        // A helper in an isolated process has a user of its own, from which Android hides the app's data directory
+        // and which couldn't look into it anyway. The broker, in the Hub, finds out what is there, and keeps the path
+        // only if it exists.
+        if (!(errno == EACCES || (errno == ENOENT && path_bytes.starts_with("/data/"sv)))) {
+            if (errno == ENOENT)
+                return {};
+            return Error::from_syscall("stat"sv, errno);
+        }
+#    else
         if (errno == ENOENT)
             return {};
         return Error::from_syscall("stat"sv, errno);
+#    endif
+    } else {
+        is_directory = S_ISDIR(statbuf.st_mode);
     }
-
-    bool is_directory = S_ISDIR(statbuf.st_mode);
 
     for (auto const& existing_path : paths) {
         if (existing_path.access == access && existing_path.path == path_bytes)

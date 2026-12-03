@@ -1695,8 +1695,168 @@ static i64 rename_through_broker(int old_directory_fd, char const* old_path, int
     return ask_file_broker(Detail::FileBrokerOperation::Rename, { old_directory_fd, old_path }, { new_directory_fd, new_path }, 0, 0, response);
 }
 
+#if defined(AK_OS_ANDROID)
+// A helper in an isolated process has a user of its own, whose entries in /proc the broker (a thread of the Hub, which
+// runs as the app's user) may not see. So such a helper opens the few entries of its own that it reads (bionic needs
+// stat and maps to find the main thread's stack) before the filter is installed, and the handler hands out copies of
+// them. No path reaches the kernel past the filter this way, as a rule that let a system call through by its directory
+// descriptor would let any path through. Only an isolated helper does this: one that runs as the app's user has the
+// broker open them.
+struct OwnProcEntry {
+    char const* name;
+    int fd { -1 };
+};
+static OwnProcEntry s_own_proc_entries[] = {
+    { "auxv" }, { "cmdline" }, { "comm" }, { "limits" }, { "maps" }, { "stat" }, { "statm" }, { "status" },
+};
+static char s_own_executable[PATH_MAX];
+static ssize_t s_own_executable_length = -1;
+static bool s_serves_own_proc_entries = false;
+
+static bool runs_as_isolated_user()
+{
+    // Android's isolated processes, also those of app zygotes, have the app IDs from 90000 to 99999.
+    auto app_id = getuid() % 100000;
+    return app_id >= 90000 && app_id <= 99999;
+}
+
+static void open_own_proc_entries()
+{
+    auto directory = open("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0)
+        return;
+    s_serves_own_proc_entries = true;
+    for (auto& entry : s_own_proc_entries)
+        entry.fd = openat(directory, entry.name, O_RDONLY | O_CLOEXEC);
+    s_own_executable_length = readlinkat(directory, "exe", s_own_executable, sizeof(s_own_executable));
+    close(directory);
+}
+
+// The entry of the helper's own directory in /proc that the path names exactly, or null if it names none of them.
+static OwnProcEntry const* own_proc_entry(char const* path, char* buffer)
+{
+    if (!path)
+        return nullptr;
+    u32 length = 0;
+    if (copy_path_from_caller(buffer, path, length) < 0)
+        return nullptr;
+    StringView rest { buffer, length };
+    if (!rest.starts_with("/proc/"sv))
+        return nullptr;
+    rest = rest.substring_view(6);
+    if (rest.starts_with("self/"sv)) {
+        rest = rest.substring_view(5);
+    } else {
+        size_t digits = 0;
+        u64 pid = 0;
+        while (digits < rest.length() && rest[digits] >= '0' && rest[digits] <= '9' && digits < 10)
+            pid = pid * 10 + static_cast<u64>(rest[digits++] - '0');
+        if (digits == 0 || pid != static_cast<u64>(getpid()) || digits >= rest.length() || rest[digits] != '/')
+            return nullptr;
+        rest = rest.substring_view(digits + 1);
+    }
+    for (auto const& entry : s_own_proc_entries) {
+        if (entry.fd >= 0 && rest == StringView { entry.name, strlen(entry.name) })
+            return &entry;
+    }
+    if (rest == "exe"sv && s_own_executable_length > 0) {
+        static OwnProcEntry const executable { "exe" };
+        return &executable;
+    }
+    return nullptr;
+}
+
+static Optional<i64> perform_in_own_proc_directory(int syscall_number, SyscallRegisters const& registers)
+{
+    if (!s_serves_own_proc_entries)
+        return {};
+    auto number = [&](size_t index) { return static_cast<int>(registers.arguments[index]); };
+    auto path = [&](size_t index) { return reinterpret_cast<char const*>(registers.arguments[index]); };
+    char buffer[PATH_MAX];
+
+    auto open = [&](char const* requested, int flags) -> Optional<i64> {
+        if ((static_cast<unsigned>(flags) & ~read_only_open_flags) != 0)
+            return {};
+        auto const* entry = own_proc_entry(requested, buffer);
+        if (!entry || entry->fd < 0)
+            return {};
+        // The copy shares the file's position, which goes back to the start, where reading makes the entry afresh.
+        auto copy = fcntl(entry->fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0)
+            return -errno;
+        if (((flags & O_CLOEXEC) == 0 && fcntl(copy, F_SETFD, 0) < 0) || lseek(copy, 0, SEEK_SET) < 0) {
+            auto error = errno;
+            close(copy);
+            return -error;
+        }
+        return copy;
+    };
+    auto stat = [&](char const* requested, void* result) -> Optional<i64> {
+        auto const* entry = own_proc_entry(requested, buffer);
+        if (!entry || entry->fd < 0)
+            return {};
+        return syscall(__NR_fstat, entry->fd, result) < 0 ? -errno : 0;
+    };
+    auto read_link = [&](char const* requested, char* result, size_t size) -> Optional<i64> {
+        auto const* entry = own_proc_entry(requested, buffer);
+        if (!entry || entry->fd >= 0)
+            return {};
+        auto length = min(size, static_cast<size_t>(s_own_executable_length));
+        // The caller's buffer may not be writable, which this finds out without a fault.
+        if (auto copied = copy_from_caller(result, s_own_executable, length); copied < 0)
+            return copied;
+        return static_cast<i64>(length);
+    };
+    auto access = [&](char const* requested, int mode) -> Optional<i64> {
+        auto const* entry = own_proc_entry(requested, buffer);
+        if (!entry || entry->fd < 0)
+            return {};
+        return (mode & (W_OK | X_OK)) ? -EACCES : 0;
+    };
+
+    switch (syscall_number) {
+#    ifdef __NR_open
+    case __NR_open:
+        return open(path(0), number(1));
+#    endif
+    case __NR_openat:
+        return open(path(1), number(2));
+#    ifdef __NR_stat
+    case __NR_stat:
+        return stat(path(0), reinterpret_cast<void*>(registers.arguments[1]));
+#    endif
+#    ifdef __NR_lstat
+    case __NR_lstat:
+        return stat(path(0), reinterpret_cast<void*>(registers.arguments[1]));
+#    endif
+    case __NR_newfstatat:
+        if ((number(3) & ~AT_SYMLINK_NOFOLLOW) != 0)
+            return {};
+        return stat(path(1), reinterpret_cast<void*>(registers.arguments[2]));
+#    ifdef __NR_readlink
+    case __NR_readlink:
+        return read_link(path(0), reinterpret_cast<char*>(registers.arguments[1]), registers.arguments[2]);
+#    endif
+    case __NR_readlinkat:
+        return read_link(path(1), reinterpret_cast<char*>(registers.arguments[2]), registers.arguments[3]);
+#    ifdef __NR_access
+    case __NR_access:
+        return access(path(0), number(1));
+#    endif
+    case __NR_faccessat:
+        return access(path(1), number(2));
+    default:
+        return {};
+    }
+}
+#endif
+
 static i64 perform_file_syscall(int syscall_number, SyscallRegisters const& registers)
 {
+#if defined(AK_OS_ANDROID)
+    if (auto result = perform_in_own_proc_directory(syscall_number, registers); result.has_value())
+        return *result;
+#endif
     using Operation = Detail::FileBrokerOperation;
     auto number = [&](size_t index) { return static_cast<int>(registers.arguments[index]); };
     auto path = [&](size_t index) { return reinterpret_cast<char const*>(registers.arguments[index]); };
@@ -3185,6 +3345,10 @@ static constexpr u32 first_unchecked_syscall_number = 472;
 
 ErrorOr<void> install_file_system_filter()
 {
+#if defined(AK_OS_ANDROID)
+    if (runs_as_isolated_user())
+        open_own_proc_entries();
+#endif
     TRY(install_sigsys_handler());
     TRY(install_no_new_privileges());
 

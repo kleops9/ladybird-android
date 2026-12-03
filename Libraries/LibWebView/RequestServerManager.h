@@ -132,6 +132,9 @@ public:
     // Whether requests to hosts on the internet use HTTPS even where the page asks for HTTP, as if every host had HSTS.
     void set_upgrades_to_https(bool upgrades) { m_upgrades_to_https = upgrades; }
     Function<void(BrowsingSession const&, String const& host)> on_upgrade_to_https;
+    // Whether a request of the session to the host uses HTTPS for the setting above. The site is the top-level site
+    // whose requests these are, if known.
+    bool upgrades_to_https(BrowsingSession const&, Optional<Utf16String> const& site, StringView host) const;
 
     void disk_cache_settings_changed();
     void dns_settings_changed();

@@ -32,6 +32,7 @@
 #include <LibHTTP/Header.h>
 #include <LibRequests/Request.h>
 #include <LibThreading/ThreadPool.h>
+#include <LibURL/Host.h>
 #include <LibWebCommon/HighResolutionTime/Clocks.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
@@ -39,6 +40,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/NavigationFetch.h>
+#include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebDriverBiDi.h>
 
@@ -59,7 +61,23 @@ public:
         if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase()))
             return true;
         auto session = m_session.strong_ref();
-        return session && session->hsts_store && session->hsts_store->is_known_hsts_host(host);
+        if (!session)
+            return false;
+        if (session->hsts_store && session->hsts_store->is_known_hsts_host(host))
+            return true;
+
+        // NB: A navigation uses HTTPS where the user asked for it on every host, as do the requests that RequestServer
+        //     asks about. The UI hears of it, so it can offer the address without HTTPS if the load fails.
+        //     The site is that of the host, as navigations to it are of that site, so a site that the user went on to
+        //     without HTTPS has its other hosts go without it too.
+        auto registrable_domain = URL::Host { String { host } }.registrable_domain();
+        auto site = Utf16String::from_utf8(MUST(String::formatted("http://{}", registrable_domain.has_value() ? *registrable_domain : host)));
+        auto& request_server_manager = RequestServerManager::the();
+        if (!request_server_manager.upgrades_to_https(*session, site, host))
+            return false;
+        if (request_server_manager.on_upgrade_to_https)
+            request_server_manager.on_upgrade_to_https(*session, host);
+        return true;
     }
 
     virtual void look_up(Web::Fetch::Infrastructure::FetchParams const&, String const& host, Function<void(bool is_known)> on_answer) override
@@ -516,8 +534,28 @@ void NavigationFetch::process_the_next_manual_redirect()
     }
     VERIFY(steps.get<Web::Fetch::Fetching::Recursive>() == Web::Fetch::Fetching::Recursive::No);
 
-    // 22. Return the result of running main fetch given fetchParams and recursive.
     auto& executor = navigation_fetch_executor(m_session);
+
+    // AD-HOC: A redirect to the same address without TLS, of a host that main fetch upgrades to HTTPS, leads right
+    //         back to this response. Fail at once, as following it can only end in too many redirects, and waits for
+    //         this very response where it's cached.
+    if (auto const& url_list = redirect.fetch_params->request()->url_list(); url_list.size() >= 2) {
+        auto upgraded_location = url_list.last();
+        auto const& previous_url = url_list[url_list.size() - 2];
+        if (upgraded_location.scheme() == "http"sv && upgraded_location.host().has_value() && upgraded_location.host()->is_domain()) {
+            auto host = upgraded_location.host()->get<String>();
+            upgraded_location.set_scheme("https"sv);
+            if (upgraded_location.equals(previous_url, URL::ExcludeFragment::Yes) && executor.known_hsts_host_provider().known_answer(host).value_or(false)) {
+                m_pending_redirect = move(redirect);
+                resolve_redirect(Web::Fetch::Engine::Command::ResolveRedirect::Abandon {});
+                if (!m_cancelled && m_callbacks.process_response)
+                    m_callbacks.process_response(Web::Fetch::Infrastructure::Response::network_error("Redirected away from the secure address it was upgraded to"_string), Web::Fetch::Engine::NullBody {});
+                return;
+            }
+        }
+    }
+
+    // 22. Return the result of running main fetch given fetchParams and recursive.
     auto main_fetch_steps = Web::Fetch::Fetching::prepare_main_fetch(redirect.fetch_params, violation_reporter(*redirect.fetch_params->request()), executor.known_hsts_host_provider());
 
     Web::Fetch::Engine::MainFetchInput next_hop { redirect.fetch_params, move(main_fetch_steps.response) };

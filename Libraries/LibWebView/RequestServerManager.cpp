@@ -92,6 +92,11 @@ ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::browser_inst
 
 bool RequestServerManager::upgrades_to_https(RequestServerInstance const& instance, StringView host) const
 {
+    return upgrades_to_https(instance.session(), instance.site(), host);
+}
+
+bool RequestServerManager::upgrades_to_https(BrowsingSession const& session, Optional<Utf16String> const& site, StringView host) const
+{
     if (!m_upgrades_to_https)
         return false;
 
@@ -105,14 +110,14 @@ bool RequestServerManager::upgrades_to_https(RequestServerInstance const& instan
         return false;
 
     // A site that the user went on to without HTTPS gets what it loads from others the same way.
-    auto const& allowed_hosts = instance.session().hosts_allowed_without_https;
+    auto const& allowed_hosts = session.hosts_allowed_without_https;
     if (allowed_hosts.contains(MUST(String::from_utf8(name))))
         return false;
-    if (instance.site().has_value()) {
-        auto site = instance.site()->to_utf8();
+    if (site.has_value()) {
+        auto site_string = site->to_utf8();
         for (auto const& allowed_host : allowed_hosts) {
             auto registrable_domain = URL::Host { String { allowed_host } }.registrable_domain();
-            if (site == MUST(String::formatted("http://{}", registrable_domain.has_value() ? *registrable_domain : allowed_host)))
+            if (site_string == MUST(String::formatted("http://{}", registrable_domain.has_value() ? *registrable_domain : allowed_host)))
                 return false;
         }
     }

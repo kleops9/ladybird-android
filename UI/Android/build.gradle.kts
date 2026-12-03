@@ -135,6 +135,17 @@ android {
     }
 }
 
+// Releases are for phones, so a release APK carries only arm64-v8a, even when build/helpers and build/prebuilt-jni also
+// hold an x86_64 build for the emulator. -PladybirdReleaseAbis=x86_64 (or a comma-separated list) makes a release
+// APK of other ABIs, such as one to try R8's shrinking on the emulator.
+val releaseAbis = providers.gradleProperty("ladybirdReleaseAbis").orNull?.split(',')?.map { it.trim() } ?: listOf("arm64-v8a")
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64") - releaseAbis.toSet())
+            variant.packaging.jniLibs.excludes.add("lib/$abi/**")
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.6.1")

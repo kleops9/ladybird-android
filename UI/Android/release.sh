@@ -100,6 +100,14 @@ else
         --ks-key-alias androiddebugkey --out "$APK" "$APK.aligned"
     rm -f "$APK.aligned" "$APK.idsig"
 fi
+# build.gradle.kts keeps other ABIs out of release APKs, such as an x86_64 build for the emulator in build/helpers.
+# This checks that it did, before anything is published.
+OTHER_ABIS=$(unzip -Z1 "$APK" 'lib/*' | cut -d/ -f2 | sort -u | grep -vx "$ABI" || true)
+if [ -n "$OTHER_ABIS" ] || ! unzip -Z1 "$APK" "lib/$ABI/libladybird.so" >/dev/null 2>&1; then
+    echo "$APK should hold the libraries of $ABI and no others, but it has:" $(unzip -Z1 "$APK" 'lib/*' | cut -d/ -f2 | sort -u) >&2
+    rm -f "$APK"
+    exit 1
+fi
 SHA256=$(sha256sum "$APK" | cut -d' ' -f1)
 echo "$APK"
 echo "SHA-256: $SHA256"

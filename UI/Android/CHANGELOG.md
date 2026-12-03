@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.2 (2026-12-03)
+
 ### Added
 - Passkeys, confirmed with your fingerprint, face or screen lock.
 - Install sites as apps that open without the address bar, from Add to home screen.

@@ -527,7 +527,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         nativeSetEnvironment("LADYBIRD_CT_LOGS", if (store.certificateTransparency) logs.absolutePath else null)
         nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", if (store.guardLocalNetwork) "1" else null)
         nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (store.forbidNewCode) "1" else null)
+        // Neither JIT may make code where pages can't: it would fail to map its first code.
         nativeSetEnvironment("LIBWASM_JIT", if (store.forbidNewCode) "off" else null)
+        // Each compile thread reserves 64 GiB of address space for its work, and by default there is one per core but
+        // one. Phones whose kernel gives a process 512 GiB (39-bit addresses) run out of it from the fifth thread on.
+        nativeSetEnvironment("LIBJS_JIT", if (store.forbidNewCode) "off" else "compile-threads=2")
         nativeSetEnvironment("LADYBIRD_DISABLE_SANDBOX", if (store.sandbox) null else "1")
         nativeSetEnvironment("MEMTAG_OPTIONS", if (store.memoryTagging && nativeSupportsMemoryTagging()) "async" else null)
     }
@@ -2613,7 +2617,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 toggle(R.drawable.ic_check_circle, "Require public certificates", "Refuse certificates missing from public logs", store.certificateTransparency) {
                     store.certificateTransparency = it
                 }
-                toggle(R.drawable.ic_code, "Block new code in pages", "Makes WebAssembly slower", store.forbidNewCode) { store.forbidNewCode = it }
+                toggle(R.drawable.ic_code, "Block new code in pages", "Makes JavaScript and WebAssembly slower", store.forbidNewCode) { store.forbidNewCode = it }
                 if (nativeSupportsMemoryTagging()) {
                     toggle(R.drawable.ic_memory, "Memory tagging (experimental)", "Closes pages that misuse memory", store.memoryTagging) {
                         store.memoryTagging = it

@@ -75,7 +75,10 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("certificateTransparency", true)
         set(value) = prefs.edit().putBoolean("certificateTransparency", value).apply()
 
-    /** Keeps the processes of pages from making new code, which leaves WebAssembly to its interpreter. */
+    /**
+     * Keeps the processes of pages from making new code, which leaves JavaScript and WebAssembly to their interpreters.
+     * On by default, as in GrapheneOS's Vanadium: the optimizing JITs are where many engine exploits are found.
+     */
     var forbidNewCode: Boolean
         get() = prefs.getBoolean("forbidNewCode", true)
         set(value) = prefs.edit().putBoolean("forbidNewCode", value).apply()

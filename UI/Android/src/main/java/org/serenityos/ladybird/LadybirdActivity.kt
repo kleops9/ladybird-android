@@ -187,6 +187,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         downloads = Downloads(this)
         nativeSetUpgradesToHttps(store.httpsFirst)
+        WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
         if (!store.turnedOnGlobalPrivacyControl) {
             engineSettings.setGlobalPrivacyControl(true)
             store.turnedOnGlobalPrivacyControl = true
@@ -1205,6 +1206,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     // --- TabHost ---
 
     override fun configureNewView(tab: Tab, view: WebView) {
+        view.desktopLayout = store.desktopSiteByDefault
         view.presize(binding.webContainer.width, binding.webContainer.height)
         // A tab gets its view when it first loads a page, after it was shown on the new tab page. The Hub doesn't paint a
         // view it thinks is hidden.
@@ -2421,8 +2423,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         val desktopRow = add(R.drawable.ic_desktop, R.string.desktop_site) {
             store.desktopSiteByDefault = !store.desktopSiteByDefault
+            WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
             for (t in tabs)
-                WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
+                t.view?.desktopLayout = store.desktopSiteByDefault
             tab.view?.impl?.reload()
         }
         desktopRow.findViewById<LinearLayout>(R.id.menu_item_trailing).addView(CheckBox(this).apply {

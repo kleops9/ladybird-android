@@ -33,6 +33,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Receives page events for one WebView. Implemented by Tab. */
@@ -223,6 +224,27 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
 
     // The resources of the activity that shows the view, which may not be the one that it was made in.
     private val density get() = context.resources.displayMetrics.density
+
+    /**
+     * Lays the page out as wide as the window of a desktop browser, and fits it to the view, as "Desktop site" does in
+     * Chrome. Pages that the engine laid out for a phone's width then show as they do on a computer.
+     */
+    var desktopLayout = false
+        set(value) {
+            if (field == value)
+                return
+            field = value
+            if (impl.isInitialized && pageWidth > 0 && pageHeight > 0)
+                pushGeometry(pageWidth, pageHeight)
+        }
+
+    /** Device pixels per CSS pixel at the zoom level 1: the screen's, or less for [desktopLayout]. */
+    private fun pageDensity(width: Int = pageWidth): Float {
+        if (!desktopLayout || width <= 0)
+            return density
+        return min(density, width / DESKTOP_LAYOUT_WIDTH)
+    }
+
     private var wheelRemainderX = 0f
     private var wheelRemainderY = 0f
     private var isScrolling = false
@@ -254,7 +276,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
 
     /** Touch scrolls go to the Compositor as the steps of a gesture, in CSS pixels. */
     private fun sendScrollGestureStep(dx: Float, dy: Float, event: MotionEvent) {
-        val scale = density * zoomLevel
+        val scale = pageDensity() * zoomLevel
         scrollGestureActive = true
         impl.scrollGesture(WebViewImplementation.SCROLL_ONGOING, event.x, event.y, event.rawX, event.rawY, dx / scale, dy / scale)
     }
@@ -300,7 +322,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
             lastFlingX = scroller.currX
             lastFlingY = scroller.currY
             if (dx != 0 || dy != 0) {
-                val scale = density * zoomLevel
+                val scale = pageDensity() * zoomLevel
                 impl.scrollGesture(WebViewImplementation.SCROLL_MOMENTUM, momentumX, momentumY, momentumRawX, momentumRawY, dx / scale, dy / scale)
             }
             postOnAnimation(this)
@@ -309,7 +331,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
 
     /** Wheel deltas are in CSS pixels; finger movement is in device pixels. */
     private fun sendScroll(dx: Float, dy: Float, x: Float, y: Float) {
-        val scale = density * zoomLevel
+        val scale = pageDensity() * zoomLevel
         wheelRemainderX += dx / scale
         wheelRemainderY += dy / scale
         val wheelX = wheelRemainderX.toInt()
@@ -735,7 +757,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
     // --- Drawing ---
 
     private fun pushGeometry(w: Int, h: Int) {
-        impl.setDevicePixelRatio(density)
+        impl.setDevicePixelRatio(pageDensity(w))
         impl.setViewportGeometry(w, h)
     }
 
@@ -754,6 +776,8 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         private const val SELECTION_SEARCH = 2
         /** How far the finger pulls a page down to refresh it. */
         const val PULL_TO_REFRESH_DISTANCE_DP = 96f
+        /** How many CSS pixels wide [desktopLayout] lays pages out, as Chrome does for pages that are for computers. */
+        private const val DESKTOP_LAYOUT_WIDTH = 980f
 
         // Web::UIEvents::KeyCode values (Windows virtual key codes).
         const val KEY_BACKSPACE = 0x08

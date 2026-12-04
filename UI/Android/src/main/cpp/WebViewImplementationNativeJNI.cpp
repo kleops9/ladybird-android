@@ -145,9 +145,10 @@ LADYBIRD_JNI_STATIC(jobjectArray, nativeSearchEngineNames, JNIEnv* env, jobject)
     return result;
 }
 
+// NB: The desktop one names no phone, or sites that look for "Android" serve their pages for phones all the same.
 static StringView user_agent_for(bool mobile)
 {
-    return mobile ? *WebView::user_agents.get("Chrome Android Mobile"sv) : Web::default_user_agent;
+    return *WebView::user_agents.get(mobile ? "Chrome Android Mobile"sv : "Chrome Linux Desktop"sv);
 }
 
 LADYBIRD_JNI_STATIC(jstring, nativeUserAgent, JNIEnv*, jobject, jboolean mobile)

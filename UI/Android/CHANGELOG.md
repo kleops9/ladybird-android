@@ -7,6 +7,10 @@ made.
 
 ## Unreleased
 
+### Added
+- Closing a tab in the tab switcher can be undone for a few seconds, as in Chrome, from the message that shows. Tabs
+  closed one after the other, or with their group, come back together.
+
 ## 0.2.4 (2026-12-04)
 
 ### Added

@@ -61,6 +61,8 @@ class Tab(
     var openerId: Long? = null,
     /** Incognito tabs keep cookies and site storage in memory only, and stay out of history and saved tabs. */
     val isIncognito: Boolean = false,
+    /** The [TabGroup] the tab is in, if any. */
+    var groupId: Long? = null,
 ) : WebViewClient {
     var view: WebView? = null
         private set

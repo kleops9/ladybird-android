@@ -215,19 +215,40 @@ class BrowserStore(context: Context) {
 
     // --- Open tabs ---
 
-    data class SavedTab(val url: String, val title: String, val webAppId: String? = null)
+    data class SavedTab(val url: String, val title: String, val webAppId: String? = null, val groupId: Long? = null)
 
-    fun saveTabs(tabs: List<SavedTab>, activeIndex: Int) {
+    data class SavedTabGroup(val id: Long, val name: String, val color: Int)
+
+    fun saveTabs(tabs: List<SavedTab>, activeIndex: Int, groups: List<SavedTabGroup>) {
         val array = JSONArray()
-        tabs.forEach { tab -> array.put(JSONObject().put("url", tab.url).put("title", tab.title).apply { tab.webAppId?.let { put("webApp", it) } }) }
+        tabs.forEach { tab ->
+            array.put(JSONObject().put("url", tab.url).put("title", tab.title).apply {
+                tab.webAppId?.let { put("webApp", it) }
+                tab.groupId?.let { put("group", it) }
+            })
+        }
         writeArray("tabs.json", array)
+        val groupArray = JSONArray()
+        groups.forEach { groupArray.put(JSONObject().put("id", it.id).put("name", it.name).put("color", it.color)) }
+        writeArray("tab_groups.json", groupArray)
         prefs.edit().putInt("activeTab", activeIndex).apply()
     }
 
     fun loadTabs(): Pair<List<SavedTab>, Int> {
         val array = readArray("tabs.json") ?: return Pair(emptyList(), 0)
-        val tabs = (0 until array.length()).map { array.getJSONObject(it).let { o -> SavedTab(o.getString("url"), o.optString("title"), o.optString("webApp").ifEmpty { null }) } }
+        val tabs = (0 until array.length()).map {
+            array.getJSONObject(it).let { o ->
+                SavedTab(o.getString("url"), o.optString("title"), o.optString("webApp").ifEmpty { null }, if (o.has("group")) o.optLong("group") else null)
+            }
+        }
         return Pair(tabs, prefs.getInt("activeTab", 0))
+    }
+
+    fun loadTabGroups(): List<SavedTabGroup> {
+        val array = readArray("tab_groups.json") ?: return emptyList()
+        return (0 until array.length()).mapNotNull {
+            array.optJSONObject(it)?.let { o -> SavedTabGroup(o.getLong("id"), o.optString("name"), o.optInt("color")) }
+        }
     }
 
     private fun readArray(name: String): JSONArray? = try {

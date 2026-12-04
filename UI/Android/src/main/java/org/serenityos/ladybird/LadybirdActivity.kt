@@ -128,6 +128,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private val incognitoUpgradedHosts get() = session.incognitoUpgradedHosts
     private var activeTab: Tab? = null
     private var nextTabId = 1L
+    private val tabGroups = mutableListOf<TabGroup>()
+    private var nextGroupId = 1L
 
     private var menuPopup: PopupWindow? = null
     private val suggestionAdapter = SuggestionAdapter()
@@ -136,6 +138,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private var isFinding = false
     /** Which tabs the tab switcher shows: normal or incognito. */
     private var switcherShowsIncognito = false
+    /** The tab group whose tabs the tab switcher shows, if it shows one. */
+    private var openGroup: TabGroup? = null
 
     // Whether onCreate() got as far as starting the native code, after which there is something to tear down.
     private var nativeStarted = false
@@ -403,7 +407,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (isChangingConfigurations) {
             for (tab in tabs)
                 tab.detach()
-            session.leftTabs = LeftTabs(tabs.toList(), activeTab, nextTabId)
+            session.leftTabs = LeftTabs(tabs.toList(), activeTab, nextTabId, tabGroups.toList(), nextGroupId)
         } else {
             audioFocus?.abandon()
             MediaPlayback.shared?.release()
@@ -428,7 +432,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /** What an activity leaves to the one that replaces it, such as when the system's colors change. */
-    private class LeftTabs(val tabs: List<Tab>, val activeTab: Tab?, val nextTabId: Long)
+    private class LeftTabs(val tabs: List<Tab>, val activeTab: Tab?, val nextTabId: Long, val groups: List<TabGroup>, val nextGroupId: Long)
 
     /** What lasts as long as the engine does. */
     private class Session {
@@ -444,6 +448,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val left = session.leftTabs ?: return false
         session.leftTabs = null
         nextTabId = left.nextTabId
+        tabGroups.addAll(left.groups)
+        nextGroupId = left.nextGroupId
         for (tab in left.tabs) {
             tab.moveTo(this, this)
             tabs.add(tab)
@@ -491,6 +497,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val view = activeTab?.view
         val pageHadFocus = view?.hasFocus() == true
         val switcherWasVisible = old.tabSwitcher.root.isVisible
+        val groupWasOpen = openGroup
         val editedUrl = if (isEditingUrl) old.urlField.text.toString() else null
         val editedUrlSelection = old.urlField.selectionStart to old.urlField.selectionEnd
         val query = if (isFinding) old.findField.text.toString() else null
@@ -506,6 +513,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         if (switcherWasVisible) {
             showTabSwitcher(switcherShowsIncognito)
+            groupWasOpen?.takeIf { it in tabGroups }?.let { openGroupView(it) }
         } else if (editedUrl != null) {
             binding.urlField.requestFocus()
             binding.urlField.setText(editedUrl)
@@ -1025,9 +1033,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     // --- Tabs ---
 
     private fun createTab(url: String?, activate: Boolean, opener: Tab? = null, incognito: Boolean = opener?.isIncognito ?: false): Tab {
-        val tab = Tab(nextTabId++, this, openerId = opener?.id, isIncognito = incognito)
+        // As in Chrome, a tab that a tab in a group opens joins the group.
+        val groupId = opener?.groupId?.takeIf { opener.isIncognito == incognito }
+        val tab = Tab(nextTabId++, this, openerId = opener?.id, isIncognito = incognito, groupId = groupId)
         val index = if (opener != null) tabs.indexOf(opener) + 1 + tabs.count { it.openerId == opener.id } else tabs.size
         tabs.add(index.coerceIn(0, tabs.size), tab)
+        keepGroupsTogether()
         if (url != null)
             tab.load(this, url)
         if (activate)
@@ -1070,19 +1081,217 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (activeTab === tab) {
             activeTab = null
             hideFindBar()
-            // Prefer the opener, then a neighbour of the same kind (normal or incognito), then any tab.
+            // Prefer the opener, then a neighbour in the same group, then one of the same kind (normal or incognito),
+            // then any tab.
             val opener = tabs.find { it.id == tab.openerId }
+            val sameGroup = tab.groupId?.let { id -> tabs.filter { it.groupId == id } }.orEmpty()
+            val groupNeighbour = sameGroup.lastOrNull { tabs.indexOf(it) < index } ?: sameGroup.firstOrNull()
             val sameKind = tabs.filter { it.isIncognito == tab.isIncognito }
             val neighbour = sameKind.lastOrNull { tabs.indexOf(it) < index } ?: sameKind.firstOrNull()
-            val next = opener ?: neighbour ?: tabs.lastOrNull { !it.isIncognito } ?: tabs.lastOrNull()
+            val next = opener ?: groupNeighbour ?: neighbour ?: tabs.lastOrNull { !it.isIncognito } ?: tabs.lastOrNull()
             if (next != null)
                 activateTab(next)
             else if (!binding.tabSwitcher.root.isVisible)
                 createTab(null, activate = true)
         }
+        forgetEmptyGroups()
         updateTabCount()
         tabAdapter.refresh()
         saveTabs()
+    }
+
+    // --- Tab groups ---
+
+    private fun groupOf(tab: Tab) = tab.groupId?.let { id -> tabGroups.find { it.id == id } }
+
+    private fun tabsIn(group: TabGroup) = tabs.filter { it.groupId == group.id }
+
+    /** Keeps the tabs of each group next to each other, where the group's first tab is. */
+    private fun keepGroupsTogether() {
+        val ordered = ArrayList<Tab>(tabs.size)
+        val placed = HashSet<Long>()
+        for (tab in tabs) {
+            val groupId = tab.groupId
+            if (groupId == null)
+                ordered.add(tab)
+            else if (placed.add(groupId))
+                ordered.addAll(tabs.filter { it.groupId == groupId })
+        }
+        tabs.clear()
+        tabs.addAll(ordered)
+    }
+
+    /** A group goes away with its last tab. */
+    private fun forgetEmptyGroups() {
+        tabGroups.removeAll { group -> tabs.none { it.groupId == group.id } }
+        if (openGroup?.let { it !in tabGroups } == true)
+            closeGroupView()
+    }
+
+    /** Makes a group of [tab], and asks for its name and color. */
+    private fun addTabToNewGroup(tab: Tab) {
+        val used = tabGroups.map { it.color }.toSet()
+        val color = TabGroup.COLORS.indices.firstOrNull { it !in used } ?: (tabGroups.size % TabGroup.COLORS.size)
+        editGroup(null, "", color, tab.isIncognito) { name, chosenColor ->
+            val group = TabGroup(nextGroupId++, name, chosenColor, tab.isIncognito)
+            tabGroups.add(group)
+            moveTabToGroup(tab, group)
+        }
+    }
+
+    private fun moveTabToGroup(tab: Tab, group: TabGroup) {
+        val others = tabsIn(group).filter { it !== tab }
+        tab.groupId = group.id
+        // The tab joins the end of the group.
+        if (others.isNotEmpty()) {
+            tabs.remove(tab)
+            tabs.add(tabs.indexOf(others.last()) + 1, tab)
+        }
+        afterGroupsChanged()
+    }
+
+    private fun removeTabFromGroup(tab: Tab) {
+        val group = groupOf(tab) ?: return
+        val members = tabsIn(group)
+        tab.groupId = null
+        // The tab goes next to the group it leaves.
+        if (members.size > 1) {
+            tabs.remove(tab)
+            tabs.add(tabs.indexOf(members.last { it !== tab }) + 1, tab)
+        }
+        afterGroupsChanged()
+    }
+
+    private fun ungroup(group: TabGroup) {
+        tabsIn(group).forEach { it.groupId = null }
+        afterGroupsChanged()
+    }
+
+    private fun closeGroup(group: TabGroup) {
+        val members = tabsIn(group)
+        menuDialog()
+            .setTitle(R.string.close_group)
+            .setMessage(getString(R.string.close_group_message, group.displayName(this, members.size)))
+            .setPositiveButton(R.string.close) { _, _ ->
+                // Close the active tab last, so that the tab after it isn't one of those about to close.
+                members.sortedBy { it === activeTab }.forEach { closeTab(it) }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun afterGroupsChanged() {
+        keepGroupsTogether()
+        forgetEmptyGroups()
+        updateGroupView()
+        tabAdapter.refresh()
+        saveTabs()
+    }
+
+    /** Asks for a group's name and color: of a new group when [group] is null. */
+    private fun editGroup(group: TabGroup?, name: String, color: Int, incognito: Boolean, onDone: (String, Int) -> Unit) {
+        val field = EditText(this).apply {
+            setText(name)
+            setSelection(name.length)
+            hint = getString(R.string.group_name_hint)
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+                (if (incognito) android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else 0)
+            if (incognito)
+                imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        }
+        var chosen = color.coerceIn(0, TabGroup.COLORS.size - 1)
+        val swatches = mutableListOf<View>()
+        fun updateSwatches() = swatches.forEachIndexed { i, swatch ->
+            val selected = i == chosen
+            swatch.isSelected = selected
+            swatch.scaleX = if (selected) 1f else 0.7f
+            swatch.scaleY = swatch.scaleX
+        }
+        val palette = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(16), 0, 0)
+            for (i in TabGroup.COLORS.indices) {
+                val swatch = View(this@LadybirdActivity).apply {
+                    setBackgroundResource(R.drawable.bg_group_dot)
+                    backgroundTintList = ColorStateList.valueOf(getColor(TabGroup.COLORS[i]))
+                    contentDescription = getString(TabGroup.COLOR_NAMES[i])
+                    setOnClickListener {
+                        chosen = i
+                        updateSwatches()
+                    }
+                }
+                swatches.add(swatch)
+                // Round swatches, spread over the width.
+                val cell = FrameLayout(this@LadybirdActivity)
+                cell.addView(swatch, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+                addView(cell, LinearLayout.LayoutParams(0, dp(32), 1f))
+            }
+        }
+        updateSwatches()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(field)
+            addView(palette)
+        }
+        val dialog = menuDialog()
+            .setTitle(if (group == null) R.string.new_tab_group else R.string.edit_tab_group)
+            .setView(container)
+            .setPositiveButton(if (group == null) R.string.create_group else R.string.save) { _, _ -> onDone(field.text.toString().trim(), chosen) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        field.setOnEditorActionListener { _, _, _ ->
+            dialog.getButton(Dialog.BUTTON_POSITIVE)?.performClick()
+            true
+        }
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        dialog.show()
+        field.requestFocus()
+        showKeyboard(field)
+    }
+
+    private fun renameGroup(group: TabGroup) {
+        editGroup(group, group.name, group.color, group.isIncognito) { name, color ->
+            group.name = name
+            group.color = color
+            afterGroupsChanged()
+        }
+    }
+
+    /** Lets the user put a tab into a group, or take it out of its own. */
+    private fun showTabGroupMenu(tab: Tab, anchor: View) {
+        val popup = androidx.appcompat.widget.PopupMenu(this, anchor)
+        val otherGroups = tabGroups.filter { it.isIncognito == tab.isIncognito && it.id != tab.groupId }
+        popup.menu.add(0, 1, 0, R.string.add_tab_to_new_group)
+        if (otherGroups.isNotEmpty())
+            popup.menu.add(0, 2, 1, R.string.add_tab_to_group)
+        if (tab.groupId != null)
+            popup.menu.add(0, 3, 2, R.string.remove_from_group)
+        popup.menu.add(0, 4, 3, R.string.close_tab)
+        popup.setOnMenuItemClickListener {
+            when (it.itemId) {
+                1 -> addTabToNewGroup(tab)
+                2 -> chooseGroupFor(tab, otherGroups)
+                3 -> removeTabFromGroup(tab)
+                4 -> closeTab(tab)
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun chooseGroupFor(tab: Tab, groups: List<TabGroup>) {
+        val labels = groups.map { group ->
+            android.text.SpannableString("\u25CF  ${group.displayName(this, tabsIn(group).size)}").apply {
+                setSpan(android.text.style.ForegroundColorSpan(group.colorValue(this@LadybirdActivity)), 0, 1, 0)
+            }
+        }.toTypedArray<CharSequence>()
+        menuDialog()
+            .setTitle(R.string.add_tab_to_group)
+            .setItems(labels) { _, which -> moveTabToGroup(tab, groups[which]) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     /** Puts the active tab's content on screen: its page, a new tab page, or the crash page. */
@@ -1207,19 +1416,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         // Incognito tabs are never written to disk.
         val normal = if (store.closeTabsOnExit) emptyList() else tabs.filter { !it.isIncognito }
-        val saved = normal.map { BrowserStore.SavedTab(it.pageUrl, it.title, it.webApp?.id) }
-        store.saveTabs(saved, normal.indexOf(activeTab).coerceAtLeast(0))
+        val saved = normal.map { BrowserStore.SavedTab(it.pageUrl, it.title, it.webApp?.id, it.groupId) }
+        val groups = tabGroups.filter { group -> !group.isIncognito && normal.any { it.groupId == group.id } }
+        store.saveTabs(saved, normal.indexOf(activeTab).coerceAtLeast(0), groups.map { BrowserStore.SavedTabGroup(it.id, it.name, it.color) })
     }
 
     private fun restoreTabs() {
         if (store.closeTabsOnExit)
             return
         val (saved, activeIndex) = store.loadTabs()
+        for (g in store.loadTabGroups())
+            tabGroups.add(TabGroup(g.id, g.name, g.color))
+        nextGroupId = (tabGroups.maxOfOrNull { it.id } ?: 0) + 1
         for (s in saved) {
             // Restored tabs stay unloaded until they are shown.
-            tabs.add(Tab(nextTabId++, this, url = s.url, title = s.title).apply { webApp = s.webAppId?.let { webApps[it] } })
+            val groupId = s.groupId?.takeIf { id -> tabGroups.any { it.id == id } }
+            tabs.add(Tab(nextTabId++, this, url = s.url, title = s.title, groupId = groupId).apply { webApp = s.webAppId?.let { webApps[it] } })
         }
-        tabs.getOrNull(activeIndex.coerceIn(0, maxOf(0, tabs.size - 1)))?.let { activateTab(it) }
+        val active = tabs.getOrNull(activeIndex.coerceIn(0, maxOf(0, tabs.size - 1)))
+        keepGroupsTogether()
+        tabGroups.removeAll { group -> tabs.none { it.groupId == group.id } }
+        active?.let { activateTab(it) }
     }
 
     // --- TabHost ---
@@ -1444,9 +1661,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     override fun onTabRequestsNewTab(opener: Tab, activate: Boolean, pageIndex: Long): Tab? {
-        val tab = Tab(nextTabId++, this, url = "about:blank", openerId = opener.id, isIncognito = opener.isIncognito)
+        val tab = Tab(nextTabId++, this, url = "about:blank", openerId = opener.id, isIncognito = opener.isIncognito, groupId = opener.groupId)
         val index = tabs.indexOf(opener) + 1
         tabs.add(index.coerceIn(0, tabs.size), tab)
+        keepGroupsTogether()
         tab.ensureView(this, pageIndex)
         if (activate)
             activateTab(tab)
@@ -2152,6 +2370,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun switcherTabs() = tabs.filter { it.isIncognito == switcherShowsIncognito }
 
+    /** What the tab switcher shows: a tab, or a group of tabs as one card. */
+    private sealed class SwitcherItem {
+        class TabItem(val tab: Tab) : SwitcherItem()
+        class GroupItem(val group: TabGroup, val tabs: List<Tab>) : SwitcherItem()
+    }
+
+    /** The tabs of the open group, or the switcher's tabs with each group as one card where its first tab is. */
+    private fun switcherItems(): List<SwitcherItem> {
+        openGroup?.let { group -> return tabsIn(group).map { SwitcherItem.TabItem(it) } }
+        val items = mutableListOf<SwitcherItem>()
+        val shown = HashSet<Long>()
+        for (tab in switcherTabs()) {
+            val group = groupOf(tab)
+            if (group == null)
+                items.add(SwitcherItem.TabItem(tab))
+            else if (shown.add(group.id))
+                items.add(SwitcherItem.GroupItem(group, tabsIn(group)))
+        }
+        return items
+    }
+
     private val switcherColumns get() = if (resources.configuration.screenWidthDp >= 600) 3 else 2
 
     private fun updateSwitcherColumns() {
@@ -2163,18 +2402,32 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         switcher.switcherGrid.layoutManager = GridLayoutManager(this, switcherColumns)
         switcher.switcherGrid.adapter = tabAdapter
         switcher.switcherNewTab.setOnClickListener {
+            val group = openGroup
             hideTabSwitcher()
-            createTab(null, activate = true, incognito = switcherShowsIncognito)
-            if (!switcherShowsIncognito)
+            val tab = createTab(null, activate = true, incognito = group?.isIncognito ?: switcherShowsIncognito)
+            if (group != null && group in tabGroups) {
+                moveTabToGroup(tab, group)
+                updateTabCount()
+            }
+            if (!tab.isIncognito)
                 binding.urlField.requestFocus()
         }
+        switcher.switcherGroupBack.setOnClickListener { closeGroupView() }
+        switcher.switcherGroupTitle.setOnClickListener { openGroup?.let { renameGroup(it) } }
         switcher.switcherSegmentNormal.setOnClickListener { setSwitcherMode(false) }
         switcher.switcherSegmentIncognito.setOnClickListener { setSwitcherMode(true) }
         switcher.switcherMenu.setOnClickListener { anchor ->
             val popup = androidx.appcompat.widget.PopupMenu(this, anchor)
-            popup.menu.add(0, 1, 0, if (switcherShowsIncognito) R.string.close_incognito_tabs else R.string.close_all_tabs)
-            popup.menu.add(0, 3, 1, R.string.new_incognito_tab)
-            popup.menu.add(0, 2, 2, R.string.settings)
+            val group = openGroup
+            if (group != null) {
+                popup.menu.add(0, 4, 0, R.string.rename_group)
+                popup.menu.add(0, 5, 1, R.string.ungroup)
+                popup.menu.add(0, 6, 2, R.string.close_group)
+            } else {
+                popup.menu.add(0, 1, 0, if (switcherShowsIncognito) R.string.close_incognito_tabs else R.string.close_all_tabs)
+                popup.menu.add(0, 3, 1, R.string.new_incognito_tab)
+                popup.menu.add(0, 2, 2, R.string.settings)
+            }
             popup.setOnMenuItemClickListener {
                 when (it.itemId) {
                     1 -> closeAllTabs(switcherShowsIncognito)
@@ -2183,6 +2436,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                         hideTabSwitcher()
                         createTab(null, activate = true, incognito = true)
                     }
+                    4 -> group?.let { renameGroup(it) }
+                    5 -> group?.let { ungroup(it) }
+                    6 -> group?.let { closeGroup(it) }
                 }
                 true
             }
@@ -2190,6 +2446,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(0, ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT) {
             override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder) = false
+            // A group closes from its card's button or its menu, which ask first, and not with a swipe.
+            override fun getSwipeDirs(rv: RecyclerView, vh: RecyclerView.ViewHolder) =
+                if (tabAdapter.tabAt(vh.bindingAdapterPosition) == null) 0 else super.getSwipeDirs(rv, vh)
             override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) {
                 tabAdapter.tabAt(vh.bindingAdapterPosition)?.let { closeTab(it) }
             }
@@ -2198,11 +2457,52 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun setSwitcherMode(incognito: Boolean) {
         switcherShowsIncognito = incognito
+        openGroup = null
         updateScreenshotPolicy()
         binding.tabSwitcher.switcherSegmentNormal.isSelected = !incognito
         binding.tabSwitcher.switcherSegmentIncognito.isSelected = incognito
+        updateGroupView()
         tabAdapter.refresh()
-        binding.tabSwitcher.switcherGrid.scrollToPosition(switcherTabs().indexOf(activeTab).coerceAtLeast(0))
+        scrollSwitcherToActiveTab()
+    }
+
+    private fun scrollSwitcherToActiveTab() {
+        val tab = activeTab ?: return
+        binding.tabSwitcher.switcherGrid.scrollToPosition(tabAdapter.positionOf(tab).coerceAtLeast(0))
+    }
+
+    /** Shows the tabs of a group in the tab switcher. */
+    private fun openGroupView(group: TabGroup) {
+        openGroup = group
+        updateGroupView()
+        tabAdapter.refresh()
+        scrollSwitcherToActiveTab()
+    }
+
+    private fun closeGroupView() {
+        if (openGroup == null)
+            return
+        openGroup = null
+        if (!::binding.isInitialized)
+            return
+        updateGroupView()
+        tabAdapter.refresh()
+        scrollSwitcherToActiveTab()
+    }
+
+    /** Puts the open group's name and color in the switcher's bar, or the normal and incognito tabs when none is. */
+    private fun updateGroupView() {
+        val switcher = binding.tabSwitcher
+        val group = openGroup
+        switcher.switcherGroupBack.isVisible = group != null
+        switcher.switcherGroupTitle.isVisible = group != null
+        switcher.switcherSegments.isVisible = group == null
+        switcher.switcherNewTab.contentDescription = getString(if (group != null) R.string.new_tab_in_group else R.string.new_tab)
+        if (group != null) {
+            switcher.switcherGroupName.text = group.displayName(this, tabsIn(group).size)
+            switcher.switcherGroupName.setTextColor(getColor(if (group.isIncognito) R.color.incognito_text else R.color.text_primary))
+            switcher.switcherGroupColor.backgroundTintList = ColorStateList.valueOf(group.colorValue(this))
+        }
     }
 
     private fun showTabSwitcher(incognito: Boolean = activeTab?.isIncognito == true) {
@@ -2218,6 +2518,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun hideTabSwitcher() {
         binding.tabSwitcher.root.isVisible = false
+        openGroup = null
         updateScreenshotPolicy()
         if (activeTab == null || tabs.isEmpty())
             createTab(null, activate = true)
@@ -2232,6 +2533,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (incognito) {
             forgetIncognito()
         }
+        tabGroups.removeAll { it.isIncognito == incognito }
         if (activeTab?.let { it !in tabs } != false)
             activeTab = tabs.lastOrNull()
         tabAdapter.refresh()
@@ -2239,16 +2541,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         saveTabs()
     }
 
-    private inner class TabCardAdapter : RecyclerView.Adapter<TabCardAdapter.Holder>() {
-        private var items = listOf<Tab>()
+    private inner class TabCardAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        private var items = listOf<SwitcherItem>()
 
-        fun tabAt(position: Int) = items.getOrNull(position)
+        /** The tab at a position, or null for a group's card. */
+        fun tabAt(position: Int) = (items.getOrNull(position) as? SwitcherItem.TabItem)?.tab
+
+        /** Where a tab is, or the group it's in. */
+        fun positionOf(tab: Tab) = items.indexOfFirst {
+            when (it) {
+                is SwitcherItem.TabItem -> it.tab === tab
+                is SwitcherItem.GroupItem -> tab in it.tabs
+            }
+        }
 
         @SuppressLint("NotifyDataSetChanged")
         fun refresh() {
-            items = switcherTabs()
+            items = switcherItems()
             notifyDataSetChanged()
-            binding.tabSwitcher.switcherEmpty.isVisible = items.isEmpty() && switcherShowsIncognito
+            binding.tabSwitcher.switcherEmpty.isVisible = items.isEmpty() && switcherShowsIncognito && openGroup == null
+            if (openGroup != null)
+                updateGroupView()
         }
 
         inner class Holder(view: View) : RecyclerView.ViewHolder(view) {
@@ -2258,13 +2571,34 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val thumbnail: ImageView = view.findViewById(R.id.card_thumbnail)
         }
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
-            Holder(LayoutInflater.from(parent.context).inflate(R.layout.item_tab_card, parent, false))
+        inner class GroupHolder(view: View) : RecyclerView.ViewHolder(view) {
+            val color: View = view.findViewById(R.id.group_color)
+            val name: TextView = view.findViewById(R.id.group_name)
+            val close: ImageButton = view.findViewById(R.id.group_close)
+            val cells: List<ImageView> = listOf(R.id.group_cell_0, R.id.group_cell_1, R.id.group_cell_2, R.id.group_cell_3).map { view.findViewById(it) }
+            val more: TextView = view.findViewById(R.id.group_more)
+        }
+
+        override fun getItemViewType(position: Int) = if (items[position] is SwitcherItem.GroupItem) VIEW_GROUP else VIEW_TAB
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val inflater = LayoutInflater.from(parent.context)
+            return if (viewType == VIEW_GROUP)
+                GroupHolder(inflater.inflate(R.layout.item_tab_group_card, parent, false))
+            else
+                Holder(inflater.inflate(R.layout.item_tab_card, parent, false))
+        }
 
         override fun getItemCount() = items.size
 
-        override fun onBindViewHolder(holder: Holder, position: Int) {
-            val tab = items[position]
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            when (val item = items[position]) {
+                is SwitcherItem.TabItem -> bindTab(holder as Holder, item.tab)
+                is SwitcherItem.GroupItem -> bindGroup(holder as GroupHolder, item.group, item.tabs)
+            }
+        }
+
+        private fun bindTab(holder: Holder, tab: Tab) {
             val selected = tab === activeTab
             if (tab.isIncognito) {
                 holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_incognito_selected else R.drawable.bg_card_incognito)
@@ -2296,7 +2630,45 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 activateTab(tab)
                 hideTabSwitcher()
             }
+            holder.itemView.setOnLongClickListener {
+                showTabGroupMenu(tab, holder.title)
+                true
+            }
             holder.close.setOnClickListener { closeTab(tab) }
+        }
+
+        private fun bindGroup(holder: GroupHolder, group: TabGroup, members: List<Tab>) {
+            val selected = activeTab in members
+            if (group.isIncognito) {
+                holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_incognito_selected else R.drawable.bg_card_incognito)
+                holder.name.setTextColor(getColor(R.color.incognito_text))
+                holder.close.imageTintList = ColorStateList.valueOf(getColor(R.color.incognito_text_secondary))
+            } else {
+                holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_selected else R.drawable.bg_card)
+                holder.name.setTextColor(getColor(R.color.text_primary))
+                holder.close.imageTintList = null
+            }
+            val name = group.displayName(this@LadybirdActivity, members.size)
+            holder.name.text = name
+            holder.color.backgroundTintList = ColorStateList.valueOf(group.colorValue(this@LadybirdActivity))
+            holder.itemView.contentDescription =
+                getString(R.string.tab_group_description, name, resources.getQuantityString(R.plurals.open_tabs, members.size, members.size))
+            // Four tabs fit; with more, the last cell says how many others there are.
+            val overflow = members.size > holder.cells.size
+            holder.cells.forEachIndexed { i, cell ->
+                val tab = members.getOrNull(i)?.takeIf { !(overflow && i == holder.cells.size - 1) }
+                // Empty cells keep their place, so the tabs stay in a grid.
+                cell.visibility = if (tab != null || (i == holder.cells.size - 1 && overflow)) View.VISIBLE else View.INVISIBLE
+                setTopCropImage(cell, tab?.takeIf { !it.isNewTabPage }?.thumbnail)
+            }
+            holder.more.isVisible = overflow
+            holder.more.text = "+${members.size - (holder.cells.size - 1)}"
+            holder.itemView.setOnClickListener { openGroupView(group) }
+            holder.itemView.setOnLongClickListener {
+                renameGroup(group)
+                true
+            }
+            holder.close.setOnClickListener { closeGroup(group) }
         }
     }
 
@@ -3564,6 +3936,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab
         when {
             fullscreenTab != null -> exitFullscreen(byUser = true)
+            binding.tabSwitcher.root.isVisible && openGroup != null -> closeGroupView()
             binding.tabSwitcher.root.isVisible -> hideTabSwitcher()
             isFinding -> hideFindBar()
             isEditingUrl -> stopEditingUrl()
@@ -3990,6 +4363,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun execMainEventLoop()
 
     companion object {
+        /** The kinds of cards in the tab switcher. */
+        private const val VIEW_TAB = 0
+        private const val VIEW_GROUP = 1
+
         // Used to load the 'ladybird' library on application startup.
         init {
             System.loadLibrary("ladybird")

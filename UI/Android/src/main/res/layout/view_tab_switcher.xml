@@ -15,6 +15,14 @@
         android:paddingStart="4dp"
         android:paddingEnd="4dp">
 
+        <!-- Shown inside a tab group, to go back to all tabs. -->
+        <ImageButton
+            android:id="@+id/switcher_group_back"
+            style="@style/ToolbarIconButton"
+            android:contentDescription="@string/back_to_tabs"
+            android:src="@drawable/ic_arrow_back"
+            android:visibility="gone" />
+
         <ImageButton
             android:id="@+id/switcher_new_tab"
             style="@style/ToolbarIconButton"
@@ -25,6 +33,39 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1">
+
+            <!-- Inside a tab group: its color and name, which can be tapped to change them. -->
+            <LinearLayout
+                android:id="@+id/switcher_group_title"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_gravity="center"
+                android:background="?attr/selectableItemBackground"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:visibility="gone">
+
+                <View
+                    android:id="@+id/switcher_group_color"
+                    android:layout_width="12dp"
+                    android:layout_height="12dp"
+                    android:background="@drawable/bg_group_dot"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:id="@+id/switcher_group_name"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:maxWidth="220dp"
+                    android:singleLine="true"
+                    android:textColor="@color/text_primary"
+                    android:textSize="16sp" />
+            </LinearLayout>
 
             <!-- Normal and incognito tabs: a pill segmented control. -->
             <LinearLayout

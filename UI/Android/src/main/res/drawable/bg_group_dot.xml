@@ -1,0 +1,4 @@
+<!-- The color of a tab group, as a dot. Tinted with the group's color. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="@color/white" />
+</shape>

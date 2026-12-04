@@ -5,6 +5,8 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/Array.h>
+#include <AK/CharacterTypes.h>
 #include <LibGC/Root.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -95,12 +97,28 @@ Optional<AutofillForm> autofill_form_of_focused_element(DOM::Element& element)
     return form;
 }
 
+// Whether the field says it holds an address or a payment card, which a password manager may keep as well. A name or a
+// country alone, as in a comment or a contact form, doesn't make an address.
+static bool is_address_or_card_field(AutofillField const& field)
+{
+    static constexpr Array tokens { "street-address"sv, "address-line1"sv, "postal-code"sv, "cc-number"sv };
+    auto autocomplete = field.autocomplete.to_utf8_but_should_be_ported_to_utf16();
+    for (auto token : autocomplete.bytes_as_string_view().split_view_if([](char c) { return is_ascii_space(c); })) {
+        if (any_of(tokens, [&](auto name) { return token.equals_ignoring_ascii_case(name); }))
+            return true;
+    }
+    return false;
+}
+
 Optional<AutofillForm> autofill_form_to_save(HTMLFormElement& form_element)
 {
     if (!form_element.document().is_fully_active())
         return {};
     auto form = autofill_form_for(form_element.document(), &form_element);
-    if (!any_of(form.fields, [](auto const& field) { return field.type == "password"sv && !field.value.is_empty(); }))
+    auto has_value_to_keep = any_of(form.fields, [](auto const& field) {
+        return !field.value.is_empty() && (field.type == "password"sv || is_address_or_card_field(field));
+    });
+    if (!has_value_to_keep)
         return {};
     return form;
 }

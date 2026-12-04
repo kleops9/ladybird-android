@@ -76,6 +76,8 @@
     <string name="new_tab_in_group">New tab in group</string>
     <string name="back_to_tabs">Back to all tabs</string>
     <string name="tab_group_description">Tab group %1$s, %2$s</string>
+    <string name="tab_group_created">Tab group created</string>
+    <string name="name_group">Name it</string>
     <string name="group_color_grey">Grey</string>
     <string name="group_color_blue">Blue</string>
     <string name="group_color_red">Red</string>

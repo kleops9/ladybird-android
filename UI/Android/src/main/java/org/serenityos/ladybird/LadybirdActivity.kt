@@ -30,6 +30,7 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.util.Rational
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
@@ -53,6 +54,7 @@ import android.text.TextWatcher
 import android.text.format.DateUtils
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -2444,15 +2446,164 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             popup.show()
         }
-        ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(0, ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT) {
-            override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder) = false
-            // A group closes from its card's button or its menu, which ask first, and not with a swipe.
-            override fun getSwipeDirs(rv: RecyclerView, vh: RecyclerView.ViewHolder) =
-                if (tabAdapter.tabAt(vh.bindingAdapterPosition) == null) 0 else super.getSwipeDirs(rv, vh)
-            override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) {
-                tabAdapter.tabAt(vh.bindingAdapterPosition)?.let { closeTab(it) }
+        ItemTouchHelper(SwitcherTouchCallback()).attachToRecyclerView(switcher.switcherGrid)
+    }
+
+    /**
+     * Touching and holding a card picks it up, as in Chrome. Dragging it moves it among the others; holding a tab over
+     * the middle of another tab makes a group of the two, and over a group's card puts it in the group. Letting go
+     * without moving shows the card's menu. Swiping a tab sideways closes it.
+     */
+    private inner class SwitcherTouchCallback : ItemTouchHelper.SimpleCallback(
+        ItemTouchHelper.UP or ItemTouchHelper.DOWN or ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT,
+        ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT,
+    ) {
+        private var dragged: RecyclerView.ViewHolder? = null
+        private var mergeTarget: RecyclerView.ViewHolder? = null
+        private var reordered = false
+        private var farthest = 0f
+
+        // A group closes from its card's button or its menu, which ask first, and not with a swipe.
+        override fun getSwipeDirs(rv: RecyclerView, vh: RecyclerView.ViewHolder) =
+            if (tabAdapter.tabAt(vh.bindingAdapterPosition) == null) 0 else super.getSwipeDirs(rv, vh)
+
+        override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) {
+            tabAdapter.tabAt(vh.bindingAdapterPosition)?.let { closeTab(it) }
+        }
+
+        override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder): Boolean {
+            val from = vh.bindingAdapterPosition
+            val to = target.bindingAdapterPosition
+            if (from < 0 || to < 0)
+                return false
+            setMergeTarget(null)
+            tabAdapter.move(from, to)
+            reordered = true
+            return true
+        }
+
+        override fun onSelectedChanged(vh: RecyclerView.ViewHolder?, actionState: Int) {
+            super.onSelectedChanged(vh, actionState)
+            if (actionState != ItemTouchHelper.ACTION_STATE_DRAG || vh == null)
+                return
+            dragged = vh
+            reordered = false
+            farthest = 0f
+            vh.itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            vh.itemView.animate().scaleX(1.04f).scaleY(1.04f).setDuration(120).start()
+        }
+
+        override fun onChildDraw(c: Canvas, rv: RecyclerView, vh: RecyclerView.ViewHolder, dX: Float, dY: Float, actionState: Int, isCurrentlyActive: Boolean) {
+            super.onChildDraw(c, rv, vh, dX, dY, actionState, isCurrentlyActive)
+            if (actionState != ItemTouchHelper.ACTION_STATE_DRAG || vh !== dragged || !isCurrentlyActive)
+                return
+            farthest = maxOf(farthest, kotlin.math.hypot(dX, dY))
+            setMergeTarget(findMergeTarget(rv, vh, dX, dY))
+        }
+
+        /** The card in the middle of which the dragged one's middle is, if dropping it there would group them. */
+        private fun findMergeTarget(rv: RecyclerView, vh: RecyclerView.ViewHolder, dX: Float, dY: Float): RecyclerView.ViewHolder? {
+            // Only a tab goes into a group, and only among all tabs: those of an open group are together already.
+            if (openGroup != null || tabAdapter.tabAt(vh.bindingAdapterPosition) == null)
+                return null
+            val view = vh.itemView
+            val x = view.left + dX + view.width / 2f
+            val y = view.top + dY + view.height / 2f
+            for (i in 0 until rv.childCount) {
+                val child = rv.getChildAt(i)
+                if (child === view)
+                    continue
+                val insetX = child.width / 4f
+                val insetY = child.height / 4f
+                if (x > child.x + insetX && x < child.x + child.width - insetX && y > child.y + insetY && y < child.y + child.height - insetY)
+                    return rv.getChildViewHolder(child)
             }
-        }).attachToRecyclerView(switcher.switcherGrid)
+            return null
+        }
+
+        /** Outlines the card that the dragged one would group with, which shows through the dragged one. */
+        private val mergeOutline by lazy {
+            android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dpf(12f)
+                setStroke(dp(3), getColor(R.color.accent))
+            }
+        }
+
+        private fun setMergeTarget(target: RecyclerView.ViewHolder?) {
+            if (target === mergeTarget)
+                return
+            mergeTarget?.itemView?.let {
+                it.overlay.remove(mergeOutline)
+                it.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }
+            mergeTarget = target
+            dragged?.itemView?.animate()?.alpha(if (target != null) 0.6f else 1f)?.setDuration(120)?.start()
+            target?.itemView?.let {
+                mergeOutline.setBounds(0, 0, it.width, it.height)
+                it.overlay.add(mergeOutline)
+                it.animate().scaleX(0.94f).scaleY(0.94f).setDuration(120).start()
+                it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+
+        override fun clearView(rv: RecyclerView, vh: RecyclerView.ViewHolder) {
+            super.clearView(rv, vh)
+            vh.itemView.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start()
+            if (vh !== dragged)
+                return
+            dragged = null
+            val target = mergeTarget?.bindingAdapterPosition?.let { tabAdapter.itemAt(it) }
+            setMergeTarget(null)
+            val tab = tabAdapter.tabAt(vh.bindingAdapterPosition)
+            val item = tabAdapter.itemAt(vh.bindingAdapterPosition)
+            val moved = reordered
+            val stayed = farthest < dp(16)
+            // The RecyclerView may be in the middle of a layout pass.
+            rv.post {
+                if (moved)
+                    applySwitcherOrder()
+                when {
+                    tab != null && target is SwitcherItem.TabItem -> groupTabs(target.tab, tab)
+                    tab != null && target is SwitcherItem.GroupItem -> moveTabToGroup(tab, target.group)
+                    moved -> tabAdapter.refresh()
+                    stayed && tab != null -> (rv.findViewHolderForAdapterPosition(tabAdapter.positionOf(tab)) as? TabCardAdapter.Holder)
+                        ?.let { showTabGroupMenu(tab, it.title) }
+                    stayed && item is SwitcherItem.GroupItem -> renameGroup(item.group)
+                }
+            }
+        }
+    }
+
+    /** Puts the tabs in the order of the cards in the tab switcher, after the user moved some. */
+    private fun applySwitcherOrder() {
+        val shown = tabAdapter.shownTabs()
+        val shownSet = shown.toHashSet()
+        // The shown tabs take the places that they had among the others, in their new order.
+        val ordered = shown.iterator()
+        for (i in tabs.indices) {
+            if (tabs[i] in shownSet && ordered.hasNext())
+                tabs[i] = ordered.next()
+        }
+        keepGroupsTogether()
+        saveTabs()
+    }
+
+    /** Makes a group of two tabs, as when one is dropped on the other: [moving] goes after [target]. */
+    private fun groupTabs(target: Tab, moving: Tab) {
+        if (target.isIncognito != moving.isIncognito)
+            return
+        val used = tabGroups.map { it.color }.toSet()
+        val color = TabGroup.COLORS.indices.firstOrNull { it !in used } ?: (tabGroups.size % TabGroup.COLORS.size)
+        val group = TabGroup(nextGroupId++, "", color, target.isIncognito)
+        tabGroups.add(group)
+        target.groupId = group.id
+        moving.groupId = group.id
+        tabs.remove(moving)
+        tabs.add(tabs.indexOf(target) + 1, moving)
+        afterGroupsChanged()
+        Snackbar.make(binding.tabSwitcher.root, R.string.tab_group_created, Snackbar.LENGTH_LONG)
+            .setAction(R.string.name_group) { if (group in tabGroups) renameGroup(group) }
+            .show()
     }
 
     private fun setSwitcherMode(incognito: Boolean) {
@@ -2542,10 +2693,26 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private inner class TabCardAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private var items = listOf<SwitcherItem>()
+        private var items = mutableListOf<SwitcherItem>()
 
         /** The tab at a position, or null for a group's card. */
         fun tabAt(position: Int) = (items.getOrNull(position) as? SwitcherItem.TabItem)?.tab
+
+        fun itemAt(position: Int) = items.getOrNull(position)
+
+        /** The tabs of the cards, in the order the cards are in. */
+        fun shownTabs() = items.flatMap {
+            when (it) {
+                is SwitcherItem.TabItem -> listOf(it.tab)
+                is SwitcherItem.GroupItem -> it.tabs
+            }
+        }
+
+        /** Moves a card that the user drags, which only the switcher's order shows until the drag ends. */
+        fun move(from: Int, to: Int) {
+            items.add(to, items.removeAt(from))
+            notifyItemMoved(from, to)
+        }
 
         /** Where a tab is, or the group it's in. */
         fun positionOf(tab: Tab) = items.indexOfFirst {
@@ -2557,7 +2724,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         @SuppressLint("NotifyDataSetChanged")
         fun refresh() {
-            items = switcherItems()
+            items = switcherItems().toMutableList()
             notifyDataSetChanged()
             binding.tabSwitcher.switcherEmpty.isVisible = items.isEmpty() && switcherShowsIncognito && openGroup == null
             if (openGroup != null)
@@ -2630,7 +2797,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 activateTab(tab)
                 hideTabSwitcher()
             }
+            resetDragState(holder.itemView)
+            // A touch and hold picks the card up (see SwitcherTouchCallback); a screen reader's shows the menu.
             holder.itemView.setOnLongClickListener {
+                if (!isTouchExploring)
+                    return@setOnLongClickListener false
                 showTabGroupMenu(tab, holder.title)
                 true
             }
@@ -2664,13 +2835,28 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             holder.more.isVisible = overflow
             holder.more.text = "+${members.size - (holder.cells.size - 1)}"
             holder.itemView.setOnClickListener { openGroupView(group) }
+            resetDragState(holder.itemView)
             holder.itemView.setOnLongClickListener {
+                if (!isTouchExploring)
+                    return@setOnLongClickListener false
                 renameGroup(group)
                 true
             }
             holder.close.setOnClickListener { closeGroup(group) }
         }
     }
+
+    /** A card that was dragged or dragged over is used again for another. */
+    private fun resetDragState(view: View) {
+        view.animate().cancel()
+        view.overlay.clear()
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.alpha = 1f
+    }
+
+    private val isTouchExploring get() =
+        getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
 
     private fun setTopCropImage(view: ImageView, bitmap: Bitmap?) {
         view.setImageBitmap(bitmap)

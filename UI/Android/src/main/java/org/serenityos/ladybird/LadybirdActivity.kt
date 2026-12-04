@@ -610,7 +610,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // Without them, the toolbar would be under the status bar.
         ViewCompat.requestApplyInsets(binding.root)
 
-        binding.homeButton.setOnClickListener { activeTab?.takeIf { it.customTab != null }?.let { closeCustomTab(it) } ?: goHome() }
+        binding.closeButton.setOnClickListener { activeTab?.takeIf { it.customTab != null }?.let { closeCustomTab(it) } }
+        // As in Chrome, a new tab of the kind the user is in: normal or incognito.
+        binding.newTabButton.setOnClickListener {
+            createTab(null, activate = true, incognito = activeTab?.isIncognito == true)
+            binding.urlField.requestFocus()
+        }
         binding.tabSwitcherButton.setOnClickListener { showTabSwitcher() }
         binding.menuButton.setOnClickListener { showMenu() }
         binding.securityIcon.setOnClickListener { if (!isEditingUrl) showPageInfo() }
@@ -716,7 +721,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.findField.setHintTextColor(hintColor)
         binding.findCount.setTextColor(hintColor)
         val tint = ColorStateList.valueOf(foreground)
-        for (icon in listOf(binding.homeButton, binding.menuButton, binding.securityIcon, binding.clearButton, binding.findIcon, binding.findPrevious, binding.findNext, binding.findClose))
+        for (icon in listOf(binding.closeButton, binding.newTabButton, binding.menuButton, binding.securityIcon, binding.clearButton, binding.findIcon, binding.findPrevious, binding.findNext, binding.findClose))
             icon.imageTintList = tint
         binding.tabCount.setTextColor(foreground)
         (binding.tabCount.background.mutate() as? GradientDrawable)?.setStroke(dpf(1.6f).toInt(), foreground)
@@ -795,7 +800,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         isEditingUrl = editing
         val tab = activeTab
         // While editing, the address bar takes the whole toolbar and shows the full URL.
-        binding.homeButton.isVisible = !editing
+        binding.closeButton.isVisible = !editing && activeTab?.customTab != null
+        binding.newTabButton.isVisible = !editing && activeTab?.let { it.webApp == null && it.customTab == null } == true
         binding.tabSwitcherButton.isVisible = !editing
         binding.menuButton.isVisible = !editing
         binding.suggestions.isVisible = editing
@@ -1097,12 +1103,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // A custom tab's bar has the site, which can't be changed, and a button that closes it.
         val customTab = tab.customTab
         val hasOwnBar = webApp != null || customTab != null
-        binding.homeButton.isVisible = webApp == null && !isEditingUrl
-        if (binding.homeButton.tag != (customTab != null)) {
-            binding.homeButton.tag = customTab != null
-            binding.homeButton.setImageResource(if (customTab != null) R.drawable.ic_close else R.drawable.ic_home)
-            binding.homeButton.contentDescription = getString(if (customTab != null) R.string.close else R.string.home)
-        }
+        binding.closeButton.isVisible = customTab != null && !isEditingUrl
+        binding.newTabButton.isVisible = !hasOwnBar && !isEditingUrl
         binding.tabSwitcherButton.isVisible = !hasOwnBar && !isEditingUrl
         binding.urlField.isFocusableInTouchMode = !hasOwnBar
         binding.urlField.isFocusable = !hasOwnBar
@@ -1168,21 +1170,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    }
-
-    private fun goHome() {
-        val tab = activeTab ?: return
-        stopEditingUrl()
-        hideFindBar()
-        tab.discard()
-        tab.url = Tab.NEW_TAB_URL
-        tab.title = ""
-        tab.favicon = null
-        tab.thumbnail = null
-        tab.themeColor = null
-        tab.isCrashed = false
-        tab.isErrorPage = false
-        showActiveTab()
     }
 
     private fun reloadCrashedTab(tab: Tab) {

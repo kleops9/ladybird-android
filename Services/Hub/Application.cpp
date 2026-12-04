@@ -246,6 +246,28 @@ void Application::did_get_download_path(u64 request_id, Optional<ByteString> pat
         (*promise)->reject(Error::from_errno(ECANCELED));
 }
 
+void Application::ensure_camera_authorization(Function<void(bool authorized)> on_complete)
+{
+    // NB: With no UI to ask, nothing would ever answer.
+    auto const* info = ui_info();
+    auto* ui = ConnectionFromUI::the();
+    if (!info || !info->asks_for_camera_authorization || !ui) {
+        on_complete(true);
+        return;
+    }
+    // The system's answer can change at any time, such as when it allowed the camera only once, so the UI is asked
+    // before every capture.
+    auto request_id = m_next_ui_request_id++;
+    m_pending_camera_authorizations.set(request_id, move(on_complete));
+    ui->async_camera_request_authorization(request_id);
+}
+
+void Application::did_answer_camera_authorization(u64 request_id, bool authorized)
+{
+    if (auto on_complete = m_pending_camera_authorizations.take(request_id); on_complete.has_value())
+        (*on_complete)(authorized);
+}
+
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const
 {
     if (auto* ui = ConnectionFromUI::the())

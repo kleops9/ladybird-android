@@ -74,6 +74,8 @@ public:
     void did_read_clipboard_text(u64 request_id, Utf16String);
     void did_read_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem);
     void did_get_download_path(u64 request_id, Optional<ByteString>);
+    virtual void ensure_camera_authorization(Function<void(bool authorized)> on_complete) override;
+    void did_answer_camera_authorization(u64 request_id, bool authorized);
 
 private:
     explicit Application(ApplicationHost*);
@@ -154,6 +156,7 @@ private:
     mutable HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_download_paths;
     mutable HashMap<u64, WebView::ExternalURLHandlerCallback> m_pending_external_url_handlers;
     mutable HashMap<u64, Function<void(bool)>> m_pending_external_url_launches;
+    HashMap<u64, Function<void(bool)>> m_pending_camera_authorizations;
     struct NewTabSource {
         Optional<u64> view_id;
         WebView::IsPrivate is_private { WebView::IsPrivate::No };

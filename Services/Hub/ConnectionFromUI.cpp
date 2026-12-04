@@ -308,6 +308,11 @@ void ConnectionFromUI::microphone_authorization_changed(WebView::MicrophoneAutho
         authorizer->did_change_authorization(authorization);
 }
 
+void ConnectionFromUI::camera_authorization_answered(u64 request_id, bool authorized)
+{
+    Application::the().did_answer_camera_authorization(request_id, authorized);
+}
+
 void ConnectionFromUI::default_browser_status_changed(WebView::DefaultBrowserStatus status)
 {
     Application::the().default_browser().did_read_status(status);

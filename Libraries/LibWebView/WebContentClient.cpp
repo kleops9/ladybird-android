@@ -1745,9 +1745,22 @@ void WebContentClient::update_capture_permissions()
 
 void WebContentClient::decide_camera_capture_request(u64 request_id)
 {
-    // FIXME: Have the system asked for the camera where it keeps one from the browser (macOS), as for the microphone.
-    if (m_camera_server_client && m_camera_server_client->is_open())
-        m_camera_server_client->async_capture_decided(request_id, page_permitting_camera_capture() != nullptr);
+    if (!m_camera_server_client || !m_camera_server_client->is_open())
+        return;
+    if (!page_permitting_camera_capture()) {
+        m_camera_server_client->async_capture_decided(request_id, false);
+        return;
+    }
+
+    // Only a site the user allowed gets the system to ask the user, if it keeps the camera from the browser.
+    // FIXME: Ask the system for the camera on macOS too, as for the microphone.
+    Application::the().ensure_camera_authorization([weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+        auto self = weak_self.strong_ref();
+        if (!self || !self->m_camera_server_client || !self->m_camera_server_client->is_open())
+            return;
+        // The user may have taken the permission away while the system asked.
+        self->m_camera_server_client->async_capture_decided(request_id, authorized && self->page_permitting_camera_capture() != nullptr);
+    });
 }
 
 // The CameraServer counts every capture stream of the process, but the renderer labels them, so a label counts only for

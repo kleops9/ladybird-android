@@ -652,6 +652,12 @@ void HubConnection::microphone_request_authorization()
     });
 }
 
+void HubConnection::camera_request_authorization(u64 request_id)
+{
+    // NB: This UI doesn't ask for it, as no system that it runs on keeps the camera from the browser behind a prompt.
+    async_camera_authorization_answered(request_id, true);
+}
+
 void HubConnection::default_browser_make_default()
 {
     auto* default_browser = Application::the().default_browser();

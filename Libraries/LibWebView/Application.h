@@ -200,6 +200,9 @@ public:
     // Works out again whether sites may ask for the location, as once the Hub knows whether its UI has a location source.
     void location_source_changed();
     Core::GeolocationAuthorization geolocation_authorization();
+    // Asks the system to let the browser use the camera, before a site the user allowed it captures. Where the system
+    // keeps no camera from the browser, it's authorized.
+    virtual void ensure_camera_authorization(Function<void(bool authorized)> on_complete) { on_complete(true); }
 
     void permission_settings_changed(Badge<ApplicationSettingsObserver>);
     void permissions_changed(Badge<ApplicationPermissionManagerObserver>, PermissionManager const&);

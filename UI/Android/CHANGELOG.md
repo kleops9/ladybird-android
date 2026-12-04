@@ -13,6 +13,10 @@ made.
 - Tabs can be put in another order by dragging them in the tab switcher, and dropping a tab on another makes a group
   of the two.
 
+### Fixed
+- The keyboard didn't come up for a text field that a page selects by itself, such as the next step of a login, so
+  pasting into it from the keyboard didn't work either.
+
 ## 0.2.3 (2026-12-04)
 
 ### Added

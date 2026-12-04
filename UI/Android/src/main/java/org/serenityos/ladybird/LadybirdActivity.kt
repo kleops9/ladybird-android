@@ -1068,14 +1068,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         showActiveTab()
     }
 
-    private fun closeTab(tab: Tab) {
+    /**
+     * Closes a tab. When the user closes it themselves, [undoable] offers to bring it back, as in Chrome, for as long as
+     * the message shows.
+     */
+    private fun closeTab(tab: Tab, undoable: Boolean = false) {
         val index = tabs.indexOf(tab)
         if (index < 0)
             return
         if (fullscreenTab === tab)
             exitFullscreen(byUser = true)
+        val wasActive = activeTab === tab
         tab.close()
         tabs.removeAt(index)
+        if (undoable)
+            rememberClosedTab(tab, index, wasActive)
         if (tab.isIncognito && tabs.none { it.isIncognito }) {
             // The last incognito tab is gone (and its process with it): forget its cookies and site storage.
             forgetIncognito()
@@ -1097,6 +1104,88 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 createTab(null, activate = true)
         }
         forgetEmptyGroups()
+        updateTabCount()
+        tabAdapter.refresh()
+        saveTabs()
+    }
+
+    // --- Undoing closing tabs ---
+
+    /** What brings a closed tab back: its page loads again, as it does in a discarded tab. */
+    private class ClosedTab(
+        val id: Long,
+        val url: String,
+        val title: String,
+        /** What the message calls it. */
+        val label: String,
+        val openerId: Long?,
+        val isIncognito: Boolean,
+        val group: TabGroup?,
+        val index: Int,
+        val wasActive: Boolean,
+        val favicon: Bitmap?,
+        val thumbnail: Bitmap?,
+        val webApp: WebApp?,
+    )
+
+    /** The tabs the user closed since the message offering to undo it showed, in the order they closed. */
+    private val recentlyClosedTabs = mutableListOf<ClosedTab>()
+    private var undoCloseSnackbar: Snackbar? = null
+    private var undoCloseOfferPending = false
+
+    /** Call before the tab's group may go. */
+    private fun rememberClosedTab(tab: Tab, index: Int, wasActive: Boolean) {
+        recentlyClosedTabs.add(ClosedTab(tab.id, tab.pageUrl, tab.title, tab.displayTitle, tab.openerId, tab.isIncognito, groupOf(tab), index, wasActive, tab.favicon, tab.thumbnail, tab.webApp))
+        // Tabs that close together, as those of a group, get one message.
+        if (undoCloseOfferPending)
+            return
+        undoCloseOfferPending = true
+        binding.root.post {
+            undoCloseOfferPending = false
+            offerUndoClose()
+        }
+    }
+
+    private fun offerUndoClose() {
+        // Closing more tabs while the message shows adds them to what it undoes.
+        val count = recentlyClosedTabs.size
+        if (count == 0)
+            return
+        val message = if (count == 1) getString(R.string.tab_closed, recentlyClosedTabs[0].label) else resources.getQuantityString(R.plurals.tabs_closed, count, count)
+        val snackbar = Snackbar.make(if (binding.tabSwitcher.root.isVisible) binding.tabSwitcher.root else binding.content, message, UNDO_CLOSE_DURATION_MS)
+            .setAction(R.string.undo) { undoCloseTabs() }
+        snackbar.addCallback(object : Snackbar.Callback() {
+            override fun onDismissed(bar: Snackbar, event: Int) {
+                // Another message took its place, or it timed out: the tabs stay closed.
+                if (undoCloseSnackbar === bar) {
+                    undoCloseSnackbar = null
+                    recentlyClosedTabs.clear()
+                }
+            }
+        })
+        undoCloseSnackbar = snackbar
+        snackbar.show()
+    }
+
+    private fun undoCloseTabs() {
+        val closed = recentlyClosedTabs.toList()
+        recentlyClosedTabs.clear()
+        undoCloseSnackbar = null
+        var reactivate: Tab? = null
+        // Each tab was at its index once those closed before it were gone, so they go back the other way round.
+        for (c in closed.asReversed()) {
+            c.group?.let { group -> if (group !in tabGroups) tabGroups.add(group) }
+            val tab = Tab(c.id, this, url = c.url, title = c.title, openerId = c.openerId, isIncognito = c.isIncognito, groupId = c.group?.id)
+            tab.favicon = c.favicon
+            tab.thumbnail = c.thumbnail
+            tab.webApp = c.webApp
+            tabs.add(c.index.coerceIn(0, tabs.size), tab)
+            if (c.wasActive || (reactivate == null && activeTab == null))
+                reactivate = tab
+        }
+        keepGroupsTogether()
+        reactivate?.let { activateTab(it) }
+        updateGroupView()
         updateTabCount()
         tabAdapter.refresh()
         saveTabs()
@@ -1176,7 +1265,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setMessage(getString(R.string.close_group_message, group.displayName(this, members.size)))
             .setPositiveButton(R.string.close) { _, _ ->
                 // Close the active tab last, so that the tab after it isn't one of those about to close.
-                members.sortedBy { it === activeTab }.forEach { closeTab(it) }
+                members.sortedBy { it === activeTab }.forEach { closeTab(it, undoable = true) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -1276,7 +1365,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 1 -> addTabToNewGroup(tab)
                 2 -> chooseGroupFor(tab, otherGroups)
                 3 -> removeTabFromGroup(tab)
-                4 -> closeTab(tab)
+                4 -> closeTab(tab, undoable = true)
             }
             true
         }
@@ -2468,7 +2557,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (tabAdapter.tabAt(vh.bindingAdapterPosition) == null) 0 else super.getSwipeDirs(rv, vh)
 
         override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) {
-            tabAdapter.tabAt(vh.bindingAdapterPosition)?.let { closeTab(it) }
+            tabAdapter.tabAt(vh.bindingAdapterPosition)?.let { closeTab(it, undoable = true) }
         }
 
         override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder): Boolean {
@@ -2678,8 +2767,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun closeAllTabs(incognito: Boolean) {
         for (tab in tabs.filter { it.isIncognito == incognito }) {
+            val index = tabs.indexOf(tab)
             tab.close()
-            tabs.remove(tab)
+            // Closing all incognito tabs is meant to leave nothing of them, so it can't be undone.
+            if (!incognito)
+                rememberClosedTab(tab, index, activeTab === tab)
+            tabs.removeAt(index)
         }
         if (incognito) {
             forgetIncognito()
@@ -2805,7 +2898,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 showTabGroupMenu(tab, holder.title)
                 true
             }
-            holder.close.setOnClickListener { closeTab(tab) }
+            holder.close.setOnClickListener { closeTab(tab, undoable = true) }
         }
 
         private fun bindGroup(holder: GroupHolder, group: TabGroup, members: List<Tab>) {
@@ -4552,6 +4645,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** The kinds of cards in the tab switcher. */
         private const val VIEW_TAB = 0
         private const val VIEW_GROUP = 1
+        /** How long closing tabs can be undone for, as in Chrome. */
+        private const val UNDO_CLOSE_DURATION_MS = 5000
 
         // Used to load the 'ladybird' library on application startup.
         init {

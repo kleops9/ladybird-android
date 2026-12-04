@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the app hands other apps: only images that the user copied or shared from a page. -->
+<paths>
+    <cache-path name="images" path="shared-images/" />
+</paths>

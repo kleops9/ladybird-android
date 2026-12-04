@@ -92,6 +92,8 @@ class WebViewImplementation(private val view: WebView) {
     fun takeFullScreenshot(requestId: Long) = nativeTakeFullScreenshot(nativeInstance, requestId)
     fun requestSelectedText(requestId: Long) = nativeRequestSelectedText(nativeInstance, requestId)
     fun requestPageContent(requestId: Long) = nativeRequestPageContent(nativeInstance, requestId)
+    /** Writes the image of the last image context menu to [path] as a PNG. */
+    fun saveContextMenuImage(path: String): Boolean = nativeSaveContextMenuImage(nativeInstance, path)
     fun translateTo(language: String) = nativeTranslateTo(nativeInstance, language)
     fun showOriginal() = nativeShowOriginal(nativeInstance)
     fun downloadTranslationLanguages(language: String) = nativeDownloadTranslationLanguages(nativeInstance, language)
@@ -213,7 +215,7 @@ class WebViewImplementation(private val view: WebView) {
         view.onFocusedEditableChange(editable, inputType)
     }
 
-    /** A form of which the user focused a field, or if it's submitted, one that they sent a password with. */
+    /** A form of which the user focused a field, or if it's submitted, one that they sent a password, an address or a card with. */
     fun onAutofillForm(
         documentNamespaceId: Long, documentLocalId: Long, scheme: String, host: String,
         ids: LongArray, texts: Array<String>, rects: IntArray, focusedIndex: Int, submitted: Boolean
@@ -247,11 +249,11 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onActivateRequested()
     }
 
-    fun onContextMenu(kind: Int, url: String?, x: Int, y: Int) {
+    fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) {
         // A long press on the text of a page selects it, rather than opening a menu.
         if (kind == CONTEXT_MENU_PAGE && view.startTextSelection())
             return
-        view.client?.onContextMenu(kind, url, x, y)
+        view.client?.onContextMenu(kind, url, x, y, hasImage)
     }
 
     fun onRequestAlert(message: String) {
@@ -381,6 +383,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeTakeFullScreenshot(instance: Long, requestId: Long)
     private external fun nativeRequestSelectedText(instance: Long, requestId: Long)
     private external fun nativeRequestPageContent(instance: Long, requestId: Long)
+    private external fun nativeSaveContextMenuImage(instance: Long, path: String): Boolean
     private external fun nativeTranslateTo(instance: Long, language: String)
     private external fun nativeShowOriginal(instance: Long)
     private external fun nativeDownloadTranslationLanguages(instance: Long, language: String)

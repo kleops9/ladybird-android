@@ -51,7 +51,7 @@ interface WebViewClient {
     fun onNewWebView(activate: Boolean, pageIndex: Long): String?
     fun onCloseRequested()
     fun onActivateRequested()
-    fun onContextMenu(kind: Int, url: String?, x: Int, y: Int)
+    fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean)
     fun onRequestAlert(message: String)
     fun onRequestConfirm(message: String)
     fun onRequestPrompt(message: String, default: String)

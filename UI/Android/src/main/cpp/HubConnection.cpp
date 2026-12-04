@@ -525,6 +525,18 @@ void HubConnection::microphone_request_authorization()
     AndroidApplication::request_microphone_authorization();
 }
 
+// Asks Android to let the app use the camera, before a site the user allowed it captures.
+void HubConnection::camera_request_authorization(u64 request_id)
+{
+    AndroidApplication::request_camera_authorization(request_id);
+}
+
+// The settings page asks to make Ladybird the default browser, which Android's role of the browser decides.
+void HubConnection::default_browser_make_default()
+{
+    AndroidApplication::make_default_browser();
+}
+
 // The location comes from Android's LocationManager, which LadybirdActivity.kt asks.
 void HubConnection::geolocation_start()
 {

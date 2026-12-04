@@ -45,6 +45,8 @@ static jmethodID s_show_notification_method;
 static jmethodID s_close_notification_method;
 static jmethodID s_request_microphone_method;
 static jmethodID s_microphone_authorization_method;
+static jmethodID s_request_camera_method;
+static jmethodID s_make_default_browser_method;
 static jmethodID s_resolve_external_url_method;
 static jmethodID s_launch_external_url_method;
 static jmethodID s_release_external_url_method;
@@ -396,6 +398,18 @@ void AndroidApplication::request_microphone_authorization()
     env.get()->CallVoidMethod(s_java_instance, s_request_microphone_method);
 }
 
+void AndroidApplication::request_camera_authorization(u64 request_id)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_request_camera_method, static_cast<jlong>(request_id));
+}
+
+void AndroidApplication::make_default_browser()
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_make_default_browser_method);
+}
+
 void AndroidApplication::close_notification(u64 id)
 {
     JavaEnvironment env(global_vm);
@@ -505,7 +519,9 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     VERIFY(s_media_playing_changed_method && s_media_session_changed_method && s_did_upgrade_to_https_method && s_geolocation_request_method && s_location_authorization_method);
     s_request_microphone_method = env->GetMethodID(clazz, "onMicrophoneAuthorizationRequest", "()V");
     s_microphone_authorization_method = env->GetMethodID(clazz, "microphoneAuthorization", "()I");
-    VERIFY(s_show_notification_method && s_close_notification_method && s_request_microphone_method && s_microphone_authorization_method);
+    s_request_camera_method = env->GetMethodID(clazz, "onCameraAuthorizationRequest", "(J)V");
+    s_make_default_browser_method = env->GetMethodID(clazz, "onMakeDefaultBrowserRequest", "()V");
+    VERIFY(s_show_notification_method && s_close_notification_method && s_request_microphone_method && s_microphone_authorization_method && s_request_camera_method && s_make_default_browser_method);
     s_resolve_external_url_method = env->GetMethodID(clazz, "onResolveExternalUrl", "(JLjava/lang/String;)V");
     s_launch_external_url_method = env->GetMethodID(clazz, "onLaunchExternalUrl", "(JJLjava/lang/String;)V");
     s_release_external_url_method = env->GetMethodID(clazz, "onReleaseExternalUrlHandler", "(J)V");
@@ -566,6 +582,8 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_ui_info.has_location_source = true;
     // Android's microphone, which the app asks the user for once a site they allowed it starts to capture.
     s_ui_info.microphone_authorization = static_cast<WebView::MicrophoneAuthorization>(env->CallIntMethod(s_java_instance, s_microphone_authorization_method));
+    // Android's camera, which can be taken back at any time, so the app is asked before every capture.
+    s_ui_info.asks_for_camera_authorization = true;
     s_ui_info.location_authorization = static_cast<Core::GeolocationAuthorization>(env->CallIntMethod(s_java_instance, s_location_authorization_method));
     Ladybird::RemoteViewAndroid::set_websites_prefer_dark(dark_mode);
 
@@ -731,6 +749,33 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeMicrophoneAuthorizationChang
 {
     if (s_hub_connection)
         s_hub_connection->async_microphone_authorization_changed(static_cast<WebView::MicrophoneAuthorization>(authorization));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeCameraAuthorizationAnswered(JNIEnv*, jobject, jlong, jboolean);
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeCameraAuthorizationAnswered(JNIEnv*, jobject, jlong request_id, jboolean authorized)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_camera_authorization_answered(static_cast<u64>(request_id), authorized);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserStatusChanged(JNIEnv*, jobject, jint);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserMakeDefaultFinished(JNIEnv*, jobject, jboolean);
+
+// Statuses as WebView::DefaultBrowserStatus has them.
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserStatusChanged(JNIEnv*, jobject, jint status)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_default_browser_status_changed(static_cast<WebView::DefaultBrowserStatus>(status));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserMakeDefaultFinished(JNIEnv*, jobject, jboolean failed)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_default_browser_make_default_finished(failed, {});
 }
 
 // What became of a notification, mirrored in SiteNotifications.kt.

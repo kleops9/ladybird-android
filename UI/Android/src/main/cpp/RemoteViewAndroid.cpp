@@ -8,8 +8,10 @@
 #include "HubConnection.h"
 #include "JNIHelpers.h"
 #include <AK/HashMap.h>
+#include <LibCore/File.h>
 #include <LibCore/Resource.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/Parser.h>
@@ -85,7 +87,7 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_new_web_view = get("onNewWebView", "(ZJ)Ljava/lang/String;");
     s_methods.on_close = get("onClose", "()V");
     s_methods.on_activate_tab = get("onActivateTab", "()V");
-    s_methods.on_context_menu = get("onContextMenu", "(ILjava/lang/String;II)V");
+    s_methods.on_context_menu = get("onContextMenu", "(ILjava/lang/String;IIZ)V");
     s_methods.on_request_alert = get("onRequestAlert", "(Ljava/lang/String;)V");
     s_methods.on_request_confirm = get("onRequestConfirm", "(Ljava/lang/String;)V");
     s_methods.on_request_prompt = get("onRequestPrompt", "(Ljava/lang/String;Ljava/lang/String;)V");
@@ -827,6 +829,10 @@ void RemoteViewAndroid::did_request_context_menu(WebView::ContextMenuRequest con
     } else if (request.is_editable) {
         kind = 3;
     }
+    m_context_menu_image.clear();
+    if (kind == 2)
+        m_context_menu_image = request.image_bitmap;
+    auto has_image = m_context_menu_image.has_value() && m_context_menu_image->is_valid();
 
     JavaEnvironment env(global_vm);
     jstring url_string = nullptr;
@@ -834,9 +840,26 @@ void RemoteViewAndroid::did_request_context_menu(WebView::ContextMenuRequest con
         url_string = env.jstring_from_ak_string(url->to_string());
     else if (kind == 3 && request.selected_text.has_value())
         url_string = env.jstring_from_ak_string(*request.selected_text);
-    env.get()->CallVoidMethod(m_java_instance, s_methods.on_context_menu, kind, url_string, request.widget_position.x(), request.widget_position.y());
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_context_menu, kind, url_string, request.widget_position.x(), request.widget_position.y(), static_cast<jboolean>(has_image));
     if (url_string)
         env.get()->DeleteLocalRef(url_string);
+}
+
+bool RemoteViewAndroid::save_context_menu_image(ByteString const& path) const
+{
+    if (!m_context_menu_image.has_value() || !m_context_menu_image->is_valid())
+        return false;
+    auto result = [&]() -> ErrorOr<void> {
+        auto png = TRY(Gfx::PNGWriter::encode(*m_context_menu_image->bitmap()));
+        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write | Core::File::OpenMode::Truncate));
+        TRY(file->write_until_depleted(png));
+        return {};
+    }();
+    if (result.is_error()) {
+        warnln("Unable to save the image of the context menu: {}", result.error());
+        return false;
+    }
+    return true;
 }
 
 void RemoteViewAndroid::did_request_alert(Utf16String const& message)

@@ -15,6 +15,7 @@ import android.app.RemoteAction
 import android.app.Dialog
 import android.app.DownloadManager
 import android.app.TimePickerDialog
+import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -80,6 +81,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -211,6 +213,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             openUrlFromIntent(intent)
         if (tabs.isEmpty())
             createTab(null, activate = true)
+
+        reportDefaultBrowserStatus()
+        // Every start of the app asks to be the default browser, until it is, but not each time Android rebuilds the
+        // activity, nor over an installed site that the user opened.
+        if (!askedToBeDefaultBrowser && activeTab?.webApp == null) {
+            askedToBeDefaultBrowser = true
+            if (defaultBrowserStatus() == DEFAULT_BROWSER_NOT_DEFAULT)
+                askToBeDefaultBrowser()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -320,6 +331,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (nativeStarted) {
             // The user may have set or removed the screen lock, which passkeys need.
             givePasskeysToEngine()
+            // The user may have chosen another default browser in Android's settings.
+            reportDefaultBrowserStatus()
             val microphone = microphoneAuthorization()
             if (microphone != reportedMicrophoneAuthorization) {
                 if (reportedMicrophoneAuthorization >= 0)
@@ -1455,7 +1468,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             showActiveTab()
     }
 
-    override fun onTabContextMenu(tab: Tab, kind: Int, url: String?) {
+    override fun onTabContextMenu(tab: Tab, kind: Int, url: String?, hasImage: Boolean) {
         if (kind == WebViewImplementation.CONTEXT_MENU_EDITABLE) {
             showEditMenu(tab, url)
             return
@@ -1495,7 +1508,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         item(R.drawable.ic_download, if (isImage) "Download image" else "Download link") {
             onTabDownload(tab, url, "", "")
         }
+        // The image as the page shows it, which the engine has decoded already: no download, and it works for images
+        // that only the page could fetch.
+        if (isImage && hasImage)
+            item(R.drawable.ic_content_copy, "Copy image") { copyImage(tab) }
         item(R.drawable.ic_content_copy, if (isImage) "Copy image address" else "Copy link address") { copyToClipboard(url) }
+        if (isImage && hasImage)
+            item(R.drawable.ic_share, "Share image") { shareImage(tab) }
         item(R.drawable.ic_share, if (isImage) "Share image link" else "Share link") { shareUrl(url, null) }
         sheet.setContentView(content)
         sheet.show()
@@ -1928,10 +1947,73 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))) }
     }
 
+    // --- The default browser ---
+
+    /** WebView::DefaultBrowserStatus, from Android's role of the browser. */
+    private fun defaultBrowserStatus(): Int {
+        val roles = getSystemService(RoleManager::class.java)
+        return when {
+            roles == null || !roles.isRoleAvailable(RoleManager.ROLE_BROWSER) -> DEFAULT_BROWSER_UNAVAILABLE
+            roles.isRoleHeld(RoleManager.ROLE_BROWSER) -> DEFAULT_BROWSER_DEFAULT
+            else -> DEFAULT_BROWSER_NOT_DEFAULT
+        }
+    }
+
+    private fun reportDefaultBrowserStatus() {
+        if (nativeStarted)
+            nativeDefaultBrowserStatusChanged(defaultBrowserStatus())
+    }
+
+    private fun askToBeDefaultBrowser() {
+        menuDialog()
+            .setTitle("Make Ladybird your default browser?")
+            .setMessage("Links that you open in other apps will open in Ladybird.")
+            .setPositiveButton("Set as default") { _, _ -> becomeDefaultBrowser { } }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    /** The settings page asks to make Ladybird the default browser. */
+    @Suppress("unused") // Called from native code.
+    private fun onMakeDefaultBrowserRequest() {
+        becomeDefaultBrowser { isDefault -> (current ?: this).nativeDefaultBrowserMakeDefaultFinished(!isDefault) }
+    }
+
+    private var defaultBrowserRequestedAt = 0L
+    private val defaultBrowserCallbacks = mutableListOf<(Boolean) -> Unit>()
+
+    /** Has Android ask the user to make Ladybird the default browser, and says whether it is then. */
+    private fun becomeDefaultBrowser(then: (Boolean) -> Unit) {
+        when (defaultBrowserStatus()) {
+            DEFAULT_BROWSER_DEFAULT -> return then(true)
+            DEFAULT_BROWSER_UNAVAILABLE -> return then(false)
+        }
+        // Requests made while Android asks share its answer.
+        defaultBrowserCallbacks.add(then)
+        if (defaultBrowserCallbacks.size > 1)
+            return
+        defaultBrowserRequestedAt = SystemClock.elapsedRealtime()
+        defaultBrowserRequest.launch(getSystemService(RoleManager::class.java).createRequestRoleIntent(RoleManager.ROLE_BROWSER))
+    }
+
+    private val defaultBrowserRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val isDefault = defaultBrowserStatus() == DEFAULT_BROWSER_DEFAULT
+        // Android answers at once, without asking, once the user has turned the request down before. Its settings for
+        // the default apps still let them choose.
+        if (!isDefault && SystemClock.elapsedRealtime() - defaultBrowserRequestedAt < ANSWERED_WITHOUT_ASKING_MILLIS)
+            runCatching { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
+        reportDefaultBrowserStatus()
+        val callbacks = defaultBrowserCallbacks.toList()
+        defaultBrowserCallbacks.clear()
+        callbacks.forEach { it(isDefault) }
+    }
+
     private val androidPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val then = pendingAndroidPermission ?: return@registerForActivityResult
         pendingAndroidPermission = null
         then(result.values.any { it })
+        // A page that captures from the camera and the microphone at once has Android ask for each in turn.
+        waitingAndroidPermissions.removeFirstOrNull()?.let { (permissions, next) -> withAndroidPermission(permissions, next) }
     }
 
     /** Asks Android for the permissions unless the app has one of them already, then answers whether it has one. */
@@ -1941,7 +2023,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         if (pendingAndroidPermission != null) {
-            then(false)
+            waitingAndroidPermissions.addLast(permissions to then)
             return
         }
         pendingAndroidPermission = then
@@ -2367,6 +2449,42 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             putExtra(Intent.EXTRA_TEXT, url)
             if (!title.isNullOrBlank())
                 putExtra(Intent.EXTRA_SUBJECT, title)
+        }
+        startActivity(Intent.createChooser(intent, null))
+    }
+
+    /**
+     * Writes the image of the tab's last image context menu where the FileProvider serves it from, and returns its
+     * address for other apps. Only the latest image is kept: the one before can't still be needed.
+     */
+    private fun contextMenuImageUri(tab: Tab): Uri? {
+        val view = tab.view ?: return null
+        val directory = File(cacheDir, "shared-images")
+        directory.listFiles()?.forEach { it.delete() }
+        if (!directory.isDirectory && !directory.mkdirs())
+            return null
+        val file = File(directory, "image-${System.currentTimeMillis()}.png")
+        if (!view.impl.saveContextMenuImage(file.path)) {
+            Toast.makeText(this, "Couldn't get the image", Toast.LENGTH_SHORT).show()
+            return null
+        }
+        return FileProvider.getUriForFile(this, "$packageName.files", file)
+    }
+
+    private fun copyImage(tab: Tab) {
+        val uri = contextMenuImageUri(tab) ?: return
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(contentResolver, "Image", uri))
+        Toast.makeText(this, "Image copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun shareImage(tab: Tab) {
+        val uri = contextMenuImageUri(tab) ?: return
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            // The chooser and the app the user picks may read the image, and nothing else of the app's.
+            clipData = ClipData.newRawUri(null, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, null))
     }
@@ -3512,6 +3630,19 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
+    /**
+     * A site that the user allowed the camera starts to capture. Android may have taken the camera back since, such as
+     * when it was allowed only once, so it's asked again here rather than only when the user allows the site.
+     */
+    @Suppress("unused") // Called from native code.
+    private fun onCameraAuthorizationRequest(requestId: Long) {
+        withAndroidPermission(arrayOf(Manifest.permission.CAMERA)) { granted ->
+            if (!granted)
+                Toast.makeText(applicationContext, "Ladybird isn't allowed to use your camera", Toast.LENGTH_LONG).show()
+            (current ?: this).nativeCameraAuthorizationAnswered(requestId, granted)
+        }
+    }
+
     private val siteNotifications: SiteNotifications
         get() = sharedSiteNotifications ?: SiteNotifications(applicationContext) { id, event ->
             current?.nativeNotificationEvent(id, event)
@@ -3780,6 +3911,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun nativeResumePausedMedia()
     private external fun nativeGeolocationAuthorizationChanged(authorization: Int)
     private external fun nativeMicrophoneAuthorizationChanged(authorization: Int)
+    private external fun nativeCameraAuthorizationAnswered(requestId: Long, authorized: Boolean)
+    private external fun nativeDefaultBrowserStatusChanged(status: Int)
+    private external fun nativeDefaultBrowserMakeDefaultFinished(failed: Boolean)
     private external fun nativeNotificationEvent(id: Long, event: Int)
     private external fun nativeGeolocationPosition(id: Long, values: DoubleArray)
     private external fun nativeGeolocationError(id: Long, type: Int, message: String)
@@ -3811,6 +3945,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private var sharedSiteNotifications: SiteNotifications? = null
         /** What waits for the user to answer Android's prompt for a permission. */
         private var pendingAndroidPermission: ((Boolean) -> Unit)? = null
+        private val waitingAndroidPermissions = ArrayDeque<Pair<Array<String>, (Boolean) -> Unit>>()
+        /** This start of the app asked the user to make it the default browser already. */
+        private var askedToBeDefaultBrowser = false
+        private const val ANSWERED_WITHOUT_ASKING_MILLIS = 500L
+        // WebView::DefaultBrowserStatus.
+        private const val DEFAULT_BROWSER_UNAVAILABLE = 1
+        private const val DEFAULT_BROWSER_NOT_DEFAULT = 2
+        private const val DEFAULT_BROWSER_DEFAULT = 3
         /** The user turned the app away from the microphone. Android may not ask them again, so the app doesn't. */
         private var microphoneDeniedThisSession = false
         private var reportedMicrophoneAuthorization = -1

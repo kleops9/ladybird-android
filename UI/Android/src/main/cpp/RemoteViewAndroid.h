@@ -132,6 +132,8 @@ public:
     void did_take_full_screenshot(u64 request_id, Optional<ByteString> const& path);
     void did_receive_selected_text(u64 request_id, Optional<ByteString> const& text);
     void request_page_content(u64 request_id);
+    // Writes the image of the last image context menu to the file as a PNG.
+    bool save_context_menu_image(ByteString const& path) const;
     void translate_to(String const& language);
     void show_original();
     void download_translation_languages(String const& language);
@@ -151,6 +153,8 @@ private:
     void call_java_with_autofill_form(WebView::AutofillFormOfSite const&, bool is_submitted) const;
 
     jobject m_java_instance { nullptr };
+    // The image the last context menu was for, kept until the user copies or shares it, or another menu opens.
+    Optional<Gfx::ShareableBitmap> m_context_menu_image;
     u64 m_view_id { 0 };
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     Hub::ViewState m_state;

@@ -23,7 +23,7 @@ interface TabHost {
     fun onTabRequestsNewTab(opener: Tab, activate: Boolean, pageIndex: Long): Tab?
     fun onTabRequestsClose(tab: Tab)
     fun onTabRequestsActivate(tab: Tab)
-    fun onTabContextMenu(tab: Tab, kind: Int, url: String?)
+    fun onTabContextMenu(tab: Tab, kind: Int, url: String?, hasImage: Boolean)
     fun onTabAlert(tab: Tab, message: String)
     fun onTabConfirm(tab: Tab, message: String)
     fun onTabPrompt(tab: Tab, message: String, default: String)
@@ -324,7 +324,7 @@ class Tab(
     override fun onCloseRequested() = host.onTabRequestsClose(this)
     override fun onActivateRequested() = host.onTabRequestsActivate(this)
 
-    override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int) = host.onTabContextMenu(this, kind, url)
+    override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) = host.onTabContextMenu(this, kind, url, hasImage)
 
     override fun onRequestAlert(message: String) = host.onTabAlert(this, message)
     override fun onRequestConfirm(message: String) = host.onTabConfirm(this, message)

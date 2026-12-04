@@ -56,6 +56,8 @@ struct AndroidApplication {
     static void isolated_process_launcher_taken();
 
     static void request_microphone_authorization();
+    static void request_camera_authorization(u64 request_id);
+    static void make_default_browser();
 
     // Links of schemes that other apps open, such as mailto: and tel:. Answered with external_url_handler_resolved,
     // external_url_launched and view_answer.

@@ -14,7 +14,8 @@ import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 
 /**
- * Lets the user's password manager fill and save the forms of a page, through Android's Autofill framework.
+ * Lets the user's password manager fill and save the forms of a page, through Android's Autofill framework: logins,
+ * addresses and payment cards.
  *
  * Only the form that has the focus is shown to the password manager. Its fields are virtual children of the WebView, and
  * each carries the site of the form's own document, so that a form in a frame is filled for the site of the frame.
@@ -88,7 +89,7 @@ class PageAutofill(private val view: WebView) {
             reportHiddenFields(previous, newForm)
     }
 
-    /** The user submits a form that has a password. */
+    /** The user submits a form that has a password, an address or a payment card. */
     fun onFormSubmit(submittedForm: Form) {
         if (form?.site != submittedForm.site)
             return
@@ -188,7 +189,7 @@ class PageAutofill(private val view: WebView) {
             // Not every password manager looks for the site of a field on the view around it.
             child.setWebDomain(form.site)
             child.setHtmlInfo(htmlInfo(child, field))
-            val hints = autofillHints(field.autocomplete)
+            val hints = autofillHints(field.autocomplete).ifEmpty { guessedHints(field) }
             if (hints.isNotEmpty())
                 child.setAutofillHints(hints.toTypedArray())
             child.setHint(field.placeholder)
@@ -236,18 +237,90 @@ class PageAutofill(private val view: WebView) {
         // No two fields of any page ever share an ID, so that an answer that comes late can't fill another field.
         private var nextVirtualId = 1
 
-        /** The hints of Android for the tokens of an autocomplete attribute. */
+        /**
+         * The hints of Android for the tokens of an autocomplete attribute, so that the user's password manager can fill
+         * and save addresses and payment cards as well. The names that Android has no constant for are those of
+         * androidx.autofill.HintConstants.
+         */
         private fun autofillHints(autocomplete: String): List<String> =
-            autocomplete.lowercase().split(' ', '\t', '\n').mapNotNull {
-                when (it) {
+            autocomplete.lowercase().split(' ', '\t', '\n').mapNotNull { token ->
+                when (token) {
                     "", "on", "off" -> null
-                    "username" -> View.AUTOFILL_HINT_USERNAME
-                    "current-password" -> View.AUTOFILL_HINT_PASSWORD
-                    "new-password" -> "newPassword"
-                    "email" -> View.AUTOFILL_HINT_EMAIL_ADDRESS
-                    "tel" -> View.AUTOFILL_HINT_PHONE
-                    else -> it
+                    // Which address, phone or form it is says nothing of the value, and no password manager knows them.
+                    "shipping", "billing", "home", "work", "mobile", "fax", "pager", "webauthn" -> null
+                    else -> if (token.startsWith("section-")) null else AUTOCOMPLETE_HINTS[token] ?: token
                 }
             }
+
+        private val AUTOCOMPLETE_HINTS = mapOf(
+            "username" to View.AUTOFILL_HINT_USERNAME,
+            "current-password" to View.AUTOFILL_HINT_PASSWORD,
+            "new-password" to "newPassword",
+            "one-time-code" to "smsOTPCode",
+            "email" to View.AUTOFILL_HINT_EMAIL_ADDRESS,
+            "tel" to View.AUTOFILL_HINT_PHONE,
+            "tel-national" to "phoneNational",
+            "tel-country-code" to "phoneCountryCode",
+            "name" to View.AUTOFILL_HINT_NAME,
+            "given-name" to "personGivenName",
+            "additional-name" to "personMiddleName",
+            "family-name" to "personFamilyName",
+            "honorific-prefix" to "personNamePrefix",
+            "honorific-suffix" to "personNameSuffix",
+            "street-address" to "streetAddress",
+            "address-line1" to "streetAddress",
+            "address-line2" to "extendedAddress",
+            "address-line3" to "extendedAddress",
+            "address-level1" to "addressRegion",
+            "address-level2" to "addressLocality",
+            "postal-code" to View.AUTOFILL_HINT_POSTAL_CODE,
+            "country" to "addressCountry",
+            "country-name" to "addressCountry",
+            "cc-name" to "creditCardHolderName",
+            "cc-given-name" to "creditCardHolderName",
+            "cc-family-name" to "creditCardHolderName",
+            "cc-number" to View.AUTOFILL_HINT_CREDIT_CARD_NUMBER,
+            "cc-csc" to View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE,
+            "cc-exp" to View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE,
+            "cc-exp-month" to View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_MONTH,
+            "cc-exp-year" to View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR,
+            "bday" to "birthDateFull",
+            "bday-day" to "birthDateDay",
+            "bday-month" to "birthDateMonth",
+            "bday-year" to "birthDateYear",
+            "sex" to "gender",
+        )
+
+        /**
+         * Hints for a field without an autocomplete attribute, from the words in its name and ID, as many checkout pages
+         * have. Only words that can't mean anything else count, so that a search box isn't taken for an address.
+         */
+        private fun guessedHints(field: Field): List<String> {
+            for (words in listOf(field.name, field.htmlId).map { it.lowercase().replace(NOT_LETTERS_OR_DIGITS, "") }) {
+                if (words.isEmpty())
+                    continue
+                GUESSES.firstOrNull { (pattern, _) -> pattern.containsMatchIn(words) }?.let { return listOf(it.second) }
+            }
+            return emptyList()
+        }
+
+        private val NOT_LETTERS_OR_DIGITS = Regex("[^a-z0-9]+")
+
+        private val GUESSES = listOf(
+            Regex("cardnumber|ccnumber|ccnum|creditcard(no|number)?$|cardno") to View.AUTOFILL_HINT_CREDIT_CARD_NUMBER,
+            Regex("cvc|cvv|csc|securitycode|cardverification") to View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE,
+            Regex("(cc|card)exp(iry|iration)?(date)?$|expirationdate|expirydate") to View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE,
+            Regex("(cc|card)?exp(iry|iration)?month") to View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_MONTH,
+            Regex("(cc|card)?exp(iry|iration)?year") to View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR,
+            Regex("cardholder|nameoncard|ccname|cardname") to "creditCardHolderName",
+            Regex("postalcode|postcode|zipcode|^zip$|^postal$") to View.AUTOFILL_HINT_POSTAL_CODE,
+            Regex("firstname|givenname|forename") to "personGivenName",
+            Regex("lastname|familyname|surname") to "personFamilyName",
+            Regex("streetaddress|address(line)?1$|^street$") to "streetAddress",
+            Regex("address(line)?2$") to "extendedAddress",
+            Regex("^city$|^town$|locality") to "addressLocality",
+            Regex("^(state|province|region)$") to "addressRegion",
+            Regex("^country$|countrycode") to "addressCountry",
+        )
     }
 }

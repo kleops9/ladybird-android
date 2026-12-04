@@ -88,18 +88,28 @@ mkdir -p Build/release
 APK="$SOURCE_DIR/Build/release/Ladybird-$VERSION-$ABI.apk"
 # Gradle leaves the APK in build/outputs, or in build/intermediates when Android Studio's options are passed on.
 newest_apk() { ls -t "$SCRIPT_DIR"/build/outputs/apk/release/$1 "$SCRIPT_DIR"/build/intermediates/apk/release/$1 2>/dev/null | head -1; }
-SIGNED=$(newest_apk Ladybird-release.apk)
-UNSIGNED=$(newest_apk Ladybird-release-unsigned.apk)
-if [ -n "$LADYBIRD_KEYSTORE" ] && [ -n "$SIGNED" ]; then
-    cp "$SIGNED" "$APK"
+if [ -n "$LADYBIRD_KEYSTORE" ]; then
+    GRADLE_APK=$(newest_apk Ladybird-release.apk)
 else
     echo "warning: LADYBIRD_KEYSTORE isn't set, so the APK is signed with the development key." >&2
-    BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-    "$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNSIGNED" "$APK.aligned"
+    GRADLE_APK=$(newest_apk Ladybird-release-unsigned.apk)
+fi
+# Zopfli compresses what Gradle compressed again, which makes the APK about 2.5 MB smaller and takes minutes. That
+# undoes Gradle's signature, so the APK is signed anew.
+BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+echo "Compressing the APK with Zopfli..."
+"$BUILD_TOOLS/zipalign" -f -P 16 -z 4 "$GRADLE_APK" "$APK.aligned"
+if [ -n "$LADYBIRD_KEYSTORE" ]; then
+    # As in build.gradle.kts, the key's password is the keystore's unless it has its own.
+    KEY_PASSWORD_VARIABLE=LADYBIRD_KEY_PASSWORD
+    [ -n "$LADYBIRD_KEY_PASSWORD" ] || KEY_PASSWORD_VARIABLE=LADYBIRD_KEYSTORE_PASSWORD
+    "$BUILD_TOOLS/apksigner" sign --ks "$LADYBIRD_KEYSTORE" --ks-pass env:LADYBIRD_KEYSTORE_PASSWORD \
+        --ks-key-alias "$LADYBIRD_KEY_ALIAS" --key-pass "env:$KEY_PASSWORD_VARIABLE" --out "$APK" "$APK.aligned"
+else
     "$BUILD_TOOLS/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android \
         --ks-key-alias androiddebugkey --out "$APK" "$APK.aligned"
-    rm -f "$APK.aligned" "$APK.idsig"
 fi
+rm -f "$APK.aligned" "$APK.idsig"
 # build.gradle.kts keeps other ABIs out of release APKs, such as an x86_64 build for the emulator in build/helpers.
 # This checks that it did, before anything is published.
 OTHER_ABIS=$(unzip -Z1 "$APK" 'lib/*' | cut -d/ -f2 | sort -u | grep -vx "$ABI" || true)

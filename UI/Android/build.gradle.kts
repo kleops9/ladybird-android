@@ -118,6 +118,10 @@ android {
                 jniLibs.srcDir("build/prebuilt-jni")
         }
     }
+    // The app speaks English only, so the libraries' translations would only make a few of their words differ.
+    androidResources {
+        localeFilters += "en"
+    }
     packaging {
         jniLibs {
             useLegacyPackaging = true

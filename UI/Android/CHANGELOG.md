@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.3 (2026-12-04)
+
 ### Added
 - Ladybird can be your default browser: it asks when it starts, and Settings has a button for it.
 - Apps that open pages in a custom tab can use Ladybird, with the app's colour and a button back to the app.

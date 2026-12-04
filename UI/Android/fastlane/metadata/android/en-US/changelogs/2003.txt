@@ -1,0 +1,15 @@
+- Ladybird can be your default browser: it asks when it starts, and Settings has a button for it.
+- Apps that open pages in a custom tab can use Ladybird, with the app's colour and a button back to the app.
+- Links that other apps share open in Ladybird.
+- Copy image and Share image, in the menu of an image.
+- Password managers can fill and save addresses and payment cards.
+- A faster JavaScript engine for pages, once you turn off "Block new code in pages" in Settings. It stays on by
+  default, as that's where most attacks on browsers are found.
+
+- The toolbar has a new tab button. The home button is gone.
+- Desktop site shows pages as on a computer. Sites used to send their pages for phones all the same.
+- The download is 3 MB smaller.
+- The Ladybird engine as of 3 December 2026.
+
+- Sites served their pages for computers until Desktop site had been switched on and off.
+- A page that asked for the camera and the microphone at once got only one of the two prompts.

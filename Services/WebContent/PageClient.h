@@ -446,6 +446,7 @@ private:
     virtual void page_did_request_text_replacement(u64 request_id, Utf16String const& text) override;
     virtual void page_did_request_primary_paste() override;
     virtual void page_did_complete_paste_action() override;
+    virtual void page_did_change_focused_area() override;
     virtual void page_did_update_primary_selection(Utf16String const&) override;
     virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory() override;
     virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager() override;
@@ -510,6 +511,7 @@ private:
     bool m_has_focus { true };
     Optional<Web::HTML::AutofillForm> m_autofill_form;
     bool m_is_closed { false };
+    bool m_input_method_state_update_pending { false };
     bool m_did_start_using_gamepads { false };
 
     Web::CSS::PreferredColorScheme m_preferred_color_scheme { Web::CSS::PreferredColorScheme::Auto };

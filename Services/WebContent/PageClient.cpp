@@ -2507,6 +2507,20 @@ void PageClient::page_did_complete_paste_action()
     client().update_input_method_state(m_id);
 }
 
+void PageClient::page_did_change_focused_area()
+{
+    // Input events report the state when they're handled; focus that moves without one, such as autofocus or a
+    // script's focus(), is reported once the task that moved it is done, however often it moved.
+    if (m_input_method_state_update_pending)
+        return;
+    m_input_method_state_update_pending = true;
+    Web::Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& page_client) {
+        page_client->m_input_method_state_update_pending = false;
+        if (!page_client->m_is_closed)
+            page_client->client().update_input_method_state(page_client->m_id);
+    }));
+}
+
 void PageClient::page_did_update_primary_selection(Utf16String const& text)
 {
     client().async_did_update_primary_selection(m_id, text.to_utf8());

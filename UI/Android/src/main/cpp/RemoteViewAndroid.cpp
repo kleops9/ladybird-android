@@ -653,6 +653,10 @@ void RemoteViewAndroid::download_translation_languages(String const& language)
 
 void RemoteViewAndroid::did_start_loading()
 {
+    // Kotlin forgets the focused input of the old document, which won't say that it lost focus. So do we, or an input
+    // of the same type focused in the new document would look like no change and bring up no keyboard.
+    m_input_method_enabled = false;
+    m_input_method_type = {};
     JavaEnvironment env(global_vm);
     auto url = env.jstring_from_ak_string(m_state.url.to_string());
     env.get()->CallVoidMethod(m_java_instance, s_methods.on_load_start, url, false);

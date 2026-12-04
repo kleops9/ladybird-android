@@ -4140,6 +4140,10 @@ void Document::set_focused_area(GC::Ptr<Node> node, InvalidateFocusPseudoClasses
         spell_check_controller().did_focus(m_focused_area);
     if (m_writing_suggestion_controller)
         m_writing_suggestion_controller->did_focus(m_focused_area);
+
+    // Focus that a script or autofocus moves needs the platform's keyboard as much as focus that a click moves.
+    if (navigable())
+        page().client().page_did_change_focused_area();
 }
 
 void Document::note_keyboard_interaction()

@@ -42,12 +42,12 @@ jobs:
             exit 1
           fi
 
-      # The commits and trees of the whole history, which merging needs; file contents come when they're needed.
+      # The whole history, which merging needs. Not a partial clone: GitHub turns down some of the objects that one
+      # fetches later.
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.BASE }}
           fetch-depth: 0
-          filter: blob:none
           token: ${{ secrets.UPSTREAM_MERGE_TOKEN }}
 
       - name: Move master to upstream
@@ -136,7 +136,14 @@ jobs:
           fi
 
           git checkout -B "$BRANCH" "origin/$from"
-          if git merge --no-ff --no-edit -m "$title" "$UPSTREAM_COMMIT"; then
+          status=0
+          git merge --no-ff --no-edit -m "$title" "$UPSTREAM_COMMIT" || status=$?
+          # Git stops a merge with conflicts halfway, and fails before it starts on anything else.
+          if [ "$status" -ne 0 ] && ! git rev-parse -q --verify MERGE_HEAD > /dev/null; then
+            echo "::error::git merge failed without conflicts; see above."
+            exit "$status"
+          fi
+          if [ "$status" -eq 0 ]; then
             # A fast-forward when the branch carries on; otherwise it replaces a merge that android has.
             git push --force-with-lease="$BRANCH:$old" origin "$BRANCH"
             open_pr

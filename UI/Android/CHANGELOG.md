@@ -10,6 +10,8 @@ made.
 ### Added
 - Tab groups, as in Chrome: touch and hold a tab in the tab switcher to put it in a group with a name and a color.
   A group shows as one card, which opens to its tabs, and links opened from a tab in a group join it.
+- Tabs can be put in another order by dragging them in the tab switcher, and dropping a tab on another makes a group
+  of the two.
 
 ## 0.2.3 (2026-12-04)
 

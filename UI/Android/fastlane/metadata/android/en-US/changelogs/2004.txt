@@ -1,0 +1,7 @@
+- Tab groups, as in Chrome: touch and hold a tab in the tab switcher to put it in a group with a name and a color.
+  A group shows as one card, which opens to its tabs, and links opened from a tab in a group join it.
+- Tabs can be put in another order by dragging them in the tab switcher, and dropping a tab on another makes a group
+  of the two.
+
+- The keyboard didn't come up for a text field that a page selects by itself, such as the next step of a login, so
+  pasting into it from the keyboard didn't work either.

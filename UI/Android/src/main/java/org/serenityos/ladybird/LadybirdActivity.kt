@@ -243,10 +243,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /**
-     * Opens the address another app sent. The activity is open to every app, and an explicit intent needn't match its
-     * intent filters, so anything but a web address is ignored: a file: address would show the browser's own files.
+     * Opens the address another app sent, or the text that the user shared from one. The activity is open to every app,
+     * and an explicit intent needn't match its intent filters, so anything but a web address is ignored: a file: address
+     * would show the browser's own files.
      */
     private fun openUrlFromIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND) {
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: return
+            urlForSharedText(text)?.let { openInNewTab(it, incognito = store.openExternalLinksInIncognito) }
+            return
+        }
         val url = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
         // The user put a shortcut of their own on the home screen, which isn't a link from another app.
         val fromShortcut = intent.getBooleanExtra(EXTRA_FROM_SHORTCUT, false)
@@ -263,6 +269,19 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito && !fromShortcut)
+    }
+
+    /**
+     * The page for text that the user shared: the first web address in it, as apps put a title or a message around the
+     * links they share, or else a search for the text, as the address bar does.
+     */
+    private fun urlForSharedText(text: String): String? {
+        val link = SHARED_LINK.find(text)?.value?.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '"', '\'')
+        val url = WebViewImplementation.sanitizeURL(link ?: text.trim().take(MAX_SHARED_SEARCH_LENGTH), store.searchEngine) ?: return null
+        val uri = Uri.parse(url)
+        if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrEmpty())
+            return null
+        return url
     }
 
     /** Shows the installed site's tab, as it was left, or opens one for it. */
@@ -4005,6 +4024,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private var reportedMicrophoneAuthorization = -1
         /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
+        /** A web address in shared text, which ends at the first space. */
+        private val SHARED_LINK = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+        /** How much of shared text without a web address is searched for. */
+        private const val MAX_SHARED_SEARCH_LENGTH = 1000
         private const val EXTRA_WEB_APP = "org.serenityos.ladybird.WEB_APP"
 
         private var sharedTranslator: PageTranslator? = null

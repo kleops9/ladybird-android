@@ -126,5 +126,22 @@ on the size of the APK.
 
 ## Following upstream
 
-`master` mirrors upstream. To move the port onto a newer upstream, rebase `android` onto `master`, rebuild, and try
-the app. The engine changes are commits of their own, which keeps conflicts small.
+`master` mirrors upstream, and upstream is merged into `android`, which is published and released from, so it isn't
+rebased. A merge's message says what the port had to change for it, such as an API that upstream changed. The engine
+changes are commits of their own, which keeps conflicts small.
+
+The workflow [upstream-merge.yml](../.github/workflows/upstream-merge.yml) does this once a day, and can be run by hand
+from the Actions tab:
+
+- It moves `master` to upstream's `master`, only ever as a fast-forward.
+- It merges `master` into `android` on the `upstream-merge` branch, and opens a pull request for it. While the pull
+  request is open, newer upstream changes are merged on top of the branch, along with any fixes pushed to it.
+- If git can't make the merge on its own, it opens the issue "Upstream merge has conflicts", which lists the files and
+  how to merge by hand: push the merge to `upstream-merge`, and the next run opens the pull request.
+- It never pushes to `android`: a merge without conflicts can still break the build. Build the app from the branch and
+  try it, say in the merge's message what the port had to change, and fast-forward `android` to it, as the pull request
+  describes. Once `android` has the branch's upstream changes, the next run deletes the branch.
+
+The workflow needs the secret `UPSTREAM_MERGE_TOKEN`, a fine-grained personal access token for this repository with read
+and write access to contents, workflows, pull requests and issues. The token that Actions gives a workflow can't push
+commits that change workflows, which upstream's often do.

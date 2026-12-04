@@ -216,8 +216,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         reportDefaultBrowserStatus()
         // Every start of the app asks to be the default browser, until it is, but not each time Android rebuilds the
-        // activity, nor over an installed site that the user opened.
-        if (!askedToBeDefaultBrowser && activeTab?.webApp == null) {
+        // activity, nor over an installed site that the user opened, nor over a page that another app opened in a custom tab.
+        if (!askedToBeDefaultBrowser && activeTab?.webApp == null && activeTab?.customTab == null) {
             askedToBeDefaultBrowser = true
             if (defaultBrowserStatus() == DEFAULT_BROWSER_NOT_DEFAULT)
                 askToBeDefaultBrowser()
@@ -231,6 +231,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // The browser's own icon opens the browser, even where an installed site was on screen.
         if (intent.action == Intent.ACTION_MAIN && activeTab?.webApp != null)
             leaveWebApp()
+        // ... or a custom tab, which stays among the browser's tabs.
+        if (intent.action == Intent.ACTION_MAIN && activeTab?.customTab != null) {
+            val tab = activeTab!!
+            leaveWebApp()
+            tab.customTab = null
+            saveTabs()
+        }
         openUrlFromIntent(intent)
     }
 
@@ -250,6 +257,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             openWebApp(webApp, url.toString())
             return
         }
+        if (CustomTab.isCustomTabIntent(intent)) {
+            openCustomTab(url.toString(), CustomTab.fromIntent(intent, isNight), incognito = store.openExternalLinksInIncognito)
+            return
+        }
         openInNewTab(url.toString(), incognito = store.openExternalLinksInIncognito && !fromShortcut)
     }
 
@@ -267,9 +278,24 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         activateTab(tab)
     }
 
-    /** Goes from an installed site to the browser: to the tab used last, or a new one. */
+    /** Shows a page that another app opened, with the app's toolbar color and menu items, until it's closed. */
+    private fun openCustomTab(url: String, customTab: CustomTab, incognito: Boolean) {
+        val tab = createTab(null, activate = false, incognito = incognito)
+        tab.customTab = customTab
+        tab.load(this, url)
+        hideTabSwitcherIfShown()
+        activateTab(tab)
+    }
+
+    /** Closes a custom tab and goes back to the app that opened it, whose task is under the browser's. */
+    private fun closeCustomTab(tab: Tab) {
+        closeTab(tab)
+        moveTaskToBack(true)
+    }
+
+    /** Goes from an installed site (or a custom tab) to the browser: to the tab used last, or a new one. */
     private fun leaveWebApp() {
-        val next = tabs.filter { it.webApp == null && !it.isIncognito }.maxByOrNull { it.lastActive }
+        val next = tabs.filter { it !== activeTab && it.webApp == null && it.customTab == null && !it.isIncognito }.maxByOrNull { it.lastActive }
         if (next != null)
             activateTab(next)
         else
@@ -584,7 +610,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // Without them, the toolbar would be under the status bar.
         ViewCompat.requestApplyInsets(binding.root)
 
-        binding.homeButton.setOnClickListener { goHome() }
+        binding.homeButton.setOnClickListener { activeTab?.takeIf { it.customTab != null }?.let { closeCustomTab(it) } ?: goHome() }
         binding.tabSwitcherButton.setOnClickListener { showTabSwitcher() }
         binding.menuButton.setOnClickListener { showMenu() }
         binding.securityIcon.setOnClickListener { if (!isEditingUrl) showPageInfo() }
@@ -636,7 +662,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val incognito = tab?.isIncognito == true
         // In dark mode, a page without a dark theme of its own is darkened, but its theme color is still the light one.
         val webApp = tab?.webApp?.takeIf { !switcherVisible }
-        val themeColor = (if (!incognito && !isEditingUrl && !isFinding) tab?.themeColor ?: webApp?.themeColor else null)
+        val customTab = tab?.customTab?.takeIf { !switcherVisible }
+        val themeColor = (if (!incognito && !isEditingUrl && !isFinding) customTab?.toolbarColor ?: tab?.themeColor ?: webApp?.themeColor else null)
             ?.takeUnless { isNight && ColorUtils.calculateLuminance(it) >= 0.4 }
 
         val background: Int
@@ -679,8 +706,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         binding.toolbarContainer.setBackgroundColor(background)
         binding.toolbarDivider.isVisible = !incognito && themeColor == null
-        // An installed site's bar has its name or address, but nothing to type in.
-        binding.omnibox.background = if (webApp != null && !isFinding) null else omnibox
+        // An installed site's bar (and a custom tab's) has its name or address, but nothing to type in.
+        binding.omnibox.background = if ((webApp != null || customTab != null) && !isFinding) null else omnibox
         updateTaskDescription(webApp, background)
         binding.findBox.background = omnibox.constantState?.newDrawable()?.mutate() ?: omnibox
         binding.urlField.setTextColor(textColor)
@@ -739,7 +766,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val urlField = binding.urlField
         urlField.setOnFocusChangeListener { _, hasFocus -> setEditingUrl(hasFocus) }
         // An installed site's bar can't be typed in; it tells about the page instead.
-        urlField.setOnClickListener { if (activeTab?.webApp != null) showPageInfo() }
+        urlField.setOnClickListener { if (activeTab?.webApp != null || activeTab?.customTab != null) showPageInfo() }
         urlField.setOnEditorActionListener { textView, actionId, event ->
             val isEnter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH || isEnter) {
@@ -1067,16 +1094,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab ?: return
         // An installed site has its own bar: its name while on its pages, else the address it went to.
         val webApp = tab.webApp
+        // A custom tab's bar has the site, which can't be changed, and a button that closes it.
+        val customTab = tab.customTab
+        val hasOwnBar = webApp != null || customTab != null
         binding.homeButton.isVisible = webApp == null && !isEditingUrl
-        binding.tabSwitcherButton.isVisible = webApp == null && !isEditingUrl
-        binding.urlField.isFocusableInTouchMode = webApp == null
-        binding.urlField.isFocusable = webApp == null
+        if (binding.homeButton.tag != (customTab != null)) {
+            binding.homeButton.tag = customTab != null
+            binding.homeButton.setImageResource(if (customTab != null) R.drawable.ic_close else R.drawable.ic_home)
+            binding.homeButton.contentDescription = getString(if (customTab != null) R.string.close else R.string.home)
+        }
+        binding.tabSwitcherButton.isVisible = !hasOwnBar && !isEditingUrl
+        binding.urlField.isFocusableInTouchMode = !hasOwnBar
+        binding.urlField.isFocusable = !hasOwnBar
         if (!isEditingUrl) {
             val url = tab.url
             binding.urlField.setText(when {
                 url == Tab.NEW_TAB_URL -> ""
                 tab.isReaderView -> displayUrl(tab.pageUrl)
                 webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) -> webApp.name
+                customTab != null -> displayUrl(Regex("^https?://[^/?#]*", RegexOption.IGNORE_CASE).find(url)?.value ?: url)
                 else -> displayUrl(url)
             })
             binding.securityIcon.setImageResource(
@@ -1215,7 +1251,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 toolbarSwipe = null
                 if (!::binding.isInitialized || isEditingUrl || isFinding || binding.tabSwitcher.root.isVisible || menuPopup?.isShowing == true)
                     return false
-                if (activeTab?.webApp != null)
+                if (activeTab?.webApp != null || activeTab?.customTab != null)
                     return false
                 val bounds = android.graphics.Rect()
                 if (!binding.toolbarContainer.getGlobalVisibleRect(bounds) || !bounds.contains(event.rawX.toInt(), event.rawY.toInt()))
@@ -2311,7 +2347,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         })
         // An installed site's menu has what concerns its page, and a way to the browser.
         val isWebApp = tab.webApp != null
-        if (isWebApp) {
+        // A custom tab's has the items of the app that opened it, and a way to keep the page in the browser.
+        val customTab = tab.customTab
+        if (customTab != null) {
+            add(R.drawable.ic_open_in_new, R.string.open_in_browser) {
+                tab.customTab = null
+                showActiveTab()
+                saveTabs()
+            }
+            for (item in customTab.menuItems) {
+                items.addView(menuRow(0, item.title) {
+                    popup.dismiss()
+                    item.send(this, tab.pageUrl)
+                })
+            }
+            divider()
+        } else if (isWebApp) {
             add(R.drawable.ic_open_in_new, R.string.open_in_browser) {
                 tab.webApp = null
                 showActiveTab()
@@ -2338,9 +2389,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 add(R.drawable.ic_public, R.string.show_original) { tab.view?.impl?.showOriginal() }
             else if (tab.translation.offered)
                 add(R.drawable.ic_public, R.string.translate_page) { translatePage(tab) }
-            add(R.drawable.ic_share, R.string.share) { shareUrl(tab.pageUrl, tab.title) }
+            if (customTab?.isShareable != false)
+                add(R.drawable.ic_share, R.string.share) { shareUrl(tab.pageUrl, tab.title) }
             add(R.drawable.ic_content_copy, R.string.copy_link) { copyToClipboard(tab.pageUrl) }
-            if (!tab.isIncognito && !isWebApp)
+            if (!tab.isIncognito && !isWebApp && customTab == null)
                 add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
             add(R.drawable.ic_print, R.string.print) { printPage(tab) }
 
@@ -2372,7 +2424,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             trailing.addView(zoomButton(R.drawable.ic_add, 1))
             items.addView(zoomRow)
         }
-        if (isWebApp) {
+        if (isWebApp || customTab != null) {
             popup.showAsDropDown(binding.menuButton, 0, -binding.menuButton.height + dp(4), Gravity.END)
             return
         }
@@ -3503,6 +3555,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             isFinding -> hideFindBar()
             isEditingUrl -> stopEditingUrl()
             tab != null && tab.view != null && tab.canGoBack -> tab.view?.impl?.traverseHistory(-1)
+            tab != null && tab.customTab != null -> closeCustomTab(tab)
             // A tab opened by another tab (a link with target=_blank, window.open) closes and returns to its opener.
             tab != null && tab.openerId != null && tabs.any { it.id == tab.openerId } -> closeTab(tab)
             else -> moveTaskToBack(true)

@@ -139,6 +139,14 @@
             android:exported="false"
             android:isolatedProcess="true"
             android:process=":isolated" />
+        <!-- Tells apps that Ladybird opens custom tabs (CustomTabs.kt). -->
+        <service
+            android:name=".CustomTabsConnection"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.support.customtabs.action.CustomTabsService" />
+            </intent-filter>
+        </service>
         <!-- Hands other apps the images that the user copies or shares from a page, for as long as they're granted. -->
         <provider
             android:name="androidx.core.content.FileProvider"

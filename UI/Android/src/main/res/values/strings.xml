@@ -5,6 +5,7 @@
     <string name="new_tab">New tab</string>
     <string name="new_incognito_tab">New incognito tab</string>
     <string name="home">Home</string>
+    <string name="close">Close</string>
     <string name="back">Back</string>
     <string name="forward">Forward</string>
     <string name="reload">Reload</string>

@@ -82,6 +82,8 @@ class Tab(
     val pageUrl get() = if (isReaderView) readerOf!! else url
     /** The installed site that this tab shows as an app, without the browser's address bar. */
     var webApp: WebApp? = null
+    /** What the app that opened this tab as a custom tab asked of it, until the user takes the tab into the browser. */
+    var customTab: CustomTab? = null
     /** The URL of the document on screen, as opposed to [url], which may be a navigation still in progress. */
     private var committedUrl: String? = null
     /**

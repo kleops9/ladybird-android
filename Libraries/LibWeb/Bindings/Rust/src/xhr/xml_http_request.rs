@@ -561,7 +561,7 @@ fn current_global_object_is_window(vm: &Vm) -> bool {
 impl XMLHttpRequest {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let upload_object = XMLHttpRequestUpload::create(vm);
-        let fetch_controller = CppFetchController::create(realm.global_object());
+        let fetch_controller = CppFetchController::create();
         let xhr = allocate(vm, |_| Self {
             target: XMLHttpRequestEventTarget::new(),
             realm,
@@ -1286,7 +1286,7 @@ impl XMLHttpRequest {
                 let request_body = unsafe {
                     CppBody::from_raw(web_xhr_document_as_body(
                         associated_realm.as_ptr().cast(),
-                        document.wrapper().as_ptr().cast(),
+                        document.cell_ptr().as_ptr(),
                     ))
                 };
                 this.request_body.replace(Some(request_body));
@@ -1363,7 +1363,7 @@ impl XMLHttpRequest {
             else if let DocumentOrXMLHttpRequestBodyInit::Document(document) = &body {
                 // NOTE: A document can only be an HTML document or XML document.
                 // SAFETY: The Document is live.
-                let is_html_document = unsafe { web_xhr_document_is_html_document(document.wrapper().as_ptr().cast()) };
+                let is_html_document = unsafe { web_xhr_document_is_html_document(document.cell_ptr().as_ptr()) };
 
                 // 1. If body is an HTML document, then set (`Content-Type`, `text/html;charset=UTF-8`) in this’s author request headers.
                 // 2. Otherwise, if body is an XML document, set (`Content-Type`, `application/xml;charset=UTF-8`) in this’s author request headers.

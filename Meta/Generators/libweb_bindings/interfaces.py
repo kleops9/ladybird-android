@@ -141,6 +141,15 @@ void* {export}(DOM::Node* node, u8 attribute)
     )
 
 
+def has_unforgeable_members(interface: Interface) -> bool:
+    """Whether the define_unforgeable_attributes() of the prototype class of the interface defines anything."""
+    if any("LegacyUnforgeable" in attribute.extended_attributes for attribute in interface.regular_attributes):
+        return True
+    if any("LegacyUnforgeable" in operation.extended_attributes for operation in interface.regular_operations):
+        return True
+    return interface.stringifier is not None and "LegacyUnforgeable" in interface.stringifier.extended_attributes
+
+
 def write_create_wrapper_function(out: TextIO, context: GenerationContext, interface: Interface) -> None:
     impl_type = fully_qualified_name_for_interface(interface)
     host_class = wrapper_host_class_name(interface)
@@ -158,14 +167,31 @@ def write_create_wrapper_function(out: TextIO, context: GenerationContext, inter
         return JS::HostObject::create(realm, {host_class}, nullptr, impl);
 """
         )
-    out.write(
-        f"""    static auto const& name = "{interface.namespaced_name}"_utf16_fly_string;
-    auto wrapper = JS::HostObject::create(realm, {host_class}, &ensure_web_prototype<{interface.prototype_class}>(realm, name), impl);
+    # NB: Each wrapper of a class that is not cacheable across realms gets a shape of its own, and a [Global] wrapper
+    #     is created once per realm.
+    if is_global or "JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS" in wrapper_host_class_flags(context, interface):
+        out.write(
+            f"""    auto& prototype = ensure_web_prototype<{interface.prototype_class}>(realm, InterfaceName::{interface.name}, "{interface.namespaced_name}"sv);
+    auto wrapper = JS::HostObject::create(realm, {host_class}, &prototype, impl);
 """
-    )
+        )
+    else:
+        out.write(
+            f"""    GC::Ptr<JS::HostObject> wrapper_or_null = create_wrapper_with_kept_shape(realm, InterfaceName::{interface.name}, {host_class}, *impl);
+    if (!wrapper_or_null) [[unlikely]] {{
+        auto& prototype = ensure_web_prototype<{interface.prototype_class}>(realm, InterfaceName::{interface.name}, "{interface.namespaced_name}"sv);
+        wrapper_or_null = create_wrapper_and_keep_shape(realm, InterfaceName::{interface.name}, {host_class}, prototype, *impl);
+    }}
+    GC::Ref<JS::HostObject> wrapper = *wrapper_or_null;
+"""
+        )
     # NB: The unforgeable attributes of a [Global] interface live on the global object, which its global mixin defines.
+    # OPTIMIZATION: Most interfaces have no unforgeable members, so a new wrapper does not call the empty functions of
+    #               their prototype classes.
     for interface_in_chain in reversed(interface_and_inherited_interfaces(context, interface)):
         if "Global" in interface_in_chain.extended_attributes:
+            continue
+        if not has_unforgeable_members(interface_in_chain):
             continue
         out.write(f"    {interface_in_chain.prototype_class}::define_unforgeable_attributes(realm, *wrapper);\n")
     if interface.name == "Location":
@@ -257,7 +283,7 @@ namespace Web::{implementation_namespace} {{
 
 void {interface.name}::initialize_web_interfaces_impl()
 {{
-    auto& realm = this->realm();
+    auto& realm = Bindings::main_world_realm(*this);
     auto& global_object = realm.global_object();
 
     Bindings::{add_exposed_interfaces_function}(global_object);

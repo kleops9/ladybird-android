@@ -1692,6 +1692,35 @@ impl<'pass> FlexFormattingContext<'pass> {
             let sizes = self.measure_table_wrapper_block_sizes(index);
             flex_base_size += sizes.wrapper_content_block_size - sizes.table_box_border_box_block_size;
         }
+        // NB: And a definite flex-basis along the inline axis of a content-box table is the size of its content box,
+        //     unlike its width, which is the size of its border box.
+        if inputs.is_table_wrapper
+            && basis_is_definite
+            && matches!(basis, UsedFlexBasis::Size { value } if matches!(
+                value.kind,
+                ComputedSizeKind::Length | ComputedSizeKind::Percentage | ComputedSizeKind::Calculated
+            ))
+            && self.main_axis_is_parallel_to_inline_axis_of_item(index)
+            && !self.style(node).flex_basis().is_auto()
+        {
+            let table_style = self.style(self.sizing().table_box_inside_wrapper(node));
+            if table_style.box_sizing() != box_sizing::BORDER_BOX
+                && table_style.border_collapse() == table_formatting_context::BORDER_COLLAPSE_SEPARATE
+            {
+                let padding_basis = self.container_cells.content_inline_size();
+                flex_base_size += if self.main_axis_is_horizontal() {
+                    table_style.border_left_width()
+                        + table_style.padding_left().to_px(padding_basis)
+                        + table_style.padding_right().to_px(padding_basis)
+                        + table_style.border_right_width()
+                } else {
+                    table_style.border_top_width()
+                        + table_style.padding_top().to_px(padding_basis)
+                        + table_style.padding_bottom().to_px(padding_basis)
+                        + table_style.border_bottom_width()
+                };
+            }
+        }
         // NOTE: We don't clamp the main size until we have them for all items.
         self.flex_items[index].flex_base_size = flex_base_size;
         self.flex_items[index].automatic_minimum_size_before_flexing = None;
@@ -3286,6 +3315,34 @@ impl<'pass> FlexFormattingContext<'pass> {
                 item.main_size,
                 Some(cross_size),
             );
+            // NB: The auto margins are their used values, which alignment resolved.
+            let margins = item.margins;
+            let cells = &mut details.cells;
+            let (main_before, main_after, cross_before, cross_after) = if main_axis_is_horizontal {
+                (
+                    &mut cells.margin_left,
+                    &mut cells.margin_right,
+                    &mut cells.margin_top,
+                    &mut cells.margin_bottom,
+                )
+            } else {
+                (
+                    &mut cells.margin_top,
+                    &mut cells.margin_bottom,
+                    &mut cells.margin_left,
+                    &mut cells.margin_right,
+                )
+            };
+            for (cell, is_auto, value) in [
+                (main_before, margins.main_before_is_auto, margins.main_before),
+                (main_after, margins.main_after_is_auto, margins.main_after),
+                (cross_before, margins.cross_before_is_auto, margins.cross_before),
+                (cross_after, margins.cross_after_is_auto, margins.cross_after),
+            ] {
+                if is_auto {
+                    *cell = value;
+                }
+            }
         }
     }
 
@@ -3595,7 +3652,7 @@ impl<'pass> FlexFormattingContext<'pass> {
         // would be positioned if it were the sole flex item in the flex container,
         // assuming both the child and the flex container were fixed-size boxes of their used size.
         // (For this purpose, auto margins are treated as zero.
-        // FIXME: Honor safe overflow alignment, which depends on the size of the child.
+        // FIXME: Honor safe overflow alignment of justify-content.
         let main_alignment = self.container.justify_content.edge;
         let main_size = self.inner_main_size_used(&self.container_cells);
         let cross_size = self.inner_cross_size_used(&self.container_cells);
@@ -3609,6 +3666,14 @@ impl<'pass> FlexFormattingContext<'pass> {
         } else {
             (cross_alignment, main_alignment)
         };
+        // NB: A safe alignment falls back to the container's start edge where the child overflows the container.
+        let cross_safe_fallback =
+            (alignment.safety == OverflowSafety::Safe && !is_last_baseline).then_some(alignment.container_start);
+        let (inline_safe_fallback, block_safe_fallback) = if self.is_row_layout() {
+            (None, cross_safe_fallback)
+        } else {
+            (cross_safe_fallback, None)
+        };
         abspos_inputs::StaticPositionRect {
             rect: geometry::LogicalRect {
                 offset: Default::default(),
@@ -3621,6 +3686,8 @@ impl<'pass> FlexFormattingContext<'pass> {
             block_alignment,
             // cross_alignment_of() consulted the box's own align-self.
             alignment_derives_from_own_computed_values: true,
+            inline_safe_fallback,
+            block_safe_fallback,
         }
     }
 

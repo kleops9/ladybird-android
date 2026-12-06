@@ -22,7 +22,7 @@
 //!   Both sides of each entry are weak.
 //!
 //! C++ keeps the object behind the wrapper, and the generated C++ bindings create the wrapper of a C++ object
-//! (Bindings::Wrappable::create_wrapper()), as only they know the host class and the unforgeable attributes of each
+//! (Bindings::create_wrapper_for_wrappable()), as only they know the host class and the unforgeable attributes of each
 //! interface implemented in C++. The wrappers of a C++ object that an object of an interface implemented in Rust owns are
 //! the owner's, which Rust creates itself.
 //!
@@ -55,7 +55,7 @@ unsafe extern "C" {
     /// The Bindings::Wrappable that the wrappable's relevant global object wraps, if the wrappable knows it.
     fn web_bindings_wrappable_relevant_global_impl(wrappable: *mut c_void) -> *mut c_void;
 
-    /// A new wrapper of the wrappable in the realm, as Bindings::Wrappable::create_wrapper() creates it.
+    /// A new wrapper of the wrappable in the realm, as Bindings::create_wrapper_for_wrappable() creates it.
     fn web_bindings_create_wrapper(realm: *mut c_void, wrappable: *mut c_void) -> *mut c_void;
 
     /// The cell of the object of an interface implemented in Rust that owns the wrappable, with the
@@ -234,8 +234,9 @@ pub(crate) unsafe extern "C" fn finalize_platform_object(wrapper: *mut JSObject)
 }
 
 /// Preserves the wrapper: script gave it state of its own, so it lives as long as its wrappable does from now on, and
-/// is not dropped and recreated anymore. A wrapper of an object of an interface implemented in Rust, whose object keeps
-/// its wrapper alive itself, and an object without a wrappable or outside a realm of LibWeb, are left as they are.
+/// is not dropped and recreated anymore. A wrapper in the main world of an object of an interface implemented in Rust,
+/// whose object keeps that wrapper alive itself, and an object without a wrappable or outside a realm of LibWeb, are
+/// left as they are.
 pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
     let realm = wrapper.shape().realm();
     let Some(wrapper_world) = wrapper_world_if_set_up(vm, realm) else {
@@ -244,11 +245,13 @@ pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
     let Some(wrappable) = wrappable_of(&wrapper) else {
         return;
     };
-    // SAFETY: The wrapper keeps its wrappable alive.
-    if unsafe { is_owned_by_rust_interface_object(wrappable) } {
-        return;
-    }
     if wrapper_world.is_main_world() {
+        // NB: No other world keeps a wrapper of an object of an interface implemented in Rust alive, so only the main
+        //     world leaves such a wrapper to its object.
+        // SAFETY: The wrapper keeps its wrappable alive.
+        if unsafe { is_owned_by_rust_interface_object(wrappable) } {
+            return;
+        }
         // SAFETY: As above.
         let main_world_wrapper = unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable) };
         assert!(
@@ -268,22 +271,22 @@ pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
 /// Whether the wrapper is preserved, see preserve_wrapper().
 pub(crate) fn wrapper_is_preserved(vm: &Vm, wrapper: Gc<Object>) -> bool {
     let realm = wrapper.shape().realm();
-    // NB: An object of an interface implemented in Rust keeps its wrapper in the main world alive itself. No other world
-    //     keeps a wrapper of it alive.
+    let is_in_main_world = wrapper_world_of(vm, realm).is_main_world();
+    // NB: An object of an interface implemented in Rust keeps its wrapper in the main world alive itself.
     // SAFETY: LibWeb defines the class as a constant.
-    if is_host_instance_of(&wrapper, unsafe { &web_bindings_rust_interface_wrapper_host_class }) {
-        return wrapper_world_of(vm, realm).is_main_world();
+    if is_in_main_world && is_host_instance_of(&wrapper, unsafe { &web_bindings_rust_interface_wrapper_host_class }) {
+        return true;
     }
     let Some(wrappable) = wrappable_of(&wrapper) else {
         return false;
     };
-    // NB: The wrappers of a Rust object that inherits from a C++ interface hold the C++ object it owns as their
-    //     wrappable.
-    // SAFETY: The wrapper keeps its wrappable alive.
-    if unsafe { is_owned_by_rust_interface_object(wrappable) } {
-        return wrapper_world_of(vm, realm).is_main_world();
-    }
-    if wrapper_world_of(vm, realm).is_main_world() {
+    if is_in_main_world {
+        // NB: The wrappers of a Rust object that inherits from a C++ interface hold the C++ object it owns as their
+        //     wrappable.
+        // SAFETY: The wrapper keeps its wrappable alive.
+        if unsafe { is_owned_by_rust_interface_object(wrappable) } {
+            return true;
+        }
         // SAFETY: As above.
         return unsafe {
             dom_bindings::wrappable_main_world_wrapper_is_preserved(wrappable)

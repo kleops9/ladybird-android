@@ -69,14 +69,13 @@ WorkerAgentParent::WorkerAgentParent(URL::URL url, WorkerOptions const& options,
 
 void WorkerAgentParent::start()
 {
-    auto& realm = m_outside_settings->realm();
     m_outside_settings->add_owned_worker_agent(*this);
 
-    m_message_port = MessagePort::create(realm);
+    m_message_port = MessagePort::create(*m_outside_settings);
     m_message_port->entangle_with(*m_outside_port);
 
     // NB: A dedicated worker always runs in the process of its owner, and the browser process picks that of a shared one.
-    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(realm,
+    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(*m_outside_settings,
         m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes));
     m_parked_end_token = parked_end_token;
 
@@ -117,7 +116,7 @@ void WorkerAgentParent::start()
     };
 
     worker_agent_parents().set(m_owner_token, *this);
-    auto& page_client = Bindings::principal_host_defined_page(realm).client();
+    auto& page_client = Bindings::principal_host_defined_page(m_outside_settings->realm()).client();
 
     if (m_agent_type == AgentType::DedicatedWorker) {
         m_dedicated_worker_thread_link = page_client.start_dedicated_worker(move(request));
@@ -221,13 +220,13 @@ void WorkerAgentParent::dispatch_error_event()
 {
     // See: https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model, onComplete handler for fetching script.
     // 1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
-    auto outside_global_object = GC::Ref { m_outside_settings->global_object() };
+    auto outside_settings = GC::Ref { *m_outside_settings };
     auto event_target = GC::Ref { *m_worker_event_target };
-    queue_global_task(Task::Source::DOMManipulation, *outside_global_object,
-        GC::create_function(GC::Heap::the(), GC::captures(event_target, outside_global_object), [](auto& event_target, auto& outside_global_object) {
+    queue_global_task(Task::Source::DOMManipulation, outside_settings->global_object(),
+        GC::create_function(GC::Heap::the(), GC::captures(event_target, outside_settings), [](auto& event_target, auto& outside_settings) {
             event_target->dispatch_event(DOM::Event::create(
                 EventNames::error,
-                HighResolutionTime::current_high_resolution_time(*outside_global_object)));
+                HighResolutionTime::current_high_resolution_time(*outside_settings)));
         }));
 }
 

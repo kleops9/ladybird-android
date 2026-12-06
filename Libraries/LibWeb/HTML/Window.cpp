@@ -14,8 +14,6 @@
 #include <LibIPC/File.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/Completion.h>
-#include <LibJS/Runtime/Error.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
@@ -353,7 +351,8 @@ WebIDL::ExceptionOr<Window::OpenedWindow> Window::window_open_steps_internal(Utf
         return OpenedWindow {};
 
     // 2. Let sourceDocument be the entry global object's associated Document.
-    auto* source_window = window_from_global_object(entry_global_object());
+    // NB: The entry global object is the global object of the entry settings object.
+    auto* source_window = window_from_global_object(entry_settings_object().global_object());
     VERIFY(source_window);
     auto& source_document = source_window->associated_document();
 
@@ -532,7 +531,7 @@ void Window::fire_a_page_transition_event(Utf16FlyString const& event_name, bool
     // with the persisted attribute initialized to persisted,
     // the cancelable attribute initialized to true,
     // the bubbles attribute initialized to true,
-    auto event = create_page_transition_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*this)), event_name, { .bubbles = true, .cancelable = true }, persisted);
+    auto event = create_page_transition_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), event_name, { .bubbles = true, .cancelable = true }, persisted);
 
     // and legacy target override flag set.
     DOM::EventDispatcher::dispatch(*this, event, true);
@@ -599,7 +598,7 @@ bool Window::has_transient_activation() const
     static constexpr HighResolutionTime::DOMHighResTimeStamp transient_activation_duration_ms = 5000;
 
     // When the current high resolution time given W
-    auto current_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(*this));
+    auto current_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this));
 
     // is greater than or equal to the last activation timestamp in W
     if (current_time >= m_last_activation_timestamp) {
@@ -669,7 +668,7 @@ void Window::consume_history_action_user_activation()
 void Window::notify_about_user_activation()
 {
     // 5.1. Set window's last activation timestamp to the current high resolution time.
-    m_last_activation_timestamp = HighResolutionTime::current_high_resolution_time(relevant_global_object(*this));
+    m_last_activation_timestamp = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this));
 
     // 5.2. Set window's has history-action activation to true.
     m_has_history_action_activation = true;

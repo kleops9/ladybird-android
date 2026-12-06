@@ -24,6 +24,7 @@
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/SubtreeInsertionScope.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
@@ -33,6 +34,7 @@
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
+#include <LibWeb/HTML/HTMLDetailsElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFrameSetElement.h>
@@ -148,14 +150,8 @@ HTMLElement::HTMLElement(DOM::RustMadePrefix prefix)
 {
     // NB: libweb_rust reads an HTML element as the HTMLElementPrefix it starts with.
     static_assert(sizeof(HTMLElement) == sizeof(DOM::RustFFI::HTMLElementPrefix));
-    static_assert(offsetof(HTMLElement, m_content_editable_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, content_editable_state));
-    static_assert(offsetof(HTMLElement, m_click_in_progress) == offsetof(DOM::RustFFI::HTMLElementPrefix, click_in_progress));
-    static_assert(offsetof(HTMLElement, m_popover_visibility_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_visibility_state));
-    static_assert(offsetof(HTMLElement, m_popover_showing_or_hiding) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_showing_or_hiding));
-
-    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
-    //     its tail padding, where only the Itanium ABI could.
-    static_assert(offsetof(HTMLElement, m_content_editable_state) >= sizeof(DOM::Element));
+    // NB: An HTML element keeps its state in DOM::Element::m_html_element_state, and has no fields of its own.
+    static_assert(sizeof(HTMLElement) == sizeof(DOM::Element));
 }
 
 HTMLElement::~HTMLElement() = default;
@@ -542,8 +538,9 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
     HTMLOrSVGOrMathMLElement::attribute_changed(name, old_value, value, namespace_);
 
     if (name == HTML::AttributeNames::contenteditable) {
-        m_content_editable_state = static_cast<ContentEditableState>(DOM::RustFFI::rust_html_content_editable_state(value.has_value() ? value->raw_identity() : 0));
-        set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, m_content_editable_state != ContentEditableState::Inherit);
+        auto state = DOM::RustFFI::rust_html_content_editable_state(value.has_value() ? value->raw_identity() : 0);
+        m_html_element_state = (m_html_element_state & ~DOM::RustFFI::HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK) | state;
+        set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, content_editable_state() != ContentEditableState::Inherit);
         recompute_editable_subtree_flags_and_repaint();
         if (previous_read_write_states.has_value()) {
             for (auto const& state : *previous_read_write_states)
@@ -585,7 +582,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
         //    and oldValue and value are in different states,
         //    then run the hide popover algorithm given element, true, true, false, true, and null.
         // NB: libweb_rust compares the states and hides the popover, see Rust/src/html/popover.rs.
-        if (m_popover_visibility_state == PopoverVisibilityState::Showing)
+        if (popover_visibility_state() == PopoverVisibilityState::Showing)
             DOM::RustFFI::rust_html_popover_attribute_changed(this, old_value.has_value() ? old_value->raw_identity() : 0, value.has_value() ? value->raw_identity() : 0);
     }();
 
@@ -663,6 +660,9 @@ WebIDL::ExceptionOr<void> HTMLElement::cloned(Web::DOM::Node& copy, bool clone_c
 
 void HTMLElement::inserted()
 {
+    // NB: libweb_rust leaves out the call for some elements where these steps have nothing to do for them, as
+    //     connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, which a change to these
+    //     steps must keep in step.
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
 
@@ -673,7 +673,15 @@ void HTMLElement::inserted()
 
     if (is_form_associated_element()) {
         // NB: libweb_rust runs the insertion steps of a form-associated element, see Rust/src/html/form_owner.rs.
-        DOM::RustFFI::rust_html_form_associated_element_was_inserted(this);
+        //     While the insertion steps of a subtree run, the nearest form element at or above its parent is worked
+        //     out once, for every control in the subtree.
+        DOM::Node* subtree_insertion_parent = nullptr;
+        DOM::Element* nearest_inclusive_form_ancestor_of_parent = nullptr;
+        if (auto* subtree_insertion_scope = document().subtree_insertion_scope()) {
+            subtree_insertion_parent = &subtree_insertion_scope->parent();
+            nearest_inclusive_form_ancestor_of_parent = subtree_insertion_scope->nearest_inclusive_form_ancestor_of_parent();
+        }
+        DOM::RustFFI::rust_html_form_associated_element_was_inserted(this, subtree_insertion_parent, nearest_inclusive_form_ancestor_of_parent);
 
         // The control brought its constraints into a form and whatever fieldsets are above it, and
         // `:invalid` on either of those is a statement about the controls under it.
@@ -697,7 +705,7 @@ bool HTMLElement::fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM
     options.meta_key = modifiers & UIEvents::Mod_Super;
     if (auto browsing_context = target.document().browsing_context())
         options.view = browsing_context->window_proxy();
-    auto event = UIEvents::create_pointer_event(type, options, 0, 0, 0, 0, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
+    auto event = UIEvents::create_pointer_event(type, options, 0, 0, 0, 0, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(target)));
 
     // 3. Initialize event's bubbles and cancelable attributes to true.
     event->set_bubbles(true);
@@ -974,7 +982,7 @@ void HTMLElement::did_receive_focus()
         return;
     }
 
-    if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
+    if (!first_is_one_of(content_editable_state(), ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
     auto editing_host = document().editing_host_manager();
@@ -1022,7 +1030,7 @@ void HTMLElement::did_lose_focus()
         return;
     }
 
-    if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
+    if (!first_is_one_of(content_editable_state(), ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
     document().editing_host_manager()->set_active_contenteditable_element(nullptr);
@@ -1151,6 +1159,19 @@ void HTMLElement::computed_properties_changed()
         return;
     if (auto* slider_track = DOM::RustFFI::rust_html_slider_track(this))
         update_slider_track_style(static_cast<DOM::Element&>(*slider_track));
+}
+
+// NB: A details element gets the default summary of its internal shadow tree as it is prepared for style computation,
+//     if it needs it then, see Rust/src/html/details.rs.
+bool HTMLElement::needs_preparation_for_style_computation() const
+{
+    return is<HTMLDetailsElement>(*this);
+}
+
+void HTMLElement::prepare_for_style_computation()
+{
+    if (is<HTMLDetailsElement>(*this))
+        DOM::RustFFI::rust_html_details_create_default_summary_if_needed(this);
 }
 
 void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const

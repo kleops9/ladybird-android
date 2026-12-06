@@ -431,11 +431,7 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulation popu
     //         process ends this one once it hears of that one. Until then the newer navigation stays parked here, or
     //         queued if it is to a javascript: URL, and must stay the ongoing navigation: otherwise its unload check
     //         would find itself superseded, leaving no navigation to go on.
-    auto ongoing_navigation = navigable->ongoing_navigation();
-    auto const* ongoing_navigation_id = ongoing_navigation.get_pointer<Utf16String>();
-    auto is_superseded_by_newer_navigation = ongoing_navigation_id && *ongoing_navigation_id != navigation_id
-        && (navigable->has_navigation_parked_for_population(*ongoing_navigation_id) || navigable->m_queued_javascript_url_navigations.contains_slow(*ongoing_navigation_id));
-    if (is_superseded_by_newer_navigation) {
+    if (navigable->is_superseded_by_newer_navigation(navigation_id)) {
         page().client().navigation_population_failed(id(), navigation_id, ResponseBodyAdopted::No);
         return;
     }
@@ -1797,11 +1793,11 @@ ErrorOr<GC::Ptr<PendingDocument>> LocalNavigable::prepare_navigation_population(
 {
     if (!population.document.has_value())
         return GC::Ptr<PendingDocument> {};
-    auto& realm = active_window()->principal_realm();
-    TemporaryExecutionContext execution_context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
+    auto& settings_object = active_window()->relevant_settings_object();
+    TemporaryExecutionContext execution_context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     auto& document = *population.document;
-    auto params = TRY(create_navigation_params_from_document(realm, *this, population.navigation_timing_type, document));
+    auto params = TRY(create_navigation_params_from_document(settings_object, *this, population.navigation_timing_type, document));
     return document.content.visit(
         [&](NavigationResponseLoadsADocument& document_type) -> ErrorOr<GC::Ptr<PendingDocument>> {
             auto type = MimeSniff::MimeType::parse(document_type.type);
@@ -1814,7 +1810,7 @@ ErrorOr<GC::Ptr<PendingDocument>> LocalNavigable::prepare_navigation_population(
             }));
         },
         [&](NavigationPDFViewer& viewer) -> ErrorOr<GC::Ptr<PendingDocument>> {
-            auto pdf_response = TRY(create_pdf_navigation_response_from_descriptor(realm, *this, move(viewer.response), move(viewer.fetch_timing_info)));
+            auto pdf_response = TRY(create_pdf_navigation_response_from_descriptor(settings_object, *this, move(viewer.response), move(viewer.fetch_timing_info)));
             return load_pdf_viewer(*params, *pdf_response);
         });
 }
@@ -1837,6 +1833,22 @@ WebIDL::ExceptionOr<void> LocalNavigable::continue_navigation_in_active_document
 // NB: The UI process runs navigate for a navigation from the browser's UI, from a sourceDocument in another process, or
 //     of a document that was lost, but for the steps that need navigable's container or active document. This process
 //     runs those, then the unload check and the first steps of population it is asked for.
+bool LocalNavigable::is_superseded_by_newer_navigation(Utf16String const& navigation_id) const
+{
+    auto const* ongoing_navigation_id = m_ongoing_navigation.get_pointer<Utf16String>();
+    return ongoing_navigation_id && *ongoing_navigation_id != navigation_id
+        && (has_navigation_parked_for_population(*ongoing_navigation_id) || m_queued_javascript_url_navigations.contains_slow(*ongoing_navigation_id));
+}
+
+// AD-HOC: A navigation the UI process held while another activated a document here does not replace one this process
+//         started meanwhile. The UI process ends the held one when it hears of the newer one.
+void LocalNavigable::adopt_navigation_held_in_ui_process(Utf16String navigation_id)
+{
+    if (is_superseded_by_newer_navigation(navigation_id))
+        return;
+    adopt_navigation_started_in_ui_process(move(navigation_id));
+}
+
 void LocalNavigable::adopt_navigation_started_in_ui_process(Utf16String navigation_id)
 {
     if (has_been_destroyed() || !active_window())
@@ -1879,7 +1891,7 @@ void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(URL::URL const
     // 20. If url's scheme is "javascript", then:
     //     1. Let request be a new request whose URL is url and whose policy container is sourceSnapshotParams's source
     //        policy container.
-    auto source_snapshot_params = create_source_snapshot_params_from_navigation_source_snapshot(relevant_realm(*window), source_snapshot);
+    auto source_snapshot_params = create_source_snapshot_params_from_navigation_source_snapshot(source_snapshot);
     auto request = Fetch::Infrastructure::Request::create();
     request->set_url(url);
     request->set_policy_container(source_snapshot_params->source_policy_container);
@@ -2402,7 +2414,6 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
 GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, Utf16String navigation_id)
 {
     VERIFY(active_window());
-    auto& realm = active_window()->principal_realm();
 
     // 1. Let encodedScriptSource be the result of running the URL serializer on url with exclude scheme set to true.
     // NB: LibURL has no exclude scheme option, so this removes the leading "javascript:" from the serialization.
@@ -2522,7 +2533,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         navigation_id,
         this,
         move(initialization),
-        Fetch::Infrastructure::ResponseView::create(realm, response),
+        Fetch::Infrastructure::ResponseView::create(active_window()->relevant_settings_object(), response),
         policy_container,
         target_snapshot_params.iframe_element_referrer_policy,
         Bindings::NavigationTimingType::Navigate,
@@ -2597,7 +2608,7 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
             }
             // 2. Otherwise, fire an event named load at container.
             else {
-                container->dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(*container))));
+                container->dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*container))));
             }
         }
 
@@ -4448,7 +4459,7 @@ void LocalNavigable::inform_the_navigation_api_about_aborting_navigation()
     if (!active_window())
         return;
 
-    HTML::TemporaryExecutionContext execution_context { active_window()->principal_realm() };
+    HTML::TemporaryExecutionContext execution_context { active_window()->relevant_settings_object() };
 
     // 2. Let navigation be navigable's active window's navigation API.
     auto navigation = active_window()->navigation();
@@ -4676,7 +4687,7 @@ bool LocalNavigable::dispatch_composition_event(Utf16FlyString const& event_name
     // https://w3c.github.io/uievents/#dom-compositionevent-data
     // data holds the value of the characters generated by an input method.
     auto event_data = Utf16String::from_utf16(data);
-    auto event = UIEvents::create_composition_event(event_name, event_init, event_data, HighResolutionTime::current_high_resolution_time(relevant_global_object(*document)));
+    auto event = UIEvents::create_composition_event(event_name, event_init, event_data, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document)));
     return target->dispatch_event(event);
 }
 
@@ -4810,7 +4821,7 @@ static void dispatch_composition_beforeinput(DOM::Document& document, Utf16View 
         if (auto range = selection->range())
             target_ranges.append(GC::Heap::the().allocate<DOM::StaticRange>(range->start_container(), range->start_offset(), range->end_container(), range->end_offset()));
     }
-    auto beforeinput = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(relevant_global_object(document)));
+    auto beforeinput = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
     // https://w3c.github.io/input-events/#event-order-during-composition
     // The beforeinput and input events:
     // - Are not cancellable
@@ -6373,10 +6384,10 @@ GC::Ref<WebIDL::Promise> LocalNavigable::perform_a_scroll_of_the_viewport(CSSPix
 
     // 17. Return scrollPromise, and run the remaining steps in parallel.
     // 18. Resolve scrollPromise when both scrollPromise1 and scrollPromise2 have settled.
-    auto& realm = HTML::relevant_realm(*doc);
-    TemporaryExecutionContext execution_context_for_promise_reactions { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-    auto resolve_scroll_promise = GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise) { WebIDL::resolve_promise(scroll_promise); });
-    WebIDL::wait_for_all(realm, { { layout_viewport_scroll.promise, visual_viewport_scroll.promise } }, resolve_scroll_promise, resolve_scroll_promise);
+    auto& settings_object = doc->relevant_settings_object();
+    TemporaryExecutionContext execution_context_for_promise_reactions { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+    auto resolve_scroll_promise = GC::create_function(GC::Heap::the(), GC::captures(scroll_promise), [](auto& scroll_promise) { WebIDL::resolve_promise(scroll_promise); });
+    WebIDL::wait_for_all(settings_object, { { layout_viewport_scroll.promise, visual_viewport_scroll.promise } }, resolve_scroll_promise, resolve_scroll_promise);
     return scroll_promise;
 }
 

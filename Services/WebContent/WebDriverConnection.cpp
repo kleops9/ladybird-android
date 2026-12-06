@@ -216,7 +216,7 @@ static bool fire_an_event(EventInterface interface, Utf16FlyString const& name, 
 
     auto event = interface == EventInterface::MouseEvent
         ? Web::UIEvents::create_mouse_event(name, {}, 0, 0, 0, 0, Web::HighResolutionTime::unsafe_shared_current_time())
-        : Web::DOM::Event::create(Web::HTML::relevant_global_object(*target), name);
+        : Web::DOM::Event::create(Web::HTML::relevant_settings_object(*target), name);
     return target->dispatch_event(event);
 }
 
@@ -864,8 +864,7 @@ Web::WebDriver::Response WebDriverConnection::fullscreen_window()
             //    document element.
             // FIXME: Spec issue: invoking "fullscreen an element" would not actually fullscreen the document.
             //        https://github.com/w3c/webdriver/issues/1888
-            auto& realm = document->relevant_settings_object().realm();
-            auto promise = Web::WebIDL::create_promise(realm);
+            auto promise = Web::WebIDL::create_promise_for(document->relevant_settings_object());
             document->document_element()->request_fullscreen(promise, Web::DOM::Element::FullscreenRequester::WebDriver);
 
             Web::WebIDL::upon_fulfillment(promise, GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document, JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {

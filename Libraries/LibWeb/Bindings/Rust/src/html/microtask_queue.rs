@@ -446,6 +446,22 @@ fn active_script_realm(record: ScriptOrModule) -> Option<Gc<Realm>> {
     }
 }
 
+/// The active script, https://html.spec.whatwg.org/multipage/webappapis.html#active-script, as the cell of its
+/// HTML::Script, or null if there is none, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_active_script() -> *mut c_void {
+    // 1. Let record be GetActiveScriptOrModule().
+    let record = Vm::of_this_thread().get_active_script_or_module();
+    // 2. If record is null, return null.
+    // 3. Return record.[[HostDefined]].
+    let host_defined = match record {
+        ScriptOrModule::Empty => None,
+        ScriptOrModule::Script(script) => script.host_defined(),
+        ScriptOrModule::Module(module) => module.host_defined(),
+    };
+    host_defined.map_or(core::ptr::null_mut(), |script| script.as_ptr().cast())
+}
+
 /// The [[HostDefined]] field of a JobCallback Record that HostMakeJobCallback makes.
 #[derive(Trace)]
 struct JobCallbackHostDefined {
@@ -588,6 +604,7 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     vm.set_host_get_code_for_eval(host_get_code_for_eval);
     vm.set_host_resize_array_buffer(host_resize_array_buffer);
     vm.set_host_grow_shared_array_buffer(host_grow_shared_array_buffer);
+    vm.set_host_console_will_print(crate::webdriver::bidi::console_steps);
     install_diagnostic_hooks(vm);
     if let Some(async_wait_event_loop) = async_wait_event_loop {
         // SAFETY: Guaranteed by the caller.

@@ -432,8 +432,9 @@ pub(super) fn allocate<T: RustCell>(
     allocator: &Allocator,
     make: impl FnOnce(NodePointer) -> T,
 ) -> NodeRef {
-    // SAFETY: The document is live, and its heap is that of the main thread, whose token the caller holds.
-    let heap = unsafe { cell::heap_of(NonNull::from(document.cell())) };
+    // OPTIMIZATION: The document keeps the address of its heap, so that making a node asks LibGC for it no more.
+    // NB: The heap of the document is that of the main thread, whose token the caller holds.
+    let heap = document.document_core().heap();
     // SAFETY: The allocator is one of objects of T. The document, which the caller holds on the stack, outlives a
     //         collection the allocation runs, and `make` neither allocates nor reads the cell.
     let object = unsafe {
@@ -966,7 +967,7 @@ unsafe fn create_document(
             let node_prefix = NodePrefix::new(words, class_id, NodeType::DOCUMENT_NODE, node, node);
             node_prefix.core.set_initial_flags(NODE_IS_CONNECTED);
             DocumentObject {
-                document: DocumentPrefix::new(ParentNodePrefix::new(node_prefix)),
+                document: DocumentPrefix::new(ParentNodePrefix::new(node_prefix), heap),
             }
         })
     };
@@ -1177,8 +1178,8 @@ pub unsafe extern "C" fn rust_dom_create_document(
 }
 
 // NB: The C++ classes assert that they have the sizes and alignments of these.
-const _: () = assert!(size_of::<TextObject>() == 120 && align_of::<TextObject>() == 8);
-const _: () = assert!(size_of::<CDATASectionObject>() == 120 && align_of::<CDATASectionObject>() == 8);
+const _: () = assert!(size_of::<TextObject>() == 104 && align_of::<TextObject>() == 8);
+const _: () = assert!(size_of::<CDATASectionObject>() == 104 && align_of::<CDATASectionObject>() == 8);
 const _: () = assert!(size_of::<CommentObject>() == 104 && align_of::<CommentObject>() == 8);
 const _: () =
     assert!(size_of::<ProcessingInstructionObject>() == 112 && align_of::<ProcessingInstructionObject>() == 8);

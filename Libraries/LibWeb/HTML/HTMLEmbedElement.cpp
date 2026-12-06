@@ -106,7 +106,7 @@ void HTMLEmbedElement::stop_loading()
 {
     ++m_setup_generation;
     if (m_fetch_controller)
-        m_fetch_controller->abort(relevant_realm(*this));
+        m_fetch_controller->abort(relevant_settings_object(*this));
     m_fetch_controller = nullptr;
     m_load_event_delayer.clear();
     if (!m_image_request && !m_content_navigable)
@@ -264,7 +264,7 @@ void HTMLEmbedElement::run_setup_steps(u64 generation)
     // 4. Fetch request, with processResponse set to the following steps given response response:
     // NB: A fetch from an earlier run of these steps is no longer wanted, so abort it.
     if (m_fetch_controller)
-        m_fetch_controller->abort(relevant_realm(*this));
+        m_fetch_controller->abort(relevant_settings_object(*this));
     Fetch::Infrastructure::FetchAlgorithms::Input algorithms { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
     algorithms.process_response = GC::create_function(heap(), GC::captures(*this, generation), [](auto& self, auto generation, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
         // 1. If another task has since been queued to run the embed element setup steps for element, then return.
@@ -299,7 +299,7 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
     // AD-HOC: The spec leaves whatever a previous src loaded in place. Instead, display no plugin, as nothing loaded.
     auto handle_network_error = [&] {
         stop_loading();
-        dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this))));
+        dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this))));
     };
     // NB: A response without a URL has nothing to navigate to, so it's handled as a network error.
     if (response.is_network_error() || !response.url().has_value()) {
@@ -348,7 +348,7 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
             self.update_representation();
             self.m_load_event_delayer.clear();
             self.m_fetch_controller = nullptr;
-            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(self))));
+            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
         });
         auto discard = GC::create_function(heap(), GC::captures(*this, generation), [](auto& self, auto generation) {
             if (generation == self.m_setup_generation)
@@ -400,7 +400,7 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
     //     And the navigation fetches the document itself, so this fetch can stop.
     m_load_event_delayer.clear();
     if (m_fetch_controller)
-        m_fetch_controller->abort(relevant_realm(*this));
+        m_fetch_controller->abort(relevant_settings_object(*this));
     m_fetch_controller = nullptr;
 
     //        3. element now represents its content navigable.

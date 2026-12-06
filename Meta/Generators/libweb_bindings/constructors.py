@@ -38,7 +38,7 @@ def cpp_construction_steps(
     includes.add("AK/Concepts.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
     includes.add("LibWeb/Bindings/WrapperWorld.h")
-    lines = [static_utf16_fly_string("interface_name", interface.namespaced_name)]
+    lines = []
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     arguments_with_vm = f"vm{arguments_with_leading_comma}"
     event_constructor_timestamp_argument = ""
@@ -47,7 +47,7 @@ def cpp_construction_steps(
         includes.add("LibWeb/HTML/Scripting/Environments.h")
         includes.add("LibWeb/HighResolutionTime/TimeOrigin.h")
         time_stamp_argument = (
-            "HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(realm.global_object()))"
+            "HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(realm.global_object()))"
         )
         event_constructor_timestamp_argument = (
             f"{arguments}, {time_stamp_argument}" if arguments else time_stamp_argument
@@ -78,7 +78,7 @@ def cpp_construction_steps(
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::construct_impl(realm{arguments_with_leading_comma})) {{ return StaticImplementation::construct_impl(realm{arguments_with_leading_comma}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::construct_impl({arguments_with_vm})) {{ return StaticImplementation::construct_impl({arguments_with_vm}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::construct_impl({arguments})) {{ return StaticImplementation::construct_impl({arguments}); }}",
-            f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor(realm.global_object(){arguments_with_leading_comma})) {{ return StaticImplementation::create_for_constructor(realm.global_object(){arguments_with_leading_comma}); }}",
+            f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor(HTML::relevant_settings_object(realm.global_object()){arguments_with_leading_comma})) {{ return StaticImplementation::create_for_constructor(HTML::relevant_settings_object(realm.global_object()){arguments_with_leading_comma}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor(realm{arguments_with_leading_comma})) {{ return StaticImplementation::create_for_constructor(realm{arguments_with_leading_comma}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor({arguments_with_vm})) {{ return StaticImplementation::create_for_constructor({arguments_with_vm}); }}",
             f"[&]<typename StaticImplementation>() -> decltype(StaticImplementation::create_for_constructor({arguments})) {{ return StaticImplementation::create_for_constructor({arguments}); }}",
@@ -130,7 +130,7 @@ def cpp_construction_steps(
         [
             "auto* wrapper = web_bindings_wrap(&realm, impl.ptr());",
             "// 7. Set instance.[[Prototype]] to prototype.",
-            f"TRY(set_prototype_from_new_target<{interface.prototype_class}>(realm, &prototype, interface_name, *wrapper));",
+            f"TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_of_constructed_wrapper(JS::HostABI::object_to_abi(wrapper), JS::HostABI::object_to_abi(&prototype), to_underlying(InterfaceName::{interface.name}))));",
             f'// FIXME: Steps 8...11. of the "internally create a new object implementing the interface {interface.name}" algorithm',
             "//        (https://webidl.spec.whatwg.org/#js-platform-objects) are currently not handled, or are handled within",
             f"//        {fully_qualified_name_for_interface(interface)}::construct_impl().",
@@ -168,7 +168,7 @@ def write_html_constructor_steps(
     out.write(
         f"""    auto& vm = constructor.vm();
     auto& realm = *vm.current_realm();
-    auto& window = HTML::relevant_window(realm.global_object());
+    auto& window = *HTML::window_from_global_object(realm.global_object());
     {static_utf16_fly_string("interface_name", interface.namespaced_name)}
 
     // 1. If NewTarget is equal to the active function object, then throw a TypeError.
@@ -234,7 +234,7 @@ def write_html_constructor_steps(
         auto* wrapper = web_bindings_wrap(&realm, element.ptr());
 
         // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-        TRY(set_prototype_from_new_target<{interface.prototype_class}>(vm, new_target, interface_name, *wrapper));
+        TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_from_new_target(JS::HostABI::object_to_abi(wrapper), JS::HostABI::object_to_abi(&new_target), to_underlying(InterfaceName::{interface.name}))));
 
         // 6. Set element's custom element registry to registry.
         element->set_custom_element_registry(registry);

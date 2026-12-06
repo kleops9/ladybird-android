@@ -29,7 +29,6 @@
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Layout/Box.h>
@@ -43,7 +42,6 @@
 #include <LibWeb/WebGL/WebGLRenderingContext.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 
 namespace Web::HTML {
 
@@ -178,11 +176,11 @@ WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> HTMLCanvasElement::captu
 {
     // If frameRequestRate is negative, then the User Agent MUST throw a NotSupportedError.
     if (frame_request_rate.has_value() && (*frame_request_rate < 0 || isnan(*frame_request_rate)))
-        return WebIDL::NotSupportedError::create(HTML::relevant_realm(*this), "The frame rate can't be negative"_utf16);
+        return WebIDL::NotSupportedError::create("The frame rate can't be negative"_utf16);
 
     // If the origin-clean flag of the canvas is false, then the User Agent MUST throw a SecurityError.
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // The resulting media stream has a single video CanvasCaptureMediaStreamTrack that matches the dimensions of
     // the canvas element.
@@ -374,7 +372,7 @@ JS::ThrowCompletionOr<void> HTMLCanvasElement::throw_if_control_transferred_to_o
         return {};
 
     auto& realm = HTML::relevant_realm(*this);
-    return throw_completion(realm, WebIDL::InvalidStateError::create(realm, "Canvas has transferred control to an OffscreenCanvas"_utf16));
+    return throw_completion(realm, WebIDL::InvalidStateError::create("Canvas has transferred control to an OffscreenCanvas"_utf16));
 }
 
 template<typename ContextType>
@@ -483,13 +481,13 @@ WebIDL::ExceptionOr<Utf16String> HTMLCanvasElement::to_data_url(Utf16View type, 
 {
     // 1. If this canvas element's bitmap's origin-clean flag is set to false, then throw a "SecurityError" DOMException.
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // 2. If this canvas element's bitmap has no pixels (i.e. either its horizontal dimension or its vertical dimension is zero),
     //    then return the string "data:,". (This is the shortest data: URL; it represents the empty string in a text/plain resource.)
     auto bitmap = get_frame_for_serialization(type);
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
     if (!bitmap.has_value())
         return "data:,"_utf16;
 
@@ -517,14 +515,14 @@ WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackTyp
 {
     // 1. If this canvas element's bitmap's origin-clean flag is set to false, then throw a "SecurityError" DOMException.
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // 2. Let result be null.
     // 3. If this canvas element's bitmap has pixels (i.e., neither its horizontal dimension nor its vertical dimension is zero),
     //    then set result to a copy of this canvas element's bitmap.
     auto bitmap_result = get_frame_for_serialization(type);
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // 4. Run these steps in parallel:
     auto type_string = Utf16String::from_utf16(type);
@@ -539,20 +537,13 @@ WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackTyp
 
         // 2. Queue an element task on the canvas blob serialization task source given the canvas element to run these steps:
         self.queue_an_element_task(Task::Source::CanvasBlobSerializationTask, GC::create_function(self.heap(), GC::captures(self, callback, move(file_result)), [](auto& self, auto& callback, auto& file_result) {
-            auto& realm = HTML::relevant_realm(self);
-            auto maybe_error = WebIDL::throw_dom_exception_if_needed(realm, [&]() -> WebIDL::ExceptionOr<void> {
-                // 1. If result is non-null, then set result to a new Blob object, created in the relevant realm of this canvas element, representing result. [FILEAPI]
-                GC::Ptr<FileAPI::Blob> blob_result;
-                if (file_result.has_value())
-                    blob_result = FileAPI::Blob::create(file_result->buffer, Utf16String::from_utf16(serialized_bitmap_mime_type_to_utf16_view(file_result->mime_type)));
+            // 1. If result is non-null, then set result to a new Blob object, created in the relevant realm of this canvas element, representing result. [FILEAPI]
+            GC::Ptr<FileAPI::Blob> blob_result;
+            if (file_result.has_value())
+                blob_result = FileAPI::Blob::create(file_result->buffer, Utf16String::from_utf16(serialized_bitmap_mime_type_to_utf16_view(file_result->mime_type)));
 
-                // 2. Invoke callback with « result » and "report".
-                auto callback_argument = blob_result ? JS::Value { Bindings::web_rust_bindings_wrap(&realm, to_underlying(FileAPI::Blob::s_interface_name), blob_result.ptr()) } : JS::js_null();
-                WebIDL::web_webidl_invoke_callback_and_report(*callback, JS::js_special_empty_value(), &callback_argument, 1);
-                return {};
-            });
-            if (maybe_error.is_throw_completion())
-                web_html_report_the_exception(&HTML::relevant_realm(self), JS::HostABI::value_to_abi(maybe_error.throw_completion().value()));
+            // 2. Invoke callback with « result » and "report".
+            WebIDL::web_webidl_invoke_callback_with_rust_interface_object_and_report(*callback, HTML::relevant_realm(self), to_underlying(FileAPI::Blob::s_interface_name), blob_result.ptr());
         }));
     }));
     return {};

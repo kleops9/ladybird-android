@@ -226,6 +226,31 @@ public:
     void set_parser_is_appending_attributes(ParserIsAppendingAttributes state) { set_text_control_flag(DOM::RustFFI::INPUT_PARSER_IS_APPENDING_ATTRIBUTES, state == ParserIsAppendingAttributes::Yes); }
 
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    // NB: The local names that attribute_changed() acts on beyond those of HTMLElement. libweb_rust leaves out the call
+    //     for a name that neither it nor a base class acts on, see GC::CellConstructionHook in DOM/Node.h, so a name
+    //     the override starts to act on must be added here.
+    static constexpr auto own_attribute_change_step_names = to_array<StringView>({
+        "alpha"sv,
+        "alt"sv,
+        "checked"sv,
+        "colorspace"sv,
+        "list"sv,
+        "max"sv,
+        "maxlength"sv,
+        "min"sv,
+        "minlength"sv,
+        "multiple"sv,
+        "name"sv,
+        "pattern"sv,
+        "placeholder"sv,
+        "popovertarget"sv,
+        "required"sv,
+        "size"sv,
+        "src"sv,
+        "step"sv,
+        "type"sv,
+        "value"sv,
+    });
 
     GC::Ptr<Element> placeholder_element() { return m_text_input_parts ? m_text_input_parts->placeholder_element : nullptr; }
     GC::Ptr<Element const> placeholder_element() const { return m_text_input_parts ? m_text_input_parts->placeholder_element : nullptr; }
@@ -262,6 +287,11 @@ public:
     bool suffering_from_a_pattern_mismatch() const;
 
     virtual bool is_mutable() const override;
+    virtual GC::Ptr<DOM::Text> ensure_text_node() override;
+
+    // Whether the element holds the editable text of a text input, inside the input's internal shadow tree.
+    static bool is_inner_editor_of_text_input(DOM::Element const&);
+
     virtual bool uses_button_layout() const override { return has_type_fact(DOM::RustFFI::INPUT_FACT_USES_BUTTON_LAYOUT); }
     bool is_allowed_to_be_readonly() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_READONLY_APPLIES); }
 
@@ -277,8 +307,7 @@ private:
     void run_attribute_change_steps_left_to_reset();
     void update_radio_button_group_registration();
     virtual void computed_properties_changed() override;
-    virtual void prepare_for_style_computation() override { create_shadow_tree_if_needed(); }
-    virtual bool needs_preparation_for_style_computation() const override { return true; }
+    bool installed_style_needs_shadow_tree() const;
 
     virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
 

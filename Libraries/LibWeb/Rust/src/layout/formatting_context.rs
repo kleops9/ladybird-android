@@ -1817,6 +1817,8 @@ pub(crate) fn register_table_abspos_descendants(run: &FormattingContextRun, pare
                         inline_alignment: AxisEdge::Start,
                         block_alignment: AxisEdge::Start,
                         alignment_derives_from_own_computed_values: false,
+                        inline_safe_fallback: None,
+                        block_safe_fallback: None,
                     },
                     None,
                 );
@@ -2715,6 +2717,15 @@ fn lay_out_run_root_and_contents<'pass>(
             },
         )
     };
+    // https://drafts.csswg.org/css-contain-2/#containment-layout
+    // "For the purpose of the vertical-align property, or any other property whose effects need to relate the position
+    //  of the layout-contained element's baseline to something other than its descendants, the containment box is
+    //  treated as having no baseline."
+    // NB: A fragmentainer run lays out one fragment of the box, whose baselines the run of the whole box still uses for
+    //     things inside it, such as an outside list marker.
+    if fragmentainer.is_none() && NodeFacts::new(&pass, box_).node_has_layout_containment() {
+        result.baselines = DerivedBaselines::default();
+    }
     let baselines_in_own_frame = result.baselines;
     // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
     // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for
@@ -2734,6 +2745,9 @@ fn lay_out_run_root_and_contents<'pass>(
         //    the same logic as when sizing as if empty.
         result.automatic_content_block_size = if style.contain_intrinsic_height_has_length() {
             CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
+        } else if containment_facts.is_select_box() {
+            // NB: A select with no options still shows its empty label, which is one line high.
+            style.line_height()
         } else {
             CssPixels::default()
         };
@@ -2959,7 +2973,11 @@ pub(super) fn empty_root_needs_no_formatting_context_algorithm(
         return false;
     }
     match fc_type {
-        FormattingContextType::Block => !NodeFacts::new(pass, box_).display().is_math_inside(),
+        // NB: A box that has the baselines of an empty line while it has no content takes them from the algorithm.
+        FormattingContextType::Block => {
+            let facts = NodeFacts::new(pass, box_);
+            !facts.display().is_math_inside() && !facts.produces_line_box_fragment_when_empty()
+        }
         FormattingContextType::Flex => {
             !float_flex_container_resolves_its_own_automatic_block_size(input)
                 && !input.sizing.root_is_measured_for_its_content_block_size

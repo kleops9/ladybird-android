@@ -1100,12 +1100,12 @@ void Internals::wheel(GC::Ref<WebIDL::Promise> promise, double x, double y, doub
         if (&navigable.page() == &page && !navigable.has_been_destroyed())
             navigable.wait_for_wheel_scrolls(scroll_promises);
     }
-    auto& realm = window().principal_realm();
-    auto resolve = GC::create_function(GC::Heap::the(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
-        HTML::TemporaryExecutionContext execution_context { realm };
+    auto& settings_object = window().relevant_settings_object();
+    auto resolve = GC::create_function(GC::Heap::the(), GC::captures(settings_object, promise), [](auto& settings_object, auto& promise) {
+        HTML::TemporaryExecutionContext execution_context { settings_object };
         WebIDL::resolve_promise(promise);
     });
-    WebIDL::wait_for_all(realm, scroll_promises, resolve, resolve);
+    WebIDL::wait_for_all(settings_object, scroll_promises, resolve, resolve);
 }
 
 void Internals::wheel(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, GC::Ref<WebIDL::Promise> promise)
@@ -2075,14 +2075,14 @@ GC::Ref<WebIDL::Promise> Internals::is_known_hsts_host(Utf16String const& domain
     auto promise = WebIDL::create_promise_for(window());
     auto domain_utf8 = domain.to_utf8();
     if (ResourceLoader::is_preloaded_hsts_host(domain_utf8)) {
-        WebIDL::resolve_promise(promise, JS::Value(true));
+        WebIDL::resolve_promise_with_boolean(promise, true);
         return promise;
     }
 
     auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(window().associated_document().relevant_settings_object());
     ResourceLoader::the().look_up_known_hsts_host(network_isolation_key, domain_utf8, [realm = GC::make_root(realm), promise = GC::make_root(promise)](bool is_known_hsts_host) {
         HTML::TemporaryExecutionContext execution_context { *realm };
-        WebIDL::resolve_promise(*promise, JS::Value(is_known_hsts_host));
+        WebIDL::resolve_promise_with_boolean(*promise, is_known_hsts_host);
     });
     return promise;
 }
@@ -2667,7 +2667,7 @@ bool Internals::is_in_realm_of_destroyed_document(JS::Object& object)
     if (&HTML::relevant_realm(object) == &object.vm().empty_realm())
         return false;
 
-    auto* window = HTML::window_from_global_object(HTML::relevant_global_object(object));
+    auto* window = HTML::window_from_global_object(HTML::relevant_realm(object).global_object());
     if (!window)
         return false;
     return window->associated_document().has_been_destroyed();
@@ -2972,50 +2972,14 @@ GC::Ref<WebIDL::Promise> Internals::wait_for_media_session_artwork()
     return promise;
 }
 
-struct MediaSessionActionDetails {
-    Optional<double> seek_offset;
-    Optional<double> seek_time;
-    Optional<bool> fast_seek;
-};
-
-// The members of a MediaSessionActionDetails dictionary that the details have, converted as the dictionary converts them.
-static WebIDL::ExceptionOr<MediaSessionActionDetails> media_session_action_details(HTML::Window& window, GC::Ptr<JS::Object> details)
+void Internals::trigger_media_session_action(Bindings::MediaSessionAction action, Bindings::InternalMediaSessionActionDetails const& details)
 {
-    MediaSessionActionDetails converted;
-    if (!details)
-        return converted;
-    auto& vm = window.vm();
-    auto seek_offset = TRY(details->get("seekOffset"_utf16_fly_string));
-    auto seek_time = TRY(details->get("seekTime"_utf16_fly_string));
-    auto fast_seek = TRY(details->get("fastSeek"_utf16_fly_string));
-    if (!fast_seek.is_undefined())
-        converted.fast_seek = fast_seek.to_boolean();
-    auto to_double = [&](JS::Value value, Optional<double>& member) -> WebIDL::ExceptionOr<void> {
-        if (value.is_undefined())
-            return {};
-        auto number = TRY(value.to_double(vm));
-        if (!isfinite(number))
-            return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "MediaSessionActionDetails member is not a finite number"_utf16 };
-        member = number;
-        return {};
-    };
-    TRY(to_double(seek_offset, converted.seek_offset));
-    TRY(to_double(seek_time, converted.seek_time));
-    return converted;
+    window().page().handle_media_session_action(action, details.seek_offset, details.seek_time, details.fast_seek);
 }
 
-WebIDL::ExceptionOr<void> Internals::trigger_media_session_action(Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
+void Internals::trigger_now_playing_action_for_testing(Bindings::MediaSessionAction action, Bindings::InternalMediaSessionActionDetails const& details)
 {
-    auto converted = TRY(media_session_action_details(window(), details));
-    window().page().handle_media_session_action(action, converted.seek_offset, converted.seek_time, converted.fast_seek);
-    return {};
-}
-
-WebIDL::ExceptionOr<void> Internals::trigger_now_playing_action_for_testing(Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
-{
-    auto converted = TRY(media_session_action_details(window(), details));
-    window().page().client().page_did_trigger_now_playing_action_for_testing(action, converted.seek_offset, converted.seek_time, converted.fast_seek);
-    return {};
+    window().page().client().page_did_trigger_now_playing_action_for_testing(action, details.seek_offset, details.seek_time, details.fast_seek);
 }
 
 static JsonValue media_session_state_report(Optional<Web::MediaSession::MediaSessionState> const& state)
@@ -4203,7 +4167,7 @@ GC::Ref<Streams::ReadableStream> Internals::create_stream_pulling_from_bytes(Str
         }
         if (remaining.is_empty())
             stream->close();
-        return WebIDL::create_resolved_promise(*realm);
+        return WebIDL::create_resolved_promise_for(HTML::principal_realm_settings_object(*realm));
     });
 
     stream->set_up_with_byte_reading_support(pull_algorithm);

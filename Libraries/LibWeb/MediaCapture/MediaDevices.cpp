@@ -13,10 +13,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
@@ -65,23 +61,12 @@ GC_DEFINE_ALLOCATOR(MediaDevices);
 
 static void resolve_media_stream_promise(WebIDL::Promise& promise, GC::Ref<MediaStream> stream)
 {
-    auto& realm = HTML::relevant_realm(*promise.promise());
-    WebIDL::resolve_promise(realm, promise, stream);
+    WebIDL::resolve_promise(promise, stream);
 }
 
 static void resolve_media_device_info_list_promise(WebIDL::Promise& promise, GC::RootVector<GC::Ref<MediaDeviceInfo>> const& result_list)
 {
-    auto& realm = HTML::relevant_realm(*promise.promise());
-    GC::Ref<JS::Array> array = MUST(JS::Array::create(realm, result_list.size()));
-    for (size_t index = 0; index < result_list.size(); ++index) {
-        JS::PropertyKey property_index { index };
-        auto* wrapper = Bindings::web_rust_bindings_wrap(&realm, to_underlying(MediaDeviceInfo::s_interface_name), result_list[index].ptr());
-        if (array->create_data_property(property_index, wrapper).is_error()) {
-            WebIDL::reject_promise(promise, WebIDL::OperationError::create(realm, "Failed to build enumerateDevices result"_utf16));
-            return;
-        }
-    }
-    WebIDL::resolve_promise(promise, array);
+    WebIDL::resolve_promise<MediaDeviceInfo>(promise, result_list.span());
 }
 
 GC::Ref<MediaDevices> MediaDevices::create(HTML::Window& window)
@@ -110,13 +95,10 @@ MediaDevices::MediaDevices(HTML::Window& window)
 
 void MediaDevices::initialize_pending_request_state_change_listener()
 {
-    auto& realm = m_window->principal_realm();
-    auto pending_request_state_change_callback_function = JS::NativeFunction::create(realm, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& media_devices, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+    auto pending_request_state_change_callback = WebIDL::create_native_callback(m_window->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](MediaDevices& media_devices, DOM::Event*) {
         media_devices.process_pending_enumerate_devices_requests();
         media_devices.process_pending_get_user_media_requests();
-        return JS::js_undefined(); }), 0, Utf16FlyString {}, &realm);
-
-    auto pending_request_state_change_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*pending_request_state_change_callback_function, realm);
+    }));
     m_pending_request_state_change_listener = DOM::IDLEventListener::create(pending_request_state_change_callback);
 
     m_window->associated_document().add_event_listener(HTML::EventNames::visibilitychange, m_pending_request_state_change_listener, {});
@@ -810,7 +792,7 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
         relevant_global_object,
         GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), GC::Ref(relevant_global_object)), [](auto& media_devices, auto& relevant_global_object) {
             media_devices->dispatch_event(DOM::Event::create(HTML::EventNames::devicechange,
-                HighResolutionTime::current_high_resolution_time(*relevant_global_object)));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*relevant_global_object))));
         }));
 }
 
@@ -824,8 +806,7 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
 
     // 1. Let constraints be the method's first argument.
     if (!constraints.has_value()) {
-        auto& realm = WebIDL::promise_realm(promise);
-        WebIDL::reject_promise(promise, JS::TypeError::create(realm, "getUserMedia requires constraints"sv));
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "getUserMedia requires constraints"_utf16 });
         return;
     }
 
@@ -859,8 +840,7 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
 
     // 3. If requestedMediaTypes is the empty set, return a promise rejected with a TypeError.
     if (!audio_requested && !video_requested) {
-        auto& realm = WebIDL::promise_realm(promise);
-        WebIDL::reject_promise(promise, JS::TypeError::create(realm, "No media types requested"sv));
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "No media types requested"_utf16 });
         return;
     }
 
@@ -1310,7 +1290,7 @@ void MediaDevices::end_tracks(GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_t
     // MUST queue a task that runs the following steps:
     HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(*m_window),
         GC::create_function(heap(), GC::captures(move(tracks_to_end), m_window), [](auto& tracks, auto& window) {
-            HTML::TemporaryExecutionContext execution_context { window->principal_realm(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            HTML::TemporaryExecutionContext execution_context { window->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
             // 1. If the track's [[ReadyState]] slot has the value "ended", abort these steps.
             // 2. Set track's [[ReadyState]] slot to "ended".
             // 3. Notify track's source that track is ended so that the source may be stopped, unless other MediaStreamTrack objects depend on it.

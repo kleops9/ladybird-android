@@ -15,7 +15,6 @@
 #include <LibGC/Weak.h>
 #include <LibGfx/Font/FontSupport.h>
 #include <LibGfx/Font/Typeface.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibJS/Runtime/VM.h>
@@ -197,9 +196,9 @@ GC::Ref<FontFace> FontFace::create(FontFaceState& state)
     return GC::Heap::the().allocate<FontFace>(state);
 }
 
-GC::Ref<FontFace> FontFace::create_for_constructor(JS::Object& global, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
+GC::Ref<FontFace> FontFace::create_for_constructor(HTML::EnvironmentSettingsObject& environment, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
 {
-    return FontFaceState::create_for_constructor(global, move(family), move(source), descriptors);
+    return FontFaceState::create_for_constructor(environment, move(family), move(source), descriptors);
 }
 
 FontFace::FontFace(FontFaceState& state)
@@ -233,11 +232,9 @@ static void resolve_font_face_promise(WebIDL::Promise const& promise, FontFaceSt
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-constructor
-GC::Ref<FontFace> FontFaceState::create_for_constructor(JS::Object& relevant_global_object, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
+GC::Ref<FontFace> FontFaceState::create_for_constructor(HTML::EnvironmentSettingsObject& environment, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
 {
-    auto& global_scope = HTML::relevant_window_or_worker_global_scope(relevant_global_object);
-    auto& environment = HTML::relevant_settings_object(global_scope);
-    auto& vm = relevant_global_object.vm();
+    auto& vm = environment.realm().vm();
 
     // 1. Let font face be a fresh FontFace object. Set font face’s status attribute to "unloaded",
     //    Set its internal [[FontStatusPromise]] slot to a fresh pending Promise object.
@@ -370,10 +367,8 @@ GC::Ref<FontFace> FontFaceState::create_for_constructor(JS::Object& relevant_glo
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
-NonnullRefPtr<FontFaceState> FontFaceState::create_css_connected(JS::Realm& realm, u64 rule_identity, StyleSheetState& sheet)
+NonnullRefPtr<FontFaceState> FontFaceState::create_css_connected(HTML::EnvironmentSettingsObject& environment, u64 rule_identity, StyleSheetState& sheet)
 {
-    auto& global_scope = HTML::relevant_window_or_worker_global_scope(realm.global_object());
-    auto& environment = HTML::relevant_settings_object(global_scope);
     HTML::TemporaryExecutionContext execution_context { environment };
 
     auto font_face = adopt_ref(*new FontFaceState(environment));
@@ -479,9 +474,8 @@ JS::Object& FontFaceState::task_global_object() const
 GC::Ref<WebIDL::Promise> FontFaceState::loaded() const
 {
     if (!m_font_status_promise) {
-        auto& realm = m_environment->realm();
-        HTML::TemporaryExecutionContext context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        m_font_status_promise = WebIDL::create_promise(realm);
+        HTML::TemporaryExecutionContext context { *m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        m_font_status_promise = WebIDL::create_promise_for(*m_environment);
         if (m_status == FontFaceLoadStatus::Loaded)
             resolve_font_face_promise(*m_font_status_promise, const_cast<FontFaceState&>(*this));
         else if (m_status == FontFaceLoadStatus::Error) {
@@ -1019,15 +1013,15 @@ enum class FontFacePromise : u8 {
 };
 
 extern "C" {
-FlatPtr web_css_font_face_descriptor(JSObject* font_face_wrapper, FontFaceDescriptor);
-bool web_css_font_face_set_descriptor(DOM::RustFFI::HookException*, JSObject* font_face_wrapper, FontFaceDescriptor, FlatPtr value);
-u8 web_css_font_face_status(JSObject* font_face_wrapper);
-WebIDL::Promise* web_css_font_face_promise(JSObject* font_face_wrapper, FontFacePromise);
+FlatPtr web_css_font_face_descriptor(FontFace& font_face, FontFaceDescriptor);
+bool web_css_font_face_set_descriptor(DOM::RustFFI::HookException*, FontFace& font_face, FontFaceDescriptor, FlatPtr value);
+u8 web_css_font_face_status(FontFace& font_face);
+WebIDL::Promise* web_css_font_face_promise(FontFace& font_face, FontFacePromise);
 }
 
-static FontFaceState& state_of(JSObject* font_face_wrapper)
+static FontFaceState& state_of(FontFace& font_face)
 {
-    return Bindings::impl_from<FontFace>(JS::HostABI::object_from_abi(font_face_wrapper))->state();
+    return font_face.state();
 }
 
 static DescriptorID descriptor_id(FontFaceDescriptor descriptor)
@@ -1061,21 +1055,21 @@ static DescriptorID descriptor_id(FontFaceDescriptor descriptor)
     VERIFY_NOT_REACHED();
 }
 
-FlatPtr web_css_font_face_descriptor(JSObject* font_face_wrapper, FontFaceDescriptor descriptor)
+FlatPtr web_css_font_face_descriptor(FontFace& font_face, FontFaceDescriptor descriptor)
 {
-    return Utf16String { state_of(font_face_wrapper).descriptor_text(descriptor_id(descriptor)) }.into_raw();
+    return Utf16String { state_of(font_face).descriptor_text(descriptor_id(descriptor)) }.into_raw();
 }
 
-bool web_css_font_face_set_descriptor(DOM::RustFFI::HookException* exception, JSObject* font_face_wrapper, FontFaceDescriptor descriptor, FlatPtr value)
+bool web_css_font_face_set_descriptor(DOM::RustFFI::HookException* exception, FontFace& font_face, FontFaceDescriptor descriptor, FlatPtr value)
 {
     auto string = Utf16String::from_raw(value);
-    auto result = state_of(font_face_wrapper).set_descriptor(descriptor_id(descriptor), string);
+    auto result = state_of(font_face).set_descriptor(descriptor_id(descriptor), string);
     return DOM::completed_normally(*exception, result);
 }
 
-u8 web_css_font_face_status(JSObject* font_face_wrapper)
+u8 web_css_font_face_status(FontFace& font_face)
 {
-    switch (state_of(font_face_wrapper).status()) {
+    switch (state_of(font_face).status()) {
     case FontFaceLoadStatus::Unloaded:
         return 0;
     case FontFaceLoadStatus::Loading:
@@ -1088,9 +1082,9 @@ u8 web_css_font_face_status(JSObject* font_face_wrapper)
     VERIFY_NOT_REACHED();
 }
 
-WebIDL::Promise* web_css_font_face_promise(JSObject* font_face_wrapper, FontFacePromise promise)
+WebIDL::Promise* web_css_font_face_promise(FontFace& font_face, FontFacePromise promise)
 {
-    auto& state = state_of(font_face_wrapper);
+    auto& state = state_of(font_face);
     switch (promise) {
     case FontFacePromise::Load:
         return state.load().ptr();

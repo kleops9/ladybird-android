@@ -27,7 +27,7 @@ namespace Web::HTML {
 
 // NB: The track element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLTrackElement) == 248);
+static_assert(sizeof(HTMLTrackElement) == 232);
 #endif
 
 // The attributes of the element that its text track follows.
@@ -176,7 +176,7 @@ void HTMLTrackElement::fetch_the_track_url(Utf16String const& url, u64 src_gener
 
 void HTMLTrackElement::abort_the_fetch()
 {
-    m_fetch_controller->abort(HTML::relevant_realm(*this));
+    m_fetch_controller->abort(HTML::relevant_settings_object(*this));
 }
 
 bool web_html_track_element_parent_is_media_element(HTMLTrackElement& element)
@@ -214,7 +214,7 @@ void web_html_track_element_queue_task(HTMLTrackElement& element, u8 task_source
 void web_html_track_element_fire_event(HTMLTrackElement& element, TrackElementEvent event)
 {
     auto const& name = event == TrackElementEvent::Load ? HTML::EventNames::load : HTML::EventNames::error;
-    element.dispatch_event(DOM::Event::create(name, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element))));
+    element.dispatch_event(DOM::Event::create(name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
 }
 
 }

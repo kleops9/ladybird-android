@@ -183,8 +183,9 @@ public:
     // Keeps `before_change_style` as the style a later pass of the stabilization epoch decides the element's
     // transitions against, unless a pass already kept one.
     void record_transition_stabilization_baseline(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
-    // Keeps `before_change_style` that way where the element's style scope can run a later pass at all.
+    // Keeps `before_change_style` that way for a later pass of the stabilization epoch, should one run.
     void record_transition_baseline_for_later_passes(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_first_pass_transition_baselines() const;
     // Runs the whole transition step for an installed record, against the record the element moved away from.
     // Returns what publishing a started transition's values invalidates, which the caller reacts to like to the rest
     // of the style change.
@@ -219,6 +220,7 @@ private:
     void invalidate_animated_custom_property_readers(DOM::AbstractElement, bool recompute_style) const;
     RefPtr<ComputedStyleWorkingSet> start_needed_transitions(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
     [[nodiscard]] bool has_provisional_transition_states(DOM::AbstractElement) const;
+    [[nodiscard]] InstalledStyle starting_style(Layout::BegunRead const&, DOM::AbstractElement) const;
     void finalize_animated_box_type(Layout::BegunRead const& read, ComputedStyleWorkingSet&, DOM::AbstractElement) const;
 
 public:
@@ -285,17 +287,28 @@ public:
     [[nodiscard]] TreeScopeID allocate_tree_scope(DOM::ShadowRoot&);
     // The shadow root a scope numbers, while it lives and still belongs to this document.
     [[nodiscard]] DOM::ShadowRoot* shadow_root_for_tree_scope(TreeScopeID) const;
-    // Each shadow root a scope numbers, while it lives and still belongs to this document.
+    // Each shadow root a scope numbers, while it lives and still belongs to this document, in the order of the scopes.
     template<typename Callback>
     void for_each_shadow_root(Callback&& callback) const
     {
-        for (u32 scope = 1; scope <= m_shadow_roots_by_tree_scope.size(); ++scope) {
-            if (auto* shadow_root = shadow_root_for_tree_scope(TreeScopeID { scope }))
+        // NB: A scope numbered during the walk is not visited, and the table may be pruned during it, so the walk goes
+        //     by scope and not by index.
+        if (m_numbered_tree_scopes.is_empty())
+            return;
+        auto const last_tree_scope = m_numbered_tree_scopes.last().tree_scope;
+        for (auto index = 0uz; index < m_numbered_tree_scopes.size();) {
+            auto const tree_scope = m_numbered_tree_scopes[index].tree_scope;
+            if (tree_scope.value() > last_tree_scope.value())
+                break;
+            if (auto* shadow_root = shadow_root_for_tree_scope(tree_scope))
                 callback(*shadow_root);
+            index = index_of_first_numbered_tree_scope_after(tree_scope, index);
         }
     }
 
 private:
+    [[nodiscard]] size_t index_of_first_numbered_tree_scope_after(TreeScopeID, size_t index_of_tree_scope) const;
+
     GC::Ref<DOM::Document> m_document;
 
     // The time of the style change event of a style update outside a rendering update, which all its transitions share.
@@ -322,6 +335,7 @@ private:
 
     // Whether the engine keeps a before-change style the current stabilization epoch recorded.
     mutable bool m_transition_baselines_recorded { false };
+    mutable HashMap<u64, InstalledStyle> m_first_pass_transition_baselines;
 
     // What a sampled element's lengths resolve against, by when in the cascade they compute.
     enum class LengthResolutionPhase : u8 {
@@ -344,8 +358,16 @@ private:
     Vector<GC::Ptr<DOM::Node>> m_element_style_nodes;
     Vector<GC::Ptr<DOM::Text>> m_text_style_nodes;
     HashTable<StyleNodeID> m_style_nodes_retired_beside_lanes;
-    // The root each scope numbers, by scope minus one.
-    Vector<GC::Weak<DOM::ShadowRoot>> m_shadow_roots_by_tree_scope;
+    // The root each scope numbers, in the order of the scopes, which only grow. The entries of roots that died or moved
+    // to another document are dropped as more scopes are numbered, so that the table stays about as big as the set of
+    // numbered roots alive in it.
+    struct NumberedTreeScope {
+        TreeScopeID tree_scope;
+        GC::Weak<DOM::ShadowRoot> shadow_root;
+    };
+    Vector<NumberedTreeScope> m_numbered_tree_scopes;
+    TreeScopeID m_last_tree_scope;
+    size_t m_tree_scopes_after_last_prune { 0 };
     Vector<NonAuthorStyleSheet> m_non_author_style_sheets;
     Optional<NonAuthorStyleSheetsKey> m_non_author_style_sheets_key;
     HashMap<RefPtr<StyleSheetState const>, SheetID> m_constructed_sheet_ids;

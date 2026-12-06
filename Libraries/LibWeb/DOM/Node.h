@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/GenericShorthands.h>
 #include <AK/HashMap.h>
+#include <AK/NumericLimits.h>
 #include <AK/RefPtr.h>
 #include <AK/TypeCasts.h>
 #include <AK/Utf16FlyString.h>
@@ -141,7 +142,11 @@ struct VtableProbe { };
 // layout class lays out, and C++ constructs the members that come after that, its payload, in place. The constructors
 // of the classes of the prefix leave what libweb_rust owns as it is, and give C++'s own members in the prefix the
 // values libweb_rust gave them.
-struct RustMadePrefix { };
+struct RustMadePrefix {
+    // The custom element state that libweb_rust gave the element, a DOM::CustomElementState, which the constructor of
+    // DOM::Element gives it again.
+    u8 custom_element_state { 0 };
+};
 
 // The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
 // their classes befriend.
@@ -801,6 +806,35 @@ struct CellConstructionHook<T> {
         return steps;
     }
 
+    // The subtree name filter bits (see DOM::Element::name_filter_bit()) of the local names that the attribute change
+    // steps of T act on for an attribute without a namespace, beyond those of every element and every HTML element.
+    // libweb_rust runs the steps of T in C++ only for a name whose bit is set, see Rust/src/dom/attributes.rs. A class
+    // whose override of attribute_changed() acts on a few names lists all of them in its public
+    // own_attribute_change_step_names, next to the override. Every other class has all the bits, so its steps run for
+    // every name.
+    static constexpr u64 attribute_change_name_mask()
+    {
+        using namespace Web;
+        if constexpr (requires { T::own_attribute_change_step_names; }) {
+            using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            using HTMLElementAttributeChanged = void (HTML::HTMLElement::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            using OwnAttributeChanged = void (T::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            // NB: The list holds the names of the override of T alone, so a class that inherits the list cannot use it,
+            //     and the override's base class must have no attribute change steps whose names the list leaves out.
+            static_assert(IsSame<decltype(&T::attribute_changed), OwnAttributeChanged>,
+                "Only a class that overrides attribute_changed() can list the names its attribute change steps act on");
+            static_assert(IsOneOf<decltype(&T::Base::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>,
+                "Only a class whose base class has no attribute change steps of its own can list the names its own act on");
+            constexpr auto names = T::own_attribute_change_step_names;
+            u64 mask = 0;
+            for (size_t i = 0; i < names.size(); ++i)
+                mask |= 1ull << (names.data()[i].hash() % 64);
+            return mask;
+        } else {
+            return NumericLimits<u64>::max();
+        }
+    }
+
     // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
     // finalizes or measures a node: no member, and no override of the functions that do so. libweb_rust can then make
     // a node of T as one of L, see Rust/src/dom/element_objects.rs. Every cell class befriends this, so the check can
@@ -847,18 +881,26 @@ struct CellConstructionHook<T> {
     // Whether the constructor that makes a node of T over the prefix libweb_rust made is one C++ can call here.
     static constexpr bool constructs_over_rust_made_prefix = requires(void* storage) { ::new (storage) T(Web::DOM::RustMadePrefix {}); };
 
-    // Constructs the payload of `node`, a new node of T whose prefix libweb_rust made (see Web::DOM::RustMadePrefix),
-    // with the constructor that takes the prefix and `args`, as Heap::allocate() constructs a cell: with collections
-    // deferred until the constructor is done, so that none traces a payload half made.
+    // Constructs the payload of `node`, a new node of T whose prefix libweb_rust made as `prefix` describes (see
+    // Web::DOM::RustMadePrefix), with the constructor that takes `prefix` and `args`, as Heap::allocate() constructs a
+    // cell: with collections deferred until the constructor is done, so that none traces a payload half made.
     template<typename... Args>
-    static T& construct_payload(Web::DOM::Node& node, Args&&... args)
+    static T& construct_payload_over(Web::DOM::Node& node, Web::DOM::RustMadePrefix prefix, Args&&... args)
     {
         static_assert(T::cell_kind_for_class == CellKind::Other, "libweb_rust makes a node a cell of GC::CellKind::Other");
         // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeClassSteps.cpp
         //     checks that DOM/NodeClasses.json has T under the class it derives from.
         static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
         DeferGC defer_gc { node.heap() };
-        return *::new (static_cast<void*>(&node)) T(Web::DOM::RustMadePrefix {}, forward<Args>(args)...);
+        return *::new (static_cast<void*>(&node)) T(prefix, forward<Args>(args)...);
+    }
+
+    // construct_payload_over() for a prefix that libweb_rust made as for every new node of T, which for an element
+    // includes the custom element state "undefined".
+    template<typename... Args>
+    static T& construct_payload(Web::DOM::Node& node, Args&&... args)
+    {
+        return construct_payload_over(node, Web::DOM::RustMadePrefix {}, forward<Args>(args)...);
     }
 
     // Gives `probe`, a probe of T that C++ constructed (see Web::DOM::VtableProbe), the id of its class, which

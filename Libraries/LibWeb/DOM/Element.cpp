@@ -23,7 +23,6 @@
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Object.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/CSS.h>
@@ -173,7 +172,7 @@
 namespace Web::DOM {
 
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
-static_assert(sizeof(Element) == 216);
+static_assert(sizeof(Element) == 208);
 #endif
 
 Element::RareData::~RareData() = default;
@@ -330,19 +329,19 @@ Element::Element(VtableProbe probe)
 }
 
 // NB: Leaves the core of the element as libweb_rust made it. The default member initializers give the other members the
-//     values libweb_rust gave them, which for an element of a class with a payload include the custom element state
-//     "undefined".
+//     values libweb_rust gave them, and the custom element state is the one the prefix says libweb_rust gave it.
 Element::Element(RustMadePrefix prefix)
     : ParentNode(prefix)
+    , m_custom_element_state(static_cast<CustomElementState>(prefix.custom_element_state))
 {
     // NB: libweb_rust reads an element as the ElementPrefix it starts with.
     static_assert(sizeof(Element) == sizeof(RustFFI::ElementPrefix));
     static_assert(offsetof(Element, m_element_core) == offsetof(RustFFI::ElementPrefix, core));
     static_assert(offsetof(Element, m_inline_declarations) == offsetof(RustFFI::ElementPrefix, inline_declarations));
     static_assert(offsetof(Element, m_installed_style) == offsetof(RustFFI::ElementPrefix, installed_style));
-    static_assert(offsetof(Element, m_animation_style_generation) == offsetof(RustFFI::ElementPrefix, animation_style_generation));
     static_assert(offsetof(Element, m_animation_subtree_style_generation) == offsetof(RustFFI::ElementPrefix, animation_subtree_style_generation));
     static_assert(offsetof(Element, m_custom_element_state) == offsetof(RustFFI::ElementPrefix, custom_element_state));
+    static_assert(offsetof(Element, m_html_element_state) == offsetof(RustFFI::ElementPrefix, html_element_state));
     static_assert(offsetof(Element, m_inline_style) == offsetof(RustFFI::ElementPrefix, inline_style));
     static_assert(offsetof(Element, m_lang_value) == offsetof(RustFFI::ElementPrefix, lang_value));
 
@@ -1429,6 +1428,27 @@ static void record_engine_container_query_effects(Layout::BegunRead const& read,
         element.set_style_depends_on_style_container_query();
 }
 
+// OPTIMIZATION: Only an element whose style generation something read keeps one, in its rare data, so that every element
+//               is a smaller cell. An element that nothing read the generation of needs none, as no reader holds an
+//               earlier one to compare with. A generation is a stamp that no other element and no other moment takes,
+//               so a stamp read before equals one read later exactly where the element's style did not move in between.
+// NB: Only the main thread installs styles and reads the generations.
+static u64 s_last_animation_style_generation = 0;
+
+u64 Element::animation_style_generation() const
+{
+    auto& rare_data = ensure_element_rare_data();
+    if (rare_data.animation_style_generation == 0)
+        rare_data.animation_style_generation = ++s_last_animation_style_generation;
+    return rare_data.animation_style_generation;
+}
+
+void Element::note_style_moved_for_animations()
+{
+    if (auto* rare_data = element_rare_data(); rare_data && rare_data->animation_style_generation != 0)
+        rare_data->animation_style_generation = ++s_last_animation_style_generation;
+}
+
 // NB: The render side noted that the element holds the record as it published it, so the swap tells it nothing, but
 //     where the installation cleared the element's styles before, which the render side learns after the swap. The
 //     generations of the element's ancestors move with its main-side effects, as only those move what an animation
@@ -1447,7 +1467,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         VERIFY(is_synthetic_pseudo_element(*pseudo_element));
         // NB: The compositor animations of a pseudo-element keep the values they took from its style for as long as
         //     the generation of its element stays the same.
-        ++m_animation_style_generation;
+        note_style_moved_for_animations();
         if (record) {
             ensure_synthetic_pseudo_element(*pseudo_element).swap_in_style_record(read, record);
             return;
@@ -1463,7 +1483,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         cancel_css_animations_and_transitions_of(*pseudo_element);
         return;
     }
-    ++m_animation_style_generation;
+    note_style_moved_for_animations();
     VERIFY(record);
     m_installed_style = CSS::InstalledStyle { record };
     // A new style can change the states and the text formatting the accessibility tree reports for the element.
@@ -2415,6 +2435,9 @@ void Element::clone_inline_style_from(Element const& source)
 
 void Element::inserted()
 {
+    // NB: libweb_rust leaves out the call for some HTML elements where these steps have nothing to do for them, as
+    //     connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, which a change to these
+    //     steps must keep in step.
     Base::inserted();
 
     if (m_style_attribute_awaits_content_security_policy_check && is_connected()) {
@@ -4507,9 +4530,13 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
         CSS::record_waiting_children_may_be_revealed(*this);
     // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
     // attributes for the layout tree build to resolve, so they follow every record the element takes.
-    auto const style_names_svg_resources = is<SVG::SVGGraphicsElement>(*this)
-        || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
-    if (style_names_svg_resources && !!style_record_identity) {
+    // OPTIMIZATION: An element that takes no record, as one that leaves the tree, publishes none, so the records it
+    //               held are not read for that.
+    auto const style_names_svg_resources = [&] {
+        return is<SVG::SVGGraphicsElement>(*this)
+            || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
+    };
+    if (!!style_record_identity && style_names_svg_resources()) {
         Layout::publish_svg_style_references(*this);
         if (held_before && Layout::svg_style_references_differ(*this, held_before, m_installed_style))
             set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
@@ -4545,14 +4572,14 @@ void Element::set_computed_style(Layout::BegunRead const& read, Optional<CSS::Ps
     if (pseudo_element_type.has_value()) {
         VERIFY(is_synthetic_pseudo_element(*pseudo_element_type));
         // NB: As for a pseudo-element's style record, see swap_in_style_record().
-        ++m_animation_style_generation;
+        note_style_moved_for_animations();
         if (style)
             ensure_synthetic_pseudo_element(*pseudo_element_type).set_computed_style(read, move(style));
         else if (auto existing_pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); existing_pseudo_element.has_value())
             existing_pseudo_element->set_computed_style(read, {});
         return;
     }
-    ++m_animation_style_generation;
+    note_style_moved_for_animations();
     replace_installed_style(read, move(style));
     computed_properties_changed();
 }

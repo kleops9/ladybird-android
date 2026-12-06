@@ -434,7 +434,9 @@ public:
     // The style the element or one of its pseudo-elements installed last, which reading asks nothing of the engine.
     [[nodiscard]] CSS::InstalledStyle const& installed_style(Optional<CSS::PseudoElement> = {}) const;
     [[nodiscard]] CSS::StyleRecordID style_record_identity(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).record(); }
-    u64 animation_style_generation() const { return m_animation_style_generation; }
+    // A stamp of the style of the element and its pseudo-elements, which a later read gives again exactly where neither
+    // moved in between, see Element.cpp.
+    u64 animation_style_generation() const;
     u64 animation_subtree_style_generation() const { return m_animation_subtree_style_generation; }
     [[nodiscard]] bool has_style(Optional<CSS::PseudoElement> pseudo_element = {}) const { return !!style_record_identity(pseudo_element); }
     [[nodiscard]] CSS::ComputedValuesFFI::StyleRecordGroups const* style_record_groups(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).groups(); }
@@ -1037,8 +1039,9 @@ private:
     // borrow the record-owned computed-values view rather than retaining one complete style per
     // element.
     CSS::InstalledStyle m_installed_style;
-    u64 m_animation_style_generation { 0 };
     u64 m_animation_subtree_style_generation { 0 };
+
+    void note_style_moved_for_animations();
 
     void register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element);
     SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;
@@ -1070,6 +1073,13 @@ private:
     // https://dom.spec.whatwg.org/#concept-element-custom-element-state
     CustomElementState m_custom_element_state { CustomElementState::Undefined };
 
+protected:
+    // The state of an HTML::HTMLElement that fits in bits, kept here, in a byte that is free, so that an HTML element
+    // is no larger than an element. The content editable state is in the low bits.
+    // NB: libweb_rust reads and writes this as ElementPrefix::html_element_state.
+    u8 m_html_element_state { RustFFI::HTML_ELEMENT_STATE_OF_NEW_ELEMENT };
+
+private:
     // NB: This is declared next to the flags above, so that they pack without padding.
     GC::Member<CSS::CSSStyleProperties> m_inline_style;
 

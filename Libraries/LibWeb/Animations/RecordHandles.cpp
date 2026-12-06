@@ -445,7 +445,9 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
         // NB: The task runs whether or not the animation has an object, as the finish notification steps note that the
         //     animation finished.
         auto& settings_object = relevant_settings_object_of(animation);
-        auto& document = HTML::relevant_window(settings_object.global_object()).associated_document();
+        auto* window = HTML::window_from_global_object(settings_object.global_object());
+        VERIFY(window);
+        auto& document = window->associated_document();
         auto task = HTML::Task::create(HTML::Task::Source::DOMManipulation, &document, GC::create_function(GC::Heap::the(), GC::captures(animation, settings_object), [](AnimationRef const& animation, HTML::EnvironmentSettingsObject& settings_object) {
             HTML::TemporaryExecutionContext context { settings_object };
             RustFFI::animations_animation_run_finish_notification_steps(&animation.record(), web_animation_perform_host_effect);
@@ -519,12 +521,11 @@ RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* do
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
 {
     auto& settings = document->relevant_settings_object();
-    auto& global = settings.global_object();
     return {
-        .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), global),
+        .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), settings),
         .task_generation = settings.responsible_event_loop().task_generation(),
         .timeline_start_time = document->last_animation_frame_timestamp().value_or_lazy_evaluated([&] {
-            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, global);
+            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings);
         }),
     };
 }

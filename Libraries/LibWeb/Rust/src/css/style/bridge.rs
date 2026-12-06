@@ -266,6 +266,9 @@ pub struct FfiDocumentStyleComputationInputs {
     /// keeps the inputs.
     pub custom_functions: FfiHostHandle,
     pub custom_function_count: usize,
+    /// Whether a style scope of the document holds a `@starting-style` rule, without which every element's starting
+    /// style is its after-change style.
+    pub has_starting_style_rules: bool,
 }
 
 /// One `@function` rule of a scope (a `StyleScope`'s identity), or, with no function, a scope that
@@ -348,6 +351,7 @@ impl Default for FfiDocumentStyleComputationInputs {
             media_length_resolution_context: FfiHostHandle { address: 0 },
             custom_functions: FfiHostHandle { address: 0 },
             custom_function_count: 0,
+            has_starting_style_rules: false,
         }
     }
 }
@@ -795,6 +799,9 @@ pub mod element_construction_fact {
     /// collapses into the cell's or the body's own start or end.
     pub const HAS_QUIRKY_BLOCK_START_MARGIN: u32 = 1 << 11;
     pub const HAS_QUIRKY_BLOCK_END_MARGIN: u32 = 1 << 12;
+    /// The element holds the editable text of a text input, inside the input's internal shadow tree. Its box has the
+    /// baselines of one empty line while it has no content, as the text has none before the input has a value.
+    pub const IS_TEXT_INPUT_INNER_EDITOR: u32 = 1 << 13;
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;

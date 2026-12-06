@@ -29,7 +29,6 @@
 //! | ElementPrefix | animations | Animations::Animatable::m_animations, a pointer to the element's animations in Rust | the animations kept in a typed field |
 //! | ElementPrefix | inline_declarations | DOM::Element::m_inline_declarations, a pointer to the style attribute's declarations | the declarations kept in a typed field |
 //! | ElementPrefix | installed_style | DOM::Element::m_installed_style, a CSS::InstalledStyle | the style engine reaching the element's record |
-//! | ElementPrefix | animation_style_generation | DOM::Element::m_animation_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | animation_subtree_style_generation | DOM::Element::m_animation_subtree_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_is_being_activated to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
 //! | ElementPrefix | inline_style | DOM::Element::m_inline_style, a GC::Member<CSS::CSSStyleProperties> | the GC API crate |
@@ -50,6 +49,7 @@ use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libgc_api::capi::GCHeap;
 use libgc_api::cell::{CELL_KIND_OTHER, CELL_STATE_LIVE};
 use libgc_api::layout::CELL_IDENTITY_HASH_STATE_OFFSET;
 
@@ -66,7 +66,6 @@ use super::node_core::DocumentFragmentCore;
 use super::node_core::NodeCore;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
-use super::node_core::TextCore;
 use super::node_core::TreeVersions;
 use super::slots::ShadowRootCore;
 use crate::css::style::pipeline::Record;
@@ -295,12 +294,22 @@ pub struct CharacterDataPrefix {
     pub(super) core: CharacterDataCore,
 }
 
-/// The start of every DOM::Text node.
-#[derive(Trace)]
+/// The start of every DOM::Text node, which keeps the rest of its state in the TextCore of its rare data.
 #[repr(C)]
 pub struct TextPrefix {
     pub(super) character_data: CharacterDataPrefix,
-    pub(super) core: TextCore,
+}
+
+// SAFETY: Traces the fields of the prefix, and the TextCore in the node's rare data, which lives as long as the node.
+unsafe impl Trace for TextPrefix {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        self.character_data.trace(visitor);
+        // SAFETY: The prefix is that of a Text node, whose rare data is a DOM::Text::RareData.
+        if let Some(core) = unsafe { self.character_data.node.rare_data.text_core() } {
+            core.trace(visitor);
+        }
+    }
 }
 
 /// The start of every DOM::Attr node.
@@ -348,13 +357,15 @@ pub struct ElementPrefix {
     pub(super) core: ElementCore,
     inline_declarations: OpaqueCxx<u64, 1>,
     installed_style: OpaqueCxx<u64, 1>,
-    animation_style_generation: OpaqueCxx<u64, 1>,
     animation_subtree_style_generation: OpaqueCxx<u64, 1>,
     style_flags: OpaqueCxx<u8, 2>,
     /// DOM::Element::m_custom_element_state, a CustomElementState, which C++ keeps as the element's custom element state
     /// changes, and which Rust reads and writes as it clones an element.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
     pub(super) custom_element_state: Cell<u8>,
+    /// DOM::Element::m_html_element_state, the state of an HTML::HTMLElement that fits in bits, see the
+    /// HTML_ELEMENT_STATE_* masks. Only an HTML element reads or writes it.
+    pub(super) html_element_state: Cell<u8>,
     inline_style: OpaqueCxx<u32, 1>,
     lang_value: OpaqueCxx<u64, 1>,
 }
@@ -364,25 +375,17 @@ pub struct ElementPrefix {
 #[repr(C)]
 pub struct HTMLElementPrefix {
     pub(super) element: ElementPrefix,
-    /// HTML::HTMLElement::m_content_editable_state, a CONTENT_EDITABLE_STATE_* number, which C++ writes as the
-    /// contenteditable attribute changes, and Rust reads.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
-    pub(crate) content_editable_state: Cell<u8>,
-    /// HTML::HTMLElement::m_click_in_progress, which only Rust reads and writes.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
-    pub(crate) click_in_progress: Cell<bool>,
-    /// HTML::HTMLElement::m_popover_visibility_state, POPOVER_VISIBILITY_STATE_HIDDEN or
-    /// POPOVER_VISIBILITY_STATE_SHOWING, which Rust writes and the style engine reads in C++, see html/popover.rs.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
-    pub(crate) popover_visibility_state: Cell<u8>,
-    /// HTML::HTMLElement::m_popover_showing_or_hiding, which only Rust reads and writes.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
-    pub(crate) popover_showing_or_hiding: Cell<bool>,
 }
 
-/// The popover visibility states, as HTML::HTMLElement::PopoverVisibilityState numbers them.
-pub(crate) const POPOVER_VISIBILITY_STATE_HIDDEN: u8 = 0;
-pub(crate) const POPOVER_VISIBILITY_STATE_SHOWING: u8 = 1;
+/// The bits of ElementPrefix::html_element_state, which DOM::Element::HTMLElementState mirrors. The content editable
+/// state is a CONTENT_EDITABLE_STATE_* number in the low bits.
+pub const HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK: u8 = 0b11;
+pub const HTML_ELEMENT_STATE_CLICK_IN_PROGRESS: u8 = 1 << 2;
+pub const HTML_ELEMENT_STATE_POPOVER_SHOWING: u8 = 1 << 3;
+pub const HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING: u8 = 1 << 4;
+/// The state of a new element: the inherit content editable state, and no flag.
+pub const HTML_ELEMENT_STATE_OF_NEW_ELEMENT: u8 = 3;
+const _: () = assert!(HTML_ELEMENT_STATE_OF_NEW_ELEMENT == CONTENT_EDITABLE_STATE_INHERIT);
 
 /// The start of every MathML::MathMLElement.
 #[derive(Trace)]
@@ -469,10 +472,10 @@ impl ElementPrefix {
             core,
             inline_declarations: OpaqueCxx::new([0]),
             installed_style: OpaqueCxx::new([0]),
-            animation_style_generation: OpaqueCxx::new([0]),
             animation_subtree_style_generation: OpaqueCxx::new([0]),
             style_flags: OpaqueCxx::new([0; 2]),
             custom_element_state: Cell::new(CUSTOM_ELEMENT_STATE_UNDEFINED),
+            html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
             inline_style: OpaqueCxx::new([0]),
             lang_value: OpaqueCxx::new([0]),
         }
@@ -490,10 +493,10 @@ impl ElementPrefix {
             self.animations.holds([0])
                 && self.inline_declarations.holds([0])
                 && self.installed_style.holds([0])
-                && self.animation_style_generation.holds([0])
                 && self.animation_subtree_style_generation.holds([0])
                 && self.style_flags.holds([0; 2])
                 && self.custom_element_state.get() == CUSTOM_ELEMENT_STATE_UNDEFINED
+                && self.html_element_state.get() == HTML_ELEMENT_STATE_OF_NEW_ELEMENT
                 && self.inline_style.holds([0])
                 && self.lang_value.holds([0])
         }
@@ -589,6 +592,17 @@ impl ElementPrefix {
         }
     }
 
+    /// Whether the element has animations, which C++ keeps as DOM::Element::element_animations_if_created().
+    ///
+    /// # Safety
+    ///
+    /// As for has_cxx_edges().
+    #[inline(always)]
+    pub(super) unsafe fn has_animations(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { !self.animations.holds([0]) }
+    }
+
     /// Whether the element has rare data, which C++ keeps.
     ///
     /// # Safety
@@ -615,22 +629,65 @@ impl HTMLElementPrefix {
     /// The prefix of a new HTML element that starts with `element`, as the constructor of HTML::HTMLElement makes it.
     #[inline(always)]
     pub(super) fn new(element: ElementPrefix) -> Self {
-        Self {
-            element,
-            content_editable_state: Cell::new(CONTENT_EDITABLE_STATE_INHERIT),
-            click_in_progress: Cell::new(false),
-            popover_visibility_state: Cell::new(POPOVER_VISIBILITY_STATE_HIDDEN),
-            popover_showing_or_hiding: Cell::new(false),
-        }
+        Self { element }
     }
 
-    /// Whether the fields of HTML::HTMLElement in the prefix hold what new() writes into them, see
+    /// Whether the state of HTML::HTMLElement in the prefix holds what a new element has, see
     /// ElementPrefix::holds_new_slots().
     pub(super) fn holds_new_slots(&self) -> bool {
-        self.content_editable_state.get() == CONTENT_EDITABLE_STATE_INHERIT
-            && !self.click_in_progress.get()
-            && self.popover_visibility_state.get() == POPOVER_VISIBILITY_STATE_HIDDEN
-            && !self.popover_showing_or_hiding.get()
+        self.element.html_element_state.get() == HTML_ELEMENT_STATE_OF_NEW_ELEMENT
+    }
+
+    #[inline(always)]
+    fn has_state(&self, mask: u8) -> bool {
+        self.element.html_element_state.get() & mask != 0
+    }
+
+    #[inline(always)]
+    fn set_state(&self, mask: u8, value: bool) {
+        let state = self.element.html_element_state.get();
+        self.element
+            .html_element_state
+            .set(if value { state | mask } else { state & !mask });
+    }
+
+    /// HTML::HTMLElement::content_editable_state(), a CONTENT_EDITABLE_STATE_* number, which C++ writes as the
+    /// contenteditable attribute changes, and Rust reads.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
+    #[inline(always)]
+    pub(crate) fn content_editable_state(&self) -> u8 {
+        self.element.html_element_state.get() & HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK
+    }
+
+    /// The click in progress flag, which only Rust reads and writes.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
+    pub(crate) fn click_in_progress(&self) -> bool {
+        self.has_state(HTML_ELEMENT_STATE_CLICK_IN_PROGRESS)
+    }
+
+    pub(crate) fn set_click_in_progress(&self, value: bool) {
+        self.set_state(HTML_ELEMENT_STATE_CLICK_IN_PROGRESS, value);
+    }
+
+    /// Whether the popover visibility state is showing, which Rust writes and the style engine reads in C++, see
+    /// html/popover.rs.
+    /// https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
+    pub(crate) fn popover_is_showing(&self) -> bool {
+        self.has_state(HTML_ELEMENT_STATE_POPOVER_SHOWING)
+    }
+
+    pub(crate) fn set_popover_is_showing(&self, value: bool) {
+        self.set_state(HTML_ELEMENT_STATE_POPOVER_SHOWING, value);
+    }
+
+    /// The popover showing or hiding flag, which only Rust reads and writes.
+    /// https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
+    pub(crate) fn popover_showing_or_hiding(&self) -> bool {
+        self.has_state(HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING)
+    }
+
+    pub(crate) fn set_popover_showing_or_hiding(&self, value: bool) {
+        self.set_state(HTML_ELEMENT_STATE_POPOVER_SHOWING_OR_HIDING, value);
     }
 }
 
@@ -644,25 +701,23 @@ impl MathMLElementPrefix {
 }
 
 impl DocumentPrefix {
-    /// The prefix of a new document that starts with `parent_node`, as the constructor of DOM::Document makes it.
+    /// The prefix of a new document allocated in `heap` that starts with `parent_node`, as the constructor of
+    /// DOM::Document makes it.
     #[inline(always)]
-    pub(super) fn new(parent_node: ParentNodePrefix) -> Self {
+    pub(super) fn new(parent_node: ParentNodePrefix, heap: *mut GCHeap) -> Self {
         Self {
             parent_node,
             tree_versions: TreeVersions::new(),
-            core: DocumentCore::new(),
+            core: DocumentCore::new(heap),
         }
     }
 }
 
 impl TextPrefix {
-    /// The prefix of a new Text node.
+    /// The prefix of a new Text node, which has no rare data, so no assigned slot and no maximum length.
     #[inline(always)]
     pub(super) fn new(character_data: CharacterDataPrefix) -> Self {
-        Self {
-            character_data,
-            core: TextCore::new(),
-        }
+        Self { character_data }
     }
 }
 
@@ -704,13 +759,6 @@ impl NodePrefix {
 }
 
 #[cfg(test)]
-impl TextPrefix {
-    pub(crate) fn for_test(character_data: CharacterDataPrefix, core: TextCore) -> Self {
-        Self { character_data, core }
-    }
-}
-
-#[cfg(test)]
 impl DocumentPrefix {
     pub(crate) fn for_test(parent_node: ParentNodePrefix, core: DocumentCore) -> Self {
         Self {
@@ -730,10 +778,10 @@ impl ElementPrefix {
             core,
             inline_declarations: OpaqueCxx::zeroed_for_test(),
             installed_style: OpaqueCxx::zeroed_for_test(),
-            animation_style_generation: OpaqueCxx::zeroed_for_test(),
             animation_subtree_style_generation: OpaqueCxx::zeroed_for_test(),
             style_flags: OpaqueCxx::zeroed_for_test(),
             custom_element_state: Cell::new(0),
+            html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
             inline_style: OpaqueCxx::zeroed_for_test(),
             lang_value: OpaqueCxx::zeroed_for_test(),
         }
@@ -762,7 +810,7 @@ const _: () = assert!(
 );
 const _: () = assert!(size_of::<ParentNodePrefix>() == 96);
 const _: () = assert!(size_of::<CharacterDataPrefix>() == 104 && offset_of!(CharacterDataPrefix, core) == 96);
-const _: () = assert!(size_of::<TextPrefix>() == 120 && offset_of!(TextPrefix, core) == 104);
+const _: () = assert!(size_of::<TextPrefix>() == 104);
 const _: () = assert!(size_of::<AttrPrefix>() == 120 && offset_of!(AttrPrefix, core) == 96);
 const _: () = assert!(
     size_of::<DocumentFragmentPrefix>() == 120
@@ -771,28 +819,22 @@ const _: () = assert!(
 );
 const _: () = assert!(size_of::<ShadowRootPrefix>() == 168 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 240
+    size_of::<DocumentPrefix>() == 248
         && offset_of!(DocumentPrefix, tree_versions) == 96
         && offset_of!(DocumentPrefix, core) == 112
 );
 const _: () = assert!(
-    size_of::<ElementPrefix>() == 216
+    size_of::<ElementPrefix>() == 208
         && offset_of!(ElementPrefix, animations) == 96
         && offset_of!(ElementPrefix, core) == 104
         && offset_of!(ElementPrefix, inline_declarations) == 168
         && offset_of!(ElementPrefix, installed_style) == 176
-        && offset_of!(ElementPrefix, animation_style_generation) == 184
-        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 192
-        && offset_of!(ElementPrefix, style_flags) == 200
-        && offset_of!(ElementPrefix, custom_element_state) == 202
-        && offset_of!(ElementPrefix, inline_style) == 204
-        && offset_of!(ElementPrefix, lang_value) == 208
+        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 184
+        && offset_of!(ElementPrefix, style_flags) == 192
+        && offset_of!(ElementPrefix, custom_element_state) == 194
+        && offset_of!(ElementPrefix, html_element_state) == 195
+        && offset_of!(ElementPrefix, inline_style) == 196
+        && offset_of!(ElementPrefix, lang_value) == 200
 );
-const _: () = assert!(
-    size_of::<HTMLElementPrefix>() == 224
-        && offset_of!(HTMLElementPrefix, content_editable_state) == 216
-        && offset_of!(HTMLElementPrefix, click_in_progress) == 217
-        && offset_of!(HTMLElementPrefix, popover_visibility_state) == 218
-        && offset_of!(HTMLElementPrefix, popover_showing_or_hiding) == 219
-);
-const _: () = assert!(size_of::<MathMLElementPrefix>() == 216);
+const _: () = assert!(size_of::<HTMLElementPrefix>() == 208);
+const _: () = assert!(size_of::<MathMLElementPrefix>() == 208);

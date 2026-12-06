@@ -13,7 +13,7 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{
     CompactTraceback, Error, ErrorKind, Gc, Object, Realm, ScriptOrModule, Utf16View, Value, Vm, escape_for_terminal,
-    utf16_formatted,
+    utf16_formatted, wrappable_of,
 };
 
 use crate::bindings::CallContext;
@@ -27,21 +27,16 @@ use crate::bindings::lent_string::LentUtf16String;
 use crate::dom::event::EventInit;
 use crate::html::error_event::{ErrorEvent, ErrorEventInit};
 use crate::html::module_loading::web_html_script_settings_object;
+use crate::html::scripts::javascript_state_of;
 use crate::webdriver::bidi::error_reporting_steps;
 use crate::webidl::dom_exception::DOMExceptionFields;
 
 unsafe extern "C" {
-    /// What reporting an exception reads of the HTML::Script: returns whether it is a classic script whose muted errors
-    /// is true, and if the exception is its parse error, writes its filename, which the caller owns, and the position
-    /// of the error if it has one. Otherwise the filename is null.
-    fn web_html_script_error_reporting_details(
-        script: *mut c_void,
-        exception: u64,
-        filename: &mut usize,
-        has_position: &mut bool,
-        line: &mut u32,
-        column: &mut u32,
-    ) -> bool;
+    /// Whether the HTML::Script is a classic script whose muted errors is true.
+    pub(crate) fn web_html_script_has_muted_errors(script: *mut c_void) -> bool;
+
+    /// The filename of the HTML::Script, as a string that the caller owns.
+    fn web_html_script_filename(script: *mut c_void) -> usize;
 
     /// Sets the in error reporting mode of the global object, if it is a Window or a WorkerGlobalScope. When entering
     /// the mode, returns its EventTarget if it was not in the mode already, and null otherwise.
@@ -50,7 +45,7 @@ unsafe extern "C" {
     /// Reports the exception of the DedicatedWorkerGlobalScope to its page, which tells the Worker object of the
     /// worker. Lends the strings for the call.
     fn web_html_dedicated_worker_report_exception_to_page(
-        global_object: *mut c_void,
+        global_scope: *mut c_void,
         message: usize,
         filename: usize,
         lineno: u32,
@@ -334,30 +329,18 @@ pub(crate) fn report_an_exception(
     }
 
     if let Some(script) = script {
-        let mut filename = 0;
-        let mut has_position = false;
-        let (mut line, mut column) = (0, 0);
-        // SAFETY: The script and the exception are live, and the out parameters outlive the call.
-        let muted_errors = unsafe {
-            web_html_script_error_reporting_details(
-                script.as_ptr(),
-                exception.to_raw(),
-                &mut filename,
-                &mut has_position,
-                &mut line,
-                &mut column,
-            )
-        };
-
         // NB: A parse error is created before its script runs, so take its location from the script.
-        if filename != 0 {
-            // SAFETY: LibWeb hands over the filename.
-            error_info.filename = unsafe { Utf16String::from_raw_owned(filename) };
-            if has_position {
+        let state = javascript_state_of(script);
+        if !state.parse_error().is_null() && state.parse_error().to_raw() == exception.to_raw() {
+            // SAFETY: The script is live, and LibWeb hands over the filename.
+            error_info.filename = unsafe { Utf16String::from_raw_owned(web_html_script_filename(script.as_ptr())) };
+            if let Some((line, column)) = state.parse_error_position() {
                 error_info.lineno = line;
                 error_info.colno = column;
             }
         }
+        // SAFETY: The script is live.
+        let muted_errors = unsafe { web_html_script_has_muted_errors(script.as_ptr()) };
 
         // 4. If script is a classic script and script's muted errors is true, then set errorInfo[error] to null,
         //    errorInfo[message] to "Script error.", errorInfo[filename] to the empty string, errorInfo[lineno] to
@@ -408,10 +391,11 @@ pub(crate) fn report_an_exception(
         // 2. If global implements DedicatedWorkerGlobalScope, queue a global task on the DOM manipulation
         //    task source with the global's associated Worker's relevant global object to run these steps:
         if is_dedicated_worker_global_scope(global) {
-            // SAFETY: The global object is live, and the call borrows the strings.
+            let global_scope = wrappable_of(&global).expect("a DedicatedWorkerGlobalScope has its object");
+            // SAFETY: The global scope is live, and the call borrows the strings.
             unsafe {
                 web_html_dedicated_worker_report_exception_to_page(
-                    global.as_ptr().cast(),
+                    global_scope.as_ptr(),
                     error_info.message.raw_identity(),
                     error_info.filename.raw_identity(),
                     error_info.lineno,
@@ -471,19 +455,6 @@ pub(crate) fn report_an_exception_for_script(vm: &Vm, script: NonNull<c_void>, e
         OmitError::No,
         Some(script),
     );
-}
-
-/// report_exception(), for C++: reports the exception of the realm, as the report the exception steps do.
-///
-/// # Safety
-///
-/// `realm` must be a live realm and `exception` a live value.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_report_the_exception(realm: Gc<Realm>, exception: u64) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { vm_of_cell(realm.as_ptr().cast()) };
-    // SAFETY: The caller passes a live value.
-    report_the_exception(vm, unsafe { Value::from_raw(exception) }, realm);
 }
 
 /// Steps 2 and 3 of the task that report an exception queues for a dedicated worker's global object

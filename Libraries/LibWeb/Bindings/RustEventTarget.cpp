@@ -6,7 +6,6 @@
 
 #include <LibGC/Heap.h>
 #include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/AbortSignal.h>
@@ -175,7 +174,6 @@ bool web_bindings_has_event_listeners(DOM::EventTarget*);
 WebIDL::CallbackType* web_bindings_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, DOM::UncompiledEventHandler*);
 void web_bindings_set_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, JSObject* value);
 void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise);
-void web_bindings_add_event_listener(HTML::EnvironmentSettingsObject*, DOM::EventTarget*, ReadonlyBytes type, JSObject* callback);
 void web_bindings_add_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 void web_bindings_remove_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 DOM::Event* web_bindings_create_event(ReadonlyBytes type, bool bubbles, bool cancelable, bool composed, HighResolutionTime::DOMHighResTimeStamp time_stamp);
@@ -187,7 +185,7 @@ void web_bindings_ui_event_set_view(RustUIEvent*, HTML::WindowProxy* view);
 void web_bindings_ui_event_set_view_and_detail(RustUIEvent*, HTML::WindowProxy* view, i32 detail);
 void web_bindings_event_set_target(DOM::Event*, DOM::EventTarget* target);
 DOM::EventTarget* web_bindings_event_related_target(DOM::Event*);
-void web_bindings_event_set_related_target(DOM::Event*, JSObject* related_target);
+void web_bindings_event_set_related_target(DOM::Event*, Wrappable* related_target);
 void web_bindings_event_set_is_trusted(DOM::Event*, bool is_trusted);
 bool web_bindings_dispatch_event(DOM::EventTarget*, DOM::Event*);
 bool web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(DOM::EventTarget*, DOM::Event*);
@@ -243,13 +241,6 @@ void web_bindings_set_event_handler_attribute(RustEventTarget* event_target, Rea
     if (value)
         callback = static_cast<WebIDL::CallbackType*>(web_bindings_create_callback_function(value, false));
     event_target->set_event_handler_attribute(Utf16FlyString::from_utf8_without_validation(name), callback);
-}
-
-// https://dom.spec.whatwg.org/#add-an-event-listener, for a listener whose callback is the function, with no options.
-void web_bindings_add_event_listener(HTML::EnvironmentSettingsObject* settings_object, DOM::EventTarget* target, ReadonlyBytes type, JSObject* callback)
-{
-    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), *settings_object);
-    target->add_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(callback_type), {});
 }
 
 void web_bindings_add_event_listener_without_options(DOM::EventTarget* target, ReadonlyBytes type, WebIDL::CallbackType* callback)
@@ -318,9 +309,9 @@ DOM::EventTarget* web_bindings_event_related_target(DOM::Event* event)
     return event->related_target().ptr();
 }
 
-void web_bindings_event_set_related_target(DOM::Event* event, JSObject* related_target)
+void web_bindings_event_set_related_target(DOM::Event* event, Wrappable* related_target)
 {
-    event->set_related_target(related_target ? Bindings::impl_from<DOM::EventTarget>(JS::HostABI::object_from_abi(related_target)) : nullptr);
+    event->set_related_target(related_target ? as_if<DOM::EventTarget>(*related_target) : nullptr);
 }
 
 void web_bindings_event_set_is_trusted(DOM::Event* event, bool is_trusted)

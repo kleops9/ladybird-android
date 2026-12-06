@@ -256,29 +256,23 @@ WEB_API JS::Realm& relevant_realm(WorkerGlobalScope const&);
 WEB_API JS::Realm& relevant_realm(WindowOrWorkerGlobalScopeMixin const&);
 
 WEB_API EnvironmentSettingsObject& relevant_settings_object(JS::Object const&);
-EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
+WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
 EnvironmentSettingsObject& relevant_settings_object(Window const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(WorkerGlobalScope const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(WindowOrWorkerGlobalScopeMixin const&);
 
-WEB_API JS::Object& relevant_global_object(JS::Object const&);
 WEB_API JS::Object& relevant_global_object(DOM::Node const&);
 WEB_API JS::Object& relevant_global_object(Window const&);
 WEB_API JS::Object& relevant_global_object(WorkerGlobalScope const&);
 WEB_API JS::Object& relevant_global_object(WindowOrWorkerGlobalScopeMixin const&);
 WEB_API Window* window_from_global_object(JS::Object&);
-WEB_API Window const* window_from_global_object(JS::Object const&);
 WEB_API WindowOrWorkerGlobalScopeMixin* window_or_worker_global_scope_from_global_object(JS::Object&);
-WEB_API WindowOrWorkerGlobalScopeMixin const* window_or_worker_global_scope_from_global_object(JS::Object const&);
-WEB_API Window& relevant_window(JS::Object const&);
 WEB_API Window& relevant_window(DOM::Node const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(JS::Object const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::Node const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::EventTarget const&);
 
-JS::Realm& entry_realm();
 EnvironmentSettingsObject& entry_settings_object();
-JS::Object& entry_global_object();
 [[nodiscard]] WEB_API bool is_secure_context(Environment const&);
 [[nodiscard]] bool is_non_secure_context(Environment const&);
 

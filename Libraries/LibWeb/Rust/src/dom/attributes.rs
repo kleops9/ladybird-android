@@ -66,6 +66,8 @@ use super::tree_version::bump_dom_tree_version;
 use super::tree_version::dom_tree_version;
 use crate::css::style::dom_inputs;
 use crate::html::reflected_token_lists;
+use crate::html::text_control::INPUT_PARSER_IS_APPENDING_ATTRIBUTES;
+use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 
@@ -580,7 +582,10 @@ fn handle_attribute_changes_of(
         }
     }
     let class_has_steps = element.class_id().steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0;
-    let has_own_steps = class_has_steps && has_own_cxx_attribute_change_steps(element);
+    let has_own_steps = class_has_steps
+        && has_own_cxx_attribute_change_steps(element, parts, ascii_local_name_without_namespace)
+        && !(changed_element == ChangedElement::NewFromParser
+            && ascii_local_name_without_namespace.is_some_and(|ascii| input_steps_are_left_to_reset(element, ascii)));
     if !style_engine_hears
         && !has_own_steps
         && ascii_local_name_without_namespace.is_some_and(|ascii| run_core_attribute_change_steps(element, ascii))
@@ -652,6 +657,21 @@ fn handle_attribute_changes_of(
     }
 }
 
+/// Answers whether `element`, a new element from the fragment parser, is an input element whose C++ attribute change
+/// steps for a change to its attribute without a namespace whose local name is the ASCII `local_name` do nothing, as it
+/// leaves them to the reset algorithm that the parser runs once it appended all of its attributes.
+///
+/// NB: While the parser appends the attributes of an input element, HTMLInputElement::attribute_changed() returns early
+///     for the checked and value attributes, and the attribute change steps of HTMLElement and DOM::Element act on
+///     neither name. The rest of DOM::Element::run_attribute_change_steps() tells the style engine of the change, which
+///     can do nothing for an element without a parent or a style node.
+#[inline(always)]
+fn input_steps_are_left_to_reset(element: NodeRef, local_name: &[u8]) -> bool {
+    matches!(local_name, b"checked" | b"value")
+        && element.class_id() == NodeClassId::HTMLInputElement
+        && text_control_core(&element).has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES)
+}
+
 /// Answers whether the attribute change steps of every element for a change to its attribute without a namespace whose
 /// local name is the ASCII `local_name` change only the element's core, which handle_attribute_changes() has already
 /// kept. They do for the element's id, and for its classes where no DOMTokenList reflects them.
@@ -704,6 +724,26 @@ fn set_classes(main_thread: &mut MainThread<'_>, element: NodeRef, value: Option
     };
     // SAFETY: The caller borrows the value for the call.
     let value = unsafe { BorrowedString::from_raw(value) };
+
+    // OPTIMIZATION: A value kept in place is a few ASCII code units, and its own interned string, so a value kept in
+    //               place without ASCII whitespace is the element's one class, and needs neither splitting nor a look
+    //               at the classes of the last few values.
+    if is_short_raw(value.raw())
+        && let Utf16StringUnits::Ascii(units) = value.units()
+        && !units.is_empty()
+        && !units
+            .iter()
+            .any(|&unit| matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
+    {
+        // SAFETY: A short string is its own interned string, and owns no storage.
+        let class = unsafe { ak::Utf16FlyString::from_raw_owned(value.raw()) };
+        // SAFETY: The class is a live string.
+        let filter_bit = unsafe { name_filter_bit(class.raw_identity()) };
+        // SAFETY: Nothing borrows the element's classes across the change.
+        unsafe { classes.append(class) };
+        add_to_subtree_name_filter(element, filter_bit);
+        return;
+    }
 
     // OPTIMIZATION: Markup gives many elements the same class attribute value, so the classes of the last few values
     //               are kept, and an element with one of those values gets its classes and their filter bits without
@@ -948,10 +988,34 @@ fn bump_dom_tree_version_for_attribute_change(main_thread: &mut MainThread<'_>, 
 }
 
 /// Whether `element`, whose class has attribute change steps, has some in C++ beyond those of every element and every
-/// HTML element: those of its C++ class, which overrides attribute_changed().
+/// HTML element for a change to its attribute named `name`: those of its C++ class, which overrides
+/// attribute_changed(), for every attribute in a namespace and for those whose local names the class may act on.
+/// `ascii_local_name_without_namespace` is the local name of an attribute without a namespace whose local name is ASCII.
 #[inline(always)]
-fn has_own_cxx_attribute_change_steps(element: NodeRef) -> bool {
-    element.class_id().cxx_steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0
+fn has_own_cxx_attribute_change_steps(
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    ascii_local_name_without_namespace: Option<&[u8]>,
+) -> bool {
+    let class_id = element.class_id();
+    if class_id.cxx_steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS == 0 {
+        return false;
+    }
+    if name.namespace().is_some() {
+        return true;
+    }
+    // OPTIMIZATION: A class that lists the local names its steps act on has the subtree name filter bits of those
+    //               names, so a change to an attribute whose bit it lacks skips the steps of the class, which do
+    //               nothing for it. Those of every element and every HTML element still run for it where they act on
+    //               it.
+    let mask = class_id.cxx_attribute_change_name_mask();
+    if mask & name.local_name_filter_bit() == 0 {
+        return false;
+    }
+    // OPTIMIZATION: No class lists the id or class attribute, which NodeClassSteps.cpp asserts, so a class that lists
+    //               names, whose mask is not every bit, has no steps of its own for those, even where the bit of one
+    //               of its names is that of id or class, as the bit of type is that of class.
+    !(mask != u64::MAX && matches!(ascii_local_name_without_namespace, Some(b"id" | b"class")))
 }
 
 /// Whether the attribute change steps for a change to the attribute of an element whose local name is `local_name`, in

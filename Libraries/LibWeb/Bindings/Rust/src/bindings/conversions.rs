@@ -7,6 +7,7 @@
 //! Conversions between JS values and the Rust types of IDL values,
 //! https://webidl.spec.whatwg.org/#es-type-mapping
 
+use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ops::Range;
 use core::ptr::NonNull;
@@ -26,7 +27,7 @@ use crate::ak_format::ak_formatted;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap};
 use crate::bindings::promise::WebIdlPromise;
-use crate::bindings::services::{web_bindings_object_implements_interface, web_bindings_window_proxy_in_realm};
+use crate::bindings::services::{web_bindings_window_proxy_in_realm, web_bindings_wrappable_implements_interface};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::window_proxy::web_html_window_proxy_hooks;
 
@@ -1434,18 +1435,23 @@ impl CppInterface {
     }
 
     pub(crate) fn cell(self) -> CppCell {
-        let cell = wrappable_of(&self.0).expect("a wrapper of an object of a C++ interface wraps one");
         // SAFETY: The wrapper is live, and keeps the cell of the object that it wraps alive.
-        unsafe { CppCell::from_raw(cell.as_ptr()) }
+        unsafe { CppCell::from_raw(self.cell_ptr().as_ptr()) }
+    }
+
+    /// The cell of the object, which the wrapper keeps alive while it is live.
+    pub(crate) fn cell_ptr(self) -> NonNull<c_void> {
+        wrappable_of(&self.0).expect("a wrapper of an object of a C++ interface wraps one")
     }
 }
 
 /// Whether the object is a wrapper of an object that implements the interface, which LibWeb implements in C++ and
 /// knows by the value of its Web::Bindings::InterfaceName.
 pub(crate) fn implements_cpp_interface(object: Gc<Object>, interface_name: u16) -> bool {
-    // SAFETY: The object is live.
-    object.is_platform_object()
-        && unsafe { web_bindings_object_implements_interface(object.as_ptr().cast(), interface_name) }
+    wrappable_of(&object).is_some_and(|wrappable| {
+        // SAFETY: The wrappable of a live wrapper is live.
+        unsafe { web_bindings_wrappable_implements_interface(wrappable.as_ptr(), interface_name) }
+    })
 }
 
 /// An object of an interface that LibWeb implements in C++ converted from a JS value,

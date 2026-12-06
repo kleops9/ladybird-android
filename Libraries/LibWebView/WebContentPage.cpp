@@ -3807,7 +3807,15 @@ void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnviron
                             .owner_client_id = handle->request()->request_server_client_id(),
                             .same_site_context = request->same_site_context(),
                         };
-                        if (!handle_as_a_download(is_private, response_url, *header_list, lease_body, proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(report_download_finished))) {
+                        // RequestServer ignores the stop of a request it moved, and ends one whose adoption it rejected.
+                        FileDownloader::ResponseFinished stop_source_and_report = [weak_handle = handle->make_weak_ptr<Web::Fetch::Engine::NetworkTransportHandle>(), report = move(report_download_finished)](u64 decoded_size, Requests::RequestTimingInfo const* timing, Optional<StringView> error) {
+                            if (auto source = weak_handle.strong_ref(); source && error.has_value()) {
+                                source->release_transfer_lease();
+                                source->stop();
+                            }
+                            report(decoded_size, timing, error);
+                        };
+                        if (!handle_as_a_download(is_private, response_url, *header_list, lease_body, proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(stop_source_and_report))) {
                             handle->release_transfer_lease();
                             handle->stop();
                         }
@@ -3891,8 +3899,16 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
         report_download_finished(0, nullptr, "Navigation response is no longer available for download"sv);
         return;
     }
+    // RequestServer ignores the stop of a request it moved, and ends one whose adoption it rejected.
+    FileDownloader::ResponseFinished stop_source_and_report = [weak_source = loader.response_body_request(), report = move(report_download_finished)](u64 decoded_size, Requests::RequestTimingInfo const* timing, Optional<StringView> error) {
+        if (auto source = weak_source.strong_ref(); source && error.has_value()) {
+            source->release_transfer_lease();
+            source->stop();
+        }
+        report(decoded_size, timing, error);
+    };
     // NB: A download that failed before adopting the response body leaves the loader to stop it.
-    if (handle_as_a_download(client().is_private(), response_url, *header_list, body.release_value(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(report_download_finished)))
+    if (handle_as_a_download(client().is_private(), response_url, *header_list, body.release_value(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(stop_source_and_report)))
         loader.did_hand_response_body_to_a_download();
 
     //       6. Set saveExtraDocumentState to false.

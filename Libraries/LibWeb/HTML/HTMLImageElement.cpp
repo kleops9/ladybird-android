@@ -59,7 +59,7 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLImageElement) == 464);
+static_assert(sizeof(HTMLImageElement) == 448);
 #endif
 
 // NB: The steps of an image that finished loading run as a task of their own, in the order the images finished. An image
@@ -96,7 +96,7 @@ void HTMLImageElement::record_box_kind()
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 HTMLImageElement::HTMLImageElement(DOM::RustMadePrefix prefix)
@@ -261,6 +261,7 @@ static ReferrerPolicy::ReferrerPolicy referrer_policy_attribute_state(Optional<U
     return ReferrerPolicy::from_string(value.value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
 }
 
+// NB: own_attribute_change_step_names lists every name this acts on.
 void HTMLImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     Base::attribute_changed(name, old_value, value, namespace_);
@@ -370,11 +371,26 @@ void HTMLImageElement::update_alt_text_shadow_tree()
     }
 
     if (!m_alt_text_node) {
-        create_alt_text_shadow_tree();
+        // OPTIMIZATION: Only a connected image is rendered, so one that is not connected gets its alternative text as
+        //               it is prepared for style computation once it connects. An image that the parser or a script
+        //               gives an alt attribute before a src attribute, which makes it pending, never needs it then.
+        if (is_connected())
+            create_alt_text_shadow_tree();
         return;
     }
 
     m_alt_text_node->set_data(alt_text);
+}
+
+bool HTMLImageElement::needs_preparation_for_style_computation() const
+{
+    return !m_alt_text_node && renders_as_alt_text() && !alt().is_empty();
+}
+
+void HTMLImageElement::prepare_for_style_computation()
+{
+    if (needs_preparation_for_style_computation())
+        create_alt_text_shadow_tree();
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#img-dimensions

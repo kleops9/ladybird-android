@@ -78,7 +78,7 @@ public:
     void add_rules_from_cache(StyleRuleCache const&);
 
     bool has_functions() const;
-    bool has_size_container_queries() const;
+    bool has_starting_style_rules() const;
 
     StyleEngineFFI::StyleRuleCache const* handle() const { return m_cache; }
 
@@ -195,6 +195,7 @@ public:
 
 private:
     void build_rule_cache();
+    [[nodiscard]] bool has_active_author_sheets() const;
     void add_rules_to_rule_cache(CascadeOrigin);
 
     Optional<StyleRuleCache> m_rule_cache;

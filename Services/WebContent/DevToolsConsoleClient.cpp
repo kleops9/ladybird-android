@@ -21,7 +21,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <WebContent/ConsoleGlobalEnvironmentExtensions.h>
 #include <WebContent/DevToolsConsoleClient.h>
 #include <WebContent/PageClient.h>
@@ -32,7 +31,7 @@ GC_DEFINE_ALLOCATOR(DevToolsConsoleClient);
 
 GC::Ref<DevToolsConsoleClient> DevToolsConsoleClient::create(JS::Realm& realm, JS::Console& console, PageClient& client)
 {
-    auto& window = Web::HTML::relevant_window(realm.global_object());
+    auto& window = *Web::HTML::window_from_global_object(realm.global_object());
     auto console_global_environment_extensions = ConsoleGlobalEnvironmentExtensions::create(realm, window);
 
     return GC::Heap::the().allocate<DevToolsConsoleClient>(console, client, console_global_environment_extensions);
@@ -203,10 +202,6 @@ void DevToolsConsoleClient::send_console_output(WebView::ConsoleOutput console_o
 // 2.3. Printer(logLevel, args[, options]), https://console.spec.whatwg.org/#printer
 JS::ThrowCompletionOr<JS::Value> DevToolsConsoleClient::printer(JS::Console::LogLevel log_level, PrinterArguments arguments)
 {
-    // https://w3c.github.io/webdriver-bidi/#event-log-entryAdded
-    if (Web::WebDriver::BiDi::is_active())
-        Web::WebDriver::BiDi::console_steps(Web::HTML::principal_realm_settings_object(m_console->realm()), log_level, arguments);
-
     if (log_level == JS::Console::LogLevel::Trace) {
         auto const& trace = arguments.get<JS::Console::Trace>();
 

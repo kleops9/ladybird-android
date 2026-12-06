@@ -277,7 +277,7 @@ bool is_exposed(InterfaceName name, JS::Realm const& realm)
     auto const& global_object = realm.global_object();
 
     // 1. If construct’s exposure set is not *, and realm.[[GlobalObject]] does not implement an interface that is in construct’s exposure set, then return false.
-    if (HTML::window_from_global_object(global_object)) {
+    if (window_from_global_object(global_object)) {
        if (!is_window_exposed(name))
            return false;
     } else if (impl_from<HTML::DedicatedWorkerGlobalScope>(&global_object)) {
@@ -446,13 +446,12 @@ def write_global_exposed_switch(out: TextIO, global_name: str, interfaces: List[
 def write_namespace_creation(out: TextIO, interface: Interface, interfaces: List[Interface]) -> None:
     out.write(
         f"""template<>
-void Intrinsics::create_web_namespace<{interface.namespace_class}>()
+void create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
 {{
-    auto& realm = *m_realm;
     // https://webidl.spec.whatwg.org/#namespace-object
     auto namespace_object = JS::Object::create(realm, realm.intrinsics().object_prototype());
     {interface.namespace_class}::initialize(realm, namespace_object);
-    remember(IntrinsicKind::Namespace, "{interface.name}"_utf16_fly_string, *namespace_object);
+    remember_intrinsic(realm, IntrinsicKind::Namespace, "{interface.name}"_utf16_fly_string, *namespace_object);
 
     [[maybe_unused]] static constexpr u8 attr = JS::Attribute::Writable | JS::Attribute::Configurable;
 """
@@ -473,11 +472,13 @@ void Intrinsics::create_web_namespace<{interface.namespace_class}>()
     )
 
 
+# FIXME: The interface prototype objects and the interface objects of the interfaces implemented in Rust are still
+#        created by this generated C++, which only finds and remembers them through the Rust tables of the realm.
 def write_interface_creation(out: TextIO, interface: Interface) -> None:
     if interface.is_callback_interface:
         out.write(
             f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>()
+WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
 {{
     static constexpr InterfaceObjectMetadata metadata {{
         .namespaced_name = "{interface.namespaced_name}"sv,
@@ -488,7 +489,7 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
         .prototype_host_class = {interface_prototype_host_class(interface)},
         .constructor_host_class = {interface_constructor_host_class(interface.name, "metadata")},
     }};
-    create_web_prototype_and_constructor(metadata);
+    create_web_prototype_and_constructor(realm, metadata);
 }}
 """
         )
@@ -502,7 +503,7 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
 
     out.write(
         f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>()
+WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
 {{
 """
     )
@@ -525,12 +526,12 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
     # The interface prototype object's [[Prototype]] is its named properties object, so that has to exist first.
     if interface_supports_named_properties(interface):
         out.write(
-            f"""    auto named_properties_object = {create_named_properties_object_function_name(interface)}(*m_realm);
-    remember(IntrinsicKind::Prototype, "{named_properties_object_name(interface)}"_utf16_fly_string, *named_properties_object);
+            f"""    auto named_properties_object = {create_named_properties_object_function_name(interface)}(realm);
+    remember_intrinsic(realm, IntrinsicKind::Prototype, "{named_properties_object_name(interface)}"_utf16_fly_string, *named_properties_object);
 """
         )
 
-    out.write("    create_web_prototype_and_constructor(metadata);\n")
+    out.write("    create_web_prototype_and_constructor(realm, metadata);\n")
 
     legacy_constructor = lookup_legacy_constructor(interface)
     if legacy_constructor is not None:
@@ -550,7 +551,7 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
         .function_length = {legacy_constructor.length},
         .constructor_host_class = {interface_constructor_host_class(legacy_constructor.name, "legacy_factory_function_metadata")},
     }};
-    create_legacy_factory_function(legacy_factory_function_metadata);
+    create_legacy_factory_function(realm, legacy_factory_function_metadata);
 """
         )
 
@@ -572,12 +573,11 @@ def write_iterator_prototype_creation(out: TextIO, interface: Interface) -> None
     for iterator_name, parent_prototype_intrinsic in iterator_prototypes:
         out.write(
             f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{iterator_name}Prototype>()
+WEB_API void create_web_prototype_and_constructor<{iterator_name}Prototype>(JS::Realm& realm)
 {{
-    auto& realm = *m_realm;
     auto prototype = JS::Object::create(realm, realm.intrinsics().{parent_prototype_intrinsic}());
     {iterator_name}Prototype::initialize(realm, prototype);
-    remember(IntrinsicKind::Prototype, "{iterator_name}"_utf16_fly_string, *prototype);
+    remember_intrinsic(realm, IntrinsicKind::Prototype, "{iterator_name}"_utf16_fly_string, *prototype);
 }}
 """
         )
@@ -767,8 +767,50 @@ def write_wrapper_factory_implementation(out: TextIO, interface_sets: InterfaceS
         """
 namespace Web::Bindings {
 
+using CreateWrapperFunction = GC::Ref<JS::HostObject> (*)(JS::Realm&, GC::Ref<Wrappable>);
+using NodeWrapperCreators = Array<CreateWrapperFunction, DOM::node_class_id_count>;
+
+// Makes the function that creates the wrapper of a node of the class Implementation the one for its class id, if
+// Implementation is a class of nodes whose interface_name() is `interface_name`, so that the function is the one that
+// the switch in create_wrapper_for_wrappable() would pick for such a node.
+template<typename Implementation, InterfaceName interface_name, auto create_wrapper>
+static constexpr void add_node_wrapper_creator(NodeWrapperCreators& creators)
+{
+    if constexpr (DOM::HasNodeClassId<Implementation> && requires { Implementation::s_interface_name; }) {
+        if constexpr (Implementation::s_interface_name == interface_name) {
+            creators[to_underlying(DOM::NodeClassTraits<Implementation>::id)] = [](JS::Realm& realm, GC::Ref<Wrappable> wrappable) {
+                return create_wrapper(realm, GC::Ref { static_cast<Implementation&>(*wrappable) });
+            };
+        }
+    }
+}
+
+// The function that creates the wrapper of a node, by the id of the node's class, or null for a class whose nodes the
+// switch in create_wrapper_for_wrappable() handles.
+static constexpr NodeWrapperCreators node_wrapper_creators = [] {
+    NodeWrapperCreators creators {};
+"""
+    )
+
+    for interface in interfaces:
+        out.write(
+            f"    add_node_wrapper_creator<{fully_qualified_name_for_interface(interface)}, InterfaceName::{interface.name}, &{create_wrapper_function_name(interface)}>(creators);\n"
+        )
+
+    out.write(
+        """    return creators;
+}();
+
 GC::Ref<JS::HostObject> create_wrapper_for_wrappable(JS::Realm& realm, GC::Ref<Wrappable> wrappable)
 {
+    // OPTIMIZATION: The id of a node's class gives the function that creates its wrapper without a virtual call.
+    // NB: An object that is no node can keep an id of its own where a node keeps its class id, as a range does, which
+    //     is past the class ids.
+    if (auto index = to_underlying(wrappable->node_class_id()); index < node_wrapper_creators.size()) {
+        if (auto create_wrapper = node_wrapper_creators[index])
+            return create_wrapper(realm, wrappable);
+    }
+
     switch (wrappable->interface_name()) {
 """
     )

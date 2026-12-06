@@ -7,6 +7,11 @@ made.
 
 ## Unreleased
 
+### Changed
+- Updated to Ladybird's code of December 6, 2026. Pages now load through Ladybird's new network service, written in
+  Rust, which keeps the port's protection against pages reaching the local network and its Certificate Transparency
+  check.
+
 ## 0.2.5 (2026-12-04)
 
 ### Added

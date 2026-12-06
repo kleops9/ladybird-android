@@ -66,6 +66,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/WebContentPage.h>
@@ -80,7 +81,8 @@ class ViewImplementation;
 class WEBVIEW_API WebContentClient final
     : public IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint, WebContentClientPageRoutingStub>
     , public WebContentClientEndpoint
-    , public StorageAreaListener {
+    , public StorageAreaListener
+    , public IndexedDBClientOwner {
     C_OBJECT_ABSTRACT(WebContentClient);
 
     friend class WebContentTestClient;
@@ -268,6 +270,11 @@ private:
     virtual void set_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, Utf16String value, String url) override;
     virtual void remove_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, String url) override;
     virtual void clear_storage_area(Web::StorageAPI::StorageAreaId, String url) override;
+    virtual Messages::WebContentClient::ConnectToIndexedDbResponse connect_to_indexed_db(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
+    virtual void indexed_db_request(u64 client_id, ByteBuffer request) override;
+    virtual void disconnect_from_indexed_db(u64 client_id) override;
+    virtual Messages::WebContentClient::IndexedDbInspectResponse indexed_db_inspect(u64 client_id, ByteBuffer inspection) override;
+    virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
 
     // StorageAreaListener: what the registry tells this process about the areas it mirrors.
     virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;
@@ -275,7 +282,6 @@ private:
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual void storage_area_reset(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual Messages::WebContentClient::DidStartDownloadWithoutRequestResponse did_start_download_without_request(Web::PageId page_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size) override;
-    virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response) override;
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
     virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
@@ -366,7 +372,6 @@ private:
     bool audio_capture_permitted() const { return page_permitting_audio_capture(); }
     WebContentPage* page_permitting_audio_capture() const;
     bool page_permits_audio_capture(WebContentPage const&) const;
-    bool page_may_capture_audio(WebContentPage const&) const;
     void decide_audio_capture_request(u64 request_id, Audio::PlaybackGroupId);
     void send_audio_capture_decision(u64 request_id, bool allowed);
     void update_audio_capture_indicators();
@@ -380,7 +385,7 @@ private:
     ErrorOr<void> tell_camera_server_of_capture_permission();
     bool page_permits_camera_capture(WebContentPage const&) const;
     WebContentPage* page_permitting_camera_capture() const;
-    void decide_camera_capture_request(u64 request_id);
+    void decide_camera_capture_request(u64 request_id, u64 page_label);
     void update_camera_capture_indicators();
 
     // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use

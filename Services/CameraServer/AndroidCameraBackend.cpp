@@ -24,6 +24,7 @@
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <pthread.h>
+#include <time.h>
 
 namespace CameraServer {
 
@@ -292,9 +293,24 @@ private:
             .height = out_height,
             .data = m_upright.bytes(),
             .bytes_per_row = out_width,
-            .timestamp = AK::Duration::from_nanoseconds(timestamp_ns),
+            .captured_at = captured_at(timestamp_ns),
         };
         m_listener->frame_arrived(frame);
+    }
+
+    // A picture's timestamp is on CLOCK_BOOTTIME where the camera says its timestamps are realtime, and on a clock of
+    // the camera's own otherwise. One that isn't of the last second on the boot clock is taken to be of the camera's
+    // clock, and the picture to have just arrived.
+    static MonotonicTime captured_at(i64 timestamp_ns)
+    {
+        auto now = MonotonicTime::now();
+        timespec boot_time {};
+        if (clock_gettime(CLOCK_BOOTTIME, &boot_time) != 0)
+            return now;
+        auto age_ns = static_cast<i64>(boot_time.tv_sec) * 1'000'000'000 + boot_time.tv_nsec - timestamp_ns;
+        if (age_ns < 0 || age_ns > 1'000'000'000)
+            return now;
+        return now - AK::Duration::from_nanoseconds(age_ns);
     }
 
     static constexpr i32 MAXIMUM_IMAGES = 4;

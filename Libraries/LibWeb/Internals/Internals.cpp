@@ -1890,7 +1890,6 @@ namespace {
 struct EncodedVideoFilePlayer final : public RefCounted<EncodedVideoFilePlayer> {
     Vector<Media::CodedFrame> frames;
     size_t next_frame_index { 0 };
-    AK::Duration elapsed;
     // NB: The source's tracks keep the source alive, and it keeps the player alive.
     WeakPtr<MediaCapture::EncodedVideoSource> source;
     RefPtr<Core::Timer> timer;
@@ -1907,10 +1906,9 @@ struct EncodedVideoFilePlayer final : public RefCounted<EncodedVideoFilePlayer> 
         strong_source->deliver({
             .codec_id = frame.codec_id(),
             .is_key_frame = frame.is_keyframe(),
-            .timestamp = elapsed,
+            .captured_at = MonotonicTime::now(),
             .data = frame.data(),
         });
-        elapsed += frame.duration();
         timer->restart(frame.duration());
     }
 };
@@ -2717,7 +2715,7 @@ GC::Ref<WebIDL::Promise> Internals::flush_session_history_traversal_queue()
     navigable->page().history_executor().request_history_operation(
         FlushSessionHistoryTraversalQueueOperationParameters {},
         {
-            .on_complete = GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
+            .on_complete = GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise, HistoryOperationOutcome) {
                 HTML::TemporaryExecutionContext execution_context { realm };
                 WebIDL::resolve_promise(promise);
             }),
@@ -2881,6 +2879,21 @@ void Internals::release_system_microphone_answer()
 Utf16String Internals::microphone_state()
 {
     return Utf16String::from_utf8(page().client().page_did_request_microphone_state_for_testing());
+}
+
+void Internals::set_system_camera_authorization(Utf16String const& authorization, Utf16String const& answer, bool held)
+{
+    page().client().page_did_set_system_camera_authorization_for_testing(authorization.to_utf8(), answer.to_utf8(), held);
+}
+
+void Internals::release_system_camera_answer()
+{
+    page().client().page_did_release_system_camera_answer_for_testing();
+}
+
+Utf16String Internals::camera_state()
+{
+    return Utf16String::from_utf8(page().client().page_did_request_camera_state_for_testing());
 }
 
 bool Internals::audio_capture_is_pending()

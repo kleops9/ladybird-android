@@ -282,12 +282,6 @@ void mark_promise_as_handled(Promise const& promise)
     promise_object.set_is_handled();
 }
 
-bool is_promise_fulfilled(Promise const& promise)
-{
-    auto const& promise_object = as<JS::Promise>(*promise.promise());
-    return promise_object.state() == JS::Promise::State::Fulfilled;
-}
-
 struct WaitForAllResults : JS::Cell {
     GC_CELL(WaitForAllResults, JS::Cell);
     GC_DECLARE_ALLOCATOR(WaitForAllResults);
@@ -439,11 +433,6 @@ GC::Ref<Promise> create_rejected_promise_from_exception(JS::Realm& realm, Except
     HTML::TemporaryExecutionContext execution_context { realm };
     auto throw_completion = WebIDL::exception_to_throw_completion(realm.vm(), realm, move(exception));
     return WebIDL::create_rejected_promise(realm, throw_completion.value());
-}
-
-GC::Ref<Promise> create_rejected_promise_from_exception_for(HTML::EnvironmentSettingsObject& settings_object, Exception exception)
-{
-    return create_rejected_promise_from_exception(settings_object.realm(), move(exception));
 }
 
 void reject_promise_with_exception(JS::Realm& realm, Promise const& promise, Exception exception)

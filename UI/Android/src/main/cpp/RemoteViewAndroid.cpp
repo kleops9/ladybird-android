@@ -162,7 +162,7 @@ RemoteViewAndroid::RemoteViewAndroid(jobject java_instance, WebView::IsPrivate i
             .device_pixel_ratio = device_pixel_ratio,
             .maximum_frames_per_second = refresh_rate,
             .display_id = {},
-            .screen_shows_high_dynamic_range = false,
+            .high_dynamic_range_headroom = {},
             .system_theme = load_system_theme(),
             .screen_rects = {},
             .owner_view_id = {},

@@ -55,8 +55,7 @@ struct AndroidApplication {
     // The Hub started a helper in one of the isolated processes that the app keeps ready.
     static void isolated_process_launcher_taken();
 
-    static void request_microphone_authorization();
-    static void request_camera_authorization(u64 request_id);
+    static void request_capture_authorization(WebView::CaptureDevice);
     static void make_default_browser();
 
     // Links of schemes that other apps open, such as mailto: and tel:. Answered with external_url_handler_resolved,

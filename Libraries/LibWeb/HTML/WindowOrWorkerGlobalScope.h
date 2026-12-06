@@ -10,7 +10,6 @@
 #include <AK/Forward.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
-#include <AK/IDAllocator.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
@@ -58,8 +57,6 @@ public:
 
     void create_image_bitmap(JS::Realm&, ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise>) const;
     void create_image_bitmap(JS::Realm&, ImageBitmapSource image, WebIDL::Long sx, WebIDL::Long sy, WebIDL::Long sw, WebIDL::Long sh, ImageBitmapOptions options, GC::Ref<WebIDL::Promise>) const;
-
-    WebIDL::ExceptionOr<JS::Value> structured_clone(JS::Realm&, JS::Value, Bindings::StructuredSerializeOptions const&);
 
     enum class CheckIfPerformanceBufferIsFull {
         No,
@@ -147,6 +144,7 @@ private:
     bool has_expired_timer_yet_to_fire(double now);
     void run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass, GC::Ref<GC::Function<void()>> completion_step, Optional<i32> timer_key, Repeat repeat = Repeat::No);
     void run_internal_timer(i32 timer_key, u64 timeout, GC::Ref<GC::Function<void()>> completion_step);
+    i32 allocate_timer_id();
     bool document_is_hidden() const;
     bool timers_are_throttled() const;
     Optional<i32> throttled_timer_delay(TimerThrottlingClass, double deadline) const;
@@ -154,7 +152,7 @@ private:
 
     void create_image_bitmap_impl(JS::Realm&, GC::Ref<WebIDL::Promise>, ImageBitmapSource& image, Optional<WebIDL::Long> sx, Optional<WebIDL::Long> sy, Optional<WebIDL::Long> sw, Optional<WebIDL::Long> sh, ImageBitmapOptions options) const;
 
-    IDAllocator m_timer_id_allocator;
+    i32 m_next_timer_id { 1 };
     HashMap<int, GC::Ref<Timer>> m_timers;
     HashTable<int> m_internal_timer_ids;
     double m_earliest_timer_deadline { NumericLimits<double>::max() };

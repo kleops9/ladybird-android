@@ -26,11 +26,11 @@
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebView/AccessibilityTreeManager.h>
 #include <LibWebView/AutofillFormOfSite.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HistoryVisitTransition.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <LibWebView/UpdateCheck.h>
@@ -142,9 +142,8 @@ struct Hub::UIInfo {
     bool has_spell_checker;
     bool spell_checker_learns_for_every_tag;
     bool spell_checker_can_suggest;
-    Optional<WebView::MicrophoneAuthorization> microphone_authorization;
-    // Whether the UI is asked before every capture from the camera, as the system may keep the camera from the browser.
-    bool asks_for_camera_authorization;
+    Optional<WebView::CaptureAuthorization> microphone_authorization;
+    Optional<WebView::CaptureAuthorization> camera_authorization;
     Optional<Core::GeolocationAuthorization> location_authorization;
     bool supports_selection_clipboard;
     bool supports_system_menu_bar;
@@ -302,8 +301,7 @@ endpoint HubClient
     platform_authenticator_cancel_user_verification(u64 verification_id) =|
     platform_authenticator_save_credentials(ByteString credentials_json) =|
     isolated_process_launcher_taken() =|
-    microphone_request_authorization() =|
-    camera_request_authorization(u64 request_id) =|
+    capture_request_authorization(WebView::CaptureDevice device) =|
     default_browser_make_default() =|
     gamepad_start(bool ignore_system_gamepads) =|
     gamepad_set_polling(bool polling) =|

@@ -115,7 +115,7 @@ public:
 
     Translator* translator() { return m_translator.ptr(); }
     void set_translator(OwnPtr<Translator>);
-    MicrophoneAuthorizer& microphone_authorizer();
+    CaptureAuthorizer& capture_authorizer();
     DefaultBrowser& default_browser();
     static FontService& font_service() { return *the().m_font_service; }
     static FontServiceHost& font_service_host() { return *the().m_font_service_host; }
@@ -200,9 +200,6 @@ public:
     // Works out again whether sites may ask for the location, as once the Hub knows whether its UI has a location source.
     void location_source_changed();
     Core::GeolocationAuthorization geolocation_authorization();
-    // Asks the system to let the browser use the camera, before a site the user allowed it captures. Where the system
-    // keeps no camera from the browser, it's authorized.
-    virtual void ensure_camera_authorization(Function<void(bool authorized)> on_complete) { on_complete(true); }
 
     void permission_settings_changed(Badge<ApplicationSettingsObserver>);
     void permissions_changed(Badge<ApplicationPermissionManagerObserver>, PermissionManager const&);
@@ -299,7 +296,7 @@ public:
     void update_compositor_viewport(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress = Compositing::WindowResizingInProgress::No);
     void update_compositor_ui_overlays(Web::CompositorContextId, Compositing::UIOverlays const&);
     void update_compositor_high_dynamic_range_surfaces();
-    void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate);
+    void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom);
     void update_compositor_context_visibility(Web::CompositorContextId, Web::HTML::VisibilityState);
     void update_compositor_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
     void update_compositor_context_scales_frames_to_fit(Web::CompositorContextId, bool);
@@ -467,7 +464,7 @@ protected:
     virtual void create_platform_options(BrowserOptions&, RequestServerOptions&, WebContentOptions&) { }
     virtual void create_platform_actions() { }
     virtual Core::EventLoop& create_platform_event_loop();
-    virtual NonnullOwnPtr<MicrophoneAuthorizer> create_microphone_authorizer();
+    virtual NonnullOwnPtr<CaptureAuthorizer> create_capture_authorizer();
     virtual NonnullOwnPtr<DefaultBrowser> create_default_browser();
 
     virtual bool should_coordinate_browser_process() const { return true; }
@@ -748,7 +745,7 @@ private:
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
     OwnPtr<SpellChecker> m_spell_checker;
     OwnPtr<Translator> m_translator;
-    OwnPtr<MicrophoneAuthorizer> m_microphone_authorizer;
+    OwnPtr<CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<DefaultBrowser> m_default_browser;
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 

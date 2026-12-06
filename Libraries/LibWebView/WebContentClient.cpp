@@ -252,6 +252,7 @@ WebContentClient::~WebContentClient()
     cancel_navigation_transactions();
     remove_blob_url_entries();
     StorageAreaRegistry::the().remove_listener(*this);
+    IndexedDBRegistry::the().remove_owner(*this);
     WorkerAgentManager::the().remove_web_content_owner(*this);
     GamepadManager::the().client_disconnected(*this);
     forget_webdriver_bidi_observed_fetches();
@@ -684,7 +685,7 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
         Application::the().update_compositor_context_scales_frames_to_fit(context_id, view.scales_frames_to_fit());
         view.recreate_remote_layer_after_compositor_reconnect({});
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
-        Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second());
+        Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second(), view.high_dynamic_range_headroom());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());
         Application::the().update_compositor_context_presents_from_cpu_memory(context_id, view.presents_from_cpu_memory());
         view.update_ui_overlays();
@@ -974,6 +975,39 @@ void WebContentClient::clear_storage_area(Web::StorageAPI::StorageAreaId area_id
     StorageAreaRegistry::the().clear(*this, area_id, url);
 }
 
+Messages::WebContentClient::ConnectToIndexedDbResponse WebContentClient::connect_to_indexed_db(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
+{
+    if (auto* page = this->page(page_id))
+        return page->connect_to_indexed_db(environment_id);
+    return OptionalNone {};
+}
+
+void WebContentClient::indexed_db_request(u64 client_id, ByteBuffer request)
+{
+    if (!IndexedDBRegistry::the().handle_request(*this, client_id, request.bytes()))
+        did_misbehave("indexed_db_request"sv, "the request is for another process's client, or doesn't decode"sv);
+}
+
+void WebContentClient::disconnect_from_indexed_db(u64 client_id)
+{
+    IndexedDBRegistry::the().disconnect(*this, client_id);
+}
+
+Messages::WebContentClient::IndexedDbInspectResponse WebContentClient::indexed_db_inspect(u64 client_id, ByteBuffer inspection)
+{
+    auto result = IndexedDBRegistry::the().inspect(*this, client_id, inspection.bytes());
+    if (!result.has_value()) {
+        did_misbehave("indexed_db_inspect"sv, "the question is for another process's client, or doesn't decode"sv);
+        return ByteBuffer {};
+    }
+    return result.release_value();
+}
+
+void WebContentClient::indexed_db_events(u64 client_id, ByteBuffer events)
+{
+    async_indexed_db_events(client_id, events.bytes());
+}
+
 static void split_items(Vector<StorageItem> const& items, Vector<Utf16String>& keys, Vector<Utf16String>& values)
 {
     keys.ensure_capacity(items.size());
@@ -1014,14 +1048,6 @@ Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentCli
 {
     if (auto* page = this->page(page_id))
         return page->did_start_download_without_request(move(url), move(suggested_filename), total_size);
-
-    return Optional<u64> {};
-}
-
-Messages::WebContentClient::DidStartDownloadResponse WebContentClient::did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response)
-{
-    if (auto* page = this->page(page_id))
-        return page->did_start_download(navigable_id, move(navigation_id), move(url), move(suggested_filename), total_size, request_server_client_id, request_server_request_id, move(initial_data), move(network_response));
 
     return Optional<u64> {};
 }
@@ -1431,11 +1457,6 @@ bool WebContentClient::page_permits_capture(WebContentPage const& page, Web::Per
     return page.hosts_a_document_allowed_to_use(feature);
 }
 
-bool WebContentClient::page_may_capture_audio(WebContentPage const& page) const
-{
-    return page_may_capture(page, Web::Permissions::PermissionName::Microphone, m_audio_capture_grants);
-}
-
 bool WebContentClient::page_permits_audio_capture(WebContentPage const& page) const
 {
     return page_permits_capture(page, Web::Permissions::PermissionName::Microphone, Web::PermissionsPolicy::PolicyControlledFeature::Microphone, m_audio_capture_grants);
@@ -1479,7 +1500,7 @@ void WebContentClient::decide_audio_capture_request(u64 request_id, Audio::Playb
     auto tab_view = page->view().tab_view();
 
     // Only a site the user allowed gets the system to ask the user, if it never has.
-    tab_view->ensure_microphone_authorization([weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+    tab_view->ensure_capture_authorization(CaptureDevice::Microphone, [weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
         auto self = weak_self.strong_ref();
         if (!self || !self->m_audio_server_client || !self->m_audio_server_client->is_open())
             return;
@@ -1652,10 +1673,10 @@ ErrorOr<void> WebContentClient::ensure_camera_server_controller()
     if (!preferred_camera().is_empty())
         m_camera_server_client->async_set_preferred_device(preferred_camera());
 
-    m_camera_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 request_id, ByteString const&, u64) {
+    m_camera_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 request_id, ByteString const&, u64 page_label) {
         auto self = weak_self.strong_ref();
         if (self && tab_id == self->m_audio_tab_id)
-            self->decide_camera_capture_request(request_id);
+            self->decide_camera_capture_request(request_id, page_label);
     };
     m_camera_server_client->on_capture_activity_changed = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 page_label, bool capturing) {
         auto self = weak_self.strong_ref();
@@ -1743,23 +1764,26 @@ void WebContentClient::update_capture_permissions()
     update_camera_capture_permission();
 }
 
-void WebContentClient::decide_camera_capture_request(u64 request_id)
+void WebContentClient::decide_camera_capture_request(u64 request_id, u64 page_label)
 {
     if (!m_camera_server_client || !m_camera_server_client->is_open())
         return;
-    if (!page_permitting_camera_capture()) {
+    auto* page = page_permitting_camera_capture();
+    if (!page) {
         m_camera_server_client->async_capture_decided(request_id, false);
         return;
     }
 
-    // Only a site the user allowed gets the system to ask the user, if it keeps the camera from the browser.
-    // FIXME: Ask the system for the camera on macOS too, as for the microphone.
-    Application::the().ensure_camera_authorization([weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+    // As for the microphone, the label only says where the user hears of a refusal.
+    if (auto* named_page = this->page(Web::PageId { page_label }); named_page && page_permits_camera_capture(*named_page))
+        page = named_page;
+
+    page->view().tab_view()->ensure_capture_authorization(CaptureDevice::Camera, [weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
         auto self = weak_self.strong_ref();
         if (!self || !self->m_camera_server_client || !self->m_camera_server_client->is_open())
             return;
         // The user may have taken the permission away while the system asked.
-        self->m_camera_server_client->async_capture_decided(request_id, authorized && self->page_permitting_camera_capture() != nullptr);
+        self->m_camera_server_client->async_capture_decided(request_id, authorized && self->page_permitting_camera_capture());
     });
 }
 

@@ -330,11 +330,6 @@ static bool are_valid_headers(Vector<HTTP::Header> const& headers)
     });
 }
 
-Messages::RequestServer::IsSupportedProtocolResponse ConnectionFromClient::is_supported_protocol(ByteString protocol)
-{
-    return is_supported_protocol_name(protocol);
-}
-
 Messages::RequestServer::GetClientIdResponse ConnectionFromClient::get_client_id()
 {
     return client_id();
@@ -525,7 +520,7 @@ int ConnectionFromClient::on_socket_callback(CURL*, int sockfd, int what, void* 
         }
 
         auto& notifier = notifiers.ensure(sockfd, [client, sockfd, multi = multi_handle, type, select_flag] {
-            auto notifier = Core::Notifier::construct(sockfd, type);
+            auto notifier = Core::Notifier::construct(Core::Notifier::Kind::Socket, sockfd, type);
             notifier->on_activation = [client, sockfd, multi, select_flag] {
                 note_event_tick("curl-socket-ready"sv);
                 auto result = time_curl_call("multi_socket_action(socket)"sv, [&] {

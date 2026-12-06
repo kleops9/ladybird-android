@@ -46,6 +46,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-permissions-settings.py ARGS $<TARGET_FILE:WebDriver>)
     if (PDFJS_FOUND)
         ladybird_python_test(test-webdriver-pdf-viewer-ignores-the-csp-of-its-pdf.py ARGS $<TARGET_FILE:WebDriver>)
@@ -96,6 +97,7 @@ set(TEST_SOURCES
     TestHelperProcessPaths.cpp
     TestHistoryStore.cpp
     TestHSTSStore.cpp
+    TestIndexedDBStore.cpp
     TestLingeringIndicator.cpp
     TestMediaSessionCoordinator.cpp
     TestNavigationLoader.cpp
@@ -182,6 +184,7 @@ if (NOT WIN32)
         TestCrashReportSubmission.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
+        TestFindInPageResults.cpp
         TestFocusWithoutSystemFocus.cpp
         TestFormValidationMessage.cpp
         TestFreshTabNavigatesRemoteFrame.cpp
@@ -194,6 +197,7 @@ if (NOT WIN32)
         TestNavigationDownloads.cpp
         TestNavigationFetch.cpp
         TestNavigationRequestServerClients.cpp
+        TestNavigationStop.cpp
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
@@ -277,7 +281,7 @@ endif()
 
 if (NOT WIN32)
     target_sources(TestLibWebView PRIVATE HeadlessTest.cpp)
-    target_link_libraries(TestLibWebView PRIVATE LibCrypto LibDiff LibImageDecoders LibImageDecoderClient LibJS)
+    target_link_libraries(TestLibWebView PRIVATE LibCrypto LibDiff LibImageDecoders LibImageDecoderClient LibJS ZLIB::ZLIB)
     add_dependencies(TestLibWebView ladybird_build_resource_files ${ladybird_helper_processes})
     set_tests_properties(TestLibWebView PROPERTIES TIMEOUT 1800 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
     if (APPLE)

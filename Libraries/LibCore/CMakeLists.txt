@@ -15,9 +15,9 @@ set(SOURCES
     GeolocationAuthorization.cpp
     GeolocationProvider.cpp
     ImmutableBytes.cpp
+    InheritedHandles.cpp
     MimeData.cpp
     Notifier.cpp
-    ReportTime.cpp
     Resource.cpp
     ResourceImplementation.cpp
     ResourceImplementationFile.cpp
@@ -25,7 +25,6 @@ set(SOURCES
     SocketAddress.cpp
     StandardPaths.cpp
     StatsLog.cpp
-    SystemServerTakeover.cpp
     ThreadEventQueue.cpp
     Timer.cpp
     TimeZone.cpp
@@ -45,11 +44,11 @@ if (WIN32)
         AnonymousBufferWindows.cpp
         EventLoopImplementationWindows.cpp
         FileWindows.cpp
+        HandleWindows.cpp
         LocalServerWindows.cpp
         MappedFileWindows.cpp
         ProcessWindows.cpp
         SocketWindows.cpp
-        SocketpairWindows.cpp
         SystemWindows.cpp
         TCPServerWindows.cpp
         UDPServerWindows.cpp
@@ -59,6 +58,7 @@ else()
         AnonymousBuffer.cpp
         EventLoopImplementationUnix.cpp
         FilePosix.cpp
+        Handle.cpp
         LocalServer.cpp
         MappedFile.cpp
         Process.cpp

@@ -30,15 +30,6 @@
 
 namespace Web::WebIDL {
 
-bool is_buffer_source_type(JS::Value value)
-{
-    if (!value.is_object())
-        return false;
-
-    auto const& object = value.as_object();
-    return is<JS::TypedArrayBase>(object) || is<JS::DataView>(object) || is<JS::ArrayBuffer>(object);
-}
-
 // https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy
 ErrorOr<ByteBuffer> get_buffer_source_copy(JS::Object const& buffer_source)
 {
@@ -169,7 +160,7 @@ inline JS::Completion clean_up_on_return(HTML::EnvironmentSettingsObject& stored
 //         Window, e.g., which lets the old page's code re-arm itself there and keep the whole old page alive. So refuse
 //         to call into a realm whose global object is a Window whose associated Document isn't fully active.
 //         See https://github.com/whatwg/webidl/issues/993.
-static bool is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject& relevant_settings)
+bool is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject& relevant_settings)
 {
     // Only a Window's settings object has a responsible document: the Window's associated Document.
     auto document = relevant_settings.responsible_document();
@@ -286,16 +277,6 @@ JS::ThrowCompletionOr<Utf16String> to_utf16_string(JS::VM& vm, JS::Value value)
 JS::ThrowCompletionOr<Utf16String> to_utf16_usv_string(JS::VM& vm, JS::Value value)
 {
     return TRY(value.to_utf16_string(vm)).to_well_formed();
-}
-
-JS::ThrowCompletionOr<StringArgument> to_usv_string_argument(JS::VM& vm, JS::Value value)
-{
-    if (value.is_string()) {
-        auto const& string = value.as_string().utf16_string();
-        if (string.utf16_view().validate())
-            return StringArgument::borrowed(string);
-    }
-    return StringArgument::owned(TRY(to_utf16_usv_string(vm, value)));
 }
 
 // https://webidl.spec.whatwg.org/#invoke-a-callback-function
@@ -431,73 +412,6 @@ GC::Ref<Promise> invoke_promise_callback(CallbackType& callback, Optional<JS::Va
         // 9. Return the result of converting rejectedPromise to the callback function’s return type.
         return create_rejected_promise(relevant_realm, completion.release_value());
     });
-}
-
-// https://webidl.spec.whatwg.org/#construct-a-callback-function
-// https://whatpr.org/webidl/1437.html#construct-a-callback-function
-JS::Completion construct(CallbackType& callable, ReadonlySpan<JS::Value> args)
-{
-    // 1. Let completion be an uninitialized variable.
-    JS::Completion completion;
-
-    // 2. Let F be the JavaScript object corresponding to callable.
-    GC::Ref<JS::Object> function_object = callable.callback;
-
-    // 3. If IsConstructor(F) is false, throw a TypeError exception.
-    // 4. Let realm be F’s associated realm.
-    auto& realm = function_object->shape().realm();
-    if (!JS::Value(function_object).is_constructor())
-        return realm.vm().template throw_completion<JS::TypeError>(JS::ErrorType::NotAConstructor, JS::Value(function_object));
-
-    // 5. Let relevant settings be realm’s settings object.
-    auto& relevant_settings = HTML::principal_realm_settings_object(realm);
-
-    // 6. Let stored settings be callable’s callback context.
-    GC::Ref<HTML::EnvironmentSettingsObject> stored_settings = callable.callback_context;
-
-    // AD-HOC: See is_settings_object_of_inactive_window().
-    if (is_settings_object_of_inactive_window(relevant_settings))
-        return refuse_callback_from_inactive_window(realm);
-
-    // 7. Prepare to run script with relevant settings.
-    HTML::prepare_to_run_script(relevant_settings);
-
-    // 8. Prepare to run a callback with stored settings.
-    HTML::prepare_to_run_callback(stored_settings);
-
-    // FIXME: 9. Let jsArgs be the result of converting args to a JavaScript arguments list. If this throws an exception, set completion to the completion value representing the thrown exception and jump to the step labeled return.
-    //        For simplicity, we currently make the caller do this. However, this means we can't throw exceptions at this point like the spec wants us to.
-
-    // 10. Let callResult be Completion(Construct(F, jsArgs)).
-    auto call_result = JS::construct(function_object->vm(), as<JS::FunctionObject>(*function_object), args);
-
-    // 11. If callResult is an abrupt completion, set completion to callResult and jump to the step labeled return.
-    if (call_result.is_throw_completion()) {
-        completion = call_result.throw_completion();
-    }
-    // 12. Set completion to the result of converting callResult.[[Value]] to an IDL value of the same type as
-    //     callable’s return type.
-    //     If this throws an exception, set completion to the completion value representing the thrown exception.
-    else {
-        // FIXME: This does no conversion.
-        completion = JS::Value(call_result.value());
-    }
-
-    // 13. Return: at this point completion will be set to an IDL value or an abrupt completion.
-    {
-        // 1. Clean up after running a callback with stored settings.
-        HTML::clean_up_after_running_callback(stored_settings);
-
-        // 2. Clean up after running script with relevant settings.
-        HTML::clean_up_after_running_script(relevant_settings);
-
-        // 3. If completion is an abrupt completion, throw completion.[[Value]].
-        if (completion.is_abrupt())
-            return JS::throw_completion(completion.value());
-
-        // 4. Return completion.
-        return completion;
-    }
 }
 
 // https://webidl.spec.whatwg.org/#abstract-opdef-integerpart

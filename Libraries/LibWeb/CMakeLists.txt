@@ -7,6 +7,7 @@ set(SOURCES
     Animations/RecordHandles.cpp
     ARIA/ARIAMixin.cpp
     ARIA/AttributeNames.cpp
+    ARIA/ReflectedElementsBindingsExports.cpp
     ARIA/Roles.cpp
     Bindings/AudioConstructor.cpp
     Bindings/HostDefined.cpp
@@ -163,6 +164,7 @@ set(SOURCES
     DOM/CustomEvent.cpp
     DOM/Document.cpp
     DOM/DocumentHighlightStyles.cpp
+    DOM/DocumentBindingsExports.cpp
     DOM/DocumentFragment.cpp
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
@@ -174,6 +176,7 @@ set(SOURCES
     DOM/DOMTokenList.cpp
     DOM/EditingHostManager.cpp
     DOM/Element.cpp
+    DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp
     DOM/ElementObjects.cpp
     DOM/Event.cpp
@@ -187,6 +190,7 @@ set(SOURCES
     DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
+    DOM/NodeBindingsExports.cpp
     DOM/NodeClassSteps.cpp
     DOM/NodeIdentity.cpp
     DOM/NodeList.cpp
@@ -242,7 +246,6 @@ set(SOURCES
     Editing/VisiblePosition.cpp
     Editing/ReplaceSelection.cpp
     EventTiming/EventTiming.cpp
-    Fetch/Body.cpp
     Fetch/BodyInit.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
@@ -278,7 +281,6 @@ set(SOURCES
     Geometry/DOMRectList.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
-    HTML/AbstractWorker.cpp
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
@@ -332,6 +334,7 @@ set(SOURCES
     HTML/FormControlInfrastructure.cpp
     HTML/FormDataEvent.cpp
     HTML/GlobalEventHandlers.cpp
+    HTML/GlobalScopeBindingsExports.cpp
     HTML/HashChangeEvent.cpp
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
@@ -459,12 +462,9 @@ set(SOURCES
     HTML/UserActivation.cpp
     HTML/UserNavigationInvolvement.cpp
     HTML/UniversalGlobalScope.cpp
-    HTML/ValidityState.cpp
-    HTML/VideoPlaybackQuality.cpp
     HTML/VisibilityStateEntry.cpp
     HTML/WebViewHints.cpp
     HTML/Window.cpp
-    HTML/WindowEventHandlers.cpp
     HTML/WindowOrWorkerGlobalScope.cpp
     HTML/WindowProxy.cpp
     HTML/Worker.cpp
@@ -476,6 +476,7 @@ set(SOURCES
     HTML/Worklet.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IDBFactory.cpp
+    IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
     Infra/ByteSequences.cpp
@@ -717,13 +718,10 @@ set(SOURCES
     WebDriver/UserPrompt.cpp
     WebGL/WebGLRenderingContextBase.cpp
     WebIDL/AbstractOperations.cpp
-    WebIDL/AsyncIterator.cpp
     WebIDL/Buffers.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/ObservableArray.cpp
-    WebIDL/OverloadResolution.cpp
-    WebIDL/OverloadTypes.cpp
     WebIDL/Promise.cpp
     WebIDL/QuotaExceededError.cpp
     WebRTC/RTCCertificate.cpp

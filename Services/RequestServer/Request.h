@@ -41,6 +41,12 @@
 
 struct curl_slist;
 
+namespace Requests {
+
+class ReadStream;
+
+}
+
 namespace RequestServer {
 
 class LocalNetworkGuard;
@@ -102,7 +108,7 @@ public:
     virtual ~Request() override;
 
     // Hands the response over to another RequestServer. The body keeps flowing into the response pipe, and the outcome
-    // goes to the status socket instead of to a client. The exporting client is told the request was transferred.
+    // goes to the status pipe instead of to a client. The exporting client is told the request was transferred.
     ErrorOr<Requests::ExportedRequest> export_response();
 
     static void set_performance_monitor_enabled(bool);
@@ -119,7 +125,13 @@ public:
     Optional<Requests::RequestTransferLeaseKey> const& transfer_lease() const { return m_transfer_lease; }
 
     ErrorOr<void> transfer_to_client(ConnectionFromClient&, u64 request_id, Optional<Requests::RequestTransferLeaseKey>);
-    void release_transfer_lease() { m_transfer_lease.clear(); }
+    void release_transfer_lease();
+
+    // As many bytes as MIME sniffing reads as the resource header.
+    static constexpr size_t maximum_response_body_prefix_size = 1445;
+
+    // Gets nothing if the request fails first, or holds no transfer lease.
+    void read_response_body_prefix(size_t byte_count, Function<void(Optional<ReadonlyBytes>, Optional<Requests::RequestTimingInfo>)>);
 
     // Bound cache-holder inactivity, background-revalidation inactivity and total cache wait. Tests shorten these
     // limits.
@@ -140,13 +152,7 @@ public:
 
 private:
     struct TransferredBodyFile {
-        TransferredBodyFile() = default;
-        ~TransferredBodyFile();
-
-        TransferredBodyFile(TransferredBodyFile const&) = delete;
-        TransferredBodyFile& operator=(TransferredBodyFile const&) = delete;
-
-        int fd { -1 };
+        Core::Handle handle;
         u64 offset { 0 };
         u64 size { 0 };
     };
@@ -280,6 +286,8 @@ private:
     void send_headers_to_client();
     ErrorOr<void> write_queued_bytes_without_blocking();
     void write_to_disk_cache(ReadonlyBytes);
+    void keep_response_body_prefix(ReadonlyBytes);
+    void finish_response_body_prefix_reads();
 
     enum class DiskCacheEntryOutcome : u8 {
         Complete,
@@ -401,6 +409,21 @@ private:
     Optional<Requests::RequestTransferLeaseKey> m_transfer_lease;
     RefPtr<ConnectionFromClient> m_network_connection_keep_alive;
 
+    // Kept while the request holds a transfer lease.
+    ByteBuffer m_response_body_prefix;
+    Optional<Requests::RequestTimingInfo> m_empty_response_body_timing;
+    enum class ResponseBodyState : u8 {
+        Arriving,
+        Ended,
+        Failed,
+    };
+    ResponseBodyState m_response_body_state { ResponseBodyState::Arriving };
+    struct ResponseBodyPrefixRead {
+        size_t byte_count { 0 };
+        Function<void(Optional<ReadonlyBytes>, Optional<Requests::RequestTimingInfo>)> on_read;
+    };
+    Vector<ResponseBodyPrefixRead> m_response_body_prefix_reads;
+
     struct Export {
         AK_MAKE_NONCOPYABLE(Export);
 
@@ -411,7 +434,7 @@ private:
         ~Export();
         void close();
 
-        int status_fd { -1 };
+        Optional<RequestPipe> status;
         RefPtr<Core::Notifier> notifier;
     };
     Optional<Export> m_export;
@@ -425,10 +448,10 @@ private:
         Import& operator=(Import&&);
         ~Import();
 
-        int body_fd { -1 };
-        int status_fd { -1 };
-        RefPtr<Core::Notifier> body_notifier;
-        RefPtr<Core::Notifier> status_notifier;
+        IPC::File body_pipe;
+        IPC::File status_pipe;
+        OwnPtr<Requests::ReadStream> body;
+        OwnPtr<Requests::ReadStream> status;
         bool body_ended { false };
         bool may_rely_on_certificate_exception { false };
         ByteBuffer status_bytes;

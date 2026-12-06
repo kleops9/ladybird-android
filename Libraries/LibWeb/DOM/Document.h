@@ -356,7 +356,7 @@ public:
         HTML
     };
 
-    static WebIDL::ExceptionOr<GC::Ref<Document>> create_and_initialize(Type, Utf16FlyString content_type, HTML::NavigationParams const&);
+    static WebIDL::ExceptionOr<GC::Ref<Document>> create_and_initialize(Type, Utf16FlyString content_type, HTML::NavigationParams const&, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery = {});
 
     [[nodiscard]] static GC::Ref<Document> create(Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url = URL::about_blank());
     [[nodiscard]] static GC::Ref<Document> create_for_constructor(JS::Object&);
@@ -460,7 +460,6 @@ public:
     void respond_to_base_url_changes(URL::URL const& old_document_url, URL::URL const& old_base_url);
 
     Utf16String url_string_for_bindings() const { return utf16_string_from_url_ascii(m_url.to_string()); }
-    Utf16String document_uri() const { return url_string_for_bindings(); }
 
     URL::Origin const& origin() const;
     void set_origin(URL::Origin const& origin);
@@ -720,12 +719,13 @@ public:
 
     HTML::EnvironmentSettingsObject& relevant_settings_object() const;
 
-    using ElementCreationOptions = Bindings::ElementCreationOptions;
+    // https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
+    struct ElementCreationOptions {
+        Optional<GC::Ptr<HTML::CustomElementRegistry>> custom_element_registry {};
+        Optional<Utf16FlyString> is {};
+    };
     WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Utf16FlyString const& local_name, ElementCreationOptions const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Utf16FlyString const& local_name, Variant<Utf16String, ElementCreationOptions> const& options);
     WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16FlyString> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options);
     GC::Ref<DocumentFragment> create_document_fragment();
     GC::Ref<Text> create_text_node(Utf16String data);
     WebIDL::ExceptionOr<GC::Ref<CDATASection>> create_cdata_section(Utf16String data);
@@ -801,9 +801,12 @@ public:
     // https://dom.spec.whatwg.org/#xml-document
     bool is_xml_document() const { return document_type() == Type::XML; }
 
-    using ImportNodeOptions = Bindings::ImportNodeOptions;
+    // https://dom.spec.whatwg.org/#dictdef-importnodeoptions
+    struct ImportNodeOptions {
+        GC::Ptr<HTML::CustomElementRegistry> custom_element_registry {};
+        bool self_only { false };
+    };
     WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, ImportNodeOptions const&);
-    WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const&);
     void adopt_node_steps(Node&);
     void adopt_node_from_other_document(Node&, Document& old_document);
 
@@ -911,8 +914,6 @@ public:
 
     // NOTE: These are intended for the JS bindings
     Utf16String character_set() const { return encoding_or_default(); }
-    Utf16String charset() const { return encoding_or_default(); }
-    Utf16String input_encoding() const { return encoding_or_default(); }
 
     bool ready_for_post_load_tasks() const { return m_ready_for_post_load_tasks; }
     void set_ready_for_post_load_tasks(bool ready);
@@ -951,15 +952,14 @@ public:
     //         that way. Until the document has completely loaded, the requests it makes without a cache mode of their
     //         own use this cache mode too. Otherwise, this is "default".
     HTTP::CacheMode cache_mode_while_loading() const { return is_completely_loaded() ? HTTP::CacheMode::Default : m_navigation_cache_mode; }
+    bool is_loading_for_a_history_traversal() const { return m_created_for_a_history_traversal && !is_completely_loaded(); }
 
     // Reports the state of the containers of this document's child navigables to the UI process, which forwards it to
     // the processes that host child navigables whose documents are in another process.
     void report_container_state_of_child_navigables();
 
-    GC::Ptr<Element> current_script() const { return m_current_script; }
-    Variant<GC::Ref<HTML::HTMLScriptElement>, GC::Ref<SVG::SVGScriptElement>, Empty> current_script_for_bindings() const;
-    void set_current_script(Badge<HTML::HTMLOrSVGScriptElement>, GC::Ptr<Element> script) { m_current_script = move(script); }
-    static constexpr size_t current_script_offset() { return offsetof(Document, m_current_script); }
+    GC::Ptr<Element> current_script() const { return m_document_core.current_script; }
+    void set_current_script(Badge<HTML::HTMLOrSVGScriptElement>, GC::Ptr<Element> script) { m_document_core.current_script = script; }
 
     void increment_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter++; }
     void decrement_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter--; }
@@ -1615,6 +1615,9 @@ public:
     // Does document represent an embedded svg img
     [[nodiscard]] bool is_decoded_svg() const { return m_is_decoded_svg; }
 
+    [[nodiscard]] bool is_pdf_viewer() const { return m_is_pdf_viewer; }
+    void set_is_pdf_viewer() { m_is_pdf_viewer = true; }
+
     Vector<GC::Root<Range>> find_matching_text(Utf16View, CaseSensitivity);
     GC::Ptr<Range> find_first_matching_text(Utf16View, CaseSensitivity, Optional<BoundaryPoint> const& search_start);
 
@@ -1688,22 +1691,6 @@ public:
         bool unload_prompt_canceled { false };
     };
     StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown);
-
-    [[nodiscard]] WebIDL::CallbackType* onreadystatechange();
-    void set_onreadystatechange(WebIDL::CallbackType*);
-
-    [[nodiscard]] WebIDL::CallbackType* onvisibilitychange();
-    void set_onvisibilitychange(WebIDL::CallbackType*);
-
-    // https://fullscreen.spec.whatwg.org/#api
-    [[nodiscard]] WebIDL::CallbackType* onfullscreenchange();
-    void set_onfullscreenchange(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onfullscreenerror();
-    void set_onfullscreenerror(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onwebkitfullscreenchange();
-    void set_onwebkitfullscreenchange(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onwebkitfullscreenerror();
-    void set_onwebkitfullscreenerror(WebIDL::CallbackType*);
 
     // https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition
     GC::Ptr<ViewTransition::ViewTransition> start_view_transition(GC::Ptr<WebIDL::CallbackType> update_callback, GC::Ref<WebIDL::Promise> ready_promise, GC::Ref<WebIDL::Promise> update_callback_done_promise, GC::Ref<WebIDL::Promise> finished_promise);
@@ -2155,7 +2142,7 @@ private:
     bool m_text_directive_user_activation { false };
     bool m_browsing_context_group_has_remote_contexts { false };
     HTTP::CacheMode m_navigation_cache_mode { HTTP::CacheMode::Default };
-    GC::Ptr<Element> m_current_script;
+    bool m_created_for_a_history_traversal { false };
 
     u32 m_ignore_destructive_writes_counter { 0 };
     size_t m_document_write_depth { 0 };
@@ -2225,6 +2212,7 @@ private:
     CSS::ScrollStateQueryContainers m_scroll_state_query_containers;
 
     bool m_is_decoded_svg { false };
+    bool m_is_pdf_viewer { false };
 
     bool m_needs_animated_style_update { false };
     bool m_cursor_may_be_stale { false };

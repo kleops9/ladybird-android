@@ -10,8 +10,8 @@
 #include <LibCore/Promise.h>
 #include <LibMain/Main.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/DefaultBrowser.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
 
@@ -74,8 +74,6 @@ public:
     void did_read_clipboard_text(u64 request_id, Utf16String);
     void did_read_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem);
     void did_get_download_path(u64 request_id, Optional<ByteString>);
-    virtual void ensure_camera_authorization(Function<void(bool authorized)> on_complete) override;
-    void did_answer_camera_authorization(u64 request_id, bool authorized);
 
 private:
     explicit Application(ApplicationHost*);
@@ -107,7 +105,7 @@ private:
     virtual void did_clear_history_since(UnixDateTime) const override;
     virtual void quit_for_signal() override;
     virtual NonnullOwnPtr<WebView::DefaultBrowser> create_default_browser() override;
-    virtual NonnullOwnPtr<WebView::MicrophoneAuthorizer> create_microphone_authorizer() override;
+    virtual NonnullOwnPtr<WebView::CaptureAuthorizer> create_capture_authorizer() override;
     virtual NonnullOwnPtr<WebView::NotificationBackend> create_notification_backend() override;
     virtual OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend() override;
     virtual bool captures_browser_crashes() const override { return true; }
@@ -156,7 +154,6 @@ private:
     mutable HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_download_paths;
     mutable HashMap<u64, WebView::ExternalURLHandlerCallback> m_pending_external_url_handlers;
     mutable HashMap<u64, Function<void(bool)>> m_pending_external_url_launches;
-    HashMap<u64, Function<void(bool)>> m_pending_camera_authorizations;
     struct NewTabSource {
         Optional<u64> view_id;
         WebView::IsPrivate is_private { WebView::IsPrivate::No };

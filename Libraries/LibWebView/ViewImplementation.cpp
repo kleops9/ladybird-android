@@ -423,9 +423,9 @@ void ViewImplementation::reset_permission_prompts_for_testing()
     m_next_permission_prompt_outcomes_for_testing.clear();
     m_held_permission_prompt_for_testing.clear();
     m_held_permission_prompt_release_waiters_for_testing.clear();
-    m_microphone_authorizer_for_testing.clear();
-    m_sites_shown_microphone_denied_notice.clear();
-    m_microphone_denied_notices_shown = 0;
+    m_capture_authorizer_for_testing.clear();
+    m_sites_shown_capture_denied_notice.clear();
+    m_capture_denied_notices_shown.clear();
     auto pending_prompts = move(m_pending_permission_prompts);
     for (auto& pending : pending_prompts) {
         for (auto& waiter : pending.waiters)
@@ -481,6 +481,8 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
     set_title(Utf16String::from_utf8(url().serialize()));
     set_favicon({});
     did_update_url();
+    if (on_find_in_page)
+        on_find_in_page(0, {});
 }
 
 void ViewImplementation::update_displayed_url()
@@ -1236,6 +1238,24 @@ void ViewImplementation::reload(BypassCache bypass_cache)
         return;
     }
 
+    if (m_certificate_warning.has_value() && url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+        auto const& settings = Application::settings();
+        auto const& warning = *m_certificate_warning;
+        if (!settings.config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates)
+            || (!Requests::is_only_self_signed(warning.certificate.errors) && !settings.config_variable_as_bool(ConfigVariableID::OfferToTrustInvalidCertificates))) {
+            load(traversable().prepare_navigation(warning.url, {}, Web::Bindings::NavigationHistoryBehavior::Replace));
+            return;
+        }
+    }
+
+    if (auto id = exchange(m_error_document_to_retry_after_certificate_settings_change, {}); id.has_value()) {
+        auto const& entry = traversable().session_history().current_entry();
+        if (entry.document_state->id == *id && !entry.document_state->resource.has<Web::HTML::POSTResource>()) {
+            load(traversable().prepare_navigation(entry.url, {}, Web::Bindings::NavigationHistoryBehavior::Replace));
+            return;
+        }
+    }
+
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
 
@@ -1437,14 +1457,14 @@ void ViewImplementation::reset_zoom()
         Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
 }
 
-void ViewImplementation::set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range)
+void ViewImplementation::set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
 {
     m_display_id = display_id;
     m_maximum_frames_per_second = maximum_frames_per_second;
-    m_screen_shows_high_dynamic_range = screen_shows_high_dynamic_range;
+    m_high_dynamic_range_headroom = high_dynamic_range_headroom;
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_set_maximum_frames_per_second(m_maximum_frames_per_second);
-        page.async_set_screen_shows_high_dynamic_range(m_screen_shows_high_dynamic_range);
+        page.async_set_screen_shows_high_dynamic_range(m_high_dynamic_range_headroom.has_value());
         update_compositor_display_metadata(page);
     });
 }
@@ -1461,7 +1481,7 @@ void ViewImplementation::set_frame_rate_capped(bool capped)
 
 void ViewImplementation::update_compositor_display_metadata(WebContentPage& page)
 {
-    Application::the().update_compositor_display_metadata(page.compositor_context_id(), m_display_id, m_maximum_frames_per_second);
+    Application::the().update_compositor_display_metadata(page.compositor_context_id(), m_display_id, m_maximum_frames_per_second, m_high_dynamic_range_headroom);
 }
 
 static void send_screen_rects_to_page(WebContentPage& page, ViewImplementation::ScreenRects const& screens)
@@ -1776,8 +1796,7 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
         if (!handler) {
             // This is step 4 of this algorithm:
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-create-a-non-fetch-scheme-document
-            // As noted in attempt_to_create_a_non_fetch_scheme_document() in LocalNavigable.cpp, it can't happen there
-            // because resolving the external url handler is asynchronous.
+            // Handler resolution is asynchronous, so population has already finished without a document.
             //
             // 4. Handle url by displaying some sort of inline content, e.g., an error message because the specified
             //    scheme is not one of the supported protocols, or an inline prompt to allow the user to select a
@@ -4464,7 +4483,7 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     if (m_window_size.has_value())
         page.async_set_window_size(m_window_size->to_type<Web::DevicePixels>());
     page.async_set_maximum_frames_per_second(m_maximum_frames_per_second);
-    if (m_screen_shows_high_dynamic_range)
+    if (m_high_dynamic_range_headroom.has_value())
         page.async_set_screen_shows_high_dynamic_range(true);
     if (m_frame_rate_capped)
         page.async_set_frame_rate_capped(true);
@@ -5553,8 +5572,12 @@ void ViewImplementation::global_privacy_control_changed()
 
 void ViewImplementation::config_variable_changed(ConfigVariableID id)
 {
-    if (id == ConfigVariableID::OfferToTrustSelfSignedCertificates || id == ConfigVariableID::OfferToTrustInvalidCertificates)
-        traversable().for_each_hosting_page(send_offers_to_trust_certificates);
+    if (id != ConfigVariableID::OfferToTrustSelfSignedCertificates && id != ConfigVariableID::OfferToTrustInvalidCertificates)
+        return;
+    traversable().for_each_hosting_page(send_offers_to_trust_certificates);
+    auto const& entry = traversable().session_history().current_entry();
+    if (entry.url.scheme() == "https"sv && traversable().active_document().creation_url() == URL::about_error())
+        m_error_document_to_retry_after_certificate_settings_change = entry.document_state->id;
 }
 
 Vector<SitePermissionRow> ViewImplementation::site_permission_rows() const
@@ -5591,97 +5614,123 @@ void ViewImplementation::did_request_permission(Badge<WebContentPage>, Web::Perm
         m_permissions_requested_by_page.append(name);
 }
 
-class MicrophoneAuthorizerForTesting final : public MicrophoneAuthorizer {
+// The system's answers for the devices a test sets. The system itself answers for the others.
+class CaptureAuthorizerForTesting final : public CaptureAuthorizer {
 public:
-    MicrophoneAuthorizerForTesting(MicrophoneAuthorization authorization, MicrophoneAuthorization answer, bool held)
-        : m_authorization(authorization)
-        , m_answer(answer)
-        , m_held(held)
+    void set(CaptureDevice device, CaptureAuthorization authorization, CaptureAuthorization answer, bool held)
     {
+        m_devices.set(device, { .authorization = authorization, .answer = answer, .held = held });
     }
 
-    u64 requests() const { return m_requests; }
-
-    void release()
+    u64 requests(CaptureDevice device) const
     {
-        m_held = false;
-        for (auto& on_complete : exchange(m_waiting, {}))
-            answer(move(on_complete));
+        auto answering = m_devices.get(device);
+        return answering.has_value() ? answering->requests : 0;
     }
 
-    virtual MicrophoneAuthorization authorization() const override { return m_authorization; }
-
-    virtual void request_authorization(Function<void(MicrophoneAuthorization)> on_complete) override
+    void release(CaptureDevice device)
     {
-        ++m_requests;
-        if (m_held) {
-            m_waiting.append(move(on_complete));
+        auto answering = m_devices.get(device);
+        if (!answering.has_value())
+            return;
+        answering->held = false;
+        auto waiting = exchange(answering->waiting, {});
+        if (waiting.is_empty())
+            return;
+        auto authorization = answer(*answering);
+        for (auto& on_complete : waiting)
+            on_complete(authorization);
+    }
+
+    virtual CaptureAuthorization authorization(CaptureDevice device) const override
+    {
+        if (auto answering = m_devices.get(device); answering.has_value())
+            return answering->authorization;
+        return Application::the().capture_authorizer().authorization(device);
+    }
+
+    virtual void request_authorization(CaptureDevice device, Function<void(CaptureAuthorization)> on_complete) override
+    {
+        auto answering = m_devices.get(device);
+        if (!answering.has_value()) {
+            Application::the().capture_authorizer().request_authorization(device, move(on_complete));
             return;
         }
-        answer(move(on_complete));
+
+        ++answering->requests;
+        if (answering->held) {
+            answering->waiting.append(move(on_complete));
+            return;
+        }
+        on_complete(answer(*answering));
     }
 
-    virtual void open_system_settings() override { }
+    virtual void open_system_settings(CaptureDevice) override { }
 
 private:
-    void answer(Function<void(MicrophoneAuthorization)> on_complete)
+    struct AnsweringDevice {
+        CaptureAuthorization authorization;
+        CaptureAuthorization answer;
+        bool held { false };
+        u64 requests { 0 };
+        Vector<Function<void(CaptureAuthorization)>> waiting {};
+    };
+
+    static CaptureAuthorization answer(AnsweringDevice& device)
     {
-        m_authorization = m_answer;
-        on_complete(m_authorization);
+        device.authorization = device.answer;
+        return device.authorization;
     }
 
-    MicrophoneAuthorization m_authorization;
-    MicrophoneAuthorization m_answer;
-    bool m_held { false };
-    u64 m_requests { 0 };
-    Vector<Function<void(MicrophoneAuthorization)>> m_waiting;
+    HashMap<CaptureDevice, AnsweringDevice> m_devices;
 };
 
-MicrophoneAuthorizer& ViewImplementation::microphone_authorizer() const
+CaptureAuthorizer& ViewImplementation::capture_authorizer() const
 {
-    if (m_microphone_authorizer_for_testing)
-        return *m_microphone_authorizer_for_testing;
-    return Application::the().microphone_authorizer();
+    if (m_capture_authorizer_for_testing)
+        return *m_capture_authorizer_for_testing;
+    return Application::the().capture_authorizer();
 }
 
-MicrophoneAuthorization ViewImplementation::microphone_authorization() const
+CaptureAuthorization ViewImplementation::capture_authorization(CaptureDevice device) const
 {
-    return microphone_authorizer().authorization();
+    return capture_authorizer().authorization(device);
 }
 
-void ViewImplementation::ensure_microphone_authorization(Function<void(bool authorized)> on_complete)
+void ViewImplementation::ensure_capture_authorization(CaptureDevice device, Function<void(bool authorized)> on_complete)
 {
     // The notice is about the site that asked, which the tab may have left by the time the system answers.
-    auto settle = [weak_this = make_weak_ptr(), requesting_origin = permission_origin(), on_complete = move(on_complete)](MicrophoneAuthorization authorization) {
-        auto authorized = authorization == MicrophoneAuthorization::Authorized;
+    auto settle = [weak_this = make_weak_ptr(), device, requesting_origin = permission_origin(), on_complete = move(on_complete)](CaptureAuthorization authorization) {
+        auto authorized = authorization == CaptureAuthorization::Authorized;
         if (auto* view = weak_this.ptr(); view && !authorized && view->permission_origin().is_same_origin(requesting_origin))
-            view->show_microphone_denied_notice();
+            view->show_capture_denied_notice(device);
         on_complete(authorized);
     };
 
-    auto authorization = microphone_authorization();
-    if (authorization != MicrophoneAuthorization::NotDetermined) {
+    auto authorization = capture_authorization(device);
+    if (authorization != CaptureAuthorization::NotDetermined) {
         settle(authorization);
         return;
     }
-    microphone_authorizer().request_authorization(move(settle));
+    capture_authorizer().request_authorization(device, move(settle));
 }
 
-bool ViewImplementation::has_shown_microphone_denied_notice(URL::Origin const& top_level_origin) const
+bool ViewImplementation::has_shown_capture_denied_notice(CaptureDevice device, URL::Origin const& top_level_origin) const
 {
-    return m_sites_shown_microphone_denied_notice.find_first_index_if([&](auto const& site) { return site.is_same_origin(top_level_origin); }).has_value();
+    auto sites = m_sites_shown_capture_denied_notice.get(device);
+    return sites.has_value() && sites->find_first_index_if([&](auto const& site) { return site.is_same_origin(top_level_origin); }).has_value();
 }
 
-void ViewImplementation::show_microphone_denied_notice()
+void ViewImplementation::show_capture_denied_notice(CaptureDevice device)
 {
     // Once the user has seen the notice, the site can't bring it back in this tab, however often it asks. The notice
     // goes through the prompts, so requests made while it waits to come up share it.
     auto top_level_origin = permission_origin();
-    if (has_shown_microphone_denied_notice(top_level_origin))
+    if (has_shown_capture_denied_notice(device, top_level_origin))
         return;
 
     auto is_file = top_level_origin.is_opaque() && url().scheme() == "file"sv;
-    PermissionPromptRequest request { Web::Permissions::PermissionName::Microphone, move(top_level_origin), is_file, false, PermissionPromptKind::SystemDeniedNotice };
+    PermissionPromptRequest request { permission_name_of(device), move(top_level_origin), is_file, false, PermissionPromptKind::SystemDeniedNotice };
     request_permission_prompt(move(request), [](Web::Permissions::PromptOutcome) { });
 }
 
@@ -5703,28 +5752,31 @@ void ViewImplementation::did_show_permission_prompt(PermissionPromptRequest cons
     auto pending = m_pending_permission_prompts.find_if([&](auto const& candidate) { return candidate.request.is_same_request_as(request); });
     if (pending == m_pending_permission_prompts.end() || exchange(pending->shown, true))
         return;
-    if (request.kind != PermissionPromptKind::SystemDeniedNotice)
+    auto device = capture_device_of(request.name);
+    if (request.kind != PermissionPromptKind::SystemDeniedNotice || !device.has_value())
         return;
 
-    ++m_microphone_denied_notices_shown;
-    if (!has_shown_microphone_denied_notice(request.top_level_origin))
-        m_sites_shown_microphone_denied_notice.append(request.top_level_origin);
+    ++m_capture_denied_notices_shown.ensure(*device);
+    if (!has_shown_capture_denied_notice(*device, request.top_level_origin))
+        m_sites_shown_capture_denied_notice.ensure(*device).append(request.top_level_origin);
 }
 
-void ViewImplementation::set_microphone_authorization_for_testing(MicrophoneAuthorization authorization, MicrophoneAuthorization answer, bool held)
+void ViewImplementation::set_capture_authorization_for_testing(CaptureDevice device, CaptureAuthorization authorization, CaptureAuthorization answer, bool held)
 {
-    m_microphone_authorizer_for_testing = make<MicrophoneAuthorizerForTesting>(authorization, answer, held);
+    if (!m_capture_authorizer_for_testing)
+        m_capture_authorizer_for_testing = make<CaptureAuthorizerForTesting>();
+    m_capture_authorizer_for_testing->set(device, authorization, answer, held);
 }
 
-void ViewImplementation::release_system_microphone_answer_for_testing()
+void ViewImplementation::release_system_capture_answer_for_testing(CaptureDevice device)
 {
-    if (m_microphone_authorizer_for_testing)
-        m_microphone_authorizer_for_testing->release();
+    if (m_capture_authorizer_for_testing)
+        m_capture_authorizer_for_testing->release(device);
 }
 
-u64 ViewImplementation::system_microphone_requests_for_testing() const
+u64 ViewImplementation::system_capture_requests_for_testing(CaptureDevice device) const
 {
-    return m_microphone_authorizer_for_testing ? m_microphone_authorizer_for_testing->requests() : 0;
+    return m_capture_authorizer_for_testing ? m_capture_authorizer_for_testing->requests(device) : 0;
 }
 
 void ViewImplementation::update_location_in_use()

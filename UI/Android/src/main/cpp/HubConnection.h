@@ -60,8 +60,7 @@ private:
     virtual void notification_close(u64) override;
     virtual void app_focus_view_from_notification(u64) override;
     virtual void app_open_url_in_new_tab_from_notification(URL::URL, Optional<u64>, WebView::IsPrivate) override;
-    virtual void microphone_request_authorization() override;
-    virtual void camera_request_authorization(u64 request_id) override;
+    virtual void capture_request_authorization(WebView::CaptureDevice) override;
     virtual void default_browser_make_default() override;
     virtual void external_url_resolve_handler(u64, URL::URL) override;
     virtual void translator_detect_language(u64, Web::TranslationLanguageSample) override;

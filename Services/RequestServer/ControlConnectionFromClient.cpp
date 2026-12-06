@@ -118,32 +118,6 @@ Messages::RequestServerControl::ConnectNewClientResponse ControlConnectionFromCl
     return { move(client_socket.value().handle), client_socket.value().client_id };
 }
 
-Messages::RequestServerControl::ConnectNewClientsResponse ControlConnectionFromClient::connect_new_clients(size_t count, IsPrivate is_private, SiteBinding site_binding)
-{
-    if (!is_valid_site_binding(site_binding)) {
-        did_misbehave("connect_new_clients: invalid site binding");
-        return { Vector<IPC::TransportHandle> {}, Vector<int> {} };
-    }
-
-    Vector<IPC::TransportHandle> handles;
-    Vector<int> client_ids;
-    handles.ensure_capacity(count);
-    client_ids.ensure_capacity(count);
-
-    for (size_t i = 0; i < count; ++i) {
-        auto client_socket = create_client_socket(is_private, site_binding);
-        if (client_socket.is_error()) {
-            dbgln("Failed to create client socket: {}", client_socket.error());
-            return { Vector<IPC::TransportHandle> {}, Vector<int> {} };
-        }
-
-        handles.unchecked_append(move(client_socket.value().handle));
-        client_ids.unchecked_append(client_socket.value().client_id);
-    }
-
-    return { move(handles), move(client_ids) };
-}
-
 void ControlConnectionFromClient::bind_client_to_site(int client_id, Utf16String top_level_site, Optional<Utf16String> frame_site, bool may_be_without_cross_site_ancestor, bool may_be_same_site)
 {
     // A client that has disconnected meanwhile needs no binding.
@@ -157,6 +131,30 @@ void ControlConnectionFromClient::designate_request_adopter(u64 designation_id, 
     if (auto lease = m_request_transfer_leases.get(lease_key); lease.has_value() && m_connections.contains(adopter_client_id))
         lease->adopter_client_id = adopter_client_id;
     async_request_adopter_designated(designation_id);
+}
+
+void ControlConnectionFromClient::read_response_body_prefix(u64 read_id, int source_client_id, u64 source_request_id, u32 byte_count)
+{
+    auto lease = m_request_transfer_leases.get({ source_client_id, source_request_id });
+    if (!lease.has_value()) {
+        async_response_body_prefix_read(read_id, {}, {});
+        return;
+    }
+    auto& requests = lease->owner->m_active_requests;
+    auto request = requests.find(lease->request_id);
+    if (request == requests.end()) {
+        async_response_body_prefix_read(read_id, {}, {});
+        return;
+    }
+    request->value->read_response_body_prefix(byte_count, [weak_this = make_weak_ptr<ControlConnectionFromClient>(), read_id](Optional<ReadonlyBytes> prefix, Optional<Requests::RequestTimingInfo> timing_info) {
+        auto self = weak_this.strong_ref();
+        if (!self)
+            return;
+        Optional<ByteBuffer> bytes;
+        if (prefix.has_value())
+            bytes = MUST(ByteBuffer::copy(*prefix));
+        self->async_response_body_prefix_read(read_id, move(bytes), timing_info);
+    });
 }
 
 void ControlConnectionFromClient::set_top_level_site(Utf16String top_level_site)

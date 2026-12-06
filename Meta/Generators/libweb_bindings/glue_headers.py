@@ -19,9 +19,6 @@ def bindings_glue_header_for_interface(interface: Interface, wrapper_interface_n
     if module in module_headers:
         return module_headers[module]
 
-    if module == "CustomElements":
-        return "LibWeb/HTML/CustomElements/BindingsGlue.h"
-
     if name in (
         "Document",
         "Event",
@@ -31,17 +28,11 @@ def bindings_glue_header_for_interface(interface: Interface, wrapper_interface_n
     ):
         return "LibWeb/DOM/BindingsGlue.h"
 
-    if name == "WindowOrWorkerGlobalScope":
-        return "LibWeb/Fetch/BindingsGlue.h"
-
     if name == "OffscreenCanvas":
         return "LibWeb/HTML/BindingsGlue.h"
 
     direct_headers = {
-        "AnimationFrameProvider": "LibWeb/HTML/Window.h",
         "Element": "LibWeb/DOM/Element.h",
-        "HTMLBodyElement": "LibWeb/HTML/WindowEventHandlers.h",
-        "HTMLFrameSetElement": "LibWeb/HTML/WindowEventHandlers.h",
         "Window": "LibWeb/HTML/Window.h",
     }
     if name in direct_headers:

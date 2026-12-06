@@ -743,11 +743,14 @@ void Element::download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTM
         url = url_with_suffix.release_value();
     }
 
+    // 6. Let referrerPolicy be subject's hyperlink referrer policy.
+    auto referrer_policy = hyperlink_referrer_policy();
+
     // NB: The download attribute is read once here, before any script can run, so the proposed filename used when
     //     getting the suggested filename reflects its value at the time the download was initiated.
     auto download_attribute = attribute(HTML::AttributeNames::download);
 
-    // 6. If userInvolvement is not "browser UI":
+    // 7. If userInvolvement is not "browser UI":
     if (user_involvement != HTML::UserNavigationInvolvement::BrowserUI) {
         // 1. Assert: subject has a download attribute.
         VERIFY(download_attribute.has_value());
@@ -783,24 +786,21 @@ void Element::download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTM
         return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
     });
 
-    // 7. Run these steps in parallel:
+    // 8. Run these steps in parallel:
     //    1. Optionally, the user agent may abort these steps, if it believes doing so would safeguard the user
     //       from a potentially hostile download.
     //    2. Let request be a new request whose URL is urlString, client is entry settings object, initiator is
-    //       "download", destination is the empty string, and whose synchronous flag and use-URL-credentials flag
-    //       are set.
+    //       "download", destination is the empty string, referrer policy is referrerPolicy, and whose synchronous
+    //       flag and use-URL-credentials flag are set.
     // AD-HOC: The entry settings object may be empty when a hyperlink is activated by the user, so the node
     //         document's relevant settings object is used as the request client instead.
     auto request = Fetch::Infrastructure::Request::create();
     request->set_url(url);
     request->set_client(document().relevant_settings_object().address());
     request->set_initiator(Fetch::Infrastructure::Request::Initiator::Download);
+    request->set_referrer_policy(referrer_policy);
     request->set_use_url_credentials(true);
     // NB: The synchronous flag is not set; the response is instead processed asynchronously on the main thread.
-
-    // AD-HOC: The request's referrer policy is subject's hyperlink referrer policy, as when following the hyperlink.
-    //         See https://github.com/whatwg/html/issues/5623
-    request->set_referrer_policy(hyperlink_referrer_policy());
 
     //    3. Let response be the result of fetching request.
     //    4. Handle as a download response with subject's node navigable and null.
@@ -3531,46 +3531,6 @@ bool Element::is_element_ready_for_fullscreen() const
     return html_element ? (html_element->popover_visibility_state() == HTML::HTMLElement::PopoverVisibilityState::Hidden) : false;
 }
 
-GC::Ptr<WebIDL::CallbackType> Element::onfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenchange);
-}
-
-void Element::set_onfullscreenchange(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenchange, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenerror);
-}
-
-void Element::set_onfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenerror, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onwebkitfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenchange);
-}
-
-void Element::set_onwebkitfullscreenchange(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenchange, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onwebkitfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenerror);
-}
-
-void Element::set_onwebkitfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenerror, event_handler);
-}
-
 // The DOMException that libweb_rust's answer `validity` to running insert adjacent with `where` says to throw, if any.
 static WebIDL::ExceptionOr<void> throw_if_not_inserted_adjacent(RustFFI::PreInsertValidity validity, Utf16String const& where)
 {
@@ -3925,19 +3885,6 @@ void Element::scroll_into_view(Element::ScrollIntoViewOptions const& options, GC
     // FIXME: 9. Optionally perform some other action that brings the element to the user’s attention.
 }
 
-void Element::scroll_into_view(Variant<bool, ScrollIntoViewOptions> const& arg, GC::Ptr<WebIDL::Promise> promise)
-{
-    if (arg.has<bool>()) {
-        ScrollIntoViewOptions options;
-        if (!arg.get<bool>())
-            options.block = ScrollLogicalPosition::End;
-        scroll_into_view(options, promise);
-        return;
-    }
-
-    scroll_into_view(arg.get<ScrollIntoViewOptions>(), promise);
-}
-
 #define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute)                  \
     Optional<Utf16String> Element::name() const                      \
     {                                                                \
@@ -4269,21 +4216,16 @@ void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& c
     VERIFY(definition);
 
     // 2. Let callback be the value of the entry in definition's lifecycle callbacks with key callbackName.
-    GC::Ptr<Web::WebIDL::CallbackType> callback;
-    if (auto callback_iterator = definition->lifecycle_callbacks().find(callback_name); callback_iterator != definition->lifecycle_callbacks().end())
-        callback = callback_iterator->value;
+    auto lifecycle_callback = HTML::CustomElementDefinition::lifecycle_callback_with_name(callback_name);
+    auto callback = definition->lifecycle_callback(lifecycle_callback);
 
     // 3. If callbackName is "connectedMoveCallback" and callback is null:
-    if (callback_name == HTML::CustomElementReactionNames::connectedMoveCallback && !callback) {
+    if (lifecycle_callback == HTML::CustomElementDefinition::LifecycleCallback::ConnectedMoveCallback && !callback) {
         // 1. Let disconnectedCallback be the value of the entry in definition's lifecycle callbacks with key "disconnectedCallback".
-        GC::Ptr<WebIDL::CallbackType> disconnected_callback;
-        if (auto it = definition->lifecycle_callbacks().find(HTML::CustomElementReactionNames::disconnectedCallback); it != definition->lifecycle_callbacks().end())
-            disconnected_callback = it->value;
+        auto disconnected_callback = definition->lifecycle_callback(HTML::CustomElementDefinition::LifecycleCallback::DisconnectedCallback);
 
         // 2. Let connectedCallback be the value of the entry in definition's lifecycle callbacks with key "connectedCallback".
-        GC::Ptr<WebIDL::CallbackType> connected_callback;
-        if (auto it = definition->lifecycle_callbacks().find(HTML::CustomElementReactionNames::connectedCallback); it != definition->lifecycle_callbacks().end())
-            connected_callback = it->value;
+        auto connected_callback = definition->lifecycle_callback(HTML::CustomElementDefinition::LifecycleCallback::ConnectedCallback);
 
         // 3. If connectedCallback and disconnectedCallback are null, then return.
         if (!connected_callback && !disconnected_callback)
@@ -4303,13 +4245,13 @@ void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& c
         return;
 
     // 5. If callbackName is "attributeChangedCallback":
-    if (callback_name == HTML::CustomElementReactionNames::attributeChangedCallback) {
+    if (lifecycle_callback == HTML::CustomElementDefinition::LifecycleCallback::AttributeChangedCallback) {
         // 1. Let attributeName be the first element of args.
         VERIFY(arguments.has<CustomElementAttributeChangedCallbackReactionArguments>());
         auto const& attribute_name = arguments.get<CustomElementAttributeChangedCallbackReactionArguments>().attribute_name;
 
         // 2. If definition's observed attributes does not contain attributeName, then return.
-        if (!definition->observed_attributes().contains_slow(attribute_name))
+        if (!definition->observes_attribute(attribute_name))
             return;
     }
 
@@ -4866,14 +4808,14 @@ void Element::scroll(double x, double y, GC::Ptr<WebIDL::Promise> promise)
     //     3. Normalize non-finite values for x and y.
     //     4. Let the left dictionary member of options have the value x.
     //     5. Let the top dictionary member of options have the value y.
-    Bindings::ScrollToOptions options;
+    HTML::ScrollToOptions options;
     options.left = HTML::normalize_non_finite_values(x);
     options.top = HTML::normalize_non_finite_values(y);
     scroll(options, promise);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-scroll
-void Element::scroll(Bindings::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
+void Element::scroll(HTML::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
 {
     // 1. If invoked with one argument, follow these substeps:
     //     1. Let options be the argument.
@@ -5406,7 +5348,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
         // NB: libweb_rust has already parsed the classes, and staged those that joined or left with the style engine,
         //     see Rust/src/dom/attributes.rs.
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->class_list)
-            rare_data->class_list->associated_attribute_changed(value);
+            rare_data->class_list->associated_attribute_changed();
 
         if (style_node_id().value() == 0 && is_connected())
             CSS::record_waiting_element_classes_changed(*this);
@@ -5502,7 +5444,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             }
         }
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->part_list)
-            rare_data->part_list->associated_attribute_changed(value);
+            rare_data->part_list->associated_attribute_changed();
         CSS::record_element_parts_changed(*this);
     } else if (local_name == HTML::AttributeNames::exportparts) {
         CSS::Invalidation::invalidate_style_after_exportparts_attribute_change(*this);
@@ -6073,12 +6015,6 @@ GC::Ref<CSS::StylePropertyMapReadOnly> Element::computed_style_map()
     return *computed_style_map_cache;
 }
 
-WebIDL::ExceptionOr<void> Element::request_pointer_lock(PointerLockOptions const&)
-{
-    dbgln("FIXME: request_pointer_lock()");
-    return WebIDL::NotSupportedError::create("request_pointer_lock() is not implemented"_utf16);
-}
-
 // The element to inherit style from.
 // If a pseudo-element is specified, this will return the element itself.
 // Otherwise, if this element is slotted somewhere, it will return the slot.
@@ -6178,7 +6114,7 @@ void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld cons
     reflected_element_array_cache_for(element, reflected_attribute).set(wrapper_world, array);
 }
 
-// Used by generated [SameObject] cache checks for reflected element arrays.
+// Used by the [SameObject]-like cache checks of the reflected FrozenArray<Element>? attributes.
 bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array> array, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const& elements)
 {
     if (!array || !elements.has_value())
@@ -6209,42 +6145,6 @@ DOM::Element* element_from_value(JS::Value value)
     if (!value.is_object())
         return nullptr;
     return Bindings::impl_from<DOM::Element>(&value.as_object());
-}
-
-static GC::Ref<Geometry::DOMRect> create_dom_rect(CSSPixelRect const& rect)
-{
-    return Geometry::DOMRect::create(static_cast<double>(rect.x()), static_cast<double>(rect.y()), static_cast<double>(rect.width()), static_cast<double>(rect.height()));
-}
-
-GC::Ref<Geometry::DOMRect> get_bounding_client_rect(DOM::Element const& element)
-{
-    return create_dom_rect(element.get_bounding_client_rect());
-}
-
-GC::Ref<Geometry::DOMRectList> get_client_rects(DOM::Element const& element)
-{
-    Vector<Gfx::DoubleRect> rects;
-    for (auto const& rect : element.get_client_rects())
-        rects.append(rect.to_type<double>());
-
-    return Geometry::DOMRectList::create(rects);
-}
-
-GC::Ref<WebIDL::Promise> request_pointer_lock(DOM::Element& element, Optional<PointerLockOptions> const& options)
-{
-    DOM::Element::PointerLockOptions dom_options;
-    if (options.has_value()) {
-        dom_options = DOM::Element::PointerLockOptions {
-            .unadjusted_movement = options->unadjusted_movement,
-        };
-    }
-    auto promise = WebIDL::create_promise_for(element);
-    auto result = element.request_pointer_lock(dom_options);
-    if (result.is_error())
-        WebIDL::reject_promise_with_exception(promise, result.release_error());
-    else
-        WebIDL::resolve_promise(promise);
-    return promise;
 }
 
 WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element& element)

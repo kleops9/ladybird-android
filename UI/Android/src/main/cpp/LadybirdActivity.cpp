@@ -43,9 +43,8 @@ static jmethodID s_geolocation_request_method;
 static jmethodID s_location_authorization_method;
 static jmethodID s_show_notification_method;
 static jmethodID s_close_notification_method;
-static jmethodID s_request_microphone_method;
-static jmethodID s_microphone_authorization_method;
-static jmethodID s_request_camera_method;
+static jmethodID s_request_capture_method;
+static jmethodID s_capture_authorization_method;
 static jmethodID s_make_default_browser_method;
 static jmethodID s_resolve_external_url_method;
 static jmethodID s_launch_external_url_method;
@@ -392,16 +391,10 @@ void AndroidApplication::show_notification(u64 id, Optional<u64> replaces, Web::
         jenv->DeleteLocalRef(pixels);
 }
 
-void AndroidApplication::request_microphone_authorization()
+void AndroidApplication::request_capture_authorization(WebView::CaptureDevice device)
 {
     JavaEnvironment env(global_vm);
-    env.get()->CallVoidMethod(s_java_instance, s_request_microphone_method);
-}
-
-void AndroidApplication::request_camera_authorization(u64 request_id)
-{
-    JavaEnvironment env(global_vm);
-    env.get()->CallVoidMethod(s_java_instance, s_request_camera_method, static_cast<jlong>(request_id));
+    env.get()->CallVoidMethod(s_java_instance, s_request_capture_method, static_cast<jint>(device));
 }
 
 void AndroidApplication::make_default_browser()
@@ -517,11 +510,10 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_show_notification_method = env->GetMethodID(clazz, "onShowNotification", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[III)V");
     s_close_notification_method = env->GetMethodID(clazz, "onCloseNotification", "(J)V");
     VERIFY(s_media_playing_changed_method && s_media_session_changed_method && s_did_upgrade_to_https_method && s_geolocation_request_method && s_location_authorization_method);
-    s_request_microphone_method = env->GetMethodID(clazz, "onMicrophoneAuthorizationRequest", "()V");
-    s_microphone_authorization_method = env->GetMethodID(clazz, "microphoneAuthorization", "()I");
-    s_request_camera_method = env->GetMethodID(clazz, "onCameraAuthorizationRequest", "(J)V");
+    s_request_capture_method = env->GetMethodID(clazz, "onCaptureAuthorizationRequest", "(I)V");
+    s_capture_authorization_method = env->GetMethodID(clazz, "captureAuthorization", "(I)I");
     s_make_default_browser_method = env->GetMethodID(clazz, "onMakeDefaultBrowserRequest", "()V");
-    VERIFY(s_show_notification_method && s_close_notification_method && s_request_microphone_method && s_microphone_authorization_method && s_request_camera_method && s_make_default_browser_method);
+    VERIFY(s_show_notification_method && s_close_notification_method && s_request_capture_method && s_capture_authorization_method && s_make_default_browser_method);
     s_resolve_external_url_method = env->GetMethodID(clazz, "onResolveExternalUrl", "(JLjava/lang/String;)V");
     s_launch_external_url_method = env->GetMethodID(clazz, "onLaunchExternalUrl", "(JJLjava/lang/String;)V");
     s_release_external_url_method = env->GetMethodID(clazz, "onReleaseExternalUrlHandler", "(J)V");
@@ -580,10 +572,12 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_ui_info.has_translator = env->CallBooleanMethod(s_java_instance, s_has_translator_method);
     // Android's location, which the app may ask the user for when a site has been allowed it.
     s_ui_info.has_location_source = true;
-    // Android's microphone, which the app asks the user for once a site they allowed it starts to capture.
-    s_ui_info.microphone_authorization = static_cast<WebView::MicrophoneAuthorization>(env->CallIntMethod(s_java_instance, s_microphone_authorization_method));
-    // Android's camera, which can be taken back at any time, so the app is asked before every capture.
-    s_ui_info.asks_for_camera_authorization = true;
+    // Android's microphone and camera, which the app asks the user for once a site they allowed one starts to capture.
+    auto capture_authorization = [&](WebView::CaptureDevice device) {
+        return static_cast<WebView::CaptureAuthorization>(env->CallIntMethod(s_java_instance, s_capture_authorization_method, static_cast<jint>(device)));
+    };
+    s_ui_info.microphone_authorization = capture_authorization(WebView::CaptureDevice::Microphone);
+    s_ui_info.camera_authorization = capture_authorization(WebView::CaptureDevice::Camera);
     s_ui_info.location_authorization = static_cast<Core::GeolocationAuthorization>(env->CallIntMethod(s_java_instance, s_location_authorization_method));
     Ladybird::RemoteViewAndroid::set_websites_prefer_dark(dark_mode);
 
@@ -741,23 +735,14 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationError(JNIEnv* env
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeNotificationEvent(JNIEnv*, jobject, jlong, jint);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeMicrophoneAuthorizationChanged(JNIEnv*, jobject, jint);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeCaptureAuthorizationChanged(JNIEnv*, jobject, jint, jint);
 
-// Authorizations as WebView::MicrophoneAuthorization has them.
+// Devices and authorizations as WebView::CaptureDevice and WebView::CaptureAuthorization have them.
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativeMicrophoneAuthorizationChanged(JNIEnv*, jobject, jint authorization)
+Java_org_serenityos_ladybird_LadybirdActivity_nativeCaptureAuthorizationChanged(JNIEnv*, jobject, jint device, jint authorization)
 {
     if (s_hub_connection)
-        s_hub_connection->async_microphone_authorization_changed(static_cast<WebView::MicrophoneAuthorization>(authorization));
-}
-
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeCameraAuthorizationAnswered(JNIEnv*, jobject, jlong, jboolean);
-
-extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativeCameraAuthorizationAnswered(JNIEnv*, jobject, jlong request_id, jboolean authorized)
-{
-    if (s_hub_connection)
-        s_hub_connection->async_camera_authorization_answered(static_cast<u64>(request_id), authorized);
+        s_hub_connection->async_capture_authorization_changed(static_cast<WebView::CaptureDevice>(device), static_cast<WebView::CaptureAuthorization>(authorization));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserStatusChanged(JNIEnv*, jobject, jint);

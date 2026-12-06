@@ -25,6 +25,7 @@
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QPushButton>
 #include <QScreen>
@@ -33,6 +34,10 @@
 #include <QVBoxLayout>
 #include <QVariantAnimation>
 #include <QWindow>
+
+#if defined(USE_DIRECTX)
+#    include <UI/Qt/FloatingSurfaceLayer.h>
+#endif
 
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
@@ -47,6 +52,9 @@ namespace Ladybird {
 static constexpr int POPOVER_ANCHOR_GAP = 4;
 // NB: The popovers' shadow falls downward, so it needs less room above the card.
 static constexpr QMargins POPOVER_SHADOW_MARGINS { 60, 36, 60, 90 };
+
+// The style sheets of the popovers round their cards' corners this much.
+static constexpr qreal POPOVER_CARD_CORNER_RADIUS = 12;
 
 // The window is transparent around a card that casts its own shadow. The window has no shadow of its own, which would
 // not follow the card's rounded corners.
@@ -357,8 +365,9 @@ void Popover::fade_out(AfterFadingOut after_fading_out)
 }
 #endif
 
-// The window reaches well past the card, to make room for its shadow. A press there is outside the popover as far as
-// anyone can see, so it closes the popover like a press anywhere else outside it.
+// The window reaches well past the card, to make room for its shadow. A press there, or in the corners that the card's
+// rounding leaves empty, is outside the popover as far as anyone can see, so it closes the popover like a press anywhere
+// else outside it.
 void Popover::mousePressEvent(QMouseEvent* event)
 {
 #if !defined(AK_OS_MACOS)
@@ -368,7 +377,9 @@ void Popover::mousePressEvent(QMouseEvent* event)
         return;
     }
 #endif
-    if (!m_card->geometry().contains(event->position().toPoint())) {
+    QPainterPath card_shape;
+    card_shape.addRoundedRect(QRectF(m_card->geometry()), POPOVER_CARD_CORNER_RADIUS, POPOVER_CARD_CORNER_RADIUS);
+    if (!card_shape.contains(event->position())) {
         close();
         event->accept();
         return;
@@ -617,22 +628,39 @@ public:
         : QWidget(&parent)
         , m_corner_radius(corner_radius)
         , m_tone(tone)
+        , m_kind(kind)
     {
-        auto is_dark = tone == FloatingShadowTone::Dark || Theme::is_dark();
-        auto* shadow = new QGraphicsDropShadowEffect(this);
+        m_shadow = new QGraphicsDropShadowEffect(this);
         if (kind == FloatingShadowKind::Sheet) {
-            shadow->setBlurRadius(ChromeStyle::drop_shadow_blur_radius(40));
-            shadow->setOffset(0, 18);
-            shadow->setColor(QColor(0, 0, 0, is_dark ? 140 : 56));
+            m_shadow->setBlurRadius(ChromeStyle::drop_shadow_blur_radius(40));
+            m_shadow->setOffset(0, 18);
         } else {
-            shadow->setBlurRadius(ChromeStyle::drop_shadow_blur_radius(36));
-            shadow->setOffset(0, 14);
-            shadow->setColor(QColor(0, 0, 0, is_dark ? 115 : 41));
+            m_shadow->setBlurRadius(ChromeStyle::drop_shadow_blur_radius(36));
+            m_shadow->setOffset(0, 14);
         }
-        setGraphicsEffect(shadow);
+        update_shadow_color();
+        setGraphicsEffect(m_shadow);
     }
 
 private:
+    // The shadow is darker over dark chrome.
+    void update_shadow_color()
+    {
+        auto is_dark = m_tone == FloatingShadowTone::Dark || Theme::is_dark();
+        if (m_kind == FloatingShadowKind::Sheet)
+            m_shadow->setColor(QColor(0, 0, 0, is_dark ? 140 : 56));
+        else
+            m_shadow->setColor(QColor(0, 0, 0, is_dark ? 115 : 41));
+    }
+
+    virtual void changeEvent(QEvent* event) override
+    {
+        // The theme can change without changing the palette, so that only a ThemeChange arrives.
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange)
+            update_shadow_color();
+        QWidget::changeEvent(event);
+    }
+
     virtual void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
@@ -644,6 +672,8 @@ private:
 
     qreal m_corner_radius { 0 };
     FloatingShadowTone m_tone { FloatingShadowTone::FollowTheme };
+    FloatingShadowKind m_kind { FloatingShadowKind::Popover };
+    QGraphicsDropShadowEffect* m_shadow { nullptr };
 };
 #endif
 
@@ -804,6 +834,12 @@ void set_floating_window_opacity(QWidget& window, qreal opacity)
     else
         set_appkit_view_opacity(window, opacity);
 #else
+#    if defined(USE_DIRECTX)
+    if (auto* layer = FloatingSurfaceLayer::of(window)) {
+        layer->set_opacity(opacity);
+        return;
+    }
+#    endif
     // NB: Wayland has no window opacity, and a widget in a window has none either, so those fade by an effect instead.
     static auto const has_window_opacity = !QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
     if (window.isWindow() && has_window_opacity) {

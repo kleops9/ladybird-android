@@ -242,6 +242,34 @@ ErrorOr<Core::Process> spawn(Core::ProcessSpawnOptions const& options)
         for (auto descriptor : opened)
             ::close(descriptor);
     } };
+    // As Core::Process::spawn() does: the standard streams that were given, the handles that the helper inherits by name,
+    // as the same numbers, and then the file actions.
+    auto add_standard_stream = [&](Core::StandardStream const& stream, int target, int null_device_flags) -> ErrorOr<void> {
+        switch (stream.kind()) {
+        case Core::StandardStream::Kind::Inherited:
+            return {};
+        case Core::StandardStream::Kind::NullDevice: {
+            auto descriptor = TRY(Core::System::open("/dev/null"sv, null_device_flags | O_CLOEXEC));
+            opened.append(descriptor);
+            descriptors.append(descriptor);
+            targets.append(target);
+            return {};
+        }
+        case Core::StandardStream::Kind::Handle:
+            descriptors.append(stream.given_handle().fd());
+            targets.append(target);
+            return {};
+        }
+        VERIFY_NOT_REACHED();
+    };
+    TRY(add_standard_stream(options.standard_input, STDIN_FILENO, O_RDONLY));
+    TRY(add_standard_stream(options.standard_output, STDOUT_FILENO, O_WRONLY));
+    TRY(add_standard_stream(options.standard_error, STDERR_FILENO, O_WRONLY));
+    for (auto const& inherited_handle : options.inherited_handles) {
+        auto descriptor = inherited_handle.handle().visit([](auto const& handle) { return handle->fd(); });
+        descriptors.append(descriptor);
+        targets.append(descriptor);
+    }
     for (auto const& action : options.file_actions) {
         TRY(action.visit(
             [&](Core::FileAction::DupFd const& dup) -> ErrorOr<void> {
@@ -282,18 +310,24 @@ ErrorOr<Core::Process> spawn(Core::ProcessSpawnOptions const& options)
     append_string(payload, options.executable);
     for (auto const& argument : options.arguments)
         append_string(payload, argument);
+    // The helper finds its inherited handles through the environment, which names them in place of any table there.
+    Vector<StringView> environment;
     if (options.environment.has_value()) {
-        append_u32(payload, options.environment->size());
         for (auto const& variable : *options.environment)
-            append_string(payload, variable);
+            environment.append(variable);
     } else {
-        size_t count = 0;
         for (auto** variable = environ; *variable; ++variable)
-            ++count;
-        append_u32(payload, count);
-        for (auto** variable = environ; *variable; ++variable)
-            append_string(payload, StringView { *variable, strlen(*variable) });
+            environment.append(StringView { *variable, strlen(*variable) });
     }
+    Optional<ByteString> inherited_handles_entry;
+    if (!options.inherited_handles.is_empty()) {
+        environment.remove_all_matching([](auto variable) { return Core::is_inherited_handles_environment_entry(variable); });
+        inherited_handles_entry = TRY(Core::inherited_handles_environment_entry(options.inherited_handles));
+        environment.append(*inherited_handles_entry);
+    }
+    append_u32(payload, environment.size());
+    for (auto variable : environment)
+        append_string(payload, variable);
     append_u32(payload, targets.size());
     for (auto target : targets)
         payload.append(&target, sizeof(target));

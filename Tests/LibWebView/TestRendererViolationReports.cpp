@@ -44,7 +44,7 @@ public:
     explicit TestHttpServer(HashMap<ByteString, Page> pages)
         : m_pages(move(pages))
     {
-        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0));
+        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0)).release();
 
         int reuse_address = 1;
         MUST(Core::System::setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)));
@@ -193,7 +193,8 @@ void claim_environment(WebView::HeadlessWebView& liar, Web::HTML::EnvironmentId 
 
     Web::HTML::CrossProcessId frame_id { .namespace_id = namespace_id, .local_id = 2 };
     Web::HTML::CrossProcessId document_id { .namespace_id = namespace_id, .local_id = 3 };
-    stub.did_create_child_frame(liar.page().id(), traversable.id(), traversable.active_document().id(), frame_id, {}, move(initial_history_entry), URL::Origin::create_opaque(), environment_id, document_id);
+    Web::HTML::CrossProcessId operation_id { .namespace_id = namespace_id, .local_id = 4 };
+    stub.did_create_child_frame(liar.page().id(), traversable.id(), traversable.active_document().id(), frame_id, {}, move(initial_history_entry), URL::Origin::create_opaque(), environment_id, document_id, operation_id);
     expect(liar.page().hosted_environment(environment_id).has_value(), "a liar claims the source's environment"sv);
 }
 

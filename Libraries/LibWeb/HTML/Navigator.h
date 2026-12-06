@@ -30,15 +30,6 @@ public:
 
     // FIXME: Implement NavigatorContentUtilsMixin
 
-    // NavigatorCookies
-    // FIXME: Hook up to Agent level state
-    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-cookieenabled
-    bool cookie_enabled() const { return true; }
-
-    // NavigatorPlugins
-    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-javaenabled
-    bool java_enabled() const { return false; }
-
     bool pdf_viewer_enabled() const;
 
     bool webdriver() const;
@@ -51,9 +42,10 @@ public:
     [[nodiscard]] GC::Ref<Geolocation::Geolocation> geolocation();
     [[nodiscard]] GC::Ref<UserActivation> user_activation();
     [[nodiscard]] GC::Ref<CredentialManagement::CredentialsContainer> credentials();
-    GC::Ref<WebIDL::Promise> get_battery();
-    void start_get_battery_steps(GC::Ref<WebIDL::Promise>);
     [[nodiscard]] GC::Ref<PermissionsAPI::Permissions> permissions();
+
+    GC::Ptr<WebIDL::Promise> battery_promise() const { return m_battery_promise; }
+    void set_battery_promise(GC::Ref<WebIDL::Promise> promise) { m_battery_promise = promise; }
 
     GC::Ref<ServiceWorker::ServiceWorkerContainer> service_worker();
 
@@ -106,8 +98,8 @@ private:
     GC::Ptr<PermissionsAPI::Permissions> m_permissions;
 
     // https://w3c.github.io/battery/#dom-navigator-getbattery
-    // The [[BatteryPromise]] internal slot. Held strongly (and visited) so its
-    // identity stays stable across getBattery() calls for the Navigator's lifetime.
+    // The [[BatteryPromise]] internal slot, which Bindings/Rust/src/html/navigator.rs sets. Held strongly (and
+    // visited) so its identity stays stable across getBattery() calls for the Navigator's lifetime.
     GC::Ptr<WebIDL::Promise> m_battery_promise;
 };
 

@@ -85,13 +85,29 @@ private:
         return {};
     }
 
+    // When the first frame that the data callback has was captured. The stream says when a recent frame was, and the
+    // frames read so far are where the callback's start. Without that, the frames are taken to have just come in.
+    MonotonicTime first_frame_captured_at(i32 frame_count) const
+    {
+        auto now = MonotonicTime::now();
+        auto nanoseconds_per_frame = 1'000'000'000.0 / m_specification.sample_rate();
+        i64 frame_position = 0;
+        i64 frame_captured_at_ns = 0;
+        if (AAudioStream_getTimestamp(m_stream, CLOCK_MONOTONIC, &frame_position, &frame_captured_at_ns) != AAUDIO_OK)
+            return now - AK::Duration::from_nanoseconds(static_cast<i64>(frame_count * nanoseconds_per_frame));
+        auto first_frame = AAudioStream_getFramesRead(m_stream);
+        auto first_frame_captured_at_ns = frame_captured_at_ns + static_cast<i64>((first_frame - frame_position) * nanoseconds_per_frame);
+        // MonotonicTime counts on CLOCK_MONOTONIC too.
+        return now - AK::Duration::from_nanoseconds(now.nanoseconds() - first_frame_captured_at_ns);
+    }
+
     static aaudio_data_callback_result_t data_callback(AAudioStream*, void* user_data, void* audio_data, i32 frame_count)
     {
         auto& self = *static_cast<RecordStreamAAudio*>(user_data);
         if (self.m_is_closing.load())
             return AAUDIO_CALLBACK_RESULT_STOP;
         auto byte_count = static_cast<size_t>(frame_count) * self.m_specification.channel_count() * sizeof(float);
-        self.m_callback(ReadonlyBytes { static_cast<u8 const*>(audio_data), byte_count }, self.m_specification);
+        self.m_callback(ReadonlyBytes { static_cast<u8 const*>(audio_data), byte_count }, self.m_specification, self.first_frame_captured_at(frame_count));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 

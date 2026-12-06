@@ -101,35 +101,27 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
         spawn_options.file_actions.append(Core::FileAction::OpenFile { .path = log_path, .mode = Core::File::OpenMode::Write | Core::File::OpenMode::Append, .fd = STDERR_FILENO });
     }
 
-    int socket_fds[2] {};
-    TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, socket_fds));
-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = socket_fds[1], .fd = socket_fds[1] });
-    TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, ByteString::formatted("ipc:{}", socket_fds[1]), Core::Environment::Overwrite::Yes));
+    auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
 
     // The connections to the isolated processes that the app keeps ready for the Hub's helpers (IsolatedHelperService.kt).
-    int launcher_fds[2] { -1, -1 };
+    Optional<Array<Core::SocketHandle, 2>> launcher_sockets;
     if (!getenv("LADYBIRD_DISABLE_SANDBOX")) {
-        TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, launcher_fds));
-        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = launcher_fds[1], .fd = launcher_fds[1] });
-        TRY(Core::Environment::set("LADYBIRD_ISOLATED_LAUNCHERS"sv, ByteString::number(launcher_fds[1]), Core::Environment::Overwrite::Yes));
+        launcher_sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        auto launcher_fd = (*launcher_sockets)[1].fd();
+        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = launcher_fd, .fd = launcher_fd });
+        TRY(Core::Environment::set("LADYBIRD_ISOLATED_LAUNCHERS"sv, ByteString::number(launcher_fd), Core::Environment::Overwrite::Yes));
     }
 
     auto process = Core::Process::spawn(spawn_options);
-    (void)Core::Environment::unset("SOCKET_TAKEOVER"sv);
     (void)Core::Environment::unset("LADYBIRD_ISOLATED_LAUNCHERS"sv);
-    TRY(Core::System::close(socket_fds[1]));
-    if (launcher_fds[1] >= 0)
-        TRY(Core::System::close(launcher_fds[1]));
-    if (process.is_error() && launcher_fds[0] >= 0)
-        (void)Core::System::close(launcher_fds[0]);
-    if (!process.is_error())
-        s_isolated_launcher_channel = launcher_fds[0];
-    if (process.is_error()) {
-        (void)Core::System::close(socket_fds[0]);
+    if (process.is_error())
         return process.release_error();
-    }
+    sockets[1].close();
+    if (launcher_sockets.has_value())
+        s_isolated_launcher_channel = (*launcher_sockets)[0].release();
 
-    auto transport = TRY(IPC::Transport::adopt_fd(socket_fds[0]));
+    auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
     auto connection = adopt_ref(*new HubConnection(move(transport)));
 
     auto state = connection->try_initialize();
@@ -519,16 +511,10 @@ void HubConnection::app_open_url_in_new_tab_from_notification(URL::URL url, Opti
     AndroidApplication::open_url_in_new_tab(url.to_string(), true, is_private == WebView::IsPrivate::Yes);
 }
 
-// Asks the user to let the app use the microphone, once a site they allowed it starts to capture.
-void HubConnection::microphone_request_authorization()
+// Asks the user to let the app use the microphone or the camera, once a site they allowed it starts to capture.
+void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
 {
-    AndroidApplication::request_microphone_authorization();
-}
-
-// Asks Android to let the app use the camera, before a site the user allowed it captures.
-void HubConnection::camera_request_authorization(u64 request_id)
-{
-    AndroidApplication::request_camera_authorization(request_id);
+    AndroidApplication::request_capture_authorization(device);
 }
 
 // The settings page asks to make Ladybird the default browser, which Android's role of the browser decides.

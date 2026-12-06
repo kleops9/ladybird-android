@@ -385,11 +385,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             givePasskeysToEngine()
             // The user may have chosen another default browser in Android's settings.
             reportDefaultBrowserStatus()
-            val microphone = microphoneAuthorization()
-            if (microphone != reportedMicrophoneAuthorization) {
-                if (reportedMicrophoneAuthorization >= 0)
-                    nativeMicrophoneAuthorizationChanged(microphone)
-                reportedMicrophoneAuthorization = microphone
+            for (device in CAPTURE_DEVICES) {
+                val authorization = captureAuthorization(device)
+                val reported = reportedCaptureAuthorizations[device]
+                if (authorization != reported) {
+                    if (reported >= 0)
+                        nativeCaptureAuthorizationChanged(device, authorization)
+                    reportedCaptureAuthorizations[device] = authorization
+                }
             }
         }
     }
@@ -4330,34 +4333,33 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun locationAuthorization(): Int = geolocation.authorization
 
-    /** WebView::MicrophoneAuthorization: 0 not asked yet, 1 authorized, 2 denied. */
-    private fun microphoneAuthorization(): Int = when {
-        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> 1
-        microphoneDeniedThisSession -> 2
+    /**
+     * WebView::CaptureAuthorization of a WebView::CaptureDevice (0 the microphone, 1 the camera): 0 not asked yet,
+     * 1 authorized, 2 denied.
+     */
+    private fun captureAuthorization(device: Int): Int = when {
+        checkSelfPermission(capturePermission(device)) == PackageManager.PERMISSION_GRANTED -> 1
+        captureDeniedThisSession[device] -> 2
         else -> 0
     }
 
-    /** A site that the user allowed the microphone starts to capture, which Android must allow the app as well. */
-    private fun onMicrophoneAuthorizationRequest() {
-        withAndroidPermission(arrayOf(Manifest.permission.RECORD_AUDIO)) { granted ->
-            if (!granted)
-                microphoneDeniedThisSession = true
-            val activity = current ?: this
-            reportedMicrophoneAuthorization = activity.microphoneAuthorization()
-            activity.nativeMicrophoneAuthorizationChanged(reportedMicrophoneAuthorization)
-        }
-    }
+    private fun capturePermission(device: Int) =
+        if (device == CAPTURE_DEVICE_CAMERA) Manifest.permission.CAMERA else Manifest.permission.RECORD_AUDIO
 
     /**
-     * A site that the user allowed the camera starts to capture. Android may have taken the camera back since, such as
-     * when it was allowed only once, so it's asked again here rather than only when the user allows the site.
+     * A site that the user allowed the microphone or the camera starts to capture, which Android must allow the app as
+     * well. If Android takes it back later, such as when it was allowed only once, it ends the app's process, and the
+     * engine asks again when it starts.
      */
     @Suppress("unused") // Called from native code.
-    private fun onCameraAuthorizationRequest(requestId: Long) {
-        withAndroidPermission(arrayOf(Manifest.permission.CAMERA)) { granted ->
+    private fun onCaptureAuthorizationRequest(device: Int) {
+        withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
             if (!granted)
-                Toast.makeText(applicationContext, "Ladybird isn't allowed to use your camera", Toast.LENGTH_LONG).show()
-            (current ?: this).nativeCameraAuthorizationAnswered(requestId, granted)
+                captureDeniedThisSession[device] = true
+            val activity = current ?: this
+            val authorization = activity.captureAuthorization(device)
+            reportedCaptureAuthorizations[device] = authorization
+            activity.nativeCaptureAuthorizationChanged(device, authorization)
         }
     }
 
@@ -4628,8 +4630,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun nativeSetUpgradesToHttps(upgrades: Boolean)
     private external fun nativeResumePausedMedia()
     private external fun nativeGeolocationAuthorizationChanged(authorization: Int)
-    private external fun nativeMicrophoneAuthorizationChanged(authorization: Int)
-    private external fun nativeCameraAuthorizationAnswered(requestId: Long, authorized: Boolean)
+    private external fun nativeCaptureAuthorizationChanged(device: Int, authorization: Int)
     private external fun nativeDefaultBrowserStatusChanged(status: Int)
     private external fun nativeDefaultBrowserMakeDefaultFinished(failed: Boolean)
     private external fun nativeNotificationEvent(id: Long, event: Int)
@@ -4677,9 +4678,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private const val DEFAULT_BROWSER_UNAVAILABLE = 1
         private const val DEFAULT_BROWSER_NOT_DEFAULT = 2
         private const val DEFAULT_BROWSER_DEFAULT = 3
-        /** The user turned the app away from the microphone. Android may not ask them again, so the app doesn't. */
-        private var microphoneDeniedThisSession = false
-        private var reportedMicrophoneAuthorization = -1
+        /** WebView::CaptureDevice: the microphone and the camera. */
+        private const val CAPTURE_DEVICE_CAMERA = 1
+        private val CAPTURE_DEVICES = 0..CAPTURE_DEVICE_CAMERA
+        /** The user turned the app away from a device. Android may not ask them again, so the app doesn't this session. */
+        private val captureDeniedThisSession = BooleanArray(CAPTURE_DEVICES.count())
+        private val reportedCaptureAuthorizations = IntArray(CAPTURE_DEVICES.count()) { -1 }
         /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
         /** A web address in shared text, which ends at the first space. */

@@ -41,6 +41,12 @@ ALLOWED_REALM_MENTIONS = {
         "host callbacks of the Rust animation code take the realm it selects to read the current high resolution time, "
         "find an animation's relevant global object and wrap elements",
     ),
+    "ARIA": (
+        1,
+        9,
+        "the exports for the Rust bindings of the reflected element reference attributes wrap elements and create "
+        "their frozen arrays in the realm of the this object",
+    ),
     "CSS": (
         7,
         11,
@@ -56,27 +62,31 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "CookieStore": (2, 3, "the C++ facade creates the Rust CookieStore in a given realm"),
     "DOM": (
-        10,
-        22,
+        11,
+        35,
         "The AbortSignal and AbortController facades and node helpers use callback/materialization realms; "
-        "the C++ glue of the Rust CustomEvent creates it in a given realm",
+        "the C++ glue of the Rust CustomEvent creates it in a given realm; "
+        "the constructor exports for the Rust bindings of Document and Event create them in the realm of the call; "
+        "the exports for the Rust bindings of Document and Event return a WindowProxy or wrap event targets in the "
+        "realm of the this value",
     ),
     "Fetch": (
         15,
-        46,
+        45,
         "Fetch bodies, headers, requests, responses, response views, and controllers still materialize JS values/streams; "
         "a fetch controller keeps the realm that started its fetch, in which its agent runs the rest of a response's "
         "handover; BodyStreamPullSource creates body streams and materializes their pulls and errors on the consumer side, "
         "each in its stream's realm; Body.textStream() creates its empty stream or streaming decoder in the receiver's "
         "realm; the Rust XMLHttpRequest extracts bodies and aborts fetch controllers in its relevant realm",
     ),
-    "FileAPI": (2, 9, "Blob glue still creates streams and buffers in selected realms"),
+    "FileAPI": (2, 5, "Blob glue still creates streams and buffers in selected realms"),
     "HTML": (
-        71,
-        178,
+        69,
+        177,
         "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use, and cross-origin Window/Location property functions are created in the current realm; window postMessage glue supplies principal realms and routes remote messages; "
         "the C++ glue of the Rust structured serialization creates platform objects and SharedArrayBuffers in a given realm; "
-        "and the C++ glue of the Rust Storage and of the Rust events creates them in a given realm",
+        "the C++ glue of the Rust Storage and of the Rust events creates them in a given realm; "
+        "and the exports for the Rust bindings of the global scopes and of Location wrap objects in the realm of the call",
     ),
     "IndexedDB": (
         4,
@@ -95,9 +105,10 @@ ALLOWED_REALM_MENTIONS = {
         8,
         "policy creation reports CSP violations in the caller's realm, and the Rust factory is created for its global's realm",
     ),
+    "UIEvents": (1, 2, "the constructor export for the Rust bindings of UIEvent creates it in the realm of the call"),
     "WebAssembly": (
         2,
-        8,
+        7,
         "the C++ glue of the Rust WebAssembly JS API creates errors and module records in a given realm, and reads "
         "the agent cluster of one",
     ),

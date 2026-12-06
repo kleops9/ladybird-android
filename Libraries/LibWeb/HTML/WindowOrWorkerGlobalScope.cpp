@@ -36,7 +36,6 @@
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
-#include <LibWeb/Fetch/BindingsGlue.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -222,20 +221,10 @@ extern "C" {
 bool web_canvas_2d_read_back_video_frame(void* video_wrapper, Optional<Gfx::DecodedImageFrame>* out_frame);
 // Defined in Bindings/Rust/src/html/exports.rs.
 void web_rust_event_source_forcibly_close_all(JSVM*, void* realm);
-JSCompletion web_rust_structured_clone(JSVM*, void* realm, JSValue, JSObject* const* transfer, size_t count);
 // Defined in Bindings/Rust/src/performance_timeline/exports.rs.
 HighResolutionTime::Performance* web_rust_performance_timeline_performance(JSVM*, void* realm);
 void web_rust_performance_timeline_queue_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*);
 void web_rust_performance_timeline_add_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
-}
-
-// https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-WebIDL::ExceptionOr<JS::Value> WindowOrWorkerGlobalScopeMixin::structured_clone(JS::Realm& realm, JS::Value value, Bindings::StructuredSerializeOptions const& options)
-{
-    Vector<JSObject*> transfer;
-    for (auto const& object : options.transfer)
-        transfer.append(JS::HostABI::object_to_abi(object.ptr()));
-    return TRY(JS::HostABI::completion_from_abi<JS::Value>(web_rust_structured_clone(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::value_to_abi(value), transfer.data(), transfer.size())));
 }
 
 static Compositor::CompositorHost* compositor_host_for(JS::Object& global_object)
@@ -893,7 +882,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that corresponds to global.
 
     // 3. If previousId was given, let id be previousId; otherwise, let id be an implementation-defined integer that is greater than zero and does not already exist in global's map of setTimeout and setInterval IDs.
-    auto id = previous_id.has_value() ? previous_id.value() : m_timer_id_allocator.allocate();
+    auto id = previous_id.has_value() ? previous_id.value() : allocate_timer_id();
 
     // 4. If the surrounding agent's event loop's currently running task is a task that was created by this algorithm,
     //    then let nesting level be the task's timer nesting level. Otherwise, let nesting level be 0.
@@ -1114,10 +1103,22 @@ WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeM
     return AffectedAnyWebSockets::No;
 }
 
+// Timer IDs count up from 1, wrapping at the largest i32 and skipping any still in use, since pages clear "every timer"
+// by counting down from the ID of a new one.
+i32 WindowOrWorkerGlobalScopeMixin::allocate_timer_id()
+{
+    for (;;) {
+        auto id = m_next_timer_id;
+        m_next_timer_id = id == NumericLimits<i32>::max() ? 1 : id + 1;
+        if (!m_timers.contains(id) && !m_internal_timer_ids.contains(id))
+            return id;
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
 i32 WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout(u64 timeout, GC::Ref<GC::Function<void()>> completion_step)
 {
-    auto timer_key = m_timer_id_allocator.allocate();
+    auto timer_key = allocate_timer_id();
     m_internal_timer_ids.set(timer_key);
     run_internal_timer(timer_key, timeout, completion_step);
     return timer_key;
@@ -1193,7 +1194,7 @@ void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout,
         }
     } else {
         // 2. If timerKey is not given, then set it to a new unique non-numeric value.
-        timer_key = m_timer_id_allocator.allocate();
+        timer_key = allocate_timer_id();
     }
 
     // FIXME: 3. Let startTime be the current high resolution time given global.

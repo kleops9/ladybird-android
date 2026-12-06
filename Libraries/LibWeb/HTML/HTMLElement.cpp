@@ -130,6 +130,14 @@ FormAssociatedElement::RareData& HTMLElement::ensure_form_associated_rare_data()
     return ensure_html_element_rare_data();
 }
 
+// https://w3c.github.io/webdriver/#dfn-clear-algorithm
+// NB: libweb_rust runs the clear algorithm of a class that has one in Rust, or else the reset algorithm, which the
+//     class defines in either language, see Rust/src/html/form_controls.rs.
+void HTMLElement::clear_algorithm()
+{
+    DOM::RustFFI::rust_html_run_clear_algorithm(this);
+}
+
 HTMLElement::HTMLElement(DOM::VtableProbe probe)
     : Element(probe)
 {
@@ -475,10 +483,11 @@ int HTMLElement::offset_width() const
 {
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
     Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLElementOffsetWidth);
+    auto const* layout_node = const_cast<DOM::Document&>(document()).box_whose_committed_size_answers_read(*this, DOM::UpdateLayoutReason::HTMLElementOffsetWidth, read);
+    if (!layout_node)
+        layout_node = principal_layout_node(read);
 
     // 1. If the element does not have any associated box return zero and terminate this algorithm.
-    auto const* layout_node = principal_layout_node(read);
     if (!layout_node || !Painting::has_committed_box(*layout_node))
         return 0;
 
@@ -495,10 +504,11 @@ int HTMLElement::offset_height() const
 {
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
     Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLElementOffsetHeight);
+    auto const* layout_node = const_cast<DOM::Document&>(document()).box_whose_committed_size_answers_read(*this, DOM::UpdateLayoutReason::HTMLElementOffsetHeight, read);
+    if (!layout_node)
+        layout_node = principal_layout_node(read);
 
     // 1. If the element does not have any associated box return zero and terminate this algorithm.
-    auto const* layout_node = principal_layout_node(read);
     if (!layout_node || !Painting::has_committed_box(*layout_node))
         return 0;
 
@@ -518,10 +528,12 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
 
         void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(element); }
     };
-    GC::RootVector<PreviousReadWriteState> previous_read_write_states;
+    // OPTIMIZATION: Only a change of contenteditable needs the states, so no other change pays for the rooted vector.
+    Optional<GC::RootVector<PreviousReadWriteState>> previous_read_write_states;
     if (name == HTML::AttributeNames::contenteditable && old_value != value) {
+        previous_read_write_states.emplace();
         for_each_in_inclusive_subtree_of_type<DOM::Element>([&](DOM::Element& element) {
-            previous_read_write_states.append({ element, SelectorMatching::element_matches_state(element, CSS::PseudoClass::ReadWrite) });
+            previous_read_write_states->append({ element, SelectorMatching::element_matches_state(element, CSS::PseudoClass::ReadWrite) });
             return TraversalDecision::Continue;
         });
     }
@@ -533,8 +545,10 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
         m_content_editable_state = static_cast<ContentEditableState>(DOM::RustFFI::rust_html_content_editable_state(value.has_value() ? value->raw_identity() : 0));
         set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, m_content_editable_state != ContentEditableState::Inherit);
         recompute_editable_subtree_flags_and_repaint();
-        for (auto const& state : previous_read_write_states)
-            CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
+        if (previous_read_write_states.has_value()) {
+            for (auto const& state : *previous_read_write_states)
+                CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
+        }
     } else if (name == HTML::AttributeNames::inert) {
         // https://html.spec.whatwg.org/multipage/interaction.html#the-inert-attribute
         // The inert attribute is a boolean attribute that indicates, by its presence, that the element and all its flat tree descendants which don't otherwise escape inertness
@@ -652,7 +666,9 @@ void HTMLElement::inserted()
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
 
-    if (nearest_html_element_is_inert(parent_or_shadow_host_node()) && !has_attribute(HTML::AttributeNames::inert))
+    // OPTIMIZATION: An element is never a shadow root, so its parent is where the walk starts, without asking
+    //               parent_or_shadow_host_node().
+    if (nearest_html_element_is_inert(parent()) && !has_attribute(HTML::AttributeNames::inert))
         set_subtree_inertness(true);
 
     if (is_form_associated_element()) {

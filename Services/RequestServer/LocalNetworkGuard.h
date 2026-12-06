@@ -6,16 +6,13 @@
 
 #pragma once
 
-// Only include this header from .cpp files, see CURL.h.
-
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/String.h>
-#include <LibHTTP/NetworkIsolationKey.h>
 #include <LibURL/URL.h>
-#include <RequestServer/CURL.h>
 #include <RequestServer/HostLocation.h>
+#include <curl/curl.h>
 
 namespace RequestServer {
 
@@ -25,13 +22,19 @@ namespace RequestServer {
 // NB: This looks at the addresses that curl connects to, so it holds whatever the names in URLs resolve to.
 class LocalNetworkGuard : public RefCounted<LocalNetworkGuard> {
 public:
+    // What the guard needs of the network isolation key of a request.
+    struct IsolationKey {
+        String top_level_site;
+        bool is_cross_site_main_frame_navigation { false };
+    };
+
     // Pages of opaque origins have no network isolation key, and neither do some requests that pages only cause. Nothing
     // guards the browser's own requests, which have none either.
     enum class CausedBy : u8 {
         Page,
         Browser,
     };
-    static RefPtr<LocalNetworkGuard> create(URL::URL const&, Optional<HTTP::NetworkIsolationKey> const&, CausedBy);
+    static RefPtr<LocalNetworkGuard> create(URL::URL const&, Optional<IsolationKey> const&, CausedBy);
 
     // The host is the registrable domain of one that the user navigated to. Returns whether it was new. The UI process passes on the hosts that the other RequestServers of the session
     // reach, as the one that makes a navigation need not be the one that makes the requests of its document.
@@ -64,4 +67,16 @@ private:
     Access m_access { Access::Refused };
 };
 
+}
+
+// The guard as the service, which is in Rust, sees it (Rust/src/network_guards.rs). Strings are UTF-8.
+extern "C" {
+// Implemented by the service: the guard reached a host that the other RequestServers of the session should know of.
+void requestserver_service_did_reach_host(u8 const* host, size_t host_length, u8 location);
+
+// The guard of a request, or null if nothing guards it. The service releases it once no handle uses it.
+void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool caused_by_browser);
+void requestserver_local_network_guard_install(void* guard, CURL* handle);
+void requestserver_local_network_guard_release(void* guard);
+bool requestserver_local_network_guard_remember_host(u8 const* host, size_t host_length, u8 location);
 }

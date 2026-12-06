@@ -38,6 +38,7 @@ public:
     virtual ~OffscreenCanvas() override;
 
     JS::Object& relevant_global_object() const;
+    EnvironmentSettingsObject& relevant_settings_object() const;
 
     virtual GC::Ptr<Bindings::Wrappable> relevant_global_impl() const override { return m_global_object; }
 
@@ -84,7 +85,7 @@ public:
     };
     HasOrCreatedContext create_2d_context(CanvasRenderingContext2DSettings);
     template<typename ContextType>
-    JS::ThrowCompletionOr<HasOrCreatedContext> create_webgl_context(JS::Value options);
+    HasOrCreatedContext create_webgl_context(WebGL::ContextAttributes const&);
     OffscreenRenderingContext const& context() const { return m_context; }
 
 private:

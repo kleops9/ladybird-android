@@ -29,16 +29,16 @@ def cpp_construction_steps(
     includes: GeneratedIncludes,
     interface: Interface,
     constructor: Constructor,
+    arguments: str,
 ) -> List[str]:
     """The C++ steps of a constructor of an interface implemented in C++, which the Rust bindings run through the export
     of the interface once they have the prototype of the new object, in `prototype`, and the IDL values of the
-    arguments, in the variables named after the parameters. They create the object, wrap it in the current realm, give
-    the wrapper the prototype and return it, see rust_cpp_steps.write_cpp_steps_export()."""
+    arguments, in the variables named after the parameters, which `arguments` passes. They create the object, wrap it in
+    the current realm, give the wrapper the prototype and return it, see rust_cpp_steps.write_cpp_steps_export()."""
     includes.add("AK/Concepts.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
     includes.add("LibWeb/Bindings/WrapperWorld.h")
     lines = [static_utf16_fly_string("interface_name", interface.namespaced_name)]
-    arguments = ", ".join(idl_identifier_cpp_name(parameter) for parameter in constructor.parameters)
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     arguments_with_vm = f"vm{arguments_with_leading_comma}"
     event_constructor_timestamp_argument = ""
@@ -108,7 +108,7 @@ def cpp_construction_steps(
             "RealmFreeConstructor" not in constructor.extended_attributes,
         )
         lines.append(
-            f"auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {construct_impl_call}; }}));"
+            f"auto impl = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {construct_impl_call}; }}));"
         )
     else:
         lines.append(
@@ -116,7 +116,7 @@ def cpp_construction_steps(
                 return Web::Bindings::invoke_first_available_static<Implementation>(
 {constructor_call_list});
             }};
-            auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return construct_impl(); }}));"""
+            auto impl = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return construct_impl(); }}));"""
         )
     if is_event_interface:
         lines.extend(
@@ -128,13 +128,13 @@ def cpp_construction_steps(
         )
     lines.extend(
         [
-            "auto wrapper = wrap(host_defined_wrapper_world(realm), realm, impl);",
+            "auto* wrapper = web_bindings_wrap(&realm, impl.ptr());",
             "// 7. Set instance.[[Prototype]] to prototype.",
             f"TRY(set_prototype_from_new_target<{interface.prototype_class}>(realm, &prototype, interface_name, *wrapper));",
             f'// FIXME: Steps 8...11. of the "internally create a new object implementing the interface {interface.name}" algorithm',
             "//        (https://webidl.spec.whatwg.org/#js-platform-objects) are currently not handled, or are handled within",
             f"//        {fully_qualified_name_for_interface(interface)}::construct_impl().",
-            "return wrapper;",
+            "return JS::Value(wrapper);",
         ]
     )
     return lines
@@ -231,7 +231,7 @@ def write_html_constructor_steps(
         //     RustElementObjectHooks::is_payload_class() in DOM/ElementObjects.cpp.
         auto element = DOM::allocate_element<{fully_qualified_name_for_interface(interface)}>(window.associated_document(), DOM::QualifiedName {{ definition->local_name(), {{}}, Namespace::HTML }});
 
-        auto wrapper = wrap(host_defined_wrapper_world(realm), realm, element);
+        auto* wrapper = web_bindings_wrap(&realm, element.ptr());
 
         // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
         TRY(set_prototype_from_new_target<{interface.prototype_class}>(vm, new_target, interface_name, *wrapper));
@@ -274,10 +274,10 @@ def write_html_constructor_steps(
 
     // 14. Perform ? element.[[SetPrototypeOf]](prototype).
     GC::Ref<DOM::Element> actual_element = *last_entry.element;
-    auto wrapper = wrap(host_defined_wrapper_world(realm), realm, actual_element);
+    auto* wrapper = web_bindings_wrap(&realm, actual_element.ptr());
     remember_custom_element_definition_prototype(*definition, prototype.as_object());
     TRY(wrapper->internal_set_prototype_of(&prototype.as_object()));
-    TRY(set_prototype_of_cached_main_world_wrapper(actual_element, prototype.as_object()));
+    TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_of_main_world_wrapper(actual_element.ptr(), JS::HostABI::object_to_abi(&prototype.as_object()))));
 
     // 15. Replace the last entry in definition's construction stack with an already constructed marker.
     definition->replace_last_entry_in_construction_stack_with_already_constructed_marker();

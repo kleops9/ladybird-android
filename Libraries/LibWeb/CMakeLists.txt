@@ -9,14 +9,10 @@ set(SOURCES
     ARIA/AttributeNames.cpp
     ARIA/ReflectedElementsBindingsExports.cpp
     ARIA/Roles.cpp
-    Bindings/AudioConstructor.cpp
     Bindings/HostDefined.cpp
-    Bindings/ImageConstructor.cpp
     Bindings/InterfaceObject.cpp
     Bindings/Intrinsics.cpp
     Bindings/MainThreadVM.cpp
-    Bindings/NewGlobalObject.cpp
-    Bindings/OptionConstructor.cpp
     Bindings/PlatformObject.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
@@ -33,7 +29,6 @@ set(SOURCES
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/Directives/KeywordTrustedTypes.cpp
-    ContentSecurityPolicy/Directives/WebRTCIntegration.cpp
     ContentSecurityPolicy/SecurityPolicyViolationEvent.cpp
     ContentSecurityPolicy/Violation.cpp
     CookieStore/CookieStore.cpp
@@ -145,7 +140,6 @@ set(SOURCES
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
     CSS/VisualViewport.cpp
-    DOM/AbortController.cpp
     DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
@@ -284,7 +278,6 @@ set(SOURCES
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
-    HTML/AutocompleteElement.cpp
     HTML/Autofill.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
@@ -301,7 +294,6 @@ set(SOURCES
     HTML/CommandEvent.cpp
     HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
-    HTML/CrossOrigin/Reporting.cpp
     HTML/CustomElements/CustomElementDefinition.cpp
     HTML/CustomElements/CustomElementAlgorithms.cpp
     HTML/CustomElements/CustomElementName.cpp
@@ -319,7 +311,6 @@ set(SOURCES
     HTML/DragEvent.cpp
     HTML/ElementInternals.cpp
     HTML/ErrorEvent.cpp
-    HTML/ErrorInformation.cpp
     HTML/EventHandler.cpp
     HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
@@ -406,7 +397,6 @@ set(SOURCES
     HTML/PopStateEvent.cpp
     HTML/PotentialCORSRequest.cpp
     HTML/PreloadEntry.cpp
-    HTML/PromiseRejectionEvent.cpp
     HTML/RadioNodeList.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
@@ -418,7 +408,6 @@ set(SOURCES
     HTML/Scripting/DevToolsLoggedObjects.cpp
     HTML/Scripting/DevToolsObjectTable.cpp
     HTML/Scripting/Environments.cpp
-    HTML/Scripting/ExceptionReporter.cpp
     HTML/Scripting/FetchClient.cpp
     HTML/Scripting/Fetching.cpp
     HTML/Scripting/ImportMap.cpp
@@ -579,8 +568,6 @@ set(SOURCES
     StorageAPI/StorageKey.cpp
     StorageAPI/StorageManager.cpp
     Streams/ReadableStream.cpp
-    Streams/TransformStream.cpp
-    Streams/WritableStream.cpp
     SVG/AttributeNames.cpp
     SVG/AttributeParsing.cpp
     SVG/Path.cpp
@@ -718,10 +705,8 @@ set(SOURCES
     WebDriver/UserPrompt.cpp
     WebGL/WebGLRenderingContextBase.cpp
     WebIDL/AbstractOperations.cpp
-    WebIDL/Buffers.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
-    WebIDL/ObservableArray.cpp
     WebIDL/Promise.cpp
     WebIDL/QuotaExceededError.cpp
     WebRTC/RTCCertificate.cpp

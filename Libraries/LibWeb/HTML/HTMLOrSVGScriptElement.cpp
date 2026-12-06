@@ -211,7 +211,7 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
         return false;
     case Step::CreateImportMapParseResult: {
         // 1. Let result be the result of creating an import map parse result given source text and base URL.
-        auto result = ImportMapParseResult::parse(HTML::relevant_realm(element), self.m_script_text.utf16_view(), element.document().base_url());
+        auto result = ImportMapParseResult::parse(HTML::relevant_settings_object(element), self.m_script_text, element.document().base_url());
 
         // 2. Mark as ready el given result.
         self.mark_as_ready(Result(move(result)));
@@ -278,7 +278,7 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
         VERIFY(as<DOM::Document>(*other).current_script() == nullptr);
 
         // 2. Run the module script given by el's result.
-        (void)as<ModuleScript>(*self.m_result.get<GC::Ref<Script>>()).run();
+        as<ModuleScript>(*self.m_result.get<GC::Ref<Script>>()).run();
         return false;
     case Step::RegisterImportMap: {
         HTML::TemporaryExecutionContext execution_context { as<DOM::Document>(*other).relevant_settings_object() };
@@ -369,7 +369,7 @@ bool HTMLOrSVGScriptElement::fetch_external_script()
     // -> "classic"
     if (script_type() == ScriptType::Classic) {
         // Fetch a classic script given url, settings object, options, classic script CORS setting, encoding, and onComplete.
-        fetch_classic_script(relevant_realm(element), *url, settings_object, move(options), classic_script_cors_setting, encoding.release_value(), on_complete);
+        fetch_classic_script(*url, settings_object, move(options), classic_script_cors_setting, encoding.release_value(), on_complete);
     }
     // -> "module"
     else if (script_type() == ScriptType::Module) {
@@ -392,7 +392,7 @@ bool HTMLOrSVGScriptElement::fetch_external_script()
         });
 
         // Fetch an external module script graph given url, settings object, options, and onComplete.
-        fetch_external_module_script_graph(HTML::relevant_realm(element), *url, settings_object, options, on_complete);
+        fetch_external_module_script_graph(*url, settings_object, options, on_complete);
     }
     return true;
 }
@@ -430,7 +430,7 @@ void HTMLOrSVGScriptElement::fetch_inline_module_script()
     });
 
     // 3. Fetch an inline module script graph, given source text, base URL, settings object, options, and with the following steps given result:
-    HTML::fetch_inline_module_script_graph(HTML::relevant_realm(element), element.document().url().to_byte_string(), m_script_text.utf16_view(), element.document().base_url(), element.document().relevant_settings_object(), options, m_source_line_number, steps);
+    HTML::fetch_inline_module_script_graph(element.document().url().to_byte_string(), m_script_text.utf16_view(), element.document().base_url(), element.document().relevant_settings_object(), options, m_source_line_number, steps);
 }
 
 void HTMLOrSVGScriptElement::set_script_text_from_parser()

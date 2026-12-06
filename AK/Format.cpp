@@ -21,7 +21,6 @@
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -39,6 +38,8 @@
 
 #if defined(AK_OS_WINDOWS)
 #    include <AK/Windows.h>
+#else
+#    include <pthread.h>
 #endif
 
 #if defined(AK_OS_FREEBSD)
@@ -253,11 +254,16 @@ ErrorOr<void> FormatBuilder::put_padding(char fill, size_t amount)
 }
 ErrorOr<void> FormatBuilder::put_literal(StringView value)
 {
+    size_t run_start = 0;
     for (size_t i = 0; i < value.length(); ++i) {
-        TRY(append(value[i]));
-        if (value[i] == '{' || value[i] == '}')
+        if (value[i] == '{' || value[i] == '}') {
+            TRY(append(value.substring_view(run_start, i + 1 - run_start)));
             ++i;
+            run_start = i + 1;
+        }
     }
+    if (run_start < value.length())
+        TRY(append(value.substring_view(run_start)));
     return {};
 }
 
@@ -1145,6 +1151,22 @@ static int initialize_console_settings()
 
 static int dummy = initialize_console_settings();
 
+static int get_current_thread_description(char* name, size_t size)
+{
+    PWSTR description = nullptr;
+    if (FAILED(GetThreadDescription(GetCurrentThread(), &description)))
+        return -1;
+    ScopeGuard free_description = [&] { LocalFree(description); };
+
+    char buffer[64];
+    auto description_length = static_cast<int>(min(wcslen(description), size - 1));
+    auto length = WideCharToMultiByte(CP_UTF8, 0, description, description_length, buffer, sizeof(buffer), nullptr, nullptr);
+    auto name_length = min(static_cast<size_t>(max(length, 0)), size - 1);
+    memcpy(name, buffer, name_length);
+    name[name_length] = '\0';
+    return 0;
+}
+
 #endif
 
 void vdbg(StringView fmtstr, TypeErasedFormatParams& params, bool newline)
@@ -1169,7 +1191,11 @@ void vdbg(StringView fmtstr, TypeErasedFormatParams& params, bool newline)
 
             if (thread_id.is_valid() && thread_id != s_main_thread_id) {
                 char thread_name[16];
+#if defined(AK_OS_WINDOWS)
+                auto thread_name_result = get_current_thread_description(thread_name, sizeof(thread_name));
+#else
                 auto thread_name_result = pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+#endif
                 if (thread_name_result == 0 && strlen(thread_name) > 0)
                     builder.appendff(" {}", thread_name);
                 else

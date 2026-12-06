@@ -131,6 +131,21 @@ GC::Ref<Element> create_element_internal(Document& document, Interface interface
     return element;
 }
 
+HTMLElementInterface html_element_interface_for(Utf16FlyString const& local_name)
+{
+    auto qualified_name = QualifiedName { local_name, {}, Namespace::HTML };
+    auto class_id = RustFFI::rust_dom_html_element_interface(qualified_name.identity());
+    return { move(qualified_name), class_id };
+}
+
+GC::Ref<Element> create_uncustomized_html_element(Document& document, HTMLElementInterface const& interface, GC::Ptr<HTML::CustomElementRegistry> registry)
+{
+    auto element = create_element_of_class(interface.class_id, document, interface.qualified_name);
+    element->set_custom_element_registry(registry);
+    element->set_custom_element_state(CustomElementState::Uncustomized);
+    return element;
+}
+
 // https://dom.spec.whatwg.org/#concept-create-element
 WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Document& document, Utf16FlyString local_name, Optional<Utf16FlyString> namespace_, Optional<Utf16FlyString> prefix, Optional<Utf16FlyString> is_value, bool synchronous_custom_elements_flag, Variant<GC::Ptr<HTML::CustomElementRegistry>, Default> initial_registry)
 {
@@ -249,6 +264,34 @@ WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Document& document, Utf16Fl
 
     // 7. Return result.
     return GC::Ref { *result };
+}
+
+// NB: The elements that the legacy factory functions of HTML create, for Libraries/LibWeb/Bindings/Rust/src/html.
+enum class LegacyFactoryFunctionElement : u8 {
+    Audio,
+    Image,
+    Option,
+};
+
+extern "C" WEB_API Element* web_dom_create_element_for_legacy_factory_function(Document&, LegacyFactoryFunctionElement);
+
+// Creates an element given the document, the local name of the element, and the HTML namespace.
+// NB: Without an is value and with the synchronous custom elements flag unset, creating an element whose local name is
+//     not a valid custom element name cannot throw.
+Element* web_dom_create_element_for_legacy_factory_function(Document& document, LegacyFactoryFunctionElement element)
+{
+    auto local_name = [&] {
+        switch (element) {
+        case LegacyFactoryFunctionElement::Audio:
+            return HTML::TagNames::audio;
+        case LegacyFactoryFunctionElement::Image:
+            return HTML::TagNames::img;
+        case LegacyFactoryFunctionElement::Option:
+            return HTML::TagNames::option;
+        }
+        VERIFY_NOT_REACHED();
+    }();
+    return MUST(create_element(document, local_name, Namespace::HTML)).ptr();
 }
 
 }

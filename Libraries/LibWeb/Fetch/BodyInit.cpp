@@ -7,7 +7,6 @@
 
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/Completion.h>
-#include <LibJS/Runtime/TypedArray.h>
 #include <LibWeb/DOMURL/URLSearchParams.h>
 #include <LibWeb/Fetch/BodyInit.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -16,7 +15,6 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/Buffers.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/XHR/FormData.h>
 
@@ -63,7 +61,7 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
     // 4. Otherwise, set stream to a new ReadableStream object, and set up stream with byte reading support.
     else {
         stream = Streams::ReadableStream::create(realm);
-        stream->set_up_with_byte_reading_support(realm);
+        stream->set_up_with_byte_reading_support();
     }
 
     // 5. Assert: stream is a ReadableStream object.
@@ -101,11 +99,6 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
         [&](Core::ImmutableBytes const& bytes) -> WebIDL::ExceptionOr<void> {
             // Set source to object.
             source = bytes;
-            return {};
-        },
-        [&](WebIDL::BufferSourceVariant buffer_source) -> WebIDL::ExceptionOr<void> {
-            // Set source to a copy of the bytes held by object.
-            source = Core::ImmutableBytes::adopt(MUST(WebIDL::get_buffer_source_copy(buffer_source)));
             return {};
         },
         [&](GC::Ref<XHR::FormData> form_data) -> WebIDL::ExceptionOr<void> {
@@ -175,10 +168,7 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
         // Whenever one or more bytes are available and stream is not errored, enqueue the result of creating a
         // Uint8Array from the available bytes into stream.
         if (!bytes.is_empty() && !stream->is_errored()) {
-            auto array_buffer = JS::ArrayBuffer::create(realm, move(bytes));
-            auto chunk = JS::Uint8Array::create(realm, array_buffer->byte_length(), *array_buffer);
-
-            stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
+            stream->enqueue_bytes(bytes).release_value_but_fixme_should_propagate_errors();
         }
 
         // When running action is done, close stream.
@@ -208,7 +198,9 @@ BodyInitOrReadableBytes body_init_from_abi(BodyInitABI const& object)
     case BodyInitABI::Kind::ReadableStream:
         return GC::Ref { *static_cast<Streams::ReadableStream*>(object.cell) };
     case BodyInitABI::Kind::BufferSource:
-        return WebIDL::BufferSource::from_object(*static_cast<JS::Object*>(object.cell)).downcast<BodyInitOrReadableBytes>();
+        // NB: This is the step of extracting a BufferSource: "Set source to a copy of the bytes held by object." Each
+        //     caller extracts the body right away, before any script can change the bytes.
+        return Core::ImmutableBytes::adopt(MUST(WebIDL::get_buffer_source_copy(object.cell)));
     }
     VERIFY_NOT_REACHED();
 }

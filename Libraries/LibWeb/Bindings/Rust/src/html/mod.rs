@@ -16,6 +16,8 @@ pub(crate) mod predefined_color_space;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
 #[cfg(not(test))]
+pub(crate) mod async_wait_hooks;
+#[cfg(not(test))]
 pub(crate) mod audio_track;
 #[cfg(not(test))]
 pub(crate) mod audio_track_list;
@@ -72,6 +74,10 @@ pub(crate) mod close_watcher;
 #[cfg(not(test))]
 pub(crate) mod command_event;
 #[cfg(not(test))]
+pub(crate) mod console_input_completion;
+#[cfg(not(test))]
+pub(crate) mod cross_origin;
+#[cfg(not(test))]
 pub(crate) mod custom_element_algorithms;
 #[cfg(not(test))]
 pub(crate) mod custom_element_reactions;
@@ -88,6 +94,10 @@ pub(crate) mod data_transfer_item_list;
 #[cfg(not(test))]
 pub(crate) mod dedicated_worker_global_scope;
 #[cfg(not(test))]
+pub(crate) mod devtools_object_table;
+#[cfg(not(test))]
+pub(crate) mod diagnostic_hooks;
+#[cfg(not(test))]
 pub(crate) mod dom_parser;
 #[cfg(not(test))]
 pub(crate) mod dom_string_list;
@@ -100,13 +110,19 @@ pub(crate) mod drag_event;
 #[cfg(not(test))]
 pub(crate) mod element_internals;
 #[cfg(not(test))]
+pub(crate) mod environments;
+#[cfg(not(test))]
 pub(crate) mod error_event;
 #[cfg(not(test))]
 pub(crate) mod event_source;
 #[cfg(not(test))]
+pub(crate) mod exception_reporting;
+#[cfg(not(test))]
 pub(crate) mod exports;
 #[cfg(not(test))]
 pub(crate) mod external;
+#[cfg(not(test))]
+pub(crate) mod finalization_registry_cleanup;
 #[cfg(not(test))]
 pub(crate) mod form_associated_element;
 #[cfg(not(test))]
@@ -120,11 +136,15 @@ pub(crate) mod hash_change_event;
 #[cfg(not(test))]
 pub(crate) mod history;
 #[cfg(not(test))]
+pub(crate) mod host_hooks;
+#[cfg(not(test))]
 pub(crate) mod html_all_collection;
 #[cfg(not(test))]
 pub(crate) mod html_anchor_element;
 #[cfg(not(test))]
 pub(crate) mod html_area_element;
+#[cfg(not(test))]
+pub(crate) mod html_audio_element;
 #[cfg(not(test))]
 pub(crate) mod html_base_element;
 #[cfg(not(test))]
@@ -146,6 +166,8 @@ pub(crate) mod html_frame_element;
 #[cfg(not(test))]
 pub(crate) mod html_iframe_element;
 #[cfg(not(test))]
+pub(crate) mod html_image_element;
+#[cfg(not(test))]
 pub(crate) mod html_input_element;
 #[cfg(not(test))]
 pub(crate) mod html_label_element;
@@ -155,6 +177,8 @@ pub(crate) mod html_legend_element;
 pub(crate) mod html_link_element;
 #[cfg(not(test))]
 pub(crate) mod html_map_element;
+#[cfg(not(test))]
+pub(crate) mod html_marquee_element;
 #[cfg(not(test))]
 pub(crate) mod html_media_element;
 #[cfg(not(test))]
@@ -206,7 +230,13 @@ pub(crate) mod image_bitmap_rendering_context;
 #[cfg(not(test))]
 pub(crate) mod image_data;
 #[cfg(not(test))]
+pub(crate) mod import_map;
+#[cfg(not(test))]
+pub(crate) mod import_meta;
+#[cfg(not(test))]
 pub(crate) mod location;
+#[cfg(not(test))]
+pub(crate) mod location_internal_methods;
 #[cfg(not(test))]
 pub(crate) mod media_error;
 #[cfg(not(test))]
@@ -218,9 +248,13 @@ pub(crate) mod message_event;
 #[cfg(not(test))]
 pub(crate) mod message_port;
 #[cfg(not(test))]
+pub(crate) mod microtask_queue;
+#[cfg(not(test))]
 pub(crate) mod mime_type;
 #[cfg(not(test))]
 pub(crate) mod mime_type_array;
+#[cfg(not(test))]
+pub(crate) mod module_loading;
 #[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
@@ -272,7 +306,11 @@ pub(crate) mod port_channel;
 #[cfg(not(test))]
 pub(crate) mod promise_rejection_event;
 #[cfg(not(test))]
+pub(crate) mod promise_rejection_tracking;
+#[cfg(not(test))]
 pub(crate) mod radio_node_list;
+#[cfg(not(test))]
+pub(crate) mod running_scripts;
 #[cfg(not(test))]
 pub(crate) mod sanitizer;
 #[cfg(not(test))]
@@ -327,6 +365,8 @@ pub(crate) mod visibility_state_entry;
 pub(crate) mod window;
 #[cfg(not(test))]
 pub(crate) mod window_or_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod window_proxy;
 #[cfg(not(test))]
 pub(crate) mod worker;
 #[cfg(not(test))]

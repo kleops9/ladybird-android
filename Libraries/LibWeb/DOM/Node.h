@@ -63,11 +63,6 @@ enum class ShouldComputeRole {
     Yes,
 };
 
-enum class RootNodeComposed {
-    No,
-    Yes,
-};
-
 #define ENUMERATE_SET_NEEDS_LAYOUT_REASONS(X)         \
     X(CharacterDataReplaceData)                       \
     X(DefaultPreferredSizeAttributeChange)            \
@@ -169,6 +164,23 @@ void store_hook_exception(RustFFI::HookException&, WebIDL::Exception);
 // Takes the exception out of the slot, which holds one.
 WEB_API WebIDL::Exception take_hook_exception(RustFFI::HookException&);
 
+// Whether the steps of a DOM algorithm completed normally. Otherwise, puts what they threw into the slot, for the Rust
+// bindings to throw in the current realm.
+template<typename T>
+bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>& result)
+{
+    if (!result.is_exception())
+        return true;
+    store_hook_exception(exception, result.release_error());
+    return false;
+}
+
+template<typename T>
+bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>&& result)
+{
+    return completed_normally(exception, result);
+}
+
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
     WEB_WRAPPABLE(Node, EventTarget);
@@ -207,7 +219,6 @@ public:
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
     bool is_svg_svg_element() const { return fast_is<SVG::SVGSVGElement>(); }
     bool is_svg_a_element() const { return fast_is<SVG::SVGAElement>(); }
-    bool is_svg_foreign_object_element() const { return fast_is<SVG::SVGForeignObjectElement>(); }
     bool is_svg_gradient_element() const { return fast_is<SVG::SVGGradientElement>(); }
     bool is_svg_pattern_element() const { return fast_is<SVG::SVGPatternElement>(); }
     bool is_svg_clip_path_element() const { return fast_is<SVG::SVGClipPathElement>(); }
@@ -248,8 +259,6 @@ public:
     bool is_html_script_element() const { return fast_is<HTML::HTMLScriptElement>(); }
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
     bool is_html_template_element() const { return fast_is<HTML::HTMLTemplateElement>(); }
-    bool is_html_details_element() const { return fast_is<HTML::HTMLDetailsElement>(); }
-    bool is_html_slot_element() const { return fast_is<HTML::HTMLSlotElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
     bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
     bool is_html_frameset_element() const { return fast_is<HTML::HTMLFrameSetElement>(); }
@@ -274,13 +283,6 @@ public:
     void insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers = false);
     void parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child);
     void parser_append_child(GC::Ref<Node> node) { parser_insert_before(node, nullptr); }
-    // Links a node the parser has just created into a new subtree that is not yet in any tree. The caller must
-    // insert the subtree's root, which runs the insertion steps for every node of the subtree.
-    void parser_append_child_without_insertion_steps(GC::Ref<Node> node)
-    {
-        VERIFY(!is_connected() && &node->document() == &document());
-        append_child_impl(node);
-    }
     void remove(bool suppress_observers = false);
     void remove_all_children(bool suppress_observers = false);
 
@@ -452,8 +454,6 @@ public:
     // while the StyleNodeIDs they are found through are still current.
     void detach_remaining_layout_nodes_for_removal();
 
-    virtual bool is_child_allowed(Node const&) const { return true; }
-
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
     [[nodiscard]] bool needs_layout_tree_update() const;
@@ -531,8 +531,6 @@ public:
     void string_replace_all(Utf16View);
     void string_replace_all(Utf16String);
 
-    GC::Ref<Node> get_root_node(RootNodeComposed = RootNodeComposed::No);
-
     bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
@@ -551,17 +549,6 @@ public:
     template<typename Callback>
     TraversalDecision for_each_shadow_including_descendant(Callback);
 
-    template<typename U, typename Callback>
-    WebIDL::ExceptionOr<void> for_each_child_of_type_fallible(Callback callback)
-    {
-        for (auto* node = first_child(); node; node = node->next_sibling()) {
-            if (auto* maybe_node_of_type = as_if<U>(node)) {
-                if (TRY(callback(*maybe_node_of_type)) == IterationDecision::Break)
-                    return {};
-            }
-        }
-        return {};
-    }
     template<typename U>
     U const* first_flat_tree_ancestor_of_type() const
     {
@@ -700,7 +687,6 @@ private:
     bool schedule_list_item_renumber_for_removal();
     void report_removal_to_style_engine(Node& parent);
     void update_layout_tree_for_removal(Node& parent);
-    void append_child_impl(GC::Ref<Node>);
 
     void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
     void after_move_link(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
@@ -809,7 +795,7 @@ struct CellConstructionHook<T> {
         if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
             steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
         if constexpr (IsBaseOf<HTML::HTMLElement, T>) {
-            if (!IsSame<decltype(&T::reset_algorithm), void (HTML::FormAssociatedElement::*)()>)
+            if (!IsSame<decltype(&T::reset_algorithm), void (HTML::HTMLElement::*)()>)
                 steps |= NODE_CLASS_HAS_RESET_ALGORITHM;
         }
         return steps;

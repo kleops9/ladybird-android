@@ -19,8 +19,7 @@ use ak::Utf16String;
 use libjs_rust::api::DeferGc;
 use libjs_rust::api::{ArrayBuffer, EmbedderClass, EmbedderValue, detach_array_buffer};
 use libjs_rust::api::{
-    EmbedderCell, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, Object, Realm, ThrowCompletionOr, Trace, Value, Visitor,
-    Vm,
+    EmbedderCell, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm,
 };
 use libweb_rust::web_audio::control_message::ControlMessage;
 use libweb_rust::web_audio::control_message_queue::ControlMessageQueue;
@@ -69,6 +68,7 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::EmptyDictionary;
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, Wrapped, cell_into_abi};
@@ -76,6 +76,7 @@ use crate::bindings::promise::{WebIdlPromise, pending_steps, run_pending_steps};
 use crate::bindings::promise::{create_promise, exception_value, promise_realm, reject_promise, resolve_promise};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
+use crate::html::exception_reporting::report_the_exception;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudioContextState {
@@ -177,11 +178,10 @@ unsafe extern "C" {
         source: *mut c_void,
         global: *mut c_void,
         cell: *mut c_void,
-        invoke: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        invoke: unsafe extern "C" fn(*mut c_void),
     );
     fn web_audio_context_observe_document(global: *mut c_void, cell: *mut c_void) -> *mut c_void;
-    fn web_audio_context_global_realm(global: *mut c_void) -> *mut c_void;
-    fn web_audio_context_global_wrapper(global: *mut c_void) -> *mut c_void;
+    fn web_audio_context_global_settings_object(global: *mut c_void) -> *mut c_void;
     fn web_audio_context_document_is_fully_active(global: *mut c_void) -> bool;
     fn web_audio_context_navigable_is_destroyed(global: *mut c_void) -> bool;
     fn web_audio_context_get_worklet(cell: *mut c_void) -> *mut c_void;
@@ -249,17 +249,13 @@ impl BaseAudioContext {
     }
 
     pub(crate) fn realm(&self) -> Gc<Realm> {
+        // SAFETY: The global object is live, and LibWeb returns its live relevant settings object.
         unsafe {
-            Gc::from_non_null(NonNull::new(web_audio_context_global_realm(self.global_object.as_ptr()).cast()).unwrap())
+            CppEnvironmentSettingsObject::from_raw(web_audio_context_global_settings_object(
+                self.global_object.as_ptr(),
+            ))
         }
-    }
-
-    pub(crate) fn global(&self) -> Gc<Object> {
-        unsafe {
-            Gc::from_non_null(
-                NonNull::new(web_audio_context_global_wrapper(self.global_object.as_ptr()).cast()).unwrap(),
-            )
-        }
+        .realm()
     }
 
     pub(crate) fn document_is_fully_active(&self) -> bool {
@@ -757,11 +753,6 @@ pub(crate) extern "C" fn web_rust_audio_context_global(cell: &InterfaceCell) -> 
     AnyBaseAudioContext::from_abi(cell).global_object.as_ptr()
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_rust_audio_context_global_wrapper(cell: &InterfaceCell) -> *mut c_void {
-    AnyBaseAudioContext::from_abi(cell).global().as_ptr().cast()
-}
-
 // Called when the associated document is destroyed or otherwise stops being fully active, so rendering resources
 // can be released.
 #[unsafe(no_mangle)]
@@ -820,7 +811,6 @@ unsafe extern "C" {
         sample_rate: *mut u32,
     );
     fn web_audio_context_decoded_channel(decoded: *mut c_void, channel: u32, samples: *mut ak::Span<'_, f32>);
-    fn web_audio_context_report_exception(realm: *mut c_void, error: u64);
 }
 
 impl BaseAudioContext {
@@ -849,9 +839,7 @@ impl BaseAudioContext {
                 });
                 self.queue_a_media_element_task(vm, state, |vm, state| {
                     if let Err(error) = state.callback.invoke(vm, None, &[state.error]) {
-                        unsafe {
-                            web_audio_context_report_exception(state.realm.as_ptr().cast(), error.value().to_raw());
-                        };
+                        report_the_exception(vm, error.value(), state.realm);
                     }
                 });
             }
@@ -931,7 +919,7 @@ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
                 }
                 if let Some(callback) = &operation.error_callback {
                     if let Err(error) = callback.invoke(vm, None, &[error]) {
-                        unsafe { web_audio_context_report_exception(realm.as_ptr().cast(), error.value().to_raw()) };
+                        report_the_exception(vm, error.value(), realm);
                     }
                 }
             });
@@ -939,7 +927,8 @@ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn web_rust_audio_context_decoded(vm: &Vm, operation: *mut c_void, decoded: *mut c_void) {
+pub(crate) unsafe extern "C" fn web_rust_audio_context_decoded(operation: *mut c_void, decoded: *mut c_void) {
+    let vm = Vm::of_this_thread();
     let operation: Gc<EmbedderCell<DecodingOperation>> =
         unsafe { Gc::from_non_null(NonNull::new(operation.cast()).unwrap()) };
     let Some(decoded) = NonNull::new(decoded) else {
@@ -1002,7 +991,7 @@ pub(crate) unsafe extern "C" fn web_rust_audio_context_decoded(vm: &Vm, operatio
                 }
                 if let Some(callback) = &operation.success_callback {
                     if let Err(error) = callback.invoke(vm, None, &[value]) {
-                        unsafe { web_audio_context_report_exception(realm.as_ptr().cast(), error.value().to_raw()) };
+                        report_the_exception(vm, error.value(), realm);
                     }
                 }
             });

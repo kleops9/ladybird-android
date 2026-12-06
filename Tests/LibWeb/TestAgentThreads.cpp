@@ -9,6 +9,7 @@
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/System.h>
 #include <LibFetch/Fetch/Engine/EngineCommand.h>
 #include <LibFetch/Fetch/Engine/EngineCommandSink.h>
 #include <LibFetch/Fetch/Engine/InlineFetchExecutor.h>
@@ -560,7 +561,7 @@ public:
     void shut_down()
     {
         m_global_scope->clear_map_of_active_timers();
-        Web::HTML::MessagePort::disentangle_ports_of_realm(Web::HTML::relevant_realm(*m_global_scope));
+        Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_global_scope));
         m_global_scope->owner_set().clear();
         Web::FileAPI::remove_entries_of_environment(*m_settings, *m_page);
 
@@ -667,7 +668,11 @@ TEST_CASE(an_agent_keeps_working_after_another_shut_down)
     Atomic<bool> first_is_down { false };
     auto wait_for = [](Atomic<bool>& flag) {
         while (!flag.load())
+#if defined(AK_OS_WINDOWS)
+            (void)Core::System::sleep_ms(0);
+#else
             sched_yield();
+#endif
     };
 
     run_on_agent_threads(2, [&](size_t index) {

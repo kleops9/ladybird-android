@@ -83,11 +83,11 @@ struct GetHTMLOptions;
 struct SetHTMLOptions;
 struct SetHTMLUnsafeOptions;
 WEB_API void set_prototype_from_custom_element_definition_if_needed(DOM::Element&, JS::HostObject& wrapper);
-WEB_API JS::Value element(JS::Realm&, GC::Ref<DOM::Element>);
-WEB_API DOM::Element* element_from_value(JS::Value);
-WEB_API GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
-WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&, GC::Ptr<JS::Array>);
-WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array>, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const&);
+// NB: The frozen arrays of the reflected FrozenArray<Element>? attributes are created by the Rust bindings, see
+//     Bindings/Rust/src/bindings/reflection.rs. C++ keeps them as the foreign cells they are.
+WEB_API GC::Ptr<GC::ForeignCell> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
+WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&, GC::Ptr<GC::ForeignCell>);
+WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell>, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const&);
 WEB_API WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element&);
 WEB_API WebIDL::ExceptionOr<void> set_inner_html(DOM::Element&, TrustedTypes::TrustedHTMLOrString const&);
 WEB_API WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> outer_html(DOM::Element&);
@@ -184,14 +184,11 @@ class WEB_API AK_COMPACT_EMPTY_BASES Element
     : public ParentNode
     , public ChildNode<Element>
     , public NonDocumentTypeChildNode<Element>
-    , public SlottableMixin
     , public ARIA::ARIAMixin
     , public Animations::Animatable {
     WEB_WRAPPABLE(Element, ParentNode);
 
 public:
-    virtual Node& slottable_as_node() override { return *this; }
-
     Utf16FlyString const& qualified_name() const { return m_element_core.qualified_name.as_string(); }
     QualifiedName::Impl const* qualified_name_identity() const { return m_element_core.qualified_name.identity(); }
     Utf16FlyString const& html_uppercased_qualified_name() const;
@@ -590,8 +587,7 @@ public:
     GC::Ptr<ShadowRoot const> shadow_root() const { return m_element_core.shadow_root; }
 
     // https://dom.spec.whatwg.org/#slotable-assigned-slot, which the element keeps in its core.
-    // NB: This hides SlottableMixin::assigned_slot_internal(), which has to find the core first. It is defined in
-    //     HTML/HTMLSlotElement.h.
+    // NB: It is defined in HTML/HTMLSlotElementInlines.h.
     inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
     Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
     void set_assigned_slot_in_core(Badge<SlottableMixin>, Element* slot) { m_element_core.assigned_slot = slot; }
@@ -603,7 +599,7 @@ public:
     // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
     // pseudo-element's own animations sample.
     [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
-    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const { return m_published_presentational_hint_properties.capacity() * sizeof(CSS::PresentationalHint); }
+    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const;
 
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
@@ -728,20 +724,26 @@ public:
     void scroll_into_view(ScrollIntoViewOptions const&, GC::Ptr<WebIDL::Promise>, ScrollIntoViewMode = ScrollIntoViewMode::Always);
 
     // https://www.w3.org/TR/wai-aria-1.2/#ARIAMixin
-#define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute)      \
-    virtual Optional<Utf16String> name() const override; \
-    virtual void set_##name(Optional<Utf16String> const& value) override;
+#define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute) \
+    Optional<Utf16String> name() const;             \
+    void set_##name(Optional<Utf16String> const& value);
     ENUMERATE_ARIA_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
-    virtual bool exclude_from_accessibility_tree() const override;
+    // https://www.w3.org/TR/html-aria/#docconformance
+    virtual Optional<ARIA::Role> default_role() const { return {}; }
+
+    // The value of the default ARIA state or property semantics for the given state or property, if the host language
+    // defines one.
+    virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const { return {}; }
+
+    // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
+    bool exclude_from_accessibility_tree() const;
     bool has_display_contents() const;
     bool is_aria_hidden() const;
 
-    virtual bool include_in_accessibility_tree() const override;
-
-    virtual Element& to_element() override { return *this; }
-    virtual Element const& to_element() const override { return *this; }
+    // https://www.w3.org/TR/wai-aria-1.2/#tree_inclusion
+    bool include_in_accessibility_tree() const;
 
     bool is_hidden(Layout::BegunRead const& read) const;
     bool has_hidden_ancestor(Layout::BegunRead const& read) const;
@@ -971,7 +973,7 @@ protected:
     virtual void finalize() override;
     virtual size_t external_memory_size() const override;
 
-    virtual bool id_reference_exists(Utf16View) const override;
+    bool id_reference_exists(Utf16View) const;
 
     CustomElementState custom_element_state() const { return m_custom_element_state; }
     GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
@@ -1000,12 +1002,13 @@ private:
     using PseudoElementData = HashMap<CSS::PseudoElement, GC::Ref<PseudoElement>>;
 
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
-    virtual SlottableMixin::RareData* slottable_rare_data() override;
-    virtual SlottableMixin::RareData const* slottable_rare_data() const override;
-    virtual SlottableMixin::RareData& ensure_slottable_rare_data() override;
-    virtual ARIA::ARIAMixin::RareData* aria_rare_data() override;
-    virtual ARIA::ARIAMixin::RareData const* aria_rare_data() const override;
-    virtual ARIA::ARIAMixin::RareData& ensure_aria_rare_data() override;
+    friend class SlottableMixin;
+    SlottableMixin::RareData* slottable_rare_data();
+    SlottableMixin::RareData& ensure_slottable_rare_data();
+    friend class ARIA::ARIAMixin;
+    ARIA::ARIAMixin::RareData* aria_rare_data();
+    ARIA::ARIAMixin::RareData const* aria_rare_data() const;
+    ARIA::ARIAMixin::RareData& ensure_aria_rare_data();
     RareData& ensure_element_rare_data() const;
     RareData* element_rare_data();
     RareData const* element_rare_data() const;
@@ -1036,7 +1039,6 @@ private:
     CSS::InstalledStyle m_installed_style;
     u64 m_animation_style_generation { 0 };
     u64 m_animation_subtree_style_generation { 0 };
-    Vector<CSS::PresentationalHint> m_published_presentational_hint_properties;
 
     void register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element);
     SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;

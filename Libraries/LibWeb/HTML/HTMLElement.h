@@ -35,7 +35,7 @@ enum class ContentEditableState : u8 {
 
 // NB: libweb_rust defines, allocates and destroys every element whose class is HTMLElement, see
 //     Rust/src/dom/element_objects.rs. Its subclasses with members of their own C++ allocates.
-class WEB_API HTMLElement
+class WEB_API AK_COMPACT_EMPTY_BASES HTMLElement
     : public DOM::Element
     , public HTML::GlobalEventHandlers
     , public HTML::HTMLOrSVGOrMathMLElement<HTMLElement>
@@ -113,6 +113,23 @@ public:
     // Has the painted output of this form-associated element follow its disabled state, which may have changed.
     void disabled_state_may_have_changed();
 
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
+    // NB: libweb_rust works out the value of the elements of a class whose C++ class does not override these, see
+    //     form_value in Rust/src/dom/element_steps.rs.
+    virtual Utf16String form_value() const { return optional_value_from_rust().value_or({}); }
+    virtual Optional<Utf16String> optional_value() const { return optional_value_from_rust(); }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
+    // NB: libweb_rust invokes the reset algorithm of an element, and calls this only for an element whose class
+    //     overrides it, see Rust/src/html/form_controls.rs.
+    virtual void reset_algorithm() { VERIFY_NOT_REACHED(); }
+
+    virtual void clear_algorithm();
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
+    virtual bool is_mutable() const { return true; }
+
     virtual Optional<ARIA::Role> default_role() const override;
     virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const override;
     Optional<GC::RootVector<GC::Ref<DOM::Element>>> default_aria_state_or_property_elements(Utf16FlyString const&) const;
@@ -163,6 +180,10 @@ public:
     static u8 rust_aria_step(DOM::Node*, DOM::RustFFI::AriaStep);
     static bool rust_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
 
+    // The event target whose event handler of the name the event handler IDL attributes of HTML::GlobalEventHandlers
+    // get and set on the element.
+    GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name);
+
 protected:
     explicit HTMLElement(DOM::VtableProbe);
     explicit HTMLElement(DOM::RustMadePrefix);
@@ -197,15 +218,11 @@ private:
     RareData* html_element_rare_data();
     RareData const* html_element_rare_data() const;
 
-    virtual FormAssociatedElement::RareData* form_associated_rare_data() override;
-    virtual FormAssociatedElement::RareData const* form_associated_rare_data() const override;
-    virtual FormAssociatedElement::RareData& ensure_form_associated_rare_data() override;
+    friend class FormAssociatedElement;
+    FormAssociatedElement::RareData* form_associated_rare_data();
+    FormAssociatedElement::RareData const* form_associated_rare_data() const;
+    FormAssociatedElement::RareData& ensure_form_associated_rare_data();
 
-    // ^FormAssociatedElement
-    virtual HTMLElement& form_associated_element_to_html_element() override { return *this; }
-
-    // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name) override;
     virtual void did_receive_focus() override;
     virtual void did_lose_focus() override;
 

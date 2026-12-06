@@ -61,7 +61,7 @@ void WorkerHost::run_closing_steps()
     m_worker_global_scope->forcibly_close_all_event_sources();
 
     // 17. Disentangle all the ports in the list of the worker's ports.
-    Web::HTML::MessagePort::disentangle_ports_of_realm(Web::HTML::relevant_realm(*m_worker_global_scope));
+    Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_worker_global_scope));
 
     // 18. Empty worker global scope's owner set.
     m_worker_global_scope->owner_set().clear();
@@ -332,7 +332,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         if (auto* classic_script = as_if<Web::HTML::ClassicScript>(*script))
             (void)classic_script->run();
         else
-            (void)as<Web::HTML::ModuleScript>(*script).run();
+            as<Web::HTML::ModuleScript>(*script).run();
         protected_this->notify_script_ran();
 
         as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script(Web::HTML::is_secure_context(*inside_settings));
@@ -422,7 +422,7 @@ void WorkerHost::connect_shared_worker_impl(Web::HTML::TransferDataEncoder messa
         event_init.ports.append(inside_port);
         event_init.source = inside_port;
 
-        auto message_event = Web::HTML::create_message_event(realm, Web::HTML::EventNames::connect, event_init);
+        auto message_event = Web::HTML::create_message_event(Web::HighResolutionTime::current_high_resolution_time(realm.global_object()), Web::HTML::EventNames::connect, event_init);
         worker_global_scope->dispatch_event(message_event);
     }));
 

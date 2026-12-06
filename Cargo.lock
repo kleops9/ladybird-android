@@ -79,6 +79,7 @@ name = "ak"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "ladybird_build_support",
  "libc",
 ]
 
@@ -619,6 +620,7 @@ dependencies = [
  "ak",
  "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libcompositing_rust",
  "libgfx_rust",
  "libipc_rust",
@@ -1281,6 +1283,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_wasm_parser"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libwasm_module",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1828,6 +1840,13 @@ name = "ladybird_allocator"
 version = "0.1.0"
 
 [[package]]
+name = "ladybird_build_support"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+]
+
+[[package]]
 name = "ladybird_webrtc"
 version = "0.1.0"
 dependencies = [
@@ -1838,6 +1857,7 @@ dependencies = [
  "bytes",
  "cpal",
  "env_logger",
+ "ladybird_build_support",
  "libipc_rust",
  "log",
  "serde",
@@ -1872,6 +1892,7 @@ dependencies = [
  "cbindgen",
  "foldhash 0.2.0",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libgfx_rust",
  "libipc_rust",
  "rustc-demangle",
@@ -1887,10 +1908,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libcore_rust"
+version = "0.1.0"
+
+[[package]]
 name = "libcrypto_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "ladybird_build_support",
  "subtle",
 ]
 
@@ -1899,8 +1925,8 @@ name = "libdns_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libcrypto_rust",
  "rustc-demangle",
 ]
@@ -1937,9 +1963,9 @@ name = "libgc_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "crossbeam-deque",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libc",
  "rustc-demangle",
  "windows-sys 0.61.2",
@@ -1950,10 +1976,10 @@ name = "libgfx_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libcompress_rust",
  "libipc_rust",
  "png",
@@ -1966,6 +1992,12 @@ name = "libhttp_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "cbindgen",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libc",
+ "libcrypto_rust",
+ "rustc-demangle",
 ]
 
 [[package]]
@@ -1973,9 +2005,9 @@ name = "libimagedecoders_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "jxl",
  "ladybird_allocator",
+ "ladybird_build_support",
  "png",
  "rustc-demangle",
 ]
@@ -1987,6 +2019,7 @@ dependencies = [
  "ak",
  "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libc",
  "libipc_rust_macros",
  "rustc-demangle",
@@ -2057,8 +2090,10 @@ dependencies = [
  "iced-x86",
  "indexmap",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libc",
  "libcompress_rust",
+ "libcore_rust",
  "libgc_api",
  "libjs_abi",
  "libjs_jit",
@@ -2103,8 +2138,8 @@ name = "libregex_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libregex_compiler",
  "libunicode_rust",
  "memchr",
@@ -2112,13 +2147,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "libtest_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "indexmap",
+ "libc",
+ "libcore_rust",
+ "libjs_rust",
+]
+
+[[package]]
 name = "libtextcodec_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "encoding_rs",
  "ladybird_allocator",
+ "ladybird_build_support",
  "rustc-demangle",
 ]
 
@@ -2128,9 +2174,9 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "calendrical_calculations",
- "cbindgen",
  "icu_calendar",
  "ladybird_allocator",
+ "ladybird_build_support",
  "rustc-demangle",
 ]
 
@@ -2139,10 +2185,10 @@ name = "liburl_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "encoding_rs",
  "getrandom 0.4.2",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libregex_compiler",
  "libregex_rust",
  "libunicode_rust",
@@ -2154,12 +2200,13 @@ name = "libwasm_engine"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "cc",
  "flapc",
  "getrandom 0.4.2",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libc",
+ "libgc_api",
  "libwasm_jit",
  "libwasm_module",
  "rustc-demangle",
@@ -2207,7 +2254,6 @@ dependencies = [
  "libwebcommon_rust",
  "rustc-demangle",
  "serde_json",
- "smallvec",
 ]
 
 [[package]]
@@ -2216,8 +2262,8 @@ version = "0.1.0"
 dependencies = [
  "adblock",
  "ak",
- "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "rustc-demangle",
  "serde_json",
 ]
@@ -2227,7 +2273,7 @@ name = "libweb_html_tokenizer"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
+ "ladybird_build_support",
 ]
 
 [[package]]
@@ -2241,6 +2287,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libcompositing_rust",
  "libcompress_rust",
  "libgc_api",
@@ -2248,6 +2295,7 @@ dependencies = [
  "libipc_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
+ "libwebcommon_rust",
  "libxml_rust",
  "rayon",
  "rustc-demangle",
@@ -2260,8 +2308,8 @@ name = "libwebcommon_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libhttp_rust",
  "libipc_rust",
  "liburl_rust",
@@ -2269,12 +2317,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "libwebsocket_rust"
+version = "0.1.0"
+dependencies = [
+ "libcrypto_rust",
+ "libhttp_rust",
+]
+
+[[package]]
 name = "libwebview_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "libcrypto_rust",
  "rustc-demangle",
 ]
@@ -2284,8 +2340,8 @@ name = "libxml_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "ladybird_allocator",
+ "ladybird_build_support",
  "rustc-demangle",
 ]
 
@@ -3042,6 +3098,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "requestserver_service"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "getrandom 0.4.2",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libc",
+ "libcrypto_rust",
+ "libdns_rust",
+ "libhttp_rust",
+ "libipc_rust",
+ "liburl_rust",
+ "libwebsocket_rust",
+ "rustc-demangle",
+ "serde_json",
+ "socket2 0.6.5",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3126,6 +3204,7 @@ name = "rust_echo_server"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "ladybird_build_support",
  "libipc_rust",
  "rustc-demangle",
 ]
@@ -3561,6 +3640,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_js_runtime"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libc",
+ "libjs_rust",
+ "libtest_rust",
+ "rustc-demangle",
+]
+
+[[package]]
+name = "test_wasm"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libc",
+ "libgc_api",
+ "libjs_rust",
+ "libtest_rust",
+ "libwasm_engine",
+ "rustc-demangle",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3989,6 +4093,18 @@ dependencies = [
  "indexmap",
  "wasm-encoder",
  "wasmparser",
+]
+
+[[package]]
+name = "wasm_utility"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libcore_rust",
+ "libgc_api",
+ "libjs_rust",
+ "libwasm_engine",
+ "rustc-demangle",
 ]
 
 [[package]]

@@ -122,11 +122,19 @@ StyleComputer::StyleComputer(DOM::Document& document)
     , m_root_element_font_metrics(16, Platform::FontPlugin::the().default_font(16)->pixel_metrics(), normal_line_height(Platform::FontPlugin::the().default_font(16)->pixel_metrics()))
     , m_style_engine(this)
 {
+    m_style_change_generation = next_style_change_generation();
+}
+
+u64 StyleComputer::next_style_change_generation()
+{
+    static u64 s_next_style_change_generation = 0;
+    return ++s_next_style_change_generation;
 }
 
 void StyleComputer::begin_style_update() const
 {
     ++m_style_update_depth;
+    m_style_change_generation = next_style_change_generation();
 }
 
 void StyleComputer::end_style_update() const
@@ -566,7 +574,7 @@ NonnullOwnPtr<StyleComputer::AnimationSample> StyleComputer::begin_animation_sam
         .custom_property_registration_generation = document().custom_property_registration_generation(),
         .inheritance_parent_record = inheritance_parent.has_value() ? inheritance_parent->installed_style().record_pointer() : nullptr,
         .environment = &sample->environment,
-        .element_box_slot = Layout::Node::slot_id(abstract_element.element().unsafe_layout_node(read)).index,
+        .element_box_slot = Layout::Node::slot_id(abstract_element.unsafe_layout_node(read)).index,
         .callback_context = &sample->context,
         .prepare_overlay_for_mutation = [](void* context) -> void* {
             auto& sample = *static_cast<SampleContext*>(context);
@@ -1008,7 +1016,7 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
         .after = abstract_element.installed_style().record_pointer(),
         .target_node = element.style_node_id().value(),
         .target_pseudo_kind = pseudo_element_to_ffi(pseudo_element),
-        .element_box_slot = Layout::Node::slot_id(element.unsafe_layout_node(read)).index,
+        .element_box_slot = Layout::Node::slot_id(abstract_element.unsafe_layout_node(read)).index,
         .tree_order = Animations::compare_elements_in_tree_order_for_composite_order,
     };
     // NB: Starting and discarding transitions settles their promises in the document's realm.

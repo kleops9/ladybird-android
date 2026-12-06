@@ -174,3 +174,8 @@ void require_certificate_transparency(SSL_CTX* ssl_context)
 }
 
 }
+
+void requestserver_require_certificate_transparency(SSL_CTX* ssl_context)
+{
+    RequestServer::require_certificate_transparency(ssl_context);
+}

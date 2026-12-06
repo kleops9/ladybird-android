@@ -9,7 +9,6 @@
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
-#include <RequestServer/ControlConnectionFromClient.h>
 #include <RequestServer/LocalNetworkGuard.h>
 #include <stdlib.h>
 
@@ -23,7 +22,7 @@ namespace RequestServer {
 
 #if defined(AK_OS_WINDOWS)
 
-RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const&, Optional<HTTP::NetworkIsolationKey> const&, CausedBy) { return nullptr; }
+RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const&, Optional<IsolationKey> const&, CausedBy) { return nullptr; }
 void LocalNetworkGuard::install(CURL*) { }
 bool LocalNetworkGuard::remember_host(String const&, HostLocation) { return false; }
 
@@ -65,8 +64,8 @@ void LocalNetworkGuard::did_reach_host(HostLocation location) const
     auto const& host = location == HostLocation::Internet ? m_host : m_domain;
     if (!remember_host(host, location))
         return;
-    if (auto control_connection = ControlConnectionFromClient::the(); control_connection.has_value())
-        control_connection->async_reached_host(host, location);
+    // The service tells the UI process, which passes it on to the other RequestServers of the session.
+    requestserver_service_did_reach_host(host.bytes().data(), host.bytes().size(), to_underlying(location));
 }
 
 static bool is_enabled()
@@ -158,7 +157,7 @@ static bool names_a_local_host(URL::Host const& host)
     return !name.contains('.') || any_of(suffixes, [&](auto suffix) { return name.ends_with(suffix); });
 }
 
-RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url, Optional<HTTP::NetworkIsolationKey> const& key, CausedBy caused_by)
+RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url, Optional<IsolationKey> const& key, CausedBy caused_by)
 {
     if (!is_enabled() || !request_url.host().has_value())
         return nullptr;
@@ -178,7 +177,7 @@ RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url,
         is_same_site = URL::Site::serialize_for_partitioning(url.origin()) == key->top_level_site;
         if (key->is_cross_site_main_frame_navigation) {
             access = Access::Navigation;
-        } else if (auto top_level_site = URL::Parser::basic_parse(key->top_level_site.to_utf8()); top_level_site.has_value()) {
+        } else if (auto top_level_site = URL::Parser::basic_parse(key->top_level_site); top_level_site.has_value()) {
             // Documents of the device itself have no host.
             if (!top_level_site->host().has_value() || top_level_site->host()->is_empty_host() || names_a_local_host(*top_level_site->host()))
                 access = Access::Allowed;
@@ -260,4 +259,48 @@ void LocalNetworkGuard::install(CURL* handle)
 
 #endif
 
+}
+
+using RequestServer::HostLocation;
+using RequestServer::LocalNetworkGuard;
+
+static StringView utf8_view(u8 const* bytes, size_t length)
+{
+    return { reinterpret_cast<char const*>(bytes), length };
+}
+
+void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool caused_by_browser)
+{
+    auto parsed_url = URL::Parser::basic_parse(utf8_view(url, url_length));
+    if (!parsed_url.has_value())
+        return nullptr;
+    Optional<LocalNetworkGuard::IsolationKey> key;
+    if (has_isolation_key) {
+        auto site = String::from_utf8(utf8_view(top_level_site, top_level_site_length));
+        if (site.is_error())
+            return nullptr;
+        key = LocalNetworkGuard::IsolationKey { site.release_value(), is_cross_site_main_frame_navigation };
+    }
+    auto guard = LocalNetworkGuard::create(*parsed_url, key, caused_by_browser ? LocalNetworkGuard::CausedBy::Browser : LocalNetworkGuard::CausedBy::Page);
+    return guard ? guard.leak_ref() : nullptr;
+}
+
+void requestserver_local_network_guard_install(void* guard, CURL* handle)
+{
+    static_cast<LocalNetworkGuard*>(guard)->install(handle);
+}
+
+void requestserver_local_network_guard_release(void* guard)
+{
+    static_cast<LocalNetworkGuard*>(guard)->unref();
+}
+
+bool requestserver_local_network_guard_remember_host(u8 const* host, size_t host_length, u8 location)
+{
+    if (location > to_underlying(HostLocation::NavigatedLocalNetwork))
+        return false;
+    auto string = String::from_utf8(utf8_view(host, host_length));
+    if (string.is_error())
+        return false;
+    return LocalNetworkGuard::remember_host(string.release_value(), static_cast<HostLocation>(location));
 }

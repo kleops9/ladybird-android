@@ -20,3 +20,6 @@ namespace RequestServer {
 void require_certificate_transparency(SSL_CTX*);
 
 }
+
+// For the service, which is in Rust (Rust/src/network_guards.rs).
+extern "C" void requestserver_require_certificate_transparency(SSL_CTX*);

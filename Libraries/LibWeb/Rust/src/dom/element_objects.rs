@@ -85,20 +85,12 @@ unsafe fn class_flags(cell: *const c_void) -> u32 {
     unsafe { NodeClassId::of_cell(cell) }.facts().flags
 }
 
-/// The vtable pointers C++ writes into an element of a class whose objects Rust defines, as it would construct one:
-/// that of the class, and those of the bases of the class's layout class that have virtual functions. All are null for
-/// a class with a payload, whose constructor writes them.
+/// The vtable pointer C++ writes into an element of a class whose objects Rust defines, as it would construct one, which
+/// is null for a class with a payload, whose constructor writes it.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ElementClassVtables {
     pub vtable: *const c_void,
-    pub slottable_mixin: *const c_void,
-    pub aria_mixin: *const c_void,
-    pub animatable: *const c_void,
-    /// That of the HTML::GlobalEventHandlers base of an HTML or MathML element, or null.
-    pub global_event_handlers: *const c_void,
-    /// That of the HTML::FormAssociatedElement base of an HTML element, or null.
-    pub form_associated_element: *const c_void,
     /// An element of the class that C++ constructs, but never as a node, against which Rust checks that it makes an
     /// element of the class as C++ would.
     pub probe: *const c_void,
@@ -598,29 +590,12 @@ unsafe fn allocator_of_class(type_info: &'static CellTypeInfo, name: &'static st
 ///
 /// The probe must be a live element of the class, which C++ constructed and does not change.
 unsafe fn probe_holds_new_slots(vtables: &ElementClassVtables, layout: NodeClassId) -> bool {
-    let word = |pointer: *const c_void| pointer.addr() as u64;
     // SAFETY: Guaranteed by the caller. The probe starts with the prefix of its layout class.
     unsafe {
         let element = element_at(vtables.probe.cast());
-        let element_holds_new_slots = element.core.holds_new_fields_but_name()
-            && element.holds_new_slots(
-                word(vtables.slottable_mixin),
-                word(vtables.aria_mixin),
-                word(vtables.animatable),
-            );
-        element_holds_new_slots
-            && match layout {
-                NodeClassId::HTMLElement => (*vtables.probe.cast::<HTMLElementPrefix>()).holds_new_slots(
-                    word(vtables.global_event_handlers),
-                    word(vtables.form_associated_element),
-                ),
-                NodeClassId::MathMLElement => {
-                    vtables.form_associated_element.is_null()
-                        && (*vtables.probe.cast::<MathMLElementPrefix>())
-                            .holds_new_slots(word(vtables.global_event_handlers))
-                }
-                _ => vtables.global_event_handlers.is_null() && vtables.form_associated_element.is_null(),
-            }
+        element.core.holds_new_fields_but_name()
+            && element.holds_new_slots()
+            && (layout != NodeClassId::HTMLElement || (*vtables.probe.cast::<HTMLElementPrefix>()).holds_new_slots())
     }
 }
 
@@ -659,21 +634,12 @@ pub(super) fn create_element(
                 node,
                 document_pointer,
             )),
-            vtables.slottable_mixin.addr() as u64,
-            vtables.aria_mixin.addr() as u64,
-            vtables.animatable.addr() as u64,
             ElementCore::new(name, flags),
         );
         element.custom_element_state.set(custom_element_state);
         element
     };
-    let html_element = |node| {
-        HTMLElementPrefix::new(
-            element(node),
-            vtables.global_event_handlers.addr() as u64,
-            vtables.form_associated_element.addr() as u64,
-        )
-    };
+    let html_element = |node| HTMLElementPrefix::new(element(node));
     let new_element = match (layout, class.payload) {
         (_, Some(payload)) => (payload.allocate)(main_thread, document, &class.allocator, &html_element),
         (NodeClassId::HTMLElement, None) => {
@@ -683,7 +649,7 @@ pub(super) fn create_element(
         }
         (NodeClassId::MathMLElement, None) => {
             allocate(main_thread, document, &class.allocator, |node| MathMLElementObject {
-                mathml_element: MathMLElementPrefix::new(element(node), vtables.global_event_handlers.addr() as u64),
+                mathml_element: MathMLElementPrefix::new(element(node)),
             })
         }
         _ => allocate(main_thread, document, &class.allocator, |node| ElementObject {
@@ -799,6 +765,6 @@ pub unsafe extern "C" fn rust_dom_create_element(
 }
 
 // NB: The C++ layout classes assert that they have the sizes and alignments of these.
-const _: () = assert!(size_of::<ElementObject>() == 296 && align_of::<ElementObject>() == 8);
-const _: () = assert!(size_of::<HTMLElementObject>() == 320 && align_of::<HTMLElementObject>() == 8);
-const _: () = assert!(size_of::<MathMLElementObject>() == 304 && align_of::<MathMLElementObject>() == 8);
+const _: () = assert!(size_of::<ElementObject>() == 216 && align_of::<ElementObject>() == 8);
+const _: () = assert!(size_of::<HTMLElementObject>() == 224 && align_of::<HTMLElementObject>() == 8);
+const _: () = assert!(size_of::<MathMLElementObject>() == 216 && align_of::<MathMLElementObject>() == 8);

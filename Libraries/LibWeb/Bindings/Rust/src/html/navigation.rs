@@ -20,9 +20,11 @@ use libjs_rust::api::{
 };
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
+use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::dom_node::hook_exception_in_realm;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
 use crate::bindings::global_object::CppWindow;
@@ -38,6 +40,7 @@ use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::abort_controller::AbortController;
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
+use crate::html::exception_reporting::extract_error_information;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
 use crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent;
@@ -60,13 +63,13 @@ unsafe extern "C" {
     fn web_html_navigation_must_be_a_replace(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_can_have_its_url_rewritten(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_navigate(
-        realm: *mut c_void,
+        exception: *mut HookException,
         document: *mut c_void,
         url: *const RustUrl,
         history_handling: u8,
         navigation_api_state: ak::Span<'_, u8>,
         api_method_tracker: *mut c_void,
-    ) -> libjs_rust::api::RawNativeFunctionResult;
+    ) -> bool;
     fn web_html_navigation_reload(
         document: *mut c_void,
         navigation_api_state: ak::Span<'_, u8>,
@@ -101,7 +104,6 @@ unsafe extern "C" {
         document: *mut c_void,
         element: *mut c_void,
     ) -> bool;
-    fn web_html_navigation_fire_navigateerror(realm: *mut c_void, navigation: *mut c_void, reason: u64);
     fn web_html_navigation_report_navigation_api_state_update(document: *mut c_void, entry: *mut c_void);
     fn web_html_navigation_inform_the_navigation_api_about_aborting_navigation(document: *mut c_void);
 }
@@ -682,19 +684,22 @@ impl Navigation {
             NavigationHistoryBehavior::Push => 1,
             NavigationHistoryBehavior::Replace => 2,
         };
-        // SAFETY: The realm, the Document and the tracker are live, and the URL and the state are lent for the call.
-        unsafe {
+        let mut exception = HookException::new();
+        // SAFETY: The slot holds no exception, the Document and the tracker are live, and the URL and the state are
+        //         lent for the call.
+        let completed = unsafe {
             web_html_navigation_navigate(
-                cx.realm().as_ptr().cast(),
+                &raw mut exception,
                 document.as_ptr(),
                 &raw const rust_url,
                 history_handling,
                 ak::Span::new(&serialized_state),
                 tracker_into_abi(Some(api_method_tracker)),
             )
+        };
+        if !completed {
+            return Err(hook_exception_in_realm(cx.realm(), &mut exception));
         }
-        .into_completion()
-        .map_err(Exception::Thrown)?;
 
         // 13. Return a navigation API method tracker-derived result for apiMethodTracker.
         Ok(self.navigation_api_method_tracker_derived_result(vm, api_method_tracker))
@@ -1171,8 +1176,8 @@ impl Navigation {
                 unsafe { web_html_navigation_revoke_history_operation(self.window.as_ptr(), namespace_id, local_id) };
             }
 
-            // 5. If navigation's ongoing API method tracker is non-null, then reject the finished promise for apiMethodTracker
-            //    with reason.
+            // 5. Let apiMethodTracker be navigation's ongoing API method tracker.
+            // 6. If apiMethodTracker is non-null, then reject the finished promise for apiMethodTracker with reason.
             // AD-HOC: This runs before signaling abort, since an abort handler can start a new navigation. Its inner navigate
             //         event firing algorithm asserts that no API method tracker is ongoing, and leaving this one in place would
             //         reject the new navigation's tracker instead.
@@ -1184,29 +1189,24 @@ impl Navigation {
             event.abort_controller().signal().signal_abort(vm, Some(reason), realm);
 
             // 4. Let errorInfo be the result of extracting error information from reason.
-            // 6. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
+            // 7. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
             //    according to errorInfo.
-            // SAFETY: The realm and the Navigation's event target are live.
-            unsafe {
-                web_html_navigation_fire_navigateerror(
-                    realm.as_ptr().cast(),
-                    self.event_target.as_ptr(),
-                    reason.to_raw(),
-                );
-            }
+            let error_info = extract_error_information(vm, reason);
+            let event = error_info.create_error_event(vm, realm, "navigateerror", false);
+            self.event_target.dispatch_event(event.event());
 
-            // 7. If navigation's transition is null, then return.
+            // 8. If navigation's transition is null, then return.
             let Some(transition) = self.transition.get() else {
                 return;
             };
 
-            // 8. Reject navigation's transition's committed promise with reason.
+            // 9. Reject navigation's transition's committed promise with reason.
             reject_promise(vm, transition.committed_promise(), reason);
 
-            // 9. Reject navigation's transition's finished promise with reason.
+            // 10. Reject navigation's transition's finished promise with reason.
             reject_promise(vm, transition.finished_promise(), reason);
 
-            // 10. Set navigation's transition to null.
+            // 11. Set navigation's transition to null.
             self.transition.set(None);
         });
     }
@@ -1341,7 +1341,8 @@ impl Navigation {
             &promises_list.values(),
             (self.this(vm), event, api_method_tracker),
             |vm, (navigation, event, api_method_tracker)| {
-                // 1. If event's relevant global object is not fully active, then abort these steps.
+                // 1. If event's relevant global object's associated Document is not fully active, then abort these
+                //    steps.
                 if !event.window().associated_document().is_fully_active() {
                     return;
                 }
@@ -1544,15 +1545,17 @@ impl Navigation {
         //     of the document's latest entry, was done by the user agent. Otherwise, initialize it to false.
         let has_ua_visual_transition = false;
 
-        // 16. Initialize event's sourceElement to sourceElement.
-        // AD-HOC: Do not expose an element from a cross-origin initiator to this document. All engines implement self.
-        //         See https://github.com/whatwg/html/pull/13090
+        // 16. If sourceElement is non-null and sourceElement's node document's origin and document's origin are not
+        //     same origin-domain, then set sourceElement to null.
         let source_element = source_element.filter(|element| {
             // SAFETY: The Document and the Element are live.
             unsafe {
                 web_html_navigation_is_same_origin_domain_with_element_document(document.as_ptr(), element.as_ptr())
             }
         });
+
+        // 17. Initialize event's sourceElement to sourceElement.
+        // NB: This happens when the event is created below.
 
         // 18. Initialize event's signal to event's abort controller's signal.
         let signal = abort_controller.signal();
@@ -2237,7 +2240,7 @@ impl Navigation {
         // 4. Otherwise, if all the following are true:
         //    - navigationType is "replace";
         //    - previousEntryForActivation's document state's origin is same origin with document's origin; and
-        //    - previousEntryForActivation's document's initial about:blank is false,
+        //    - previousEntryForActivation's document's is initial about:blank is false,
         //    then set activation's old entry to a new NavigationHistoryEntry in navigation's relevant realm, whose
         //    session history entry is previousEntryForActivation.
         else if navigation_type == NavigationType::Replace
@@ -2276,7 +2279,8 @@ impl Navigation {
 
 /// A new Navigation, the navigation API of the Window.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_create(vm: &Vm, window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
+pub extern "C" fn web_rust_navigation_create(window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
+    let vm = window.vm();
     cell_into_abi(Navigation::create(vm, CppWindow::from_lent(window)))
 }
 
@@ -2323,7 +2327,8 @@ pub extern "C" fn web_rust_navigation_clear_ongoing_navigation(navigation: &Inte
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_abort_the_ongoing_navigation(vm: &Vm, navigation: &InterfaceCell) {
+pub extern "C" fn web_rust_navigation_abort_the_ongoing_navigation(navigation: &InterfaceCell) {
+    let vm = navigation.vm();
     navigation.object::<Navigation>().abort_the_ongoing_navigation(vm, None);
 }
 
@@ -2357,11 +2362,11 @@ pub extern "C" fn web_rust_navigation_set_was_initial_about_blank_opened(navigat
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_fire_a_traverse_navigate_event(
-    vm: &Vm,
     navigation: &InterfaceCell,
     destination_she: *mut c_void,
     user_involvement: u8,
 ) -> bool {
+    let vm = navigation.vm();
     // SAFETY: LibWeb passes a live session history entry.
     let destination_she = unsafe { SessionHistoryEntry::from_raw(destination_she) };
     navigation.object::<Navigation>().fire_a_traverse_navigate_event(
@@ -2374,7 +2379,6 @@ pub extern "C" fn web_rust_navigation_fire_a_traverse_navigate_event(
 #[allow(clippy::too_many_arguments, reason = "C++ passes each parameter of the algorithm")]
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
-    vm: &Vm,
     navigation: &InterfaceCell,
     navigation_type: u8,
     destination_url: &RustUrl,
@@ -2388,6 +2392,7 @@ pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
     classic_history_api_state: ak::Span<'_, u8>,
     api_method_tracker: *mut c_void,
 ) -> bool {
+    let vm = navigation.vm();
     // SAFETY: LibWeb lends a URL for the call.
     let destination_url = unsafe { destination_url.to_url() };
     // SAFETY: LibWeb passes the cell of a live FormData, or null.
@@ -2412,13 +2417,13 @@ pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_fire_a_download_request_navigate_event(
-    vm: &Vm,
     navigation: &InterfaceCell,
     destination_url: &RustUrl,
     user_involvement: u8,
     source_element: Option<&LentCppCell<cpp_class::Element>>,
     filename: crate::bindings::lent_string::LentUtf16String<'_>,
 ) -> bool {
+    let vm = navigation.vm();
     // SAFETY: LibWeb lends a URL for the call.
     let destination_url = unsafe { destination_url.to_url() };
     navigation
@@ -2434,11 +2439,11 @@ pub extern "C" fn web_rust_navigation_fire_a_download_request_navigate_event(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_a_new_document(
-    vm: &Vm,
     navigation: &InterfaceCell,
     new_shes: ak::Span<'_, *mut c_void>,
     initial_she: *mut c_void,
 ) {
+    let vm = navigation.vm();
     // SAFETY: LibWeb passes a live session history entry.
     let initial_she = unsafe { SessionHistoryEntry::from_raw(initial_she) };
     navigation
@@ -2448,11 +2453,11 @@ pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_reconstructed_session_history(
-    vm: &Vm,
     navigation: &InterfaceCell,
     new_shes: ak::Span<'_, *mut c_void>,
     initial_she: *mut c_void,
 ) {
+    let vm = navigation.vm();
     let navigation = navigation.object::<Navigation>();
     navigation.entry_list.borrow_mut(vm).clear();
     navigation.current_entry_index.set(-1);
@@ -2463,11 +2468,11 @@ pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_update_the_navigation_api_entries_for_a_same_document_navigation(
-    vm: &Vm,
     navigation: &InterfaceCell,
     destination_she: *mut c_void,
     navigation_type: u8,
 ) {
+    let vm = navigation.vm();
     // SAFETY: LibWeb passes a live session history entry.
     let destination_she = unsafe { SessionHistoryEntry::from_raw(destination_she) };
     navigation
@@ -2481,12 +2486,12 @@ pub extern "C" fn web_rust_navigation_update_the_navigation_api_entries_for_a_sa
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_update_the_activation(
-    vm: &Vm,
     navigation: &InterfaceCell,
     previous_entry_for_activation: *mut c_void,
     navigation_type: u8,
     previous_entry_for_activation_document_is_initial_about_blank: bool,
 ) {
+    let vm = navigation.vm();
     // SAFETY: LibWeb passes a live session history entry.
     let previous_entry_for_activation = unsafe { SessionHistoryEntry::from_raw(previous_entry_for_activation) };
     navigation.object::<Navigation>().update_the_activation(
@@ -2500,11 +2505,8 @@ pub extern "C" fn web_rust_navigation_update_the_activation(
 /// The steps of performing a navigation API traversal for when its traversal finds no target entry, or one that is
 /// the navigable's active session history entry.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_traversal_rejected(
-    vm: &Vm,
-    navigation: &InterfaceCell,
-    api_method_tracker: *mut c_void,
-) {
+pub extern "C" fn web_rust_navigation_traversal_rejected(navigation: &InterfaceCell, api_method_tracker: *mut c_void) {
+    let vm = navigation.vm();
     let navigation = navigation.object::<Navigation>();
     // SAFETY: LibWeb passes a live tracker.
     let api_method_tracker = unsafe { tracker_from_abi(api_method_tracker) }.expect("LibWeb passes a tracker");
@@ -2539,11 +2541,11 @@ pub extern "C" fn web_rust_navigation_traversal_rejected(
 /// an HTML::HistoryStepResult.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_traversal_completed(
-    vm: &Vm,
     navigation: &InterfaceCell,
     api_method_tracker: *mut c_void,
     result: u8,
 ) {
+    let vm = navigation.vm();
     const INITIATOR_DISALLOWED: u8 = 0;
     const CANCELED_BY_BEFORE_UNLOAD: u8 = 1;
 

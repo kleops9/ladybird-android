@@ -16,6 +16,7 @@
 #    include <LibMediaCodecs/FFmpeg/FFmpegVAAPIVideoDecoder.h>
 #endif
 #ifdef AK_OS_WINDOWS
+#    include <LibMediaCodecs/FFmpeg/FFmpegD3D12VAVideoDecoder.h>
 #    include <LibMediaCodecs/WindowsMediaFoundation/WindowsMediaFoundationVideoDecoder.h>
 #endif
 
@@ -43,9 +44,14 @@ static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_vaapi_video_decoder(Co
 #endif
 
 #ifdef AK_OS_WINDOWS
-static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_windows_media_foundation_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
+static Optional<DecoderCapabilities> windows_media_foundation_direct3d12_capabilities(ParsedCodec const& codec)
 {
-    return NonnullOwnPtr<VideoDecoder> { TRY(WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::try_create(codec_id, codec_initialization_data)) };
+    return WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::capabilities(codec, WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::Mode::Direct3D12);
+}
+
+static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_windows_media_foundation_direct3d12_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
+{
+    return NonnullOwnPtr<VideoDecoder> { TRY(WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::try_create(codec_id, codec_initialization_data, WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::Mode::Direct3D12)) };
 }
 #endif
 
@@ -57,9 +63,10 @@ ReadonlySpan<VideoDecoderRegistration> hardware_video_decoders()
     };
     return decoders;
 #elif defined(AK_OS_WINDOWS)
-    // These are the system's software decoders until the transforms are given a D3D11 device to decode on.
+    // Media Foundation decodes H.264 and HEVC on the GPU, and FFmpeg decodes VP9 and AV1 there.
     static constexpr Array decoders {
-        VideoDecoderRegistration { WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::capabilities, create_windows_media_foundation_video_decoder },
+        VideoDecoderRegistration { windows_media_foundation_direct3d12_capabilities, create_windows_media_foundation_direct3d12_video_decoder },
+        VideoDecoderRegistration { FFmpeg::FFmpegD3D12VAVideoDecoder::capabilities, FFmpeg::FFmpegD3D12VAVideoDecoder::try_create },
     };
     return decoders;
 #elif defined(USE_VULKAN_DMABUF_IMAGES)

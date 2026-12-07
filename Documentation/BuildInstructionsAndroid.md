@@ -142,6 +142,11 @@ from the Actions tab:
   try it, say in the merge's message what the port had to change, and fast-forward `android` to it, as the pull request
   describes. Once `android` has the branch's upstream changes, the next run deletes the branch.
 
+Each push to `upstream-merge` runs [android-build.yml](../.github/workflows/android-build.yml), which builds the app for
+arm64-v8a, so a merge that breaks the build shows as a failed check on the pull request. It keeps the debug APK for a
+week, as the run's artifact. It only checks that the app builds, so the merge still needs trying before it goes into
+`android`. It can also be run by hand from the Actions tab.
+
 The workflow needs the secret `UPSTREAM_MERGE_TOKEN`, a fine-grained personal access token for this repository with read
 and write access to contents, workflows, pull requests and issues. The token that Actions gives a workflow can't push
 commits that change workflows, which upstream's often do.

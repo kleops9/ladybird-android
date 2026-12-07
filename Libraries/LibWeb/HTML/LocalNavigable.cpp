@@ -2189,7 +2189,7 @@ bool LocalNavigable::take_text_directive_user_activation()
     return text_directive_user_activation;
 }
 
-void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown unload_prompt_shown, GC::Ref<GC::Function<void(bool)>> completion_steps)
+void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown unload_prompt_shown, bool abort_active_document, GC::Ref<GC::Function<void(bool)>> completion_steps)
 {
     if (has_been_destroyed() || !active_window() || !has_navigation_parked_for_population(navigation_id)) {
         completion_steps->function()(false);
@@ -2200,7 +2200,7 @@ void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_i
     // NB: This page checks the documents it hosts, last: the UI process, which requested the check, ran it in the
     //     pages hosting the others first, and whether one of them showed the prompt comes with the request.
     check_if_unloading_is_canceled(page(), hosted_inclusive_descendant_navigables(), as_if<LocalTraversableNavigable>(this), {}, {}, {}, unload_prompt_shown,
-        GC::create_function(heap(), GC::captures(*this, navigation_id, completion_steps), [](auto& self, auto& navigation_id, auto& completion_steps, CheckIfUnloadingIsCanceledResult unload_prompt_canceled, UnloadPromptShown) {
+        GC::create_function(heap(), GC::captures(*this, navigation_id, completion_steps, abort_active_document), [](auto& self, auto& navigation_id, auto& completion_steps, auto& abort_active_document, CheckIfUnloadingIsCanceledResult unload_prompt_canceled, UnloadPromptShown) {
             if (self.has_been_destroyed() || !self.active_window()) {
                 completion_steps->function()(false);
                 return;
@@ -2240,10 +2240,17 @@ void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_i
             }
 
             // 3. Queue a global task on the navigation and traversal task source given navigable's active window to abort a document and its descendants given navigable's active document.
-            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*self.active_window()), GC::create_function(self.heap(), GC::captures(self), [](auto& self) {
-                if (auto document = self.active_document())
-                    document->abort_a_document_and_its_descendants();
-            }));
+            // INTEROP: Not for a URL with a scheme that isn't a fetch scheme, which is handed off to external software
+            //          and never replaces the document. Aborting it would stop its loading for nothing: a page that
+            //          tries to open its app while it loads (e.g. Instagram navigating to instagram://) would lose its
+            //          scripts and preloads, and never finish loading. Chromium and Gecko hand such a URL off without
+            //          stopping the document's loading.
+            if (abort_active_document) {
+                queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*self.active_window()), GC::create_function(self.heap(), GC::captures(self), [](auto& self) {
+                    if (auto document = self.active_document())
+                        document->abort_a_document_and_its_descendants();
+                }));
+            }
 
             completion_steps->function()(true);
         }));

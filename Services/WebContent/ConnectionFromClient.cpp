@@ -351,10 +351,10 @@ void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web
     async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id), Web::HTML::ResponseBodyAdopted::No);
 }
 
-void ConnectionFromClient::run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown)
+void ConnectionFromClient::run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown, bool abort_active_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        page->run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown);
+        page->run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown, abort_active_document);
         return;
     }
     async_did_complete_navigation_unload_check(page_id, navigable_id, move(navigation_id), false);

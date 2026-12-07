@@ -18,6 +18,7 @@
 #include <LibHTTP/ContentDisposition.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibWakeLock/SystemSleepInhibitor.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
@@ -3437,7 +3438,10 @@ void WebContentPage::begin_navigation_unload_check(CanonicalNavigable& target_na
                 weak_navigable->did_cancel_navigation(navigation_id);
                 return;
             }
-            page->async_run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown);
+            // INTEROP: See LocalNavigable::run_navigation_unload_check().
+            auto navigation = weak_navigable ? weak_navigable->navigation_with_id(navigation_id) : nullptr;
+            auto abort_active_document = !navigation || Web::Fetch::Infrastructure::is_fetch_scheme(navigation->url.scheme());
+            page->async_run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown, abort_active_document);
         });
 }
 

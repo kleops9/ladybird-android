@@ -7,6 +7,13 @@ made.
 
 ## Unreleased
 
+### Changed
+- Updated to Ladybird's code of December 7, 2026.
+
+### Fixed
+- Pages that try to open their app while they load, as Instagram's do, now finish loading. Before, the "See this post
+  in the app" dialog of an Instagram post couldn't be closed, and the post's picture didn't show.
+
 ## 0.2.6 (2026-12-06)
 
 ### Changed

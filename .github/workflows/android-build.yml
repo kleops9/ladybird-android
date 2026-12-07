@@ -66,9 +66,11 @@ jobs:
           # The NDK is a release candidate, which only the SDK manager's other channels offer.
           ndk=$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' UI/Android/build.gradle.kts)
           "$sdkmanager" --channel=3 "ndk;$ndk" "cmake;3.31.6" > /dev/null
-          # The toolchain that rust-toolchain.toml names, with the target.
+          # The toolchain that rust-toolchain.toml names, with the target. It is also made the default: cargo runs in
+          # the build directory, which can be on the second disk, outside the checkout and its rust-toolchain.toml.
           rustup toolchain install
           rustup target add aarch64-linux-android
+          rustup default "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
 
       # vcpkg's packages are built from source when they aren't in its binary cache, which takes most of an hour.

@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.7 (2026-12-07)
+
 ### Changed
 - Updated to Ladybird's code of December 7, 2026.
 

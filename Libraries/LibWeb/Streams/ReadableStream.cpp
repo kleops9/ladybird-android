@@ -6,10 +6,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
+#include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
 
 namespace Web::Streams {
@@ -25,16 +25,16 @@ bool web_rust_readable_stream_is_disturbed(void* stream);
 bool web_rust_readable_stream_close_requested(void* stream);
 bool web_rust_readable_stream_is_readable_byte_stream(void* stream);
 bool web_rust_readable_stream_desired_size(void* stream, double* desired_size);
-JSCompletion web_rust_readable_stream_enqueue_native_bytes(void* stream, ReadonlyBytes);
+bool web_rust_readable_stream_enqueue_native_bytes(void* stream, ReadonlyBytes);
 bool web_rust_readable_stream_enqueue_native_bytes_or_error(void* stream, ReadonlyBytes);
 bool web_rust_readable_stream_current_byob_request_view_byte_length(void* stream, u64* byte_length);
-JSCompletion web_rust_readable_stream_pull_from_bytes(void* stream, ReadonlyBytes);
+bool web_rust_readable_stream_pull_from_bytes(void* stream, ReadonlyBytes);
 bool web_rust_readable_stream_pull_from_bytes_or_error_if_readable(void* stream, ReadonlyBytes);
 void web_rust_readable_stream_close(void* stream);
-void web_rust_readable_stream_error(void* stream, JSValue error);
+void web_rust_readable_stream_error_with_dom_exception(void* stream, Bindings::Wrappable* exception);
 void web_rust_readable_stream_error_with_type_error(void* stream, FlatPtr message);
-JSCompletion web_rust_readable_stream_tee(void* stream, void** branch1, void** branch2);
-JSCompletion web_rust_readable_stream_get_a_reader(void* stream, void** reader);
+bool web_rust_readable_stream_tee(void* stream, void** branch1, void** branch2);
+bool web_rust_readable_stream_get_a_reader(void* stream, void** reader);
 void web_rust_readable_stream_default_reader_read_a_chunk(void* reader, ReadRequest* read_request);
 void web_rust_readable_stream_default_reader_read_all_bytes(void* reader, ReadableStreamDefaultReader::SuccessSteps* success_steps, ReadableStreamDefaultReader::FailureSteps* failure_steps);
 void* web_rust_readable_stream_default_reader_read(void* reader);
@@ -53,11 +53,11 @@ void web_streams_call_steps(GC::Function<void()>*);
 void web_streams_complete_rendering_pending_stream(ReadableStream*);
 }
 
-static WebIDL::ExceptionOr<void> exception_or_void(JSCompletion completion)
+// What a Rust export that completed normally, or else left what it threw pending, returns.
+static WebIDL::ExceptionOr<void> exception_or_void(bool completed_normally)
 {
-    auto result = JS::HostABI::completion_from_abi<JS::Value>(completion);
-    if (result.is_error())
-        return result.release_error();
+    if (!completed_normally)
+        return WebIDL::PendingJavaScriptException {};
     return {};
 }
 
@@ -147,9 +147,9 @@ void ReadableStream::close()
     web_rust_readable_stream_close(this);
 }
 
-void ReadableStream::error(JS::Value error)
+void ReadableStream::error(GC::Ref<WebIDL::DOMException> exception)
 {
-    web_rust_readable_stream_error(this, JS::HostABI::value_to_abi(error));
+    web_rust_readable_stream_error_with_dom_exception(this, exception.ptr());
 }
 
 void ReadableStream::error_with_type_error(Utf16String message)

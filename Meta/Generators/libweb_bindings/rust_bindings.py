@@ -30,6 +30,7 @@ from typing import Optional
 from typing import TextIO
 from typing import Tuple
 
+from Generators.libweb_bindings import constructors
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import is_string_type
 from Generators.libweb_bindings.includes import GeneratedIncludes
@@ -262,7 +263,7 @@ extern "C" WEB_API JSHostClass const {wrapper_host_class_symbol(interface)};
 struct {interface.constructor_class} {{
 public:
     static void initialize(JS::Realm&, JS::NativeFunction&);
-    static JS::ThrowCompletionOr<GC::Ref<JS::Object>> construct(JS::HostFunction&, JS::FunctionObject&);
+    static JSCompletion construct(JSObject* constructor, JSObject* new_target);
 }};
 
 struct {interface.prototype_class} {{
@@ -548,21 +549,14 @@ void {interface.constructor_class}::initialize(JS::Realm& realm, JS::NativeFunct
     {initialize_constructor}(&realm, JS::HostABI::object_to_abi(&object));
 }}
 
-JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::construct([[maybe_unused]] JS::HostFunction& constructor, [[maybe_unused]] JS::FunctionObject& new_target)
-{{
 """
     )
     if interface.constructors:
-        out.write(
-            f"""    auto object = TRY(JS::HostABI::completion_from_abi<JS::Value>({construct}(JS::HostABI::object_to_abi(&constructor), JS::HostABI::object_to_abi(&new_target))));
-    return GC::Ref {{ object.as_object() }};
-"""
-        )
+        constructors.write_construct_through_rust(out, interface, construct)
     else:
-        out.write(
-            f'    return constructor.vm().throw_completion<JS::TypeError>(JS::ErrorType::NotAConstructor, "{interface.name}");\n'
-        )
-    out.write("}\n\n")
+        constructors.write_construct_steps_start(out, interface)
+        constructors.write_not_a_constructor_steps(out, interface)
+        constructors.write_construct_steps_end(out, interface)
     if rust_members(interface).pair_iterator is not None:
         initialize_iterator_prototype = rust_entry_point_name(interface, "initialize_iterator_prototype")
         out.write(
@@ -676,7 +670,7 @@ JSObject* {function}(void* realm, u16 interface_name)
         "web_bindings_ensure_web_prototype",
         prototype_interfaces,
         lambda interface: (
-            f'ensure_web_prototype<{interface.prototype_class}>(js_realm, InterfaceName::{interface.name}, "{interface.namespaced_name}"sv)'
+            f'ensure_web_prototype<{interface.prototype_class}>(js_realm, "{interface.namespaced_name}"_utf16_fly_string)'
         ),
     )
     write_switch(
@@ -1247,7 +1241,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         to_unsigned_short_clamping,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
-        window_proxy_from_object, window_proxy_to_js,
+        window_proxy_cell, window_proxy_from_object, window_proxy_to_js,
     };
     use crate::bindings::interface::{
         Inherits, Interface, Ref, Wrapped, cell_class, construct_arguments, construct_cpp_wrapper, construct_wrapper, create_dictionary_object,
@@ -1371,6 +1365,10 @@ def write_rust_attributes(
             if attribute.returns_js_value or has_cpp_steps(attribute.attribute)
             else rust_to_js_value(attribute.attribute.type, "result", "&cx", context, f"{interface.name}.{name}")
         )
+        if has_cpp_steps(attribute.attribute) and is_promise_type(attribute.attribute.type):
+            # NB: A promise that C++ keeps is of the realm of the main world, which script of another world gets a
+            #     promise of its own realm in place of, see crate::bindings::world_value.
+            conversion = "Ok(crate::bindings::world_value::promise_value_for_world_of_call(&cx, result))"
         call = f"Implementation::{attribute.getter_method}(&implementation, &mut cx)"
         if has_cpp_steps(attribute.attribute):
             call = rust_cpp_steps_call(
@@ -3079,12 +3077,12 @@ pub(crate) mod definitions {
         sequence_to_js, throw_no_union_types_matched, to_array_buffer_view, to_boolean, to_buffer_source,
         to_byte_string, to_cpp_interface, to_cpp_interface_in_union,
         to_dom_string, to_dom_string_treating_null_as_empty, to_double, to_enumeration_value, to_float, to_long,
-        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_octet, to_octet_enforcing_range, to_shared_array_buffer, to_short, to_typed_array,
+        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_octet, to_octet_enforcing_range, to_promise, to_shared_array_buffer, to_short, to_typed_array,
         to_unrestricted_double, to_unrestricted_float, to_unsigned_long, to_unsigned_long_clamping, to_unsigned_short,
         to_unsigned_short_clamping, to_unsigned_short_enforcing_range,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
-        window_proxy_from_object, window_proxy_to_js,
+        window_proxy_cell, window_proxy_from_object, window_proxy_to_js,
     };
     use crate::bindings::interface::{
         Interface, Ref, create_dictionary_object, implementation_if, implementation_of, set_dictionary_member,
@@ -3246,6 +3244,7 @@ def write_rust_bindings(
             write_rust_interface(out, context, module, interface, values[interface.name])
     write_rust_serializable_dispatch(out, intrinsics, values)
     write_rust_wrap_for_cpp(out, context, usage)
+    write_rust_wrapper_in_realm(out, context)
     write_rust_reflected_attributes(out, context)
     write_rust_event_handler_attributes(out, context)
 
@@ -3746,6 +3745,44 @@ def write_rust_wrap_for_cpp(out: TextIO, context: GenerationContext, usage: Defi
     }};
     wrapper.as_ptr().cast()
 }}
+"""
+    )
+
+
+def write_rust_wrapper_in_realm(out: TextIO, context: GenerationContext) -> None:
+    """Writes the function that finds the wrapper in the wrapper world of a realm of the object that a wrapper of an
+    interface implemented in Rust wraps, for the values that an object keeps once for every world."""
+    interfaces = sorted(
+        (
+            interface
+            for interface in context.interfaces.values()
+            if is_implemented_in_rust(interface) and not interface.is_namespace and not interface.is_callback_interface
+        ),
+        key=lambda interface: interface.name,
+    )
+    out.write(
+        """
+/// The wrapper in the wrapper world of the realm of the call of the object that the object wraps, if it is a wrapper of
+/// an interface implemented in Rust.
+pub(crate) fn wrapper_of_rust_interface_object_in_realm(
+    cx: &crate::bindings::CallContext,
+    object: libjs_rust::api::Gc<libjs_rust::api::Object>,
+) -> Option<libjs_rust::api::Gc<libjs_rust::api::Object>> {
+    use crate::bindings::interface::{implementation_of, is_exact_wrapper, wrap};
+
+"""
+    )
+    for interface in interfaces:
+        path = rust_interface_path(interface)
+        out.write(
+            f"""    if is_exact_wrapper::<{path}>(object) {{
+        return Some(wrap(cx, implementation_of::<{path}>(object)));
+    }}
+"""
+        )
+    out.write(
+        """    None
+}
 """
     )
 

@@ -380,7 +380,8 @@ public:
             auto const& open_event = *static_cast<QFileOpenEvent const*>(event);
             auto const qurl = open_event.url();
             if (!qurl.isEmpty()) {
-                application.on_open_file(ak_url_from_qurl(qurl));
+                if (auto url = ak_url_from_qurl(qurl); url.has_value())
+                    application.on_open_file(url.release_value());
                 break;
             }
 
@@ -1858,7 +1859,10 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
     i64 restored_tab_index = 0;
     for (auto& closed_tab : unit.tabs) {
         auto location = next_insertion_index.has_value() ? BrowserWindow::TabLocation::at_index(*next_insertion_index) : BrowserWindow::TabLocation::end();
-        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location);
+        Optional<SessionStore::ReopenedTab> reopened;
+        if (closed_tab.tab_id.has_value())
+            reopened = SessionStore::ReopenedTab { .unit_id = unit.id, .tab_id = *closed_tab.tab_id, .active_url = closed_tab.active_url, .current_used_step_index = closed_tab.current_used_step_index };
+        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location, move(reopened));
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
@@ -1905,8 +1909,8 @@ void Application::open_file()
 {
     if (!m_active_window) {
         auto filename = QFileDialog::getOpenFileUrl(nullptr, "Open file", QDir::homePath(), "All Files (*.*)");
-        if (filename.isValid())
-            new_window({ ak_url_from_qurl(filename) });
+        if (auto url = ak_url_from_qurl(filename); url.has_value())
+            new_window({ url.release_value() });
         return;
     }
 

@@ -204,8 +204,8 @@ impl ListBeingPlaced<'_> {
         }
     }
 
-    // Checks whether the effect's filter, ancestors or descendants prevent giving its opacity or filter animation a
-    // layer.
+    // Checks whether the effect's filter, what it reads, its ancestors or its content prevent giving its opacity or
+    // filter animation a layer.
     fn why_animated_effect_cannot_have_layer(&self, effect: EffectNodeIndex) -> Option<WhyAnimationHasNoLayer> {
         let (tree, facts) = (self.tree, self.facts_of(effect));
         if tree.effect_filter_is_animated(effect) && filter_may_spread_at_some_sample(tree, effect) {
@@ -220,10 +220,43 @@ impl ListBeingPlaced<'_> {
         if facts.holds_records_blending_with_what_is_below_them {
             return Some(WhyAnimationHasNoLayer::ItHoldsRecordsThatBlendWithWhatIsBelowThem);
         }
-        if facts.holds_effect_reading_what_is_below_it {
-            return Some(WhyAnimationHasNoLayer::ItHoldsAnEffectThatReadsWhatIsBelowIt);
+        // Only the animated effect itself is asked: an effect inside it that reads what is below it reads the content
+        // of the animated effect alone, which is a group of its own at every sample.
+        if effect_reads_below_it(tree, effect) {
+            return Some(WhyAnimationHasNoLayer::ItReadsWhatIsBelowIt);
         }
         None
+    }
+
+    /// The spaces whose anchors the compositor animates that got content though an effect moving with the anchor reads
+    /// what is below it and the tiles of the space do not draw it: the compositor composites it, or it is kept out of
+    /// the space.
+    pub(super) fn animated_spaces_holding_readers_their_tiles_cannot_draw(
+        &self,
+        placed: &PlacedBeforeEffects,
+        why_composited_regardless_of_layer_content: &WhyEffectsAreCompositedRegardlessOfLayerContent,
+    ) -> Vec<RasterSpaceIndex> {
+        let mut animated_spaces = Vec::new();
+        if !self.some_space_is_animated {
+            return animated_spaces;
+        }
+        for read in &placed.backdrop_reads.in_paint_order {
+            let space_reader_moves_with = self
+                .tables
+                .deepest_space_of(self.tree.effect_nodes[read.effect.0 as usize].spatial);
+            let space_is_animated_and_has_content =
+                placed.runs.swept_reach_in_parent_space_by_space_index[space_reader_moves_with.0].is_some();
+            let tiles_of_space_draw_reader = read.backdrop_root.is_some()
+                && why_composited_regardless_of_layer_content.why_by_effect_index[read.effect.0 as usize].is_none()
+                && self.space_of_effect(&placed.runs, read.effect) == space_reader_moves_with;
+            if space_is_animated_and_has_content
+                && !tiles_of_space_draw_reader
+                && !animated_spaces.contains(&space_reader_moves_with)
+            {
+                animated_spaces.push(space_reader_moves_with);
+            }
+        }
+        animated_spaces
     }
 
     /// Where the effect reads the backdrop it filters or blends with, and whether its backdrop filter reads nothing
@@ -235,7 +268,8 @@ impl ListBeingPlaced<'_> {
         backdrop_reader: BackdropReader,
     ) -> (Reach<IntRect>, bool) {
         let tree = self.tree;
-        let run_group = &runs.groups[self.run_group_of_effect(effect).0];
+        let run_group_index = self.run_group_of_effect(effect);
+        let run_group = &runs.groups[run_group_index.0];
         let geometry = &self.geometries[run_group.raster_space_index.0];
         let reach_of_reading_effect = self.reach_of_effect(runs, effect);
         match backdrop_reader.effect_with_backdrop_filter {
@@ -261,7 +295,10 @@ impl ListBeingPlaced<'_> {
                         &geometry.raster.world.draw_matrix(effect_node.spatial),
                     )
                     .map_or(Reach::Anywhere, |read_reach_in_device_pixels| {
-                        Reach::Within(run_group.reach.inflated_edges(
+                        // The backdrop filter can draw past what the runs of the group draw.
+                        let reach_of_run_group_wherever_it_moves =
+                            self.reach_of_run_group_within_clips_fixed_in_its_space(runs, run_group_index);
+                        Reach::Within(reach_of_run_group_wherever_it_moves.inflated_edges(
                             read_reach_in_device_pixels,
                             read_reach_in_device_pixels,
                             read_reach_in_device_pixels,

@@ -21,7 +21,6 @@ from Generators.libweb_bindings.wrappers import wrapper_name
 from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import IDLType
 from Utils.webidl_parser import Interface
-from Utils.webidl_parser import OperationParameter
 from Utils.webidl_parser import SpecialOperation
 
 SPECIAL_NAMED_PROPERTY_VALUE_INTERFACES = (
@@ -101,7 +100,7 @@ def legacy_platform_object_steps_signature(interface: Interface, function: str) 
     if function == "named_item_value":
         return f"static JS::Value {name}(JS::HostObject const& wrapper, [[maybe_unused]] WrapperWorld& wrapper_world, JS::Realm& realm, Utf16FlyString const& name)"
     if function in INDEXED_PROPERTY_SETTER_FUNCTIONS:
-        return f"static WebIDL::ExceptionOr<void> {name}(JS::HostObject& wrapper, JS::Realm& realm, u32 index, JS::Value value)"
+        return f"static WebIDL::ExceptionOr<void> {name}(JS::HostObject& wrapper, [[maybe_unused]] JS::Realm& realm, u32 index, JS::Value value)"
     if function in NAMED_PROPERTY_SETTER_FUNCTIONS:
         return f"static WebIDL::ExceptionOr<void> {name}(JS::HostObject& wrapper, JS::Realm& realm, Utf16FlyString const& name, JS::Value value)"
     if function == "delete_value":
@@ -377,27 +376,22 @@ def write_indexed_property_setter_implementation(
     if interface.name in ("HTMLOptionsCollection", "HTMLSelectElement"):
         includes.add("LibWeb/DOM/Element.h")
         includes.add("LibWeb/HTML/HTMLOptionsCollection.h")
-        conversion = to_idl_value(
-            OperationParameter(
-                "idl_value", IDLType("Element", True), extended_attributes=value_parameter.extended_attributes
-            ),
-            "js_value",
-            includes,
-            context,
-        )
+        # The value converts to a nullable Element, which throws only a TypeError.
         conversion_steps = (
-            f"    auto js_value = value;\n    auto maybe_element = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {conversion}; }}));\n"
             f"    Optional<GC::Ref<DOM::Element>> {value_name};\n"
-            f"    if (maybe_element)\n"
-            f"        {value_name} = GC::Ref {{ *maybe_element }};\n"
+            f"    if (!value.is_nullish()) {{\n"
+            f"        auto* element = value.is_object() ? Web::Bindings::impl_from<DOM::Element>(&value.as_object()) : nullptr;\n"
+            f"        if (!element)\n"
+            f'            return WebIDL::SimpleException {{ WebIDL::SimpleExceptionType::TypeError, "Not an object of type Element"_utf16 }};\n'
+            f"        {value_name} = GC::Ref {{ *element }};\n"
+            f"    }}\n"
         )
     else:
         conversion = to_idl_value(value_parameter, "js_value", includes, context)
-        conversion_steps = f"    auto js_value = value;\n    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {conversion}; }}));\n"
+        conversion_steps = f"    auto& vm = realm.vm();\n    auto js_value = value;\n    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {conversion}; }}));\n"
     out.write(
         f"""{legacy_platform_object_steps_signature(interface, hook_name)}
 {{
-    auto& vm = realm.vm();
     auto& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)}>(wrapper);
 {conversion_steps}    {discard}TRY({call});
     return {{}};
@@ -510,11 +504,13 @@ def write_named_item_value_implementation(
     operation = interface.named_property_getter
     call = named_property_getter_call(interface)
     if interface.name == "Document":
-        includes.add("LibWeb/DOM/BindingsGlue.h")
         out.write(
-            f"""{legacy_platform_object_steps_signature(interface, "named_item_value")}
+            f"""// The named item of the document as a JS value in the realm, see Bindings/Rust/src/html/named_items.rs.
+extern "C" JSValue web_rust_document_named_item_value(void* realm, DOM::Document const* document, FlatPtr name);
+
+{legacy_platform_object_steps_signature(interface, "named_item_value")}
 {{
-    return document_named_item_value(realm, wrapped_implementation_of<DOM::Document const>(wrapper), name);
+    return JS::HostABI::value_from_abi(web_rust_document_named_item_value(&realm, &wrapped_implementation_of<DOM::Document const>(wrapper), name.raw_identity()));
 }}
 
 """
@@ -649,7 +645,10 @@ def write_named_properties_object_implementation(
     enumerable = "false" if "LegacyUnenumerableNamedProperties" in interface.extended_attributes else "true"
 
     out.write(
-        f"""namespace {{
+        f"""// The named item of the window as a JS value in the realm, see Bindings/Rust/src/html/named_items.rs.
+extern "C" JSValue web_rust_window_named_item_value(void* realm, HTML::Window const* window, FlatPtr name);
+
+namespace {{
 
 struct {traits} {{
     // https://webidl.spec.whatwg.org/#named-properties-object-getownproperty
@@ -662,7 +661,7 @@ struct {traits} {{
 
         if (TRY(JS::HostABI::completion_from_abi<bool>(web_bindings_is_named_property_exposed_on_object(JS::HostABI::object_to_abi(&window_wrapper), JS::HostABI::property_key_to_abi(property_name))))) {{
             auto property_name_string = Utf16FlyString {{ property_name.to_utf16_string() }};
-            auto value = window_named_item_value(realm, *window, property_name_string);
+            auto value = JS::HostABI::value_from_abi(web_rust_window_named_item_value(&realm, window, property_name_string.raw_identity()));
             return JS::PropertyDescriptor {{ .value = value, .writable = true, .enumerable = {enumerable}, .configurable = true }};
         }}
 

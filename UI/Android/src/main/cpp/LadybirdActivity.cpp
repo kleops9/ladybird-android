@@ -35,6 +35,7 @@ static jmethodID s_schedule_event_loop_method;
 static jmethodID s_open_url_in_new_tab_method;
 static jmethodID s_set_clipboard_text_method;
 static jmethodID s_clipboard_text_method;
+static jmethodID s_did_copy_image_method;
 static jmethodID s_download_changed_method;
 static jmethodID s_media_playing_changed_method;
 static jmethodID s_media_session_changed_method;
@@ -251,6 +252,16 @@ String AndroidApplication::clipboard_text()
     auto text = byte_string_from_jstring(env.get(), jtext);
     env.get()->DeleteLocalRef(jtext);
     return String::from_utf8_with_replacement_character(text);
+}
+
+void AndroidApplication::did_copy_image(ReadonlyBytes png)
+{
+    JavaEnvironment env(global_vm);
+    auto* jni = env.get();
+    auto bytes = jni->NewByteArray(static_cast<jsize>(png.size()));
+    jni->SetByteArrayRegion(bytes, 0, static_cast<jsize>(png.size()), reinterpret_cast<jbyte const*>(png.data()));
+    jni->CallVoidMethod(s_java_instance, s_did_copy_image_method, bytes);
+    jni->DeleteLocalRef(bytes);
 }
 
 // Download states, mirrored in LadybirdActivity.kt.
@@ -501,6 +512,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_open_url_in_new_tab_method = env->GetMethodID(clazz, "openUrlInNewTabFromHub", "(Ljava/lang/String;ZZ)V");
     s_set_clipboard_text_method = env->GetMethodID(clazz, "setClipboardText", "(Ljava/lang/String;)V");
     s_clipboard_text_method = env->GetMethodID(clazz, "clipboardText", "()Ljava/lang/String;");
+    s_did_copy_image_method = env->GetMethodID(clazz, "onCopiedImage", "([B)V");
     s_download_changed_method = env->GetMethodID(clazz, "onDownloadChanged", "(JLjava/lang/String;Ljava/lang/String;IJJZ)V");
     s_media_playing_changed_method = env->GetMethodID(clazz, "onMediaPlayingChanged", "(Z)V");
     s_media_session_changed_method = env->GetMethodID(clazz, "onMediaSessionChanged", "(ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;[IIIZJJFI)V");

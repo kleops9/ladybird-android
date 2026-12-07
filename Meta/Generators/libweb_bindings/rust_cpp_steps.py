@@ -461,8 +461,8 @@ def rust_core_slot_writes(
                 member_offset = plus(member_offset, slot_count(member_value, context, member_what))
         return lines
     if is_window_proxy(idl_type):
-        # NB: The slot holds the WindowProxy's exotic object, which C++ finds the WindowProxy of again.
-        return [f"slots[{offset}] = {expression}.wrapper().as_ptr() as u64;"]
+        # NB: The slot holds the HTML::WindowProxy whose exotic object the value is.
+        return [f"slots[{offset}] = window_proxy_cell({expression}) as u64;"]
     named_interface = cpp_interface(idl_type, context)
     if named_interface is not None:
         if receives_dom_node_handles(interface, context) and node_class_name(named_interface, context) is not None:
@@ -801,7 +801,7 @@ def cpp_core_slot_value(
         return aggregate(dictionary)
     if is_window_proxy(idl_type):
         includes.add("LibWeb/HTML/WindowProxy.h")
-        return f"GC::Ref {{ *HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot}))) }}"
+        return f"GC::Ref {{ *reinterpret_cast<HTML::WindowProxy*>({slot}) }}"
     named_interface = cpp_interface(idl_type, context)
     if named_interface is not None:
         includes.add(implementation_header_for_interface(named_interface))
@@ -1025,6 +1025,7 @@ def write_cpp_steps_export(
                 lines.extend(cpp_construction_steps(context, includes, interface, member, arguments))
             elif is_static:
                 assert isinstance(member, Operation)
+                includes.add("LibWeb/HTML/Scripting/Environments.h")
                 call = static_operation_call(interface, member, arguments, includes)
                 lines.append(
                     f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
@@ -1035,6 +1036,7 @@ def write_cpp_steps_export(
             elif "CreatesPromise" in member.extended_attributes:
                 assert isinstance(member, Operation)
                 includes.add("LibWeb/WebIDL/Promise.h")
+                includes.add("LibWeb/HTML/Scripting/Environments.h")
                 call = implementation_operation_call(
                     interface, member, arguments, realm_argument, extra_argument="promise"
                 )
@@ -1043,6 +1045,7 @@ def write_cpp_steps_export(
                 lines.append("return promise->promise();")
             else:
                 assert isinstance(member, Operation)
+                includes.add("LibWeb/HTML/Scripting/Environments.h")
                 call = implementation_operation_call(interface, member, arguments, realm_argument)
                 if "ImplementedInBindings" in member.extended_attributes:
                     includes.add(bindings_wrapper_header_for_operation(context, interface, member))

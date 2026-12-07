@@ -155,19 +155,19 @@ impl ResponseBodyForwarding {
 }
 
 /// The stream that the body of a response gets for the consumer of a fetch, given the body's stream and
-/// processResponseEndOfBody: https://fetch.spec.whatwg.org/#fetch-finale, step 8 for a non-null body.
+/// processResponseEndOfBody: https://fetch.spec.whatwg.org/#fetch-finale, step 8 for a non-null body. It is created in
+/// the realm of the body's stream, which is the realm that started the fetch.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_fetch_response_body_stream_for_consumer(
-    realm: Gc<Realm>,
     stream: &InterfaceCell,
     process_response_end_of_body: &LentCppCell<cpp_class::Steps>,
 ) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { vm_of_cell(realm.as_ptr().cast()) };
+    let vm = stream.vm();
     let (stream, process_response_end_of_body) = (
         stream.object::<ReadableStream>(),
         CppSteps::from_lent(process_response_end_of_body),
     );
+    let realm = stream.realm();
     let cx = CallContext::new(vm, realm);
     let new_stream = with_temporary_execution_context_and_callbacks(realm, || {
         // AD-HOC: Piping a readable byte stream through a TransformStream results in a stream without byte reading

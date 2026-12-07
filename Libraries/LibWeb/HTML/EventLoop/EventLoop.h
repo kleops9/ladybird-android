@@ -14,10 +14,11 @@
 #include <AK/Time.h>
 #include <LibCore/Forward.h>
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
 #include <LibJS/Forward.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
@@ -70,8 +71,8 @@ struct MicrotaskCheckpointState {
     u64 microtask_queue_size { 0 };
 };
 
-class WEB_API EventLoop : public JS::Cell {
-    GC_CELL(EventLoop, JS::Cell);
+class WEB_API EventLoop : public GC::Cell {
+    GC_CELL(EventLoop, GC::Cell);
     GC_DECLARE_ALLOCATOR(EventLoop);
 
     struct WEB_API PauseHandle {
@@ -192,6 +193,7 @@ public:
     void unregister_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress) const;
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&) const;
+    void for_each_related_environment_settings_object(Function<void(EnvironmentSettingsObject&)> const&) const;
 
     double compute_deadline() const;
 
@@ -384,7 +386,8 @@ void note_rendering_trace_event(StringView);
 
 WEB_API void run_when_event_loop_reaches_step_1(GC::Ref<GC::Function<void()>> steps);
 WEB_API TaskID queue_a_task(HTML::Task::Source, GC::Ptr<EventLoop>, GC::Ptr<DOM::Document>, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
-WEB_API TaskID queue_global_task(HTML::Task::Source, JS::Object&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
+// NB: This takes the relevant settings object of the global object.
+WEB_API TaskID queue_global_task(HTML::Task::Source, EnvironmentSettingsObject&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
 WEB_API void queue_a_microtask(GC::Ptr<DOM::Document const>, GC::Ref<GC::Function<void()>> steps);
 void perform_a_microtask_checkpoint();
 

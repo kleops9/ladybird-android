@@ -1401,6 +1401,7 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
 
             // A test's ignored and learned words live in this process, so they outlive a crashed WebContent.
             view->reset_spell_checking();
+            view->reset_service_workers();
 
             // A test's virtual authenticators live in this process too.
             view->reset_virtual_authenticators();
@@ -1647,6 +1648,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     TRY(Core::Directory::create(app->results_directory, Core::Directory::CreateDirectories::Yes));
 
     TRY(app->launch_test_fixtures());
+    TRY(app->create_service_worker_store());
 
     return TestWeb::run_tests(theme, window_size);
 }

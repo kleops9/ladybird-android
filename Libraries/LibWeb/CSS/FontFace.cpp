@@ -15,9 +15,6 @@
 #include <LibGC/Weak.h>
 #include <LibGfx/Font/FontSupport.h>
 #include <LibGfx/Font/Typeface.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/FontFace.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -147,12 +144,30 @@ static int compute_slope(StyleValue const& value)
     return StyleComputer::compute_font_style(value)->as_font_style().to_font_slope();
 }
 
-static int compute_width(StyleValue const& value)
+static int compute_one_width(StyleValue const& value)
 {
     if (value.to_keyword() == Keyword::Auto || value.to_keyword() == Keyword::Normal)
         return 100;
 
-    return static_cast<int>(StyleComputer::compute_font_width(value)->as_percentage().raw_value());
+    // NB: Truncate as a matching key, after keeping the percentage within the range of int.
+    auto percentage = StyleComputer::compute_font_width(value)->as_percentage().raw_value();
+    return static_cast<int>(clamp(percentage, static_cast<double>(NumericLimits<int>::min()), static_cast<double>(NumericLimits<int>::max())));
+}
+
+static int compute_width(StyleValue const& value)
+{
+    if (!value.is_value_list())
+        return compute_one_width(value);
+    auto const& width_values = value.as_value_list().values();
+    if (width_values.size() == 1)
+        return compute_one_width(width_values[0]);
+    if (width_values.size() == 2) {
+        // FIXME: Match against the whole range. Until then, use the width of a normal face clamped into it.
+        auto first = compute_one_width(width_values[0]);
+        auto second = compute_one_width(width_values[1]);
+        return clamp(100, min(first, second), max(first, second));
+    }
+    return 100;
 }
 
 static NonnullRefPtr<Core::Promise<NonnullRefPtr<Gfx::Typeface const>>> load_vector_font(ByteBuffer data)
@@ -234,8 +249,6 @@ static void resolve_font_face_promise(WebIDL::Promise const& promise, FontFaceSt
 // https://drafts.csswg.org/css-font-loading/#font-face-constructor
 GC::Ref<FontFace> FontFaceState::create_for_constructor(HTML::EnvironmentSettingsObject& environment, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors)
 {
-    auto& vm = environment.realm().vm();
-
     // 1. Let font face be a fresh FontFace object. Set font face’s status attribute to "unloaded",
     //    Set its internal [[FontStatusPromise]] slot to a fresh pending Promise object.
     // NB: The state's GC edges are only visited through an owner, so create its FontFace before anything that the GC
@@ -290,14 +303,8 @@ GC::Ref<FontFace> FontFaceState::create_for_constructor(HTML::EnvironmentSetting
     if (source.has<Utf16String>()) {
         font_face->m_urls = loadable_sources_from_style_value(*parsed_source);
     } else {
-        auto& maybe_buffer = source.get<ErrorOr<ByteBuffer>>();
-        if (maybe_buffer.is_error()) {
-            VERIFY(maybe_buffer.error().code() == ENOMEM);
-            auto throw_completion = vm.throw_completion<JS::InternalError>(vm.error_message(JS::VM::ErrorMessage::OutOfMemory));
-            font_face->reject_status_promise(move(throw_completion));
-        } else {
-            font_face->m_binary_data = maybe_buffer.release_value();
-        }
+        // NB: Copying the passed buffer fails only when out of memory.
+        font_face->m_binary_data = MUST(move(source.get<ErrorOr<ByteBuffer>>()));
     }
 
     if (font_face->m_binary_data.is_empty() && font_face->m_urls.is_empty())
@@ -307,7 +314,7 @@ GC::Ref<FontFace> FontFaceState::create_for_constructor(HTML::EnvironmentSetting
     if (font_face->m_binary_data.is_empty())
         return cssom_font_face;
 
-    HTML::queue_global_task(HTML::Task::Source::FontLoading, font_face->task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(font_face->keep_alive_during_load()), [](auto& font_root) {
+    HTML::queue_global_task(HTML::Task::Source::FontLoading, *font_face->m_environment, GC::create_function(GC::Heap::the(), GC::captures(font_face->keep_alive_during_load()), [](auto& font_root) {
         auto font_face = font_root->elements().first();
         HTML::TemporaryExecutionContext context(*font_face->m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
         // 1.  Set font face’s status attribute to "loading".
@@ -326,7 +333,7 @@ GC::Ref<FontFace> FontFaceState::create_for_constructor(HTML::EnvironmentSetting
 
         font_face->m_font_load_promise->when_resolved([font_root = GC::make_root(font_face->keep_alive_during_load())](auto const& vector_font) -> ErrorOr<void> {
             auto font = font_root->elements().first();
-            HTML::queue_global_task(HTML::Task::Source::FontLoading, font->task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *font_root }, vector_font), [](auto& font_root, auto& vector_font) {
+            HTML::queue_global_task(HTML::Task::Source::FontLoading, *font->m_environment, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *font_root }, vector_font), [](auto& font_root, auto& vector_font) {
                 auto font = font_root->elements().first();
                 HTML::TemporaryExecutionContext context(*font->m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
                 // 1. If the load was successful, font face now represents the parsed font;
@@ -349,7 +356,7 @@ GC::Ref<FontFace> FontFaceState::create_for_constructor(HTML::EnvironmentSetting
         });
         font_face->m_font_load_promise->when_rejected([font_root = GC::make_root(font_face->keep_alive_during_load())](auto const& error) {
             auto font = font_root->elements().first();
-            HTML::queue_global_task(HTML::Task::Source::FontLoading, font->task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *font_root }, Utf16String::formatted("Failed to load font: {}", error)), [](auto& font_root, auto& message) {
+            HTML::queue_global_task(HTML::Task::Source::FontLoading, *font->m_environment, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *font_root }, Utf16String::formatted("Failed to load font: {}", error)), [](auto& font_root, auto& message) {
                 auto font = font_root->elements().first();
                 HTML::TemporaryExecutionContext context(*font->m_environment, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
                 // 2. Otherwise, reject font face’s [[FontStatusPromise]] with a DOMException named "SyntaxError"
@@ -464,11 +471,6 @@ void FontFaceState::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_font_download_timer);
     for (auto const& font_face_set : m_containing_sets)
         visitor.visit(font_face_set);
-}
-
-JS::Object& FontFaceState::task_global_object() const
-{
-    return m_environment->global_object();
 }
 
 GC::Ref<WebIDL::Promise> FontFaceState::loaded() const
@@ -892,7 +894,7 @@ void FontFaceState::load_for_style()
             if (auto font_computer = font.font_computer(); font_computer.has_value())
                 font_computer->did_load_font(font.matching_key());
         }
-        HTML::queue_global_task(HTML::Task::Source::FontLoading, font.task_global_object(), GC::create_function(GC::Heap::the(), GC::captures(font_root, maybe_typeface), [](auto& font_root, auto& maybe_typeface) {
+        HTML::queue_global_task(HTML::Task::Source::FontLoading, *font.m_environment, GC::create_function(GC::Heap::the(), GC::captures(font_root, maybe_typeface), [](auto& font_root, auto& maybe_typeface) {
             font_root->elements().first()->did_load(maybe_typeface);
         }));
     });

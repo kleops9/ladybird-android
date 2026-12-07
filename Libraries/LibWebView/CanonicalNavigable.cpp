@@ -12,6 +12,7 @@
 #include <LibCore/StatsLog.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibHTTP/HeaderList.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
@@ -25,6 +26,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/PictureInPictureManager.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebDriverBiDi.h>
@@ -61,6 +63,15 @@ CanonicalBrowsingContext& CanonicalNavigable::active_browsing_context() const
 {
     // A navigable's active browsing context is its active document's browsing context.
     return active_document().browsing_context();
+}
+
+static u64 s_next_focus_order { 1 };
+
+void CanonicalNavigable::did_gain_focus()
+{
+    auto focus_order = s_next_focus_order++;
+    for (auto* navigable = this; navigable; navigable = navigable->parent())
+        navigable->m_last_focus_order = focus_order;
 }
 
 static Utf16String generate_a_random_uuid()
@@ -542,6 +553,11 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
         if (navigation_params.reserved_environment.has_value())
             existing_environment_id = navigation_params.reserved_environment->id;
         window->set_up_a_window_environment_settings_object(move(existing_environment_id), top_level_creation_url);
+
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+        // 4. Set window's relevant settings object's execution ready flag.
+        // NB: The process that creates the document sets the flag once it has made the document active.
+        window->relevant_settings_object().set_execution_ready_flag(false);
         window_initialization = Web::HTML::NewWindow {
             .has_reserved_environment = navigation_params.reserved_environment.has_value(),
             .top_level_creation_url = move(top_level_creation_url),
@@ -549,6 +565,52 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
             .agent_cluster_id = agent->agent_cluster_id(),
             .cross_origin_isolation_mode = agent->agent_cluster_cross_origin_isolation_mode(),
         };
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
+    // 4.1. Set settings object's id to reservedEnvironment's id, target browsing context to reservedEnvironment's
+    //      target browsing context, and active service worker to reservedEnvironment's active service worker.
+    // 5. Otherwise, set settings object's id to a new unique opaque string, settings object's target browsing context
+    //    to null, and settings object's active service worker to null.
+    // NB: The service worker registry holds the active service worker of each environment.
+    Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker;
+    auto const& window_environment_id = window->relevant_settings_object().id();
+    if (navigation_params.reserved_environment.has_value()) {
+        active_service_worker = ServiceWorkerRegistry::reserved_client_became_window(navigation_params.reserved_environment->id, window_environment_id);
+        if (navigation_params.reserved_environment_lifetime)
+            navigation_params.reserved_environment_lifetime->did_become_window();
+    }
+
+    // https://w3c.github.io/ServiceWorker/#control-and-use-window-client
+    // When a window client is created in the process of the browsing context's navigation:
+    // If the fetch is routed through HTTP fetch, the window client's active service worker is set to the result of the
+    // service worker registration matching. Otherwise, if the created document's origin is an opaque origin or not the
+    // same as its creator document's origin, the window client's active service worker is set to null. Otherwise, it is
+    // set to the creator document's service worker client's active service worker.
+    // NOTE: For an initial replacement navigation, the initial window client that was created when the browsing context
+    //       was created is reused, but the active service worker is determined by the same behavior as above.
+    // NOTE: Sandboxed iframes without the sandboxing directives, allow-same-origin and allow-scripts, result in having
+    //       the active service worker value of null as their origin is an opaque origin.
+    // AD-HOC: The steps above give a document that was fetched through HTTP fetch the registration that its URL
+    //         matched, also when a response's Content Security Policy sandboxes it into an opaque origin.
+    //         https://github.com/w3c/ServiceWorker/issues/1390
+    if (navigation_params.origin.is_opaque() && Web::Fetch::Infrastructure::is_http_or_https_scheme(creation_url->scheme())) {
+        ServiceWorkerRegistry::client_has_no_active_service_worker(window_environment_id);
+        active_service_worker = {};
+    }
+
+    // NB: The creator document of a child navigable's document is its container's node document.
+    // FIXME: Find the creator document of a top-level navigable's document.
+    if (!Web::Fetch::Infrastructure::is_http_or_https_scheme(creation_url->scheme())) {
+        auto const* creator = container_document();
+        if (creator && !navigation_params.origin.is_opaque() && navigation_params.origin.is_same_origin(creator->origin())) {
+            active_service_worker = ServiceWorkerRegistry::client_inherits_active_service_worker(window_environment_id, creator->relevant_global_object().relevant_settings_object().id());
+        } else {
+            // NB: A reused initial about:blank window took its creator's active service worker, which its navigation
+            //     replaces.
+            ServiceWorkerRegistry::client_has_no_active_service_worker(window_environment_id);
+            active_service_worker = {};
+        }
     }
 
     auto const& agent = window->agent();
@@ -583,6 +645,7 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
         .permissions_policy = move(permissions_policy),
         .window = window_initialization.release_value(),
         .environment_id = window->relevant_settings_object().id(),
+        .active_service_worker = move(active_service_worker),
         .agent_cluster_is_origin_keyed = agent.agent_cluster_is_origin_keyed() || navigation_params.origin.is_opaque() || agent.agent_cluster_cross_origin_isolation_mode() != Web::HTML::CrossOriginIsolationMode::None,
         .new_browsing_context_group_id = {},
         .referrer = referrer ? Optional<URL::URL> { *referrer } : Optional<URL::URL> {},

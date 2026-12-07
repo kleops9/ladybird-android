@@ -140,6 +140,7 @@ set(SOURCES
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
     CSS/VisualViewport.cpp
+    DOM/AbortController.cpp
     DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
@@ -148,7 +149,7 @@ set(SOURCES
     DOM/AdoptedStyleSheets.cpp
     DOM/AnchorNameMap.cpp
     DOM/Attr.cpp
-    DOM/AttributeList.cpp
+    DOM/ElementData.cpp
     DOM/CDATASection.cpp
     DOM/CaretPosition.cpp
     DOM/CharacterData.cpp
@@ -403,7 +404,6 @@ set(SOURCES
     HTML/SanitizerConfiguration.cpp
     HTML/Scripting/Agent.cpp
     HTML/Scripting/ClassicScript.cpp
-    HTML/Scripting/CompiledScriptCache.cpp
     HTML/Scripting/ConsoleInputCompletion.cpp
     HTML/Scripting/DevToolsLoggedObjects.cpp
     HTML/Scripting/DevToolsObjectTable.cpp
@@ -416,6 +416,7 @@ set(SOURCES
     HTML/Scripting/ModuleScript.cpp
     HTML/Scripting/Script.cpp
     HTML/Scripting/ScriptAbortHandle.cpp
+    HTML/Scripting/ScriptCompilation.cpp
     HTML/Scripting/ScriptRegistry.cpp
     HTML/Scripting/SimilarOriginWindowAgent.cpp
     HTML/Scripting/TemporaryExecutionContext.cpp
@@ -506,7 +507,6 @@ set(SOURCES
     MediaSession/ActiveMediaSessionTracker.cpp
     MediaSession/MediaSession.cpp
     MediaSourceExtensions/MediaSource.cpp
-    MediaSourceExtensions/MediaSourceHandle.cpp
     MediaSourceExtensions/SourceBuffer.cpp
     MixedContent/SettingsObject.cpp
     Namespace.cpp
@@ -542,6 +542,7 @@ set(SOURCES
     PictureInPicture/PictureInPictureController.cpp
     PictureInPicture/PictureInPictureEvent.cpp
     PictureInPicture/PictureInPictureWindow.cpp
+    PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
     Platform/ImageCodecPlugin.cpp
@@ -556,13 +557,9 @@ set(SOURCES
     Selection/SelectionModifier.cpp
     ServiceWorker/Cache.cpp
     ServiceWorker/EventNames.cpp
-    ServiceWorker/Job.cpp
-    ServiceWorker/Registration.cpp
-    ServiceWorker/ServiceWorker.cpp
-    ServiceWorker/ServiceWorkerContainer.cpp
+    ServiceWorker/HandleFetch.cpp
+    ServiceWorker/RustIntegration.cpp
     ServiceWorker/ServiceWorkerGlobalScope.cpp
-    ServiceWorker/ServiceWorkerRecord.cpp
-    ServiceWorker/ServiceWorkerRegistration.cpp
     Speech/SpeechSynthesis.cpp
     StorageAPI/StorageAreaMirrorClient.cpp
     StorageAPI/StorageKey.cpp
@@ -709,7 +706,6 @@ set(SOURCES
     WebIDL/DOMException.cpp
     WebIDL/Promise.cpp
     WebIDL/QuotaExceededError.cpp
-    WebRTC/RTCCertificate.cpp
     WebRTC/RTCDataChannel.cpp
     WebRTC/RTCEncodedAudioFrame.cpp
     WebRTC/RTCEncodedVideoFrame.cpp

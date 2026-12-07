@@ -32,7 +32,7 @@ void Agent::spin_event_loop_until(GC::Root<GC::Function<bool()>> goal_condition)
 NonnullRefPtr<ScriptAbortHandle> Agent::script_abort_handle()
 {
     if (!m_script_abort_handle)
-        m_script_abort_handle = ScriptAbortHandle::create(JS::VM::the());
+        m_script_abort_handle = ScriptAbortHandle::create();
     return *m_script_abort_handle;
 }
 
@@ -48,16 +48,24 @@ Agent& surrounding_agent()
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#relevant-agent
-Agent& relevant_agent(JS::Object const& object)
+// NB: Every agent has a thread and a heap of its own, so an object of a heap is only ever reached on the thread of its
+//     agent, and its relevant agent is the surrounding agent.
+Agent& relevant_agent(WindowOrWorkerGlobalScopeMixin const&)
 {
     // The relevant agent for a platform object platformObject is platformObject's relevant Realm's agent.
     // Spec Note: This pointer is not yet defined in the JavaScript specification; see tc39/ecma262#1357.
-    return *static_cast<Agent*>(relevant_realm(object).vm().agent());
+    return surrounding_agent();
 }
 
-Agent& relevant_agent(DOM::Node const& node)
+// NB: The agent of the realm of the settings object, which is the relevant agent of its global object.
+Agent& relevant_agent(EnvironmentSettingsObject const&)
 {
-    return *static_cast<Agent*>(relevant_realm(node).vm().agent());
+    return surrounding_agent();
+}
+
+Agent& relevant_agent(DOM::Node const&)
+{
+    return surrounding_agent();
 }
 
 }

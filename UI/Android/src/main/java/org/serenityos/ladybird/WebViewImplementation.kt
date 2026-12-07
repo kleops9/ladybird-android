@@ -92,8 +92,8 @@ class WebViewImplementation(private val view: WebView) {
     fun takeFullScreenshot(requestId: Long) = nativeTakeFullScreenshot(nativeInstance, requestId)
     fun requestSelectedText(requestId: Long) = nativeRequestSelectedText(nativeInstance, requestId)
     fun requestPageContent(requestId: Long) = nativeRequestPageContent(nativeInstance, requestId)
-    /** Writes the image of the last image context menu to [path] as a PNG. */
-    fun saveContextMenuImage(path: String): Boolean = nativeSaveContextMenuImage(nativeInstance, path)
+    /** Asks the page for the image of the last image context menu, which comes to the activity's onCopiedImage. */
+    fun requestContextMenuImage() = nativeRequestContextMenuImage(nativeInstance)
     fun translateTo(language: String) = nativeTranslateTo(nativeInstance, language)
     fun showOriginal() = nativeShowOriginal(nativeInstance)
     fun downloadTranslationLanguages(language: String) = nativeDownloadTranslationLanguages(nativeInstance, language)
@@ -383,7 +383,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeTakeFullScreenshot(instance: Long, requestId: Long)
     private external fun nativeRequestSelectedText(instance: Long, requestId: Long)
     private external fun nativeRequestPageContent(instance: Long, requestId: Long)
-    private external fun nativeSaveContextMenuImage(instance: Long, path: String): Boolean
+    private external fun nativeRequestContextMenuImage(instance: Long)
     private external fun nativeTranslateTo(instance: Long, language: String)
     private external fun nativeShowOriginal(instance: Long)
     private external fun nativeDownloadTranslationLanguages(instance: Long, language: String)

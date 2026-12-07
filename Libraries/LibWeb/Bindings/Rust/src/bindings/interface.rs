@@ -24,9 +24,10 @@ use ak::Utf16FlyString;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetterConfiguration, DirectGetterFunction, EmbedderCell, EmbedderClass,
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
-    JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSCompletion, JSHostClass, JSObject, Object, PrimitiveString, PropertyAttributes,
-    PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Trace, Value, Vm,
-    completion_into_abi, get_function_realm, host_class_of, host_data_of, is_host_instance_of, object_from_abi,
+    JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSCompletion, JSHostClass, JSObject, Object, OwnedExecutionContext,
+    PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
+    ThrowCompletionOr, Trace, Value, Vm, completion_into_abi, get_function_realm, host_class_of, host_data_of,
+    is_host_instance_of, object_from_abi,
 };
 
 use crate::bindings::CallContext;
@@ -34,7 +35,9 @@ use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::global_object_is_window;
-use crate::bindings::intrinsics::{create_wrapper_with_kept_shape, interface_prototype_in_table};
+use crate::bindings::intrinsics::{
+    add_interface_prototype_to_table, create_wrapper_with_kept_shape, interface_prototype_in_table,
+};
 use crate::bindings::platform_object::preserve_identity_of_wrapper;
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::services::{
@@ -763,13 +766,28 @@ pub(crate) fn with_temporary_execution_context_and_callbacks<F: FnOnce() -> R, R
 
 fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, callbacks_enabled: bool, steps: F) -> R {
     unsafe extern "C" fn run_steps<F: FnOnce() -> R, R>(context: *mut c_void) {
-        // SAFETY: The context is the steps and the slot for their result, which outlive the call.
-        let (steps, result) = unsafe { &mut *context.cast::<(Option<F>, Option<R>)>() };
-        *result = Some(steps.take().expect("LibWeb runs the steps once")());
+        // SAFETY: The context is the steps, the realm of another world if any, and the slot for their result, which
+        //         outlive the call.
+        let (steps, world_realm, result) = unsafe { &mut *context.cast::<(Option<F>, Option<Gc<Realm>>, Option<R>)>() };
+        let steps = steps.take().expect("LibWeb runs the steps once");
+        let Some(world_realm) = *world_realm else {
+            *result = Some(steps());
+            return;
+        };
+        let vm = Vm::of_this_thread();
+        let world_execution_context = OwnedExecutionContext::create(0, 0, 0);
+        world_execution_context.set_realm(Some(world_realm));
+        vm.push_execution_context(world_execution_context.as_non_null());
+        *result = Some(steps());
+        assert_eq!(vm.pop_execution_context(), world_execution_context.as_non_null());
     }
 
     let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
-    let mut context = (Some(steps), None);
+    // NB: A settings object names the realm of the main world, whose realm execution context it pushes. The realm of
+    //     another world gets an execution context of its own on top of that, so that the steps create what they create
+    //     in the current realm in the realm they were given.
+    let world_realm = (settings_object.realm() != realm).then_some(realm);
+    let mut context = (Some(steps), world_realm, None);
     // SAFETY: The settings object is live, and the context outlives the call, which runs the steps once.
     unsafe {
         web_bindings_with_temporary_execution_context(
@@ -779,7 +797,7 @@ fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, c
             run_steps::<F, R>,
         );
     }
-    context.1.expect("LibWeb runs the steps")
+    context.2.expect("LibWeb runs the steps")
 }
 
 /// The interface prototype object of the interface in the realm.
@@ -793,7 +811,9 @@ pub(crate) fn interface_prototype_object(realm: Gc<Realm>, interface_name: u16) 
     let prototype = unsafe { web_bindings_ensure_web_prototype(realm.as_ptr().cast(), interface_name) };
     let prototype = NonNull::new(prototype.cast::<Object>()).expect("the realm has the interface prototype object");
     // SAFETY: LibWeb returns the live prototype.
-    unsafe { Gc::from_non_null(prototype) }
+    let prototype = unsafe { Gc::from_non_null(prototype) };
+    add_interface_prototype_to_table(realm, interface_name, prototype);
+    prototype
 }
 
 /// The prototype of an object that newTarget constructs, steps 3.2 and 3.3 of internally creating a new object

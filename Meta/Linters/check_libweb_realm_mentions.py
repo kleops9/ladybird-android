@@ -36,36 +36,36 @@ CHECKED_SUFFIXES = {
 # the same change. If it goes up, justify the architecture change here.
 ALLOWED_REALM_MENTIONS = {
     "CSS": (
-        1,
-        1,
+        0,
+        0,
         "CSS Typed OM, parser-facing reification, style-value JS materialization, and setlike/maplike glue",
-    ),
-    "DOM": (
-        2,
-        4,
-        "Node helpers use callback/materialization realms; "
-        "the exports for the Rust bindings of Document and Event return a WindowProxy or wrap event targets in the "
-        "realm of the this value",
     ),
     "Fetch": (
         10,
-        27,
-        "Fetch bodies, headers, requests, responses, response views, and controllers still materialize JS values/streams; "
-        "a fetch controller keeps the realm that started its fetch, in which its agent runs the rest of a response's "
-        "handover; BodyStreamPullSource creates body streams and materializes their pulls and errors on the consumer side, "
+        23,
+        "Fetch bodies, headers, requests, responses and response views still materialize JS values/streams; "
+        "a fetch that script starts, from fetch() or a Cache, keeps the realm of the call, which may be that of "
+        "another world than the main one, and creates the response's body streams in it; "
+        "BodyStreamPullSource creates body streams and materializes their pulls and errors on the consumer side, "
         "each in its stream's realm; Body.textStream() creates its empty stream or streaming decoder in the receiver's "
         "realm; the Rust XMLHttpRequest extracts bodies in its relevant realm",
     ),
-    "FileAPI": (2, 5, "Blob glue still creates streams and buffers in selected realms"),
+    "FileAPI": (2, 2, "Blob glue still creates streams and buffers in selected realms"),
     "HTML": (
-        22,
-        44,
+        7,
+        13,
         "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use; window postMessage glue supplies principal realms and routes remote messages; "
-        "the C++ glue of the Rust structured serialization creates platform objects and SharedArrayBuffers in a given realm; "
+        "WebRTC's C++ entry points of the Rust structured serialization with transfer take a realm; "
         "the C++ glue of the Rust Storage and of the Rust events creates them in a given realm; "
         "and the exports for the Rust bindings of the global scopes wrap objects in the realm of the call",
     ),
-    "ServiceWorker": (1, 1, "the C++ glue of the Rust caches fetches a request in the realm of the cache"),
+    "ServiceWorker": (
+        2,
+        7,
+        "Cache.addAll() fetches in the realm of the call, the C++ glue of the Rust caches creates the requests and "
+        "responses that the Hub gives for a cache operation in the realm that asked for it, and that of the Rust "
+        "container reads the settings object of a realm's global",
+    ),
     "Streams": (2, 2, "the C++ facade of the Rust streams creates streams and promises in caller-selected realms"),
     "WebGL": (4, 6, "WebGL contexts are created in the realm of their canvas, and their events in it"),
     "WebRTC": (
@@ -76,9 +76,9 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "XHR": (
         1,
-        3,
+        1,
         "XHR/FormData/FileReader-style paths still materialize JS values and events; the Rust XMLHttpRequest creates "
-        "its body and its fetch in its relevant realm",
+        "its body in its relevant realm",
     ),
 }
 

@@ -13,7 +13,6 @@
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Animations/NamedTimelines.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
@@ -54,6 +53,7 @@
 #include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
@@ -178,7 +178,7 @@ void EventLoop::spin_until(GC::Ref<GC::Function<bool()>> goal_condition)
 
     // 3. Let old stack be a copy of the JavaScript execution context stack.
     // 4. Empty the JavaScript execution context stack.
-    auto& vm = this->vm();
+    auto& vm = JS::VM::the();
     vm.save_execution_context_stack();
     vm.clear_execution_context_stack();
 
@@ -608,6 +608,15 @@ void EventLoop::process_input_events() const
                 [&](Web::MouseEvent const& mouse_event) {
                     if (auto* pointer = mouse_event.pointer_data.ptr(); pointer && pointer->pointer_type != PointerType::Mouse)
                         return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), &remote_target);
+                    // NB: The event of a lock that ended before the UI heard of it is not where the pointer is. The
+                    //     release of a button is the exception: the page would otherwise keep a press that never ends.
+                    //     The UI sends it from where the pointer was locked, which is where the cursor shows again.
+                    if (mouse_event.locked_pointer_movement.has_value() && mouse_event.type != Web::MouseEvent::Type::MouseUp && !PointerLock::pointer_lock_target(page))
+                        return EventResult::Dropped;
+                    // NB: The UI measures how far a locked pointer moves, as it keeps the cursor from the edge of the
+                    //     screen.
+                    auto locked_pointer_movement = mouse_event.locked_pointer_movement.value_or({}).scaled(1 / page.client().device_pixels_per_css_pixel());
+                    TemporaryChange movement_of_locked_pointer { page.locked_pointer_movement({}), CSSPixelPoint { locked_pointer_movement.x(), locked_pointer_movement.y() } };
                     switch (mouse_event.type) {
                     case Web::MouseEvent::Type::MouseDown:
                         return page.handle_mousedown(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.click_count, mouse_event.scrollbar_dragged_by_compositor, &remote_target);
@@ -1484,6 +1493,11 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         DOM::RustFFI::rust_dom_process_top_layer_removals(document.ptr());
     }
 
+    // AD-HOC: The CSS image resources whose last user left before this update, and that the update gave no new user,
+    //         go now. See Document::note_css_image_resource_unused().
+    for (auto& document : docs)
+        document->remove_unused_css_image_resources();
+
     // NB: Where the update's layout flew, this runs once the docs no longer read as that layout left them: a FontFaceSet
     //     that stops being pending on the environment resolves its ready promise, whose reactions run script that may
     //     write to the docs and read their layout.
@@ -1767,7 +1781,7 @@ void EventLoop::take_finished_frames_in()
 
     // NB: This runs between tasks, so no end of a task takes what the style drains above queued, such as the reaction
     //     to a promise an animation resolved, and no task may follow for a long time.
-    if (!microtask_queue_empty() && vm().execution_context_stack().is_empty())
+    if (!microtask_queue_empty() && JS::VM::the().execution_context_stack().is_empty())
         perform_a_microtask_checkpoint();
 }
 
@@ -1822,14 +1836,16 @@ TaskID queue_a_task(HTML::Task::Source source, GC::Ptr<EventLoop> event_loop, GC
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-global-task
-TaskID queue_global_task(HTML::Task::Source source, JS::Object& global_object, GC::Ref<GC::Function<void()>> steps, Task::Priority priority, GC::Ptr<GC::Function<void()>> discard_steps)
+TaskID queue_global_task(HTML::Task::Source source, EnvironmentSettingsObject& global_settings_object, GC::Ref<GC::Function<void()>> steps, Task::Priority priority, GC::Ptr<GC::Function<void()>> discard_steps)
 {
+    auto& global_object = global_settings_object.global_object_impl();
+
     // 1. Let event loop be global's relevant agent's event loop.
-    auto& event_loop = relevant_agent(global_object).event_loop;
+    auto& event_loop = relevant_agent(global_settings_object).event_loop;
 
     // 2. Let document be global's associated Document, if global is a Window object; otherwise null.
     DOM::Document* document { nullptr };
-    if (auto* window_object = window_from_global_object(global_object))
+    if (auto* window_object = as_if<Window>(global_object))
         document = &window_object->associated_document();
 
     // 3. Queue a task given source, event loop, document, and steps.
@@ -2062,6 +2078,12 @@ GC::Ptr<EnvironmentSettingsObject> EventLoop::environment_settings_object_with_i
             return entry.value;
     }
     return nullptr;
+}
+
+void EventLoop::for_each_related_environment_settings_object(Function<void(EnvironmentSettingsObject&)> const& callback) const
+{
+    for (auto const& entry : m_related_environment_settings_objects)
+        callback(*entry.value);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#same-loop-windows

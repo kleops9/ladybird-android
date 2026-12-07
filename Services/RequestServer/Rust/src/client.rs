@@ -32,7 +32,7 @@ use crate::request::{
 };
 use crate::server::{Server, Transfer};
 use crate::tls;
-use crate::websocket::{OpenParameters, WebSocket};
+use crate::websocket::{CookieContext, OpenParameters, WebSocket};
 use crate::wire_log::BurstCounter;
 use libhttp_rust::header::Header;
 use libhttp_rust::proxy::Proxy;
@@ -60,6 +60,7 @@ pub struct PendingWebSocket {
     pub originating_page_id: u64,
     /// What keeps the connection from the local network, see network_guards.rs.
     pub local_network_guard: Option<LocalNetworkGuard>,
+    pub cookie_context: Option<CookieContext>,
 }
 
 const MAX_AIA_RESPONSE_SIZE: usize = 64 * 1024;
@@ -369,6 +370,7 @@ impl Client {
                     local_network_guard: pending.local_network_guard,
                     proxy,
                     resolve_entry,
+                    cookie_context: pending.cookie_context,
                 },
             );
             client.websockets.borrow_mut().insert(websocket_id, websocket);

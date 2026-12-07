@@ -17,6 +17,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/ServiceWorker/HandleFetch.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 
 namespace Web::Fetch::Fetching {
@@ -126,11 +127,11 @@ static void drain_request_body_stream(GC::Ref<Infrastructure::FetchController> c
         return;
 
     auto const& task_destination = controller->task_destination();
-    auto& realm = task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>()->realm();
+    auto& settings_object = *task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>();
     auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
     auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
     auto ignore_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
-    HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext const execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     request_body_reader->body->incrementally_read_loop(request_body_reader->reader, task_destination, ignore_chunk, ignore_end_of_body, ignore_error);
 }
 
@@ -184,10 +185,30 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
             WebDriver::BiDi::receive_network_activity(controller, activity);
         },
         [&](Engine::Event::ViolationReport const& report) {
-            ContentSecurityPolicy::report_a_violation_of_a_request(HTML::principal_realm_settings_object(controller->realm()), report.violation);
+            ContentSecurityPolicy::report_a_violation_of_a_request(controller->settings_object(), report.violation);
         },
         [&](Engine::Event::RequestTransmissionEnded const& ended) {
             controller->control_block().settle_network_phases(ended.network_phases);
+        },
+        [&](Engine::Event::HandleFetch& offer) {
+            // https://fetch.spec.whatwg.org/#concept-http-fetch
+            // 3.4. Let fetchResponse be the result of invoking handle fetch for requestForServiceWorker, with
+            //      fetchParams’s controller and fetchParams’s cross-origin isolated capability.
+            auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(controller, offer.continuation_id), [](auto& controller, auto& continuation_id, RefPtr<Infrastructure::Response> response) {
+                // NB: The cancel steps stay, to cancel the body of the response that handle fetch returned.
+                auto fetch_id = controller->started_fetch_id();
+                if (!fetch_id.has_value())
+                    return;
+                controller->started_fetch_executor().post(Engine::Command::ResolveHandleFetch {
+                    .fetch_id = *fetch_id,
+                    .continuation_id = continuation_id,
+                    .response = move(response),
+                });
+            });
+            // NB: A fetch that was stopped, aborted or terminated meanwhile has resolved its wait already.
+            if (!controller->control_block().is_ongoing())
+                return;
+            controller->set_handle_fetch_cancel_steps(ServiceWorker::handle_fetch(controller->page(), move(offer.fetch_params), move(offer.request), on_complete));
         },
         [&](Engine::Event::EndOfBody const& end_of_body) {
             controller->did_end_body(end_of_body);

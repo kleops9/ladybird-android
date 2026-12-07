@@ -66,7 +66,7 @@ public:
     virtual WebGL::WebGLRenderingContextBase* canvas_webgl_context() const override;
     virtual Page& canvas_page() override;
     virtual DOM::EventTarget& canvas_event_target() override { return *this; }
-    virtual JS::Object& canvas_relevant_global_object() const override { return relevant_global_object(); }
+    virtual EnvironmentSettingsObject& canvas_relevant_settings_object() const override { return relevant_settings_object(); }
     virtual GC::Ptr<Bindings::Wrappable> canvas_relevant_global_impl() const override { return m_global_object; }
     virtual CSS::FontComputer& canvas_font_computer() override;
     virtual CSS::ComputationContext canvas_font_computation_context() override;
@@ -75,6 +75,7 @@ public:
     virtual void did_change_canvas_content() override;
 
     WebIDL::ExceptionOr<GC::Ref<ImageBitmap>> transfer_to_image_bitmap();
+    void convert_to_blob(Optional<Bindings::ImageEncodeOptions> const&, GC::Ref<WebIDL::Promise>);
 
     void set_placeholder_link(Compositor::PlaceholderCanvasLink);
     void commit_to_placeholder();

@@ -79,9 +79,9 @@ namespace Web::HTML {
 
 // NB: The media elements are not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLMediaElement) == 672);
-static_assert(sizeof(HTMLAudioElement) == 672);
-static_assert(sizeof(HTMLSourceElement) == 208);
+static_assert(sizeof(HTMLMediaElement) == 648);
+static_assert(sizeof(HTMLAudioElement) == 648);
+static_assert(sizeof(HTMLSourceElement) == 184);
 #endif
 
 // The tasks that the element queues for its text tracks.
@@ -1410,7 +1410,7 @@ void HTMLMediaElement::load_url_resource(URL::URL const& url_record, GC::Ref<GC:
         // 2. Let settingsObject be the media element's node document's relevant settings object.
         auto& settings_object = document().relevant_settings_object();
         // 3. Let global be the media element's node document's relevant global object.
-        auto const* global_window = window_from_global_object(relevant_global_object(document()));
+        auto const* global_window = as_if<Window>(*document().relevant_global_event_target());
         // 4. If all of the following conditions are true:
         if (
             // global is a Window object;
@@ -1530,8 +1530,6 @@ void HTMLMediaElement::load_remote_resource(ByteRange const& byte_range)
 
 void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range, u32 fetch_generation)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     auto const& url_record = m_remote_fetch_data->url_record;
 
     if (!m_playback_manager)
@@ -1679,10 +1677,10 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
             return;
         }
 
-        response->body()->incrementally_read(HTML::relevant_realm(*self), update_media, process_end_of_media, process_body_error, GC::Ref { global_settings_object });
+        response->body()->incrementally_read(HTML::relevant_settings_object(*self), update_media, process_end_of_media, process_body_error, GC::Ref { global_settings_object });
     });
 
-    m_remote_fetch_data->fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    m_remote_fetch_data->fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource

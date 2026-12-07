@@ -407,9 +407,9 @@ LADYBIRD_JNI(void, nativeRequestPageContent, JNIEnv*, jobject, jlong instance, j
     view_from(instance).request_page_content(request_id);
 }
 
-LADYBIRD_JNI(jboolean, nativeSaveContextMenuImage, JNIEnv* env, jobject, jlong instance, jstring path)
+LADYBIRD_JNI(void, nativeRequestContextMenuImage, JNIEnv*, jobject, jlong instance)
 {
-    return view_from(instance).save_context_menu_image(string_from_jstring(env, path).to_byte_string());
+    view_from(instance).request_context_menu_image();
 }
 
 LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)

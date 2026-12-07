@@ -19,6 +19,8 @@ struct AndroidApplication {
     static void open_url_in_new_tab(String const& url, bool activate, bool is_private);
     static void set_clipboard_text(String const&);
     static String clipboard_text();
+    // A PNG of an image that the browser copied, which Kotlin copies or shares if the user asked for it.
+    static void did_copy_image(ReadonlyBytes png);
     static void download_changed(Hub::DownloadState const&);
     static void did_upgrade_to_https(String const& host, bool is_private);
     static void media_playing_changed(bool is_any_playing);

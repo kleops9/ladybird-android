@@ -21,6 +21,7 @@ use libweb_rust::dom::bindings as dom_bindings;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::promise::{WebIdlPromise, create_rejected_promise, create_resolved_promise};
 use crate::bindings::{CallContext, Exception};
@@ -36,11 +37,11 @@ unsafe extern "C" {
     /// A new WebIDL::CallbackType of the object, whose callback context is the incumbent settings object.
     fn web_bindings_create_callback_function(callable: *mut c_void, returns_promise: bool) -> *mut c_void;
 
-    /// The callback context of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-callback-context
-    fn web_bindings_callback_context(callback: *mut c_void) -> *mut c_void;
-
-    /// The associated realm of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-associated-realm
-    fn web_bindings_callback_associated_realm(callback: *mut c_void) -> *mut c_void;
+    /// Whether the origins of the settings objects are same origin-domain.
+    fn web_bindings_settings_objects_are_same_origin_domain(
+        settings_object: *mut c_void,
+        other_settings_object: *mut c_void,
+    ) -> bool;
 
     /// Whether the settings object is that of a Window whose associated Document is not fully active.
     fn web_bindings_is_settings_object_of_inactive_window(settings_object: *mut c_void) -> bool;
@@ -131,18 +132,29 @@ impl CallbackType {
 
     /// https://webidl.spec.whatwg.org/#dfn-associated-realm
     fn associated_realm(&self) -> Gc<Realm> {
-        // NB: The associated realm of a function is its own realm. LibWeb finds that of any other object.
         let object = self.callback_object();
+        let realm = object.shape().realm();
         if object.is_function() {
-            return object.shape().realm();
+            return realm;
         }
-        // SAFETY: The slot keeps the callback alive, and LibWeb returns its live associated realm.
-        unsafe {
-            Gc::from_non_null(
-                NonNull::new(web_bindings_callback_associated_realm(self.as_ptr()).cast())
-                    .expect("a callback has an associated realm"),
+
+        // NB: The specification leaves the realm of an object that is neither a platform object nor a function
+        //     underspecified. Ours is the realm of its shape, which an object created with a cross-origin prototype
+        //     takes from that prototype. So, matching other engines, it is kept only if it is same origin-domain with
+        //     the callback context.
+        // AD-HOC: This also applies to a cross-origin WindowProxy or Location itself, whose relevant realm the
+        //         specification would enter. See https://github.com/whatwg/webidl/issues/1640.
+        let callback_context = self.callback_context();
+        // SAFETY: Both settings objects are live.
+        if unsafe {
+            web_bindings_settings_objects_are_same_origin_domain(
+                settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
+                callback_context.as_ptr(),
             )
+        } {
+            return realm;
         }
+        callback_context.realm()
     }
 
     /// https://webidl.spec.whatwg.org/#dfn-callback-context
@@ -475,12 +487,6 @@ impl CallbackFunction {
         completion
     }
 
-    /// The realm of the callback context, https://webidl.spec.whatwg.org/#dfn-callback-context
-    pub(crate) fn callback_context_realm(&self) -> Gc<Realm> {
-        // SAFETY: The slot keeps the callback alive, and LibWeb returns its live callback context.
-        unsafe { CppEnvironmentSettingsObject::from_raw(web_bindings_callback_context(self.as_ptr())) }.realm()
-    }
-
     pub(crate) fn callback_realm(&self) -> Gc<Realm> {
         self.callback_object().shape().realm()
     }
@@ -651,12 +657,11 @@ pub extern "C" fn web_webidl_invoke_promise_callback_without_arguments(
 }
 
 /// Invokes the callback function with « the wrapper of an object of an interface implemented in Rust, whose
-/// Web::Bindings::InterfaceName is `interface_name`, in the wrapper world of the realm, or null if there is no object »
-/// and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
+/// Web::Bindings::InterfaceName is `interface_name`, in the wrapper world of the associated realm of the callback, or
+/// null if there is no object » and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_webidl_invoke_callback_with_rust_interface_object_and_report(
     callback: &LentCppCell<cpp_class::CallbackType>,
-    realm: NonNull<c_void>,
     interface_name: u16,
     cell: Option<NonNull<c_void>>,
 ) {
@@ -664,8 +669,11 @@ pub extern "C" fn web_webidl_invoke_callback_with_rust_interface_object_and_repo
     let callback = CallbackFunction::from_lent(callback);
     let argument = match cell {
         Some(cell) => {
-            // SAFETY: C++ lends a live realm, and the live cell of an object of the interface.
-            let wrapper = unsafe { web_rust_bindings_wrap(realm.as_ptr(), interface_name, cell.as_ptr()) };
+            // NB: The argument is converted in the associated realm of the callback, as invoking a callback function
+            //     converts its arguments there, which is the realm of the world of the callback.
+            let realm = callback.associated_realm();
+            // SAFETY: The realm is live, and C++ lends the live cell of an object of the interface.
+            let wrapper = unsafe { web_rust_bindings_wrap(realm.as_ptr().cast(), interface_name, cell.as_ptr()) };
             let wrapper =
                 NonNull::new(wrapper.cast::<Object>()).expect("the bindings return the wrapper of the object");
             // SAFETY: The bindings return a live wrapper.
@@ -676,4 +684,18 @@ pub extern "C" fn web_webidl_invoke_callback_with_rust_interface_object_and_repo
     let arguments = MarkedVec::new(vm);
     arguments.push(argument);
     callback.invoke_and_report(vm, &arguments.to_vec());
+}
+
+/// The Window that is the global object of the associated realm of the WebIDL::CallbackType, or null if it is not a
+/// Window, for C++, https://webidl.spec.whatwg.org/#dfn-associated-realm
+///
+/// # Safety
+///
+/// `callback` must be a live WebIDL::CallbackType.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_callback_associated_window(callback: *mut c_void) -> *mut c_void {
+    // SAFETY: The caller passes a live callback.
+    let callback = unsafe { CallbackType::from_raw(callback) };
+    window_from_global_object(callback.associated_realm().global_object())
+        .map_or(core::ptr::null_mut(), |window| window.as_ptr())
 }

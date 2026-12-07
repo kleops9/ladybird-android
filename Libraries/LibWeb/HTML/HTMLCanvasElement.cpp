@@ -161,9 +161,9 @@ Page& HTMLCanvasElement::canvas_page()
     return document().page();
 }
 
-JS::Object& HTMLCanvasElement::canvas_relevant_global_object() const
+EnvironmentSettingsObject& HTMLCanvasElement::canvas_relevant_settings_object() const
 {
-    return HTML::relevant_global_object(*this);
+    return HTML::relevant_settings_object(*this);
 }
 
 GC::Ptr<Bindings::Wrappable> HTMLCanvasElement::canvas_relevant_global_impl() const
@@ -427,7 +427,7 @@ JS::ThrowCompletionOr<HTMLCanvasElement::RenderingContext> HTMLCanvasElement::ge
         type = u"webgl"sv;
 
     // 1. Let settings be the result of converting rendering context options given contextId and options.
-    auto settings = TRY(convert_rendering_context_options(vm(), type, options));
+    auto settings = TRY(convert_rendering_context_options(JS::VM::the(), type, options));
 
     // 2. Run the steps in the cell of the following table whose column header matches this's context mode and whose
     //    row header matches contextId:
@@ -536,14 +536,14 @@ WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackTyp
         }
 
         // 2. Queue an element task on the canvas blob serialization task source given the canvas element to run these steps:
-        self.queue_an_element_task(Task::Source::CanvasBlobSerializationTask, GC::create_function(self.heap(), GC::captures(self, callback, move(file_result)), [](auto& self, auto& callback, auto& file_result) {
+        self.queue_an_element_task(Task::Source::CanvasBlobSerializationTask, GC::create_function(self.heap(), GC::captures(callback, move(file_result)), [](auto& callback, auto& file_result) {
             // 1. If result is non-null, then set result to a new Blob object, created in the relevant realm of this canvas element, representing result. [FILEAPI]
             GC::Ptr<FileAPI::Blob> blob_result;
             if (file_result.has_value())
                 blob_result = FileAPI::Blob::create(file_result->buffer, Utf16String::from_utf16(serialized_bitmap_mime_type_to_utf16_view(file_result->mime_type)));
 
             // 2. Invoke callback with « result » and "report".
-            WebIDL::web_webidl_invoke_callback_with_rust_interface_object_and_report(*callback, HTML::relevant_realm(self), to_underlying(FileAPI::Blob::s_interface_name), blob_result.ptr());
+            WebIDL::web_webidl_invoke_callback_with_rust_interface_object_and_report(*callback, to_underlying(FileAPI::Blob::s_interface_name), blob_result.ptr());
         }));
     }));
     return {};

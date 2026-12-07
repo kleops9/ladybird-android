@@ -182,6 +182,17 @@ void HubConnection::app_read_clipboard_item(u64 request_id)
     async_answer_clipboard_item(request_id, move(item));
 }
 
+// Of what the browser copies, the UI only takes the images it asked for, which have a PNG.
+void HubConnection::app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
+{
+    for (auto const& representation : item.system_clipboard_representations) {
+        if (representation.name == "image/png"sv && representation.data.has<ByteString>()) {
+            AndroidApplication::did_copy_image(representation.data.get<ByteString>().bytes());
+            return;
+        }
+    }
+}
+
 void HubConnection::download_added(Hub::DownloadState download)
 {
     AndroidApplication::download_changed(download);

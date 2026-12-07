@@ -15,7 +15,6 @@
 #include <LibHTTP/Header.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibHTTP/Method.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoading.h>
@@ -73,10 +72,10 @@ void web_xhr_normalize_method(ReadonlyBytes method, void* bytes, void (*on_bytes
 bool web_xhr_document_is_html_document(DOM::Document const& document);
 Fetch::Infrastructure::Body* web_xhr_document_as_body(void* realm, DOM::Document& document);
 Fetch::Infrastructure::Request* web_xhr_create_request(HTML::EnvironmentSettingsObject*, RequestABI const*);
-Fetch::Infrastructure::FetchController* web_xhr_fetch(void* realm, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
-void web_xhr_incrementally_read_body(void* realm, Fetch::Infrastructure::ResponseView*, void* xhr, Fetch::Infrastructure::Request*, u64 length);
+Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
+void web_xhr_incrementally_read_body(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::ResponseView*, void* xhr, Fetch::Infrastructure::Request*, u64 length);
 void web_xhr_pause_until_sync_send_is_over(void* sync_send);
-DOM::Document* web_xhr_create_document_response(JSObject* global_object, Fetch::Infrastructure::ResponseView*, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding);
+DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::ResponseView*, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding);
 }
 
 GC::Ref<XMLHttpRequest> XMLHttpRequest::create(HTML::EnvironmentSettingsObject& settings_object)
@@ -176,12 +175,11 @@ Fetch::Infrastructure::Request* web_xhr_create_request(HTML::EnvironmentSettings
 }
 
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-Fetch::Infrastructure::FetchController* web_xhr_fetch(void* realm, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
+Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
     GC::Ref<GC::Cell> xhr_cell = *static_cast<GC::Cell*>(xhr);
 
-    dbgln_if(SPAM_DEBUG, "{}XHR send from {} to {}", sync_send ? "\033[33;1mSynchronous\033[0m " : "", HTML::relevant_settings_object(js_realm.global_object()).creation_url, request->url());
+    dbgln_if(SPAM_DEBUG, "{}XHR send from {} to {}", sync_send ? "\033[33;1mSynchronous\033[0m " : "", settings_object.creation_url, request->url());
 
     // 11. If this’s synchronous flag is unset, then:
     if (!sync_send) {
@@ -211,7 +209,7 @@ Fetch::Infrastructure::FetchController* web_xhr_fetch(void* realm, Fetch::Infras
         fetch_algorithms_input.process_request_body_chunk_length = process_request_body_chunk_length;
         fetch_algorithms_input.process_request_end_of_body = process_request_end_of_body;
         fetch_algorithms_input.process_response = process_response;
-        auto fetch_controller = Fetch::Fetching::fetch(js_realm, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+        auto fetch_controller = Fetch::Fetching::fetch(settings_object, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
         // AD-HOC: Stopping the fetch, as aborting the document does, discards it without a response. Hand this an
         //         aborted network error instead, so that it fires abort as for a canceled fetch.
@@ -242,13 +240,12 @@ Fetch::Infrastructure::FetchController* web_xhr_fetch(void* realm, Fetch::Infras
     // 3. Set this’s fetch controller to the result of fetching req with processResponseConsumeBody set to processResponseConsumeBody and useParallelQueue set to true.
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::SyncAccumulate };
     fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-    return Fetch::Fetching::fetch(js_realm, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes).ptr();
+    return Fetch::Fetching::fetch(settings_object, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes).ptr();
 }
 
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-void web_xhr_incrementally_read_body(void* realm, Fetch::Infrastructure::ResponseView* response, void* xhr, Fetch::Infrastructure::Request* request, u64 length)
+void web_xhr_incrementally_read_body(HTML::EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::ResponseView* response, void* xhr, Fetch::Infrastructure::Request* request, u64 length)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
     GC::Ref<GC::Cell> xhr_cell = *static_cast<GC::Cell*>(xhr);
     NonnullRefPtr fetched_request { *request };
 
@@ -263,7 +260,7 @@ void web_xhr_incrementally_read_body(void* realm, Fetch::Infrastructure::Respons
     });
 
     // 13. Incrementally read this’s response’s body, given processBodyChunk, processEndOfBody, processBodyError, and this’s relevant global object.
-    response->body()->incrementally_read(js_realm, process_body_chunk, process_end_of_body, process_body_error, GC::Ref { HTML::principal_realm_settings_object(js_realm) });
+    response->body()->incrementally_read(settings_object, process_body_chunk, process_end_of_body, process_body_error, GC::Ref { settings_object });
 }
 
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
@@ -290,9 +287,8 @@ void web_xhr_pause_until_sync_send_is_over(void* sync_send)
 }
 
 // https://xhr.spec.whatwg.org/#document-response
-DOM::Document* web_xhr_create_document_response(JSObject* global_object, Fetch::Infrastructure::ResponseView* response, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding)
+DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject& relevant_settings_object, Fetch::Infrastructure::ResponseView* response, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding)
 {
-    auto& global = *JS::HostABI::object_from_abi(global_object);
     Optional<StringView> final_encoding_name;
     if (has_final_encoding)
         final_encoding_name = StringView { final_encoding };
@@ -300,7 +296,7 @@ DOM::Document* web_xhr_create_document_response(JSObject* global_object, Fetch::
     // 5. If finalMIME is an HTML MIME type, then:
     Optional<Utf16String> charset;
     GC::Ptr<DOM::Document> document;
-    auto& global_scope = HTML::relevant_window_or_worker_global_scope(global);
+    auto& global_scope = HTML::global_window_or_worker_global_scope(relevant_settings_object);
     auto& page = [&]() -> Page& {
         if (auto* window = as_if<HTML::Window>(&global_scope))
             return window->page();
@@ -358,7 +354,7 @@ DOM::Document* web_xhr_create_document_response(JSObject* global_object, Fetch::
     document->set_url(response->url().value_or({}));
 
     // 11. Set document’s origin to xhr’s relevant settings object’s origin.
-    document->set_origin(HTML::relevant_settings_object(global).origin());
+    document->set_origin(relevant_settings_object.origin());
 
     return document.ptr();
 }

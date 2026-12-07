@@ -75,7 +75,7 @@ bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElemen
 
 // NB: The video element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLVideoElement) == 968);
+static_assert(sizeof(HTMLVideoElement) == 944);
 #endif
 
 HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
@@ -287,7 +287,6 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
     if (document().is_temporary_document_for_fragment_parsing())
         return {};
 
-    auto& realm = HTML::relevant_realm(*this);
     // 1. If there is an existing instance of this algorithm running for this video element, abort that instance of
     //    this algorithm without changing the poster frame.
     if (m_fetch_controller)
@@ -340,7 +339,6 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
         if (!weak_self)
             return;
         auto& self = *weak_self;
-        auto& realm = HTML::relevant_realm(self);
 
         if (response->is_network_error()) {
             finalize(self, nullptr);
@@ -361,6 +359,7 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
             // 6. If an image is thus obtained, the poster frame is that image. Otherwise, there is no poster frame.
             (void)Platform::ImageCodecPlugin::the().decode_image(
                 image_data,
+                {},
                 [weak_self, poster_url](Web::Platform::DecodedImage& image) -> ErrorOr<void> {
                     // NB: Only the first frame is used, so an animation the decoder opened is stopped right away.
                     if (image.session_id != 0)
@@ -396,10 +395,10 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
             finalize(*weak_self, nullptr);
         });
 
-        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { self.document().relevant_settings_object() });
+        response->body()->fully_read(HTML::relevant_settings_object(self), on_image_data_read, on_body_read_error, GC::Ref { self.document().relevant_settings_object() });
     });
 
-    m_fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
     return {};
 }
@@ -453,35 +452,45 @@ HTMLVideoElement::Representation HTMLVideoElement::current_representation() cons
 }
 
 // https://w3c.github.io/picture-in-picture/#request-picture-in-picture
-GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
+// NB: The bindings create the promise in the realm of the call, which is that of the world of the caller.
+void HTMLVideoElement::request_picture_in_picture(GC::Ref<WebIDL::Promise> promise)
 {
-    auto& settings_object = relevant_settings_object(*this);
     auto& controller = document().page().picture_in_picture_controller();
 
     // 1. If Picture-in-Picture support is false, return a promise rejected with NotSupportedError DOMException.
-    if (!controller.has_picture_in_picture_support())
-        return WebIDL::create_rejected_promise_for(settings_object, WebIDL::NotSupportedError::create("Picture-in-Picture is not supported"_utf16));
+    if (!controller.has_picture_in_picture_support()) {
+        WebIDL::reject_promise(promise, WebIDL::NotSupportedError::create("Picture-in-Picture is not supported"_utf16));
+        return;
+    }
 
     // 2. Let doc be this's node document.
     auto& document = this->document();
 
     // 3. If doc is not allowed to use the policy-controlled feature named "picture-in-picture", return a promise
     //    rejected with NotAllowedError DOMException.
-    if (!document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::PictureInPicture))
-        return WebIDL::create_rejected_promise_for(settings_object, WebIDL::NotAllowedError::create("Picture-in-Picture is not allowed in this document"_utf16));
+    if (!document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::PictureInPicture)) {
+        WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("Picture-in-Picture is not allowed in this document"_utf16));
+        return;
+    }
 
     // 4. If this's readyState attribute is HAVE_NOTHING, return a promise rejected with InvalidStateError DOMException.
-    if (ready_state() == ReadyState::HaveNothing)
-        return WebIDL::create_rejected_promise_for(settings_object, WebIDL::InvalidStateError::create("The video has no data"_utf16));
+    if (ready_state() == ReadyState::HaveNothing) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("The video has no data"_utf16));
+        return;
+    }
 
     // 5. If this has no video track, return a promise rejected with InvalidStateError DOMException.
-    if (video_tracks()->length() == 0)
-        return WebIDL::create_rejected_promise_for(settings_object, WebIDL::InvalidStateError::create("The video has no video track"_utf16));
+    if (video_tracks()->length() == 0) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("The video has no video track"_utf16));
+        return;
+    }
 
     // 6. If this's disablePictureInPicture is true, user agent may return a promise rejected with InvalidStateError
     //    DOMException.
-    if (has_attribute(AttributeNames::disablepictureinpicture))
-        return WebIDL::create_rejected_promise_for(settings_object, WebIDL::InvalidStateError::create("Picture-in-Picture is disabled for the video"_utf16));
+    if (has_attribute(AttributeNames::disablepictureinpicture)) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("Picture-in-Picture is disabled for the video"_utf16));
+        return;
+    }
 
     // 7. If doc's Picture-in-Picture element is null:
     if (!document.picture_in_picture_element()) {
@@ -489,8 +498,10 @@ GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
 
         // 1. If this's relevant global object does not have a transient activation, then return a promise rejected
         //    with NotAllowedError DOMException.
-        if (!window.has_transient_activation())
-            return WebIDL::create_rejected_promise_for(settings_object, WebIDL::NotAllowedError::create("Picture-in-Picture requires a user gesture"_utf16));
+        if (!window.has_transient_activation()) {
+            WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("Picture-in-Picture requires a user gesture"_utf16));
+            return;
+        }
 
         // 2. Consume user activation given this's relevant global object.
         window.consume_user_activation();
@@ -500,19 +511,18 @@ GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
     if (is_picture_in_picture_element()) {
         // 1. Return a promise resolved with the Picture-in-Picture window associated with doc's Picture-in-Picture
         //    element.
-        return WebIDL::create_resolved_promise_for(settings_object, GC::Ref<Bindings::Wrappable> { *m_picture_in_picture_window });
+        WebIDL::resolve_promise(promise, GC::Ref<Bindings::Wrappable> { *m_picture_in_picture_window });
+        return;
     }
 
     // 9. Let global be this's relevant global object.
     // NB: The controller takes the global from this when it queues its tasks.
 
     // 10. Let p be a new promise created in this's relevant realm.
-    auto promise = WebIDL::create_promise_for(settings_object);
     m_pending_picture_in_picture_promises.append(promise);
 
     // 11. Return p, and enqueue the following steps to doc's picture-in-picture parallel queue:
     controller.enqueue_request(*this, promise);
-    return promise;
 }
 
 // NB: These are the checks of requestPictureInPicture() that come before the one for user activation.
@@ -544,8 +554,8 @@ void HTMLVideoElement::run_disable_picture_in_picture_steps()
     // 1. Reject any pending promises returned by the requestPictureInPicture() method with InvalidStateError.
     GC::RootVector pending_promises { move(m_pending_picture_in_picture_promises) };
     for (auto const& promise : pending_promises) {
-        auto& realm = WebIDL::promise_realm(promise);
-        TemporaryExecutionContext execution_context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
+        auto& settings_object = WebIDL::promise_relevant_settings_object(promise);
+        TemporaryExecutionContext execution_context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
         WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("Picture-in-Picture was disabled for the video"_utf16));
     }
 

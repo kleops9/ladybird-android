@@ -46,6 +46,7 @@ private:
     virtual void app_set_clipboard_text(String, WebView::Application::ClipboardType) override;
     virtual void app_read_clipboard_text(u64, WebView::Application::ClipboardType) override;
     virtual void app_read_clipboard_item(u64) override;
+    virtual void app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem) override;
     virtual void download_added(Hub::DownloadState) override;
     virtual void download_updated(Hub::DownloadState) override;
     virtual void media_is_any_playing_change(bool) override;

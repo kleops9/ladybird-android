@@ -40,7 +40,7 @@ static GC::Ptr<DOM::EventTarget> global_scope_from_settings_object(GC::Ptr<HTML:
     if (!settings_object)
         return nullptr;
 
-    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(settings_object->global_object());
+    auto* global_scope = HTML::global_window_or_worker_global_scope_if_any(*settings_object);
     if (!global_scope)
         return nullptr;
     return global_scope->this_impl();
@@ -70,7 +70,7 @@ GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_di
 
     // 3. If global is a Window object, set violation’s referrer to global’s document's referrer.
     if (global_settings_object) {
-        if (auto* window = HTML::window_from_global_object(global_settings_object->global_object()))
+        if (auto* window = as_if<HTML::Window>(global_settings_object->global_object_impl()))
             violation->m_referrer = URL::Parser::basic_parse(window->associated_document().referrer());
     }
 
@@ -439,7 +439,7 @@ void Violation::report_a_violation(HTML::EnvironmentSettingsObject& settings_obj
                         request->set_redirect_mode(Fetch::Infrastructure::Request::RedirectMode::Error);
 
                         // 4. Fetch request. The result will be ignored.
-                        (void)Fetch::Fetching::fetch(settings_object->realm(), request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
+                        (void)Fetch::Fetching::fetch(*settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
                     }
                 }
             }

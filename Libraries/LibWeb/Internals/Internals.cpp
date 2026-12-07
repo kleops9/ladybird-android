@@ -29,17 +29,8 @@
 #include <LibGfx/Cursor.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
 #include <LibJS/Runtime/Date.h>
-#include <LibJS/Runtime/Environment.h>
-#include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/Intrinsics.h>
-#include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/VM.h>
-#include <LibJS/Runtime/ValueInlines.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/DemuxerRegistry.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
@@ -47,6 +38,7 @@
 #include <LibMediaCodecs/CodedFrame.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Animations/RecordHandles.h>
+#include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/Internals.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
@@ -94,6 +86,7 @@
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
@@ -102,10 +95,10 @@
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/Scripting/CompiledScriptCache.h>
 #include <LibWeb/HTML/Scripting/ConsoleInputCompletion.h>
 #include <LibWeb/HTML/Scripting/DevToolsObjectTable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
@@ -135,6 +128,8 @@
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/PermissionsAPI/Permissions.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
+#include <LibWeb/ServiceWorker/ServiceWorker.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/WebDriver/Actions.h>
@@ -209,6 +204,22 @@ void Internals::visit_edges(GC::Cell::Visitor& visitor)
     if (m_devtools_object_table.has_value())
         m_devtools_object_table->visit_edges(visitor);
     m_devtools_logged_objects.visit_edges(visitor);
+    visitor.visit(m_world_realm_execution_contexts);
+}
+
+GC::Ref<GC::Cell> Internals::world_realm_execution_context(Utf16String const& world_name)
+{
+    if (auto it = m_world_realm_execution_contexts.find(world_name); it != m_world_realm_execution_contexts.end())
+        return it->value;
+
+    auto& window = this->window();
+    auto& principal_realm = window.principal_realm();
+    auto wrapper_world = heap().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
+    auto execution_context = Bindings::create_a_new_javascript_realm(HTML::principal_realm_settings_object(principal_realm).agent_cluster_cross_origin_isolation_mode(), window, window.browsing_context(), wrapper_world);
+    Bindings::set_host_defined_of_new_realm(execution_context, heap().allocate<Bindings::HostDefined>(*wrapper_world, principal_realm));
+    MUST(Bindings::initialize_window_web_interfaces(window, Bindings::realm_of_realm_execution_context(execution_context)));
+    m_world_realm_execution_contexts.set(world_name, execution_context);
+    return execution_context;
 }
 
 void Internals::signal_test_is_done(Utf16String const& text)
@@ -359,18 +370,17 @@ void Internals::send_mismatched_visual_context_tree_update_to_compositor()
 // https://web-platform-tests.org/writing-tests/reftests.html#components-of-a-reftest
 WebIDL::ExceptionOr<void> Internals::load_reference_test_metadata()
 {
-    auto& vm = window().principal_realm().vm();
     auto& page = this->page();
 
     auto local_root = local_root_of(window());
     auto document = local_root ? local_root->active_document() : nullptr;
     if (!document)
-        return vm.throw_completion<JS::InternalError>("No active document available"_utf16);
+        return WebIDL::OperationError::create("No active document available"_utf16);
 
     JsonObject metadata;
 
     // Collect all <link rel="match"> and <link rel="mismatch"> references.
-    auto collect_references = [&vm, &document](StringView type) -> WebIDL::ExceptionOr<JsonArray> {
+    auto collect_references = [&document](StringView type) -> WebIDL::ExceptionOr<JsonArray> {
         JsonArray references;
         auto reference_nodes = TRY(document->query_selector_all(Utf16String::formatted("link[rel={}]", type)));
         for (size_t i = 0; i < reference_nodes->length(); ++i) {
@@ -378,7 +388,7 @@ WebIDL::ExceptionOr<void> Internals::load_reference_test_metadata()
             auto href = as<DOM::Element>(reference_node)->get_attribute_value(HTML::AttributeNames::href);
             auto url = document->encoding_parse_url(href);
             if (!url.has_value())
-                return vm.throw_completion<JS::InternalError>(Utf16String::formatted("Failed to construct URL for '{}'", href));
+                return WebIDL::OperationError::create(Utf16String::formatted("Failed to construct URL for '{}'", href));
             references.must_append(url->to_string());
         }
         return references;
@@ -448,7 +458,7 @@ static void collect_garbage_from_the_outermost_event_loop_turn(MoveCells move_ce
             collect_garbage_from_the_outermost_event_loop_turn(move_cells, move(promise));
             return;
         }
-        auto& realm = WebIDL::promise_realm(*promise);
+        auto& realm = WebIDL::promise_relevant_settings_object(*promise).realm();
         HTML::TemporaryExecutionContext execution_context { realm };
         auto& heap = realm.vm().heap();
         if (move_cells == MoveCells::Yes)
@@ -465,37 +475,20 @@ WebIDL::UnsignedLongLong Internals::discard_decoded_image_frames()
     return HTML::BitmapDecodedImageData::discard_all_discardable_frames();
 }
 
-WebIDL::ExceptionOr<void> Internals::mark_as_garbage(Utf16String const& variable_name)
+void Internals::set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds)
 {
-    auto& vm = window().principal_realm().vm();
-    auto variable_name_fly = Utf16FlyString::from_utf16(variable_name.utf16_view());
+    HTML::BitmapDecodedImageData::set_delay_before_decoding_smaller_for_testing(AK::Duration::from_milliseconds(milliseconds));
+}
 
-    // This helper is intentionally limited to real environment bindings. It cannot
-    // find values that the bytecode generator stored only in optimized locals.
-    // In native functions we don't have a lexical environment so get the outer via the execution stack.
-    auto outer_environment = vm.last_execution_context_matching([&](auto* execution_context) {
-        return execution_context->lexical_environment != nullptr;
-    });
-    if (!outer_environment.has_value())
-        return vm.throw_completion<JS::ReferenceError>(JS::ErrorType::UnknownIdentifier, variable_name_fly);
-
-    auto environment = TRY(vm.resolve_binding(variable_name_fly, JS::Strict::No, outer_environment.value()->lexical_environment));
-    if (!environment)
-        return vm.throw_completion<JS::ReferenceError>(JS::ErrorType::UnknownIdentifier, variable_name_fly);
-    auto value = TRY(environment->get_binding_value(vm, variable_name_fly, false));
-
-    if (!JS::can_be_held_weakly(value))
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::CannotBeHeldWeakly, value);
-
-    TRY(environment->set_mutable_binding(vm, variable_name_fly, JS::js_undefined(), false));
-    (void)TRY(environment->delete_binding(vm, variable_name_fly));
-    vm.heap().uproot_cell(&value.as_cell());
-    // A wrapper's wrappable is a cell of its own, so a stale stack word that points at it could still keep it alive.
-    if (value.is_object()) {
-        if (auto* platform_object = Bindings::as_platform_object(value.as_object()); platform_object && platform_object->wrappable())
-            vm.heap().uproot_cell(platform_object->wrappable().ptr());
-    }
-    return {};
+String Internals::decoded_image_frame_size(DOM::Element& element)
+{
+    auto* image = as_if<HTML::HTMLImageElement>(element);
+    if (!image)
+        return {};
+    auto frame = image->current_image_frame();
+    if (!frame.has_value())
+        return {};
+    return MUST(String::formatted("{}x{}", frame->width(), frame->height()));
 }
 
 bool Internals::has_completed_initial_paint() const
@@ -520,7 +513,8 @@ bool Internals::has_pending_image_loads() const
         if (it.value && it.value->is_fetching())
             return true;
     }
-    return false;
+    // An image that its draws have decoded again at another size is shown at that size once the decode lands.
+    return HTML::BitmapDecodedImageData::has_decodes_at_other_sizes_in_flight();
 }
 
 void Internals::set_font_display_time(CSS::FontFace& font_face, u32 milliseconds)
@@ -533,20 +527,10 @@ WebIDL::ExceptionOr<Utf16String> Internals::set_time_zone(Utf16String const& tim
     auto current_time_zone = Core::TimeZone::current_time_zone();
 
     if (auto result = Core::TimeZone::set_current_time_zone(time_zone); result.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set time zone: {}", result.error()));
+        return WebIDL::OperationError::create(Utf16String::formatted("Could not set time zone: {}", result.error()));
 
     JS::clear_system_time_zone_cache();
     return current_time_zone;
-}
-
-bool Internals::has_pending_activity(JS::Object& object, GC::Ptr<DOM::Document> document)
-{
-    auto* target = Bindings::impl_from<DOM::EventTarget>(&object);
-    if (!target)
-        return false;
-    if (document)
-        return document->window() && document->window()->has_pending_activity(*target);
-    return HTML::relevant_window_or_worker_global_scope(object).has_pending_activity(*target);
 }
 
 WebIDL::UnsignedLongLong Internals::message_port_pending_outgoing_message_count(HTML::MessagePort& port)
@@ -929,6 +913,10 @@ void Internals::mouse_event_through_ui_process(Bindings::MouseEventThroughUIProc
         event.buttons = event.button;
     event.modifiers = static_cast<UIEvents::KeyModifier>(options.modifiers);
     event.click_count = options.click_count;
+    if (auto const& movement = options.locked_pointer_movement; movement.has_value()) {
+        auto device_pixels_per_css_pixel = page().client().device_pixels_per_css_pixel();
+        event.locked_pointer_movement = Gfx::FloatPoint { movement->x * device_pixels_per_css_pixel, movement->y * device_pixels_per_css_pixel };
+    }
     if (options.pointer.has_value() && (options.pointer->pointer_type == u"pen"sv || options.pointer->pointer_type == u"touch"sv)) {
         auto const& init = *options.pointer;
         PointerProperties properties;
@@ -1332,7 +1320,7 @@ Utf16String Internals::devtools_log_table(JSValue table_data)
 
 void Internals::set_long_stack_traces_enabled(bool enabled)
 {
-    vm().set_keeps_long_stack_traces(enabled);
+    JS::VM::the().set_keeps_long_stack_traces(enabled);
 }
 
 // The names of the own properties of a logged object, if it's still kept.
@@ -1464,10 +1452,10 @@ GC::Ref<InternalAnimationTimeline> Internals::create_internal_animation_timeline
 
 WebIDL::ExceptionOr<void> Internals::simulate_drag_start(double x, double y, Utf16String const& name, Utf16String const& contents)
 {
-    auto contents_utf8 = TRY_OR_THROW_OOM(vm(), contents.utf16_view().to_utf8());
+    auto contents_utf8 = MUST(contents.utf16_view().to_utf8());
 
     Vector<HTML::SelectedFile> files;
-    files.empend(name, TRY_OR_THROW_OOM(vm(), ByteBuffer::copy(contents_utf8.bytes())));
+    files.empend(name, MUST(ByteBuffer::copy(contents_utf8.bytes())));
 
     auto& page = this->page();
 
@@ -1544,13 +1532,6 @@ bool Internals::set_http_memory_cache_enabled(bool enabled)
     return was_enabled;
 }
 
-bool Internals::functions_share_code(JS::Value a, JS::Value b)
-{
-    if (!a.is_function() || !b.is_function())
-        return false;
-    return JS::functions_share_code(vm(), a.as_function(), b.as_function());
-}
-
 bool Internals::compiled_script_cache_contains(Utf16String const& url)
 {
     auto parsed_url = DOMURL::parse(url);
@@ -1562,12 +1543,11 @@ bool Internals::compiled_script_cache_contains(Utf16String const& url)
     if (!partition.has_value())
         return false;
 
-    return HTML::CompiledScriptCache::the().contains({
+    HTML::ScriptCompilation::CacheKey cache_key {
         .partition = partition.release_value(),
-        .url_without_fragment = HTTP::serialize_url_for_cache_storage(*parsed_url),
-        .program_type = JS::ProgramType::Script,
-        .line_number_offset = 1,
-    });
+        .url_without_fragment = Utf16String::from_utf8(HTTP::serialize_url_for_cache_storage(*parsed_url)),
+    };
+    return HTML::ScriptCompilation::cache_contains(cache_key, HTML::ScriptCompilation::Type::ClassicScript, 1);
 }
 
 bool Internals::set_disk_cache_enabled_for_navigations(bool enabled)
@@ -1605,9 +1585,24 @@ void Internals::simulate_worker_request_server_connection_loss()
     page().client().page_did_simulate_worker_request_server_connection_loss();
 }
 
+void Internals::terminate_service_worker(GC::Ref<ServiceWorker::ServiceWorker> worker)
+{
+    page().client().page_did_request_service_worker_termination_for_testing(ServiceWorker::service_worker_id(worker), false);
+}
+
+void Internals::kill_service_worker_process(GC::Ref<ServiceWorker::ServiceWorker> worker)
+{
+    page().client().page_did_request_service_worker_termination_for_testing(ServiceWorker::service_worker_id(worker), true);
+}
+
+void Internals::reload_stored_service_worker_registrations()
+{
+    page().client().page_did_request_reload_of_stored_service_worker_registrations_for_testing();
+}
+
 WebIDL::ExceptionOr<void> Internals::send_bad_ipc_message_for_testing(Utf16String const& kind)
 {
-    auto kind_utf8 = TRY_OR_THROW_OOM(window().principal_realm().vm(), kind.utf16_view().to_utf8());
+    auto kind_utf8 = MUST(kind.utf16_view().to_utf8());
     if (kind_utf8 != "cookie-request-unknown-page-id"sv)
         return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("Unknown bad IPC message kind: '{}'", kind) };
 
@@ -1630,13 +1625,13 @@ WebIDL::ExceptionOr<void> Internals::set_content_blockers(Utf16String const& pat
         return IterationDecision::Continue;
     });
     auto patterns = patterns_builder.to_string();
-    auto patterns_utf8 = TRY_OR_THROW_OOM(window().principal_realm().vm(), patterns.utf16_view().to_utf8());
+    auto patterns_utf8 = MUST(patterns.utf16_view().to_utf8());
 
     auto& blocker = ContentBlocker::the();
     auto had_cosmetic_rules = blocker.has_cosmetic_rules();
     auto result = blocker.set_rules_from_bytes(patterns_utf8.bytes());
     if (result.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set content blockers: {}", result.error()));
+        return WebIDL::OperationError::create(Utf16String::formatted("Could not set content blockers: {}", result.error()));
 
     if (had_cosmetic_rules || blocker.has_cosmetic_rules())
         page().invalidate_user_style();
@@ -1646,14 +1641,14 @@ WebIDL::ExceptionOr<void> Internals::set_content_blockers(Utf16String const& pat
 
 WebIDL::ExceptionOr<void> Internals::set_site_compatibility_data(Utf16String const& source)
 {
-    auto source_utf8 = TRY_OR_THROW_OOM(window().principal_realm().vm(), source.utf16_view().to_utf8());
+    auto source_utf8 = MUST(source.utf16_view().to_utf8());
     auto json = JsonValue::from_string(source_utf8);
     if (json.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>("Could not parse site compatibility data"_utf16);
+        return WebIDL::OperationError::create("Could not parse site compatibility data"_utf16);
 
     auto data = SiteCompatibilityData::from_json(json.value());
     if (data.is_error())
-        return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set site compatibility data: {}", data.error()));
+        return WebIDL::OperationError::create(Utf16String::formatted("Could not set site compatibility data: {}", data.error()));
 
     Web::set_site_compatibility_data(data.release_value());
     page().client().page_did_set_site_compatibility_data_for_testing(json.value());
@@ -2035,7 +2030,7 @@ void Internals::set_https_echo_server_port(u16 const port)
 
 WebIDL::ExceptionOr<void> Internals::set_hsts_policy(Utf16String const& domain, u64 max_age, bool include_sub_domains)
 {
-    auto domain_utf8 = TRY_OR_THROW_OOM(vm(), domain.utf16_view().to_utf8());
+    auto domain_utf8 = MUST(domain.utf16_view().to_utf8());
 
     // NB: Clamp to i64::max so AK::Duration::from_seconds cannot overflow, mirroring the HSTS header parser.
     auto clamped_seconds = AK::min<u64>(max_age, NumericLimits<i64>::max());
@@ -2048,7 +2043,7 @@ WebIDL::ExceptionOr<void> Internals::set_hsts_policy(Utf16String const& domain, 
 
 WebIDL::ExceptionOr<void> Internals::ingest_hsts_header(Utf16String const& url, Utf16String const& header_value)
 {
-    auto url_utf8 = TRY_OR_THROW_OOM(vm(), url.utf16_view().to_utf8());
+    auto url_utf8 = MUST(url.utf16_view().to_utf8());
     auto parsed_url = URL::Parser::basic_parse(url_utf8);
     if (!parsed_url.has_value())
         return {};
@@ -2060,7 +2055,7 @@ WebIDL::ExceptionOr<void> Internals::ingest_hsts_header(Utf16String const& url, 
     if (!parsed_url->host().has_value() || !parsed_url->host()->is_domain())
         return {};
 
-    auto header_value_utf8 = TRY_OR_THROW_OOM(vm(), header_value.utf16_view().to_utf8());
+    auto header_value_utf8 = MUST(header_value.utf16_view().to_utf8());
     auto parsed_policy = HTTP::HSTS::parse_header(header_value_utf8);
     if (!parsed_policy.has_value())
         return {};
@@ -2660,19 +2655,6 @@ Vector<String> Internals::documents_in_this_process()
     return urls;
 }
 
-bool Internals::is_in_realm_of_destroyed_document(JS::Object& object)
-{
-    // An object in the empty realm, such as the WindowProxy of a navigable that another process hosts, is in the realm
-    // of no document.
-    if (&HTML::relevant_realm(object) == &object.vm().empty_realm())
-        return false;
-
-    auto* window = HTML::window_from_global_object(HTML::relevant_realm(object).global_object());
-    if (!window)
-        return false;
-    return window->associated_document().has_been_destroyed();
-}
-
 void Internals::close_tab_through_ui_process()
 {
     window().associated_document().page().client().close_tab_for_testing();
@@ -2839,7 +2821,7 @@ static GC::Ref<WebIDL::Promise> apply_snapshot_then_resolve(HTML::Window& window
     auto promise = WebIDL::create_promise_for(window);
     if (snapshot.has_value())
         PermissionsAPI::PermissionStore::the().apply_snapshot(snapshot.release_value());
-    HTML::queue_global_task(HTML::Task::Source::Permissions, window.associated_document().relevant_settings_object().global_object(), GC::create_function(window.heap(), GC::captures(window, promise), [](auto& window, auto& promise) {
+    HTML::queue_global_task(HTML::Task::Source::Permissions, window.associated_document().relevant_settings_object(), GC::create_function(window.heap(), GC::captures(window, promise), [](auto& window, auto& promise) {
         auto& realm = window.principal_realm();
         HTML::TemporaryExecutionContext execution_context { realm };
         WebIDL::resolve_promise(promise);
@@ -4028,28 +4010,14 @@ void Internals::set_hidden_document_intensive_timer_throttling(double wake_up_in
     window().set_hidden_document_intensive_timer_throttling({}, wake_up_interval, grace_period_once_loaded, grace_period_while_loading);
 }
 
-WebIDL::UnsignedLongLong Internals::active_timer_count(JS::Object& object)
+size_t Internals::active_timer_count(HTML::Window& window)
 {
-    if (auto* window_proxy = HTML::WindowProxy::from_object(object)) {
-        if (auto window = window_proxy->window())
-            return window->active_timer_count({});
-        return 0;
-    }
-    if (auto* window = HTML::window_from_global_object(object))
-        return window->active_timer_count({});
-    return 0;
+    return window.active_timer_count({});
 }
 
-Vector<WebIDL::Long> Internals::active_timer_ids(JS::Object& object)
+Vector<i32> Internals::active_timer_ids(HTML::Window& window)
 {
-    if (auto* window_proxy = HTML::WindowProxy::from_object(object)) {
-        if (auto window = window_proxy->window())
-            return window->active_timer_ids({});
-        return {};
-    }
-    if (auto* window = HTML::window_from_global_object(object))
-        return window->active_timer_ids({});
-    return {};
+    return window.active_timer_ids({});
 }
 
 WebIDL::UnsignedLongLong Internals::task_queue_length()
@@ -4078,7 +4046,7 @@ WebIDL::ExceptionOr<JsonObject> Internals::image_animation_state_for_url(Utf16St
 {
     auto& document = window().associated_document();
     auto parsed_url = document.encoding_parse_url(url);
-    auto url_utf8 = TRY_OR_THROW_OOM(vm(), url.utf16_view().to_utf8());
+    auto url_utf8 = MUST(url.utf16_view().to_utf8());
     if (!parsed_url.has_value())
         return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("Invalid URL: '{}'", url_utf8) };
 
@@ -4396,6 +4364,11 @@ GC::Ref<WebIDL::Promise> Internals::activate_spelling_menu_item(Bindings::Spelli
     return promise;
 }
 
+void Internals::copy_context_menu_image()
+{
+    page().copy_context_menu_image();
+}
+
 void Internals::toggle_media_context_menu_picture_in_picture()
 {
     page().toggle_media_picture_in_picture_state();
@@ -4460,6 +4433,53 @@ FlatPtr web_internals_devtools_grip(Internals&, JSValue);
 FlatPtr web_internals_devtools_properties(Internals&, JSValue);
 FlatPtr web_internals_devtools_log(Internals&, JSValue const* arguments, size_t count);
 FlatPtr web_internals_devtools_log_table(Internals&, JSValue table_data);
+GC::Cell* web_internals_world_realm_execution_context(Internals&, FlatPtr world_name);
+bool web_internals_has_pending_activity(Bindings::Wrappable&, DOM::Document*, Bindings::Wrappable& relevant_global);
+HTML::Window* web_internals_window_of(HTML::WindowProxy*, Bindings::Wrappable*);
+bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
+u64 web_internals_active_timer_count(Internals&, HTML::Window&);
+size_t web_internals_active_timer_ids(Internals&, HTML::Window&, i32* ids, size_t capacity);
+}
+
+GC::Cell* web_internals_world_realm_execution_context(Internals& internals, FlatPtr world_name)
+{
+    return internals.world_realm_execution_context(Utf16String::from_raw(world_name)).ptr();
+}
+
+bool web_internals_has_pending_activity(Bindings::Wrappable& wrappable, DOM::Document* document, Bindings::Wrappable& relevant_global)
+{
+    auto* target = as_if<DOM::EventTarget>(wrappable);
+    if (!target)
+        return false;
+    if (document)
+        return document->window() && document->window()->has_pending_activity(*target);
+    return HTML::relevant_window_or_worker_global_scope(as<DOM::EventTarget>(relevant_global)).has_pending_activity(*target);
+}
+
+HTML::Window* web_internals_window_of(HTML::WindowProxy* window_proxy, Bindings::Wrappable* wrappable)
+{
+    if (window_proxy)
+        return window_proxy->window().ptr();
+    return wrappable ? as_if<HTML::Window>(*wrappable) : nullptr;
+}
+
+bool web_internals_window_has_destroyed_document(Bindings::Wrappable& global)
+{
+    auto* window = as_if<HTML::Window>(global);
+    return window && window->associated_document().has_been_destroyed();
+}
+
+u64 web_internals_active_timer_count(Internals& internals, HTML::Window& window)
+{
+    return internals.active_timer_count(window);
+}
+
+size_t web_internals_active_timer_ids(Internals& internals, HTML::Window& window, i32* ids, size_t capacity)
+{
+    auto active_timer_ids = internals.active_timer_ids(window);
+    for (size_t index = 0; index < min(capacity, active_timer_ids.size()); ++index)
+        ids[index] = active_timer_ids[index];
+    return active_timer_ids.size();
 }
 
 extern "C" {

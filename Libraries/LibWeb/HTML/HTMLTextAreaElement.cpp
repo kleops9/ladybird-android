@@ -35,7 +35,7 @@
 namespace Web::HTML {
 
 // NB: Keep the element from growing; its state moves to Rust over time.
-static_assert(sizeof(HTMLTextAreaElement) == 280);
+static_assert(sizeof(HTMLTextAreaElement) == 256);
 
 HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
@@ -305,7 +305,9 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
         static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
         if (!style) {
             style = CSS::CSSStyleProperties::create({}, {});
-            style->set_declarations_from_text(u"display: flex;"sv);
+            // NB: unicode-bidi is not inherited, but the paragraphs of the text take the textarea's, which is plaintext with
+            //     dir=auto.
+            style->set_declarations_from_text(u"display: flex; unicode-bidi: inherit;"sv);
         }
         set_own_inline_style(*element, *style);
     }
@@ -316,7 +318,7 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
         static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
         if (!style) {
             style = CSS::CSSStyleProperties::create({}, {});
-            style->set_declarations_from_text(u"width: 100%;"sv);
+            style->set_declarations_from_text(u"width: 100%; unicode-bidi: inherit;"sv);
         }
         set_own_inline_style(*m_inner_text_element, *style);
     }

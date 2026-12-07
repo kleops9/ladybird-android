@@ -224,6 +224,7 @@ private:
     virtual void view_ignore_misspelling(u64 view_id, Utf16String word) override;
     virtual void view_learn_misspelling(u64 view_id, Utf16String word) override;
     virtual void view_do_context_menu_media_action(u64 view_id, WebView::ContextMenuMediaAction action) override;
+    virtual void view_copy_context_menu_image(u64 view_id) override;
     virtual void view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate) override;
     virtual void view_debug_request(u64 view_id, ByteString request, ByteString argument) override;
     virtual void view_dump_gc_graph(u64 view_id) override;
@@ -260,6 +261,8 @@ private:
     virtual void view_request_close(u64 view_id) override;
     virtual void view_exit_fullscreen(u64 view_id) override;
     virtual void view_deny_fullscreen_window(u64 view_id) override;
+    virtual void view_exit_pointer_lock(u64 view_id) override;
+    virtual void view_did_capture_pointer(u64 view_id) override;
     virtual void view_set_is_fullscreen(u64 view_id, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void view_reset_site_permissions(u64 view_id, URL::Origin origin) override;
 };

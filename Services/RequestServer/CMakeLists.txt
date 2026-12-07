@@ -33,10 +33,10 @@ add_dependencies(requestserver_service-test AK LibUnicode LibURL)
 
 add_executable(RequestServer main.cpp)
 if (LINUX)
-    target_sources(RequestServer PRIVATE SandboxLinux.cpp)
+    target_sources(RequestServer PRIVATE CertificateBundleLinux.cpp SandboxLinux.cpp)
 elseif (ANDROID)
     # The service calls these from Rust: they keep pages from the local network, and ask for Certificate Transparency.
-    target_sources(RequestServer PRIVATE SandboxLinux.cpp CertificateTransparency.cpp LocalNetworkGuard.cpp)
+    target_sources(RequestServer PRIVATE CertificateBundleLinux.cpp SandboxLinux.cpp CertificateTransparency.cpp LocalNetworkGuard.cpp)
 elseif (APPLE)
     target_sources(RequestServer PRIVATE SandboxMacOS.cpp)
 endif()

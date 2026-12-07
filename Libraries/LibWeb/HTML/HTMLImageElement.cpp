@@ -59,7 +59,7 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLImageElement) == 448);
+static_assert(sizeof(HTMLImageElement) == 416);
 #endif
 
 // NB: The steps of an image that finished loading run as a task of their own, in the order the images finished. An image
@@ -596,14 +596,6 @@ Utf16String HTMLImageElement::current_src() const
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
-GC::Ref<WebIDL::Promise> HTMLImageElement::decode() const
-{
-    auto promise = WebIDL::create_promise_for(*this);
-    decode(promise);
-    return promise;
-}
-
-// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
 void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
 {
     // 1. Let promise be a new promise.
@@ -611,7 +603,8 @@ void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
     // 2. Queue a microtask to perform the following steps:
     queue_a_microtask(&document(), GC::create_function(GC::Heap::the(), GC::captures(*this, promise), [](auto& self, auto& promise) {
         // 1. Let global be this's relevant global object.
-        auto& global = relevant_global_object(self);
+        // NB: queue_global_task() takes the relevant settings object of global.
+        auto& global_settings_object = relevant_settings_object(self);
 
         auto reject_promise = GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise, Utf16String const& message) {
             auto exception = WebIDL::EncodingError::create(message);
@@ -619,14 +612,14 @@ void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
             WebIDL::reject_promise(promise, exception);
         });
 
-        auto queue_reject_task = GC::create_function(GC::Heap::the(), GC::captures(reject_promise, global), [](auto& reject_promise, auto& global, Utf16String const& message) {
-            queue_global_task(Task::Source::DOMManipulation, global, GC::create_function(GC::Heap::the(), GC::captures(reject_promise, message), [](auto& reject_promise, auto& message) {
+        auto queue_reject_task = GC::create_function(GC::Heap::the(), GC::captures(reject_promise, global_settings_object), [](auto& reject_promise, auto& global_settings_object, Utf16String const& message) {
+            queue_global_task(Task::Source::DOMManipulation, global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(reject_promise, message), [](auto& reject_promise, auto& message) {
                 reject_promise->function()(message);
             }));
         });
 
-        auto queue_resolve_task = GC::create_function(GC::Heap::the(), GC::captures(self, promise, global), [](auto& self, auto& promise, auto& global) {
-            queue_global_task(Task::Source::DOMManipulation, global, GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise) {
+        auto queue_resolve_task = GC::create_function(GC::Heap::the(), GC::captures(self, promise, global_settings_object), [](auto& self, auto& promise, auto& global_settings_object) {
+            queue_global_task(Task::Source::DOMManipulation, global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise) {
                 HTML::TemporaryExecutionContext context(self.document().relevant_settings_object());
                 WebIDL::resolve_promise(promise);
             }));
@@ -1253,13 +1246,6 @@ GC::Ptr<DecodedImageData> HTMLImageElement::decoded_image_data() const
     if (!m_current_request)
         return nullptr;
     return m_current_request->image_data();
-}
-
-void HTMLImageElement::decoded_image_data_did_update()
-{
-    // An SVG image works out its natural size again after it redraws itself or changes color scheme.
-    CSS::record_element_replaced_content_input(*this);
-    Painting::push_replaced_image_paint_facts(*this, *this);
 }
 
 bool HTMLImageElement::is_image_pending() const

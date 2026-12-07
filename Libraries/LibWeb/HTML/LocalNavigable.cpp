@@ -694,7 +694,7 @@ void LocalNavigable::queue_navigation_api_state_clear_task()
     if (!active_window())
         return;
 
-    queue_global_task(Task::Source::NavigationAndTraversal, relevant_global_object(*active_window()), GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& navigable) {
+    queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& navigable) {
         if (navigable->has_been_destroyed() || !navigable->active_window())
             return;
 
@@ -1906,7 +1906,7 @@ void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(URL::URL const
     // NB: initialInsertion is false for a navigation the UI process runs: it never inserts a container.
     // NB: The task holds request's client until it runs.
     m_queued_javascript_url_navigations.append(navigation_id);
-    queue_global_task(Task::Source::NavigationAndTraversal, relevant_global_object(*window), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin, user_involvement, csp_navigation_type, move(navigation_id)), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin, auto& user_involvement, auto& csp_navigation_type, auto& navigation_id) {
+    queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*window), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin, user_involvement, csp_navigation_type, move(navigation_id)), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin, auto& user_involvement, auto& csp_navigation_type, auto& navigation_id) {
         self.navigate_to_a_javascript_url(request, history_handling, initiator_origin, user_involvement, csp_navigation_type, InitialInsertion::No, navigation_id);
     }));
 }
@@ -2081,7 +2081,7 @@ void LocalNavigable::begin_navigation(PreparedNavigation navigation)
         // NB: The task holds request's client until it runs.
         VERIFY(active_window());
         m_queued_javascript_url_navigations.append(navigation_id);
-        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id) {
+        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id) {
             self.navigate_to_a_javascript_url(request, to_history_handling_behavior(history_handling), initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id);
         }));
 
@@ -2240,7 +2240,7 @@ void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_i
             }
 
             // 3. Queue a global task on the navigation and traversal task source given navigable's active window to abort a document and its descendants given navigable's active document.
-            queue_global_task(Task::Source::NavigationAndTraversal, relevant_global_object(*self.active_window()), GC::create_function(self.heap(), GC::captures(self), [](auto& self) {
+            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*self.active_window()), GC::create_function(self.heap(), GC::captures(self), [](auto& self) {
                 if (auto document = self.active_document())
                     document->abort_a_document_and_its_descendants();
             }));
@@ -2524,6 +2524,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         .permissions_policy = create_a_permissions_policy_from_a_response(new_document_origin, *response->header_list()),
         .window = window_initialization.release_value(),
         .environment_id = reuse_window ? window_settings.id : EnvironmentId::generate(),
+        // NB: The navigation params have no reserved environment, so only a reused window has an active service worker.
+        .active_service_worker = reuse_window ? window_settings.active_service_worker : Optional<ServiceWorker::ServiceWorkerDescriptor> {},
         .agent_cluster_is_origin_keyed = window_settings.agent_cluster_is_origin_keyed() || new_document_origin.is_opaque() || window_settings.agent_cluster_cross_origin_isolation_mode() != CrossOriginIsolationMode::None,
         .new_browsing_context_group_id = {},
         .referrer = {},
@@ -4165,7 +4167,29 @@ bool LocalNavigable::adopt_compositor_visual_viewport_scale(Optional<float> scal
     if (visual_viewport->scale() == scale_before_adoption)
         return false;
     did_store_scroll_offset({ .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::VisualViewport }, Painting::CompositorScrollRequest::None);
+    decode_images_of_shown_documents_at_sizes_drawn();
     return true;
+}
+
+void LocalNavigable::adopt_compositor_raster_scale_of_embedding(double raster_scale)
+{
+    if (m_raster_scale_of_embedding == raster_scale)
+        return;
+    m_raster_scale_of_embedding = raster_scale;
+    decode_images_of_shown_documents_at_sizes_drawn();
+}
+
+// NB: Recordings leave out the pinch zoom and the scale another navigable draws this one at, so the documents shown in
+//     this one decode their images again when either changes.
+void LocalNavigable::decode_images_of_shown_documents_at_sizes_drawn()
+{
+    auto document = active_document();
+    if (!document)
+        return;
+    for (auto& navigable : document->inclusive_descendant_navigables()) {
+        if (auto* local_navigable = as_if<LocalNavigable>(*navigable); local_navigable && local_navigable->active_document())
+            local_navigable->active_document()->decode_images_at_sizes_drawn();
+    }
 }
 
 void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness freshness)
@@ -5481,6 +5505,7 @@ void LocalNavigable::finish_recording_in_flight(RecordingInFlight& in_flight, La
         auto const hit_test_items_stand = landing == Layout::RustFFI::FfiRecordingLanding::LandedBehindRows ? Painting::HitTestItemsStand::No : Painting::HitTestItemsStand::Yes;
         Painting::take_recording_trace_if_pending(read, *document);
         hit_test_items_adoption = document->adopt_published_recording(hit_test_items_stand, *in_flight.recording);
+        document->decode_images_at_sizes_drawn();
     }
     // A frame that kept its hit-test items, and sent no visual context tree, placed them as the frame before it did,
     // unless it sent other scroll offsets. The hover waits for a scroll of the user's to stop instead (see
@@ -6437,6 +6462,7 @@ void LocalNavigable::reset_zoom()
         return;
     document->visual_viewport()->reset();
     did_store_scroll_offset({ .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::VisualViewport }, Painting::CompositorScrollRequest::ProgrammaticJump);
+    decode_images_of_shown_documents_at_sizes_drawn();
 }
 
 bool LocalNavigable::zoom_visual_viewport(CSSPixelPoint position, double scale_delta)
@@ -6448,6 +6474,7 @@ bool LocalNavigable::zoom_visual_viewport(CSSPixelPoint position, double scale_d
     auto offset_before_zoom = visual_viewport->offset();
     visual_viewport->zoom(position, scale_delta);
     did_store_scroll_offset({ .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::VisualViewport }, Painting::CompositorScrollRequest::ProgrammaticJump);
+    decode_images_of_shown_documents_at_sizes_drawn();
     return visual_viewport->offset() != offset_before_zoom;
 }
 

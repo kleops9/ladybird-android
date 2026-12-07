@@ -42,6 +42,11 @@
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
+#include <LibWeb/Bindings/HostDefined.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -49,12 +54,14 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
+#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
@@ -711,26 +718,18 @@ TEST_CASE(an_error_from_a_request_body_stream_aborts_or_terminates_the_fetch)
     FetchHarness harness;
     auto& realm = *harness.realm;
 
-    JS::Value abort_error;
-    JS::Value type_error;
-    {
-        Web::HTML::TemporaryExecutionContext execution_context { realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        abort_error = Web::throw_completion(realm, Web::WebIDL::AbortError::create("The body was aborted"_utf16)).value();
-        type_error = JS::TypeError::create(realm, "The body failed"sv);
-    }
-
     auto& heap = harness.realm->heap();
     auto record = make_ref_counted<UploadCalls>();
-    auto fetch_with_a_body_stream_errored_with = [&](JS::Value error) {
+    auto fetch_with_a_body_stream_errored_with = [&](auto error_stream) {
         auto input = upload_algorithms(heap, record);
-        input.request_body_reader = create_request_body_reader(realm, [error](auto& stream) { stream.error(error); });
+        input.request_body_reader = create_request_body_reader(realm, move(error_stream));
         auto request = harness.create_request();
         auto controller = harness.fetch(request, move(input));
         FetchEventSink { controller }.handle_event(ReadRequestBodyStream {});
         return controller;
     };
-    auto aborted = fetch_with_a_body_stream_errored_with(abort_error);
-    auto terminated = fetch_with_a_body_stream_errored_with(type_error);
+    auto aborted = fetch_with_a_body_stream_errored_with([](auto& stream) { stream.error(Web::WebIDL::AbortError::create("The body was aborted"_utf16)); });
+    auto terminated = fetch_with_a_body_stream_errored_with([](auto& stream) { stream.error_with_type_error("The body failed"_utf16); });
 
     harness.run_tasks_until(GC::create_function(heap, GC::captures(aborted, terminated), [](auto& aborted, auto& terminated) {
         return aborted->state() != FetchController::State::Ongoing && terminated->state() != FetchController::State::Ongoing;
@@ -921,7 +920,7 @@ public:
             settled->steps.append(error.has_value() ? ByteString { *error } : ByteString { "completed"sv });
         });
         Requests::RequestTransferLeaseKey transfer_lease { .source_client_id = 2, .source_request_id = 3 };
-        auto body = Web::Fetch::Fetching::adopt_navigation_response_body(*harness.realm, *response, {}, transfer_lease, nullptr, on_network_settled, nullptr);
+        auto body = Web::Fetch::Fetching::adopt_navigation_response_body(Web::HTML::principal_realm_settings_object(*harness.realm), *response, {}, transfer_lease, nullptr, on_network_settled, nullptr);
         VERIFY(body);
         m_body = GC::make_root(*body);
     }
@@ -3776,4 +3775,68 @@ TEST_CASE(algorithms_that_consume_a_body_need_a_consuming_intent)
     EXPECT_DEATH("algorithms that consume a body have a consuming intent", (void)algorithms_that_consume_a_body(Web::Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent));
     EXPECT_DEATH("algorithms that consume a body have a consuming intent", (void)algorithms_that_consume_a_body(Web::Fetch::Engine::BodyIntent::DrainAndDiscard));
     EXPECT_EQ(algorithms_that_consume_a_body(Web::Fetch::Engine::BodyIntent::SyncAccumulate)->body_intent(), Web::Fetch::Engine::BodyIntent::SyncAccumulate);
+}
+
+// Script of another world than the main one, such as that of a browser extension, gets the streams of the bodies that
+// it creates or fetches, and their chunks, in its own realm.
+TEST_CASE(body_streams_are_created_in_the_realm_of_the_world_of_the_script)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+
+    auto& vm = harness.realm->vm();
+    auto window = harness.document->window();
+    auto browsing_context = GC::Ref { *harness.document->browsing_context() };
+    auto extension_world = vm.heap().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
+    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, *window, browsing_context, extension_world);
+    auto& extension_realm = Web::Bindings::realm_of_realm_execution_context(extension_execution_context);
+    Web::Bindings::set_host_defined_of_new_realm(extension_execution_context, vm.heap().allocate<Web::Bindings::HostDefined>(*extension_world, *harness.realm));
+    MUST(Web::Bindings::initialize_window_web_interfaces(*window, extension_realm));
+
+    auto run_extension_script = [&](StringView source) {
+        auto source_text = Utf16String::from_utf8_without_validation(source.bytes());
+        auto script = JS::Script::parse(source_text.utf16_view(), extension_realm);
+        VERIFY(!script.is_error());
+        auto result = vm.run(script.value());
+        VERIFY(!result.is_throw_completion());
+        return result.release_value();
+    };
+
+    Web::Bindings::push_realm_execution_context(extension_execution_context);
+    auto results = GC::make_root(run_extension_script(R"~~~(
+        const results = [];
+        const check = (name, value) => results.push(`${name}: ${value}`);
+        const isChunk = chunk => chunk.value instanceof Uint8Array;
+        check("new Response()", new Response("a").body instanceof ReadableStream);
+        check("Response.json()", Response.json({}).body instanceof ReadableStream);
+        check("new Request()", new Request("https://example.com/", { method: "POST", body: "a" }).body instanceof ReadableStream);
+        check("Blob.stream()", new Blob(["a"]).stream() instanceof ReadableStream);
+        new Response("a").body.getReader().read().then(chunk => check("chunk of new Response()", isChunk(chunk)));
+        new Blob(["a"]).stream().getReader().read().then(chunk => check("chunk of Blob.stream()", isChunk(chunk)));
+        fetch("data:text/plain,a").then(response => {
+            check("fetch()", response.body instanceof ReadableStream);
+            return response.body.getReader().read();
+        }).then(chunk => check("chunk of fetch()", isChunk(chunk)));
+        results;
+    )~~~"sv)
+            .as_object());
+    VERIFY(vm.pop_execution_context()->realm().ptr() == &extension_realm);
+
+    auto& heap = harness.realm->heap();
+    harness.run_tasks_until(GC::create_function(heap, GC::captures(results), [](auto& results) {
+        return MUST(results->get(JS::PropertyKey { "length"_utf16_fly_string })).as_double() == 8;
+    }));
+
+    Web::Bindings::push_realm_execution_context(extension_execution_context);
+    auto summary = run_extension_script("results.sort().join('\\n');"sv);
+    VERIFY(vm.pop_execution_context()->realm().ptr() == &extension_realm);
+    EXPECT_EQ(summary.as_string().utf16_string_view(), R"~~~(Blob.stream(): true
+Response.json(): true
+chunk of Blob.stream(): true
+chunk of fetch(): true
+chunk of new Response(): true
+fetch(): true
+new Request(): true
+new Response(): true)~~~"_utf16);
 }

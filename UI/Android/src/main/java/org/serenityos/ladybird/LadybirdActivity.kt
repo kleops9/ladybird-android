@@ -104,6 +104,7 @@ import com.google.android.material.shape.MaterialShapeDrawable
 import com.google.android.material.shape.ShapeAppearanceModel
 import com.google.android.material.snackbar.Snackbar
 import java.io.File
+import java.io.IOException
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
@@ -1868,8 +1869,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         item(R.drawable.ic_download, if (isImage) "Download image" else "Download link") {
             onTabDownload(tab, url, "", "")
         }
-        // The image as the page shows it, which the engine has decoded already: no download, and it works for images
-        // that only the page could fetch.
+        // The image's pixels, which the page reads when they're asked for: no download, and it works for images that
+        // only the page could fetch.
         if (isImage && hasImage)
             item(R.drawable.ic_content_copy, "Copy image") { copyImage(tab) }
         item(R.drawable.ic_content_copy, if (isImage) "Copy image address" else "Copy link address") { copyToClipboard(url) }
@@ -3172,32 +3173,59 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         startActivity(Intent.createChooser(intent, null))
     }
 
+    private enum class ImageAction { Copy, Share }
+
+    /** What to do with the image that the page was asked for, which comes to onCopiedImage. */
+    private var pendingImageAction: ImageAction? = null
+
+    /** Asks the tab's page for the image of its last image context menu, which only reads its pixels then. */
+    private fun requestContextMenuImage(tab: Tab, action: ImageAction) {
+        val view = tab.view ?: return
+        pendingImageAction = action
+        view.impl.requestContextMenuImage()
+    }
+
+    private fun copyImage(tab: Tab) = requestContextMenuImage(tab, ImageAction.Copy)
+
+    private fun shareImage(tab: Tab) = requestContextMenuImage(tab, ImageAction.Share)
+
+    /** The PNG of an image that the browser copied. It's only taken when the user asked for an image. */
+    private fun onCopiedImage(png: ByteArray) {
+        val action = pendingImageAction ?: return
+        pendingImageAction = null
+        val uri = sharedImageUri(png)
+        if (uri == null) {
+            Toast.makeText(this, "Couldn't get the image", Toast.LENGTH_SHORT).show()
+            return
+        }
+        when (action) {
+            ImageAction.Copy -> {
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(contentResolver, "Image", uri))
+                Toast.makeText(this, "Image copied", Toast.LENGTH_SHORT).show()
+            }
+            ImageAction.Share -> shareImageUri(uri)
+        }
+    }
+
     /**
-     * Writes the image of the tab's last image context menu where the FileProvider serves it from, and returns its
-     * address for other apps. Only the latest image is kept: the one before can't still be needed.
+     * Writes the image where the FileProvider serves it from, and returns its address for other apps. Only the latest
+     * image is kept: the one before can't still be needed.
      */
-    private fun contextMenuImageUri(tab: Tab): Uri? {
-        val view = tab.view ?: return null
+    private fun sharedImageUri(png: ByteArray): Uri? {
         val directory = File(cacheDir, "shared-images")
         directory.listFiles()?.forEach { it.delete() }
         if (!directory.isDirectory && !directory.mkdirs())
             return null
         val file = File(directory, "image-${System.currentTimeMillis()}.png")
-        if (!view.impl.saveContextMenuImage(file.path)) {
-            Toast.makeText(this, "Couldn't get the image", Toast.LENGTH_SHORT).show()
-            return null
+        return try {
+            file.writeBytes(png)
+            FileProvider.getUriForFile(this, "$packageName.files", file)
+        } catch (e: IOException) {
+            null
         }
-        return FileProvider.getUriForFile(this, "$packageName.files", file)
     }
 
-    private fun copyImage(tab: Tab) {
-        val uri = contextMenuImageUri(tab) ?: return
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(contentResolver, "Image", uri))
-        Toast.makeText(this, "Image copied", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun shareImage(tab: Tab) {
-        val uri = contextMenuImageUri(tab) ?: return
+    private fun shareImageUri(uri: Uri) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "image/png"
             putExtra(Intent.EXTRA_STREAM, uri)

@@ -17,8 +17,6 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -80,13 +78,16 @@ public:
     // The request the controller's fetch params were created with.
     [[nodiscard]] NonnullRefPtr<Request> request() const;
 
-    // The realm that started the fetch.
+    // The realm that started the fetch, which the response's body streams are created in. It may be that of another
+    // world than the main one, which a settings object does not tell apart.
     void set_realm(JS::Realm& realm) { m_realm = realm; }
     [[nodiscard]] JS::Realm& realm() const
     {
         VERIFY(m_realm);
         return *m_realm;
     }
+    // The settings object of the principal realm of the realm that started the fetch.
+    [[nodiscard]] HTML::EnvironmentSettingsObject& settings_object() const;
 
     // AD-HOC: Whether the preload whose response the fetch consumes reports its own timing to Resource Timing.
     [[nodiscard]] bool preload_reports_timing() const { return m_preload_reports_timing; }
@@ -129,6 +130,8 @@ public:
     void stop_fetch();
     void stop_request();
     void set_stop_steps(GC::Ref<GC::Function<void()>> stop_steps) { m_stop_steps = stop_steps; }
+
+    void set_handle_fetch_cancel_steps(GC::Ptr<GC::Function<void(Optional<HTML::IPCSerializationRecord> const&)>> steps) { m_handle_fetch_cancel_steps = steps; }
 
     void queue_fetch_task(GC::Ref<GC::Function<void()>>);
 
@@ -202,6 +205,7 @@ private:
 
     // AD-HOC: Run when the fetch is stopped, for whatever was waiting on its response.
     GC::Ptr<GC::Function<void()>> m_stop_steps;
+    GC::Ptr<GC::Function<void(Optional<HTML::IPCSerializationRecord> const&)>> m_handle_fetch_cancel_steps;
 };
 
 class FetchControllerHolder : public GC::Cell {

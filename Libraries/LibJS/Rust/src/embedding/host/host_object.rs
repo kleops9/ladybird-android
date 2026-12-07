@@ -33,9 +33,10 @@ use crate::embedding::host::host_array::{HostArray, as_host_array};
 use crate::embedding::host::host_function::{HostFunction, as_host_function};
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::embedding::object::{property_descriptor_from_abi, property_descriptor_to_abi};
-use crate::gc::class::{Class, Finalize, cast_ref, define_cell, downcast_ref};
+use crate::gc::class::{Class, cast_ref, define_cell, downcast_ref};
 use crate::gc::class_id::ClassId;
 use crate::gc::foreign::ForeignCellSlot;
+use crate::gc::heap::RuntimeClassAllocator;
 use crate::gc::root::MarkedVec;
 use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
@@ -62,7 +63,7 @@ use crate::runtime::shape::Shape;
 
 // The class that the class of every host class table of this kind extends. Its own internal methods are ordinary,
 // and no object has it as its class.
-define_cell!(HostObject, Object, extends: [Object], methods: ORDINARY_OBJECT_METHODS, finalize: finalize);
+define_cell!(HostObject, Object, extends: [Object], methods: ORDINARY_OBJECT_METHODS);
 
 // SAFETY: Visits the object and the embedder's two cells, which are all the cells a host object reaches.
 unsafe impl Trace for HostObject {
@@ -70,15 +71,6 @@ unsafe impl Trace for HostObject {
         self.base.trace(visitor);
         self.wrappable.trace(visitor);
         self.host_data.trace(visitor);
-    }
-}
-
-impl Finalize for HostObject {
-    fn finalize(&self) {
-        if let Some(finalize) = self.host_class.host_object_hooks().finalize {
-            // SAFETY: The hook takes a dying object of its class, which stays intact while it runs.
-            unsafe { finalize(lend_object_to_hook(&self.base)) };
-        }
     }
 }
 
@@ -508,6 +500,40 @@ impl HostObject {
         unsafe { Self::create_with_shape(vm, table, shape, wrappable, host_data) }
     }
 
+    /// create_with_shared_shape() with the allocator of the table, which an embedder that keeps the shape may keep
+    /// next to it, so that each new object does not have to find the runtime class and the allocator of the table.
+    ///
+    /// # Safety
+    ///
+    /// As for create_with_shared_shape(), with the table of the allocator as `table`, and the allocator must be one
+    /// that HostObjectAllocator::of() returned for the VM's heap.
+    pub unsafe fn create_with_shared_shape_and_allocator(
+        vm: &Vm,
+        allocator: HostObjectAllocator,
+        shape: Gc<Shape>,
+        wrappable: Option<NonNull<c_void>>,
+        host_data: Option<NonNull<c_void>>,
+    ) -> Gc<HostObject> {
+        let table = allocator.table;
+        assert!(
+            !table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS),
+            "the objects of the host class {} share no shape",
+            table.class_name()
+        );
+        // SAFETY: Guaranteed by the caller, and the allocator is the one of the table.
+        unsafe {
+            Self::create_with_shape_class_and_allocator(
+                vm,
+                table,
+                shape,
+                allocator.class,
+                allocator.allocator,
+                wrappable,
+                host_data,
+            )
+        }
+    }
+
     /// # Safety
     ///
     /// As for create(), and `shape` must be the shape of a new object of the table.
@@ -519,6 +545,23 @@ impl HostObject {
         host_data: Option<NonNull<c_void>>,
     ) -> Gc<HostObject> {
         let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
+        // SAFETY: Guaranteed by the caller, and the class and the allocator are those of the table.
+        unsafe { Self::create_with_shape_class_and_allocator(vm, table, shape, class, allocator, wrappable, host_data) }
+    }
+
+    /// # Safety
+    ///
+    /// As for create_with_shape(), and `class` and `allocator` must be what runtime_class_and_allocator_of_host_class()
+    /// returned for the table in the VM.
+    unsafe fn create_with_shape_class_and_allocator(
+        vm: &Vm,
+        table: &'static JSHostClass,
+        shape: Gc<Shape>,
+        class: &'static Class,
+        allocator: RuntimeClassAllocator,
+        wrappable: Option<NonNull<c_void>>,
+        host_data: Option<NonNull<c_void>>,
+    ) -> Gc<HostObject> {
         // OPTIMIZATION: The class of a host class table of this kind extends HostObject and has cells of its size, which
         //               was asserted once, when the allocator of the table was created (see
         //               runtime_class_and_allocator_of_host_class()), so neither the object nor its allocation walks the
@@ -543,6 +586,33 @@ impl HostObject {
         // SAFETY: The allocator's class extends HostObject and has cells of its size, as the allocators of host class
         //         tables of this kind do.
         unsafe { allocate_object_in_allocator_of_subclass(vm, allocator, |_| host_object) }
+    }
+}
+
+/// The runtime class and the allocator of the objects of a host class table of kind JS_HOST_CLASS_OBJECT in the heap of
+/// a VM, which an embedder that creates many objects of the table may keep, see
+/// HostObject::create_with_shared_shape_and_allocator().
+#[derive(Clone, Copy)]
+pub struct HostObjectAllocator {
+    table: &'static JSHostClass,
+    class: &'static Class,
+    allocator: RuntimeClassAllocator,
+}
+
+impl HostObjectAllocator {
+    /// The allocator of the objects of `table`, which must be of kind JS_HOST_CLASS_OBJECT, in the heap of the VM.
+    pub fn of(vm: &Vm, table: &'static JSHostClass) -> Self {
+        let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
+        Self {
+            table,
+            class,
+            allocator,
+        }
+    }
+
+    /// The table whose objects the allocator allocates.
+    pub fn table(&self) -> &'static JSHostClass {
+        self.table
     }
 }
 

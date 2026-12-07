@@ -42,7 +42,10 @@
 #include <LibWeb/RequestIdleCallback/IdleDeadline.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/CacheStorage.h>
+#include <LibWeb/ServiceWorker/Clients.h>
+#include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerRegistration.h>
 #include <LibWeb/Speech/SpeechSynthesis.h>
 #include <LibWeb/TrustedTypes/TrustedScript.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicyFactory.h>
@@ -103,6 +106,9 @@ enum class GlobalScopeObject : u8 {
     WorkerNavigator,
     ServiceWorkerCookieStore,
     Document,
+    ServiceWorkerRegistration,
+    ServiceWorker,
+    ServiceWorkerClients,
 };
 
 enum class WindowCrossOriginValue : u8 {
@@ -205,6 +211,7 @@ extern "C" {
 double web_html_window_metric(DOM::EventTarget*, WindowMetric);
 void web_html_window_move_or_resize(DOM::EventTarget*, WindowMoveOrResize, i32, i32);
 bool web_html_global_scope_object(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, GlobalScopeObject, ObjectToWrap* result);
+JSValue web_html_service_worker_global_scope_skip_waiting(DOM::EventTarget*);
 CSS::FontFaceSet* web_html_worker_global_scope_fonts(DOM::EventTarget*);
 CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget*);
 FlatPtr web_html_global_scope_string(DOM::EventTarget*, bool is_window, GlobalScopeString);
@@ -217,7 +224,7 @@ bool web_html_window_confirm(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_prompt(DOM::EventTarget*, FlatPtr message, FlatPtr default_, FlatPtr* result);
 bool web_html_window_find(DOM::EventTarget*, FlatPtr string);
 bool web_html_window_open(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr url, FlatPtr target, FlatPtr features, WindowProxy** result);
-JSObject* web_html_window_cross_origin_window_proxy(DOM::EventTarget*, RemoteWindow*, void* realm, WindowCrossOriginValue);
+WindowProxy* web_html_window_cross_origin_window_proxy(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginValue);
 GC::Cell* web_html_window_cross_origin_location(DOM::EventTarget*, RemoteWindow*);
 u32 web_html_window_cross_origin_number(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginValue);
 void web_html_window_cross_origin_steps(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginSteps);
@@ -336,6 +343,12 @@ bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::E
             return object_to_wrap(static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).cookie_store());
         case GlobalScopeObject::Document:
             return object_to_wrap(GC::Ref { const_cast<DOM::Document&>(*as_window(target).document()) });
+        case GlobalScopeObject::ServiceWorkerRegistration:
+            return object_to_wrap(static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).registration());
+        case GlobalScopeObject::ServiceWorker:
+            return object_to_wrap(static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).service_worker());
+        case GlobalScopeObject::ServiceWorkerClients:
+            return object_to_wrap(static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).clients());
         default:
             break;
         }
@@ -359,6 +372,12 @@ bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::E
         return false;
     *result = value.release_value();
     return true;
+}
+
+JSValue web_html_service_worker_global_scope_skip_waiting(DOM::EventTarget* target)
+{
+    auto promise = static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).skip_waiting();
+    return JS::HostABI::value_to_abi(JS::Value { promise->promise() });
 }
 
 FlatPtr web_html_global_scope_string(DOM::EventTarget* target, bool is_window, GlobalScopeString which)
@@ -447,10 +466,9 @@ bool web_html_window_open(DOM::RustFFI::HookException* exception, DOM::EventTarg
     return true;
 }
 
-// NB: The object that scripts of the realm see for the WindowProxy that a member of a Window, or of the RemoteWindow
-//     that stands for one, returns, which cross-origin access allows, or null if it returns null. A RemoteWindow
-//     declares those members as Window does. The opener is the object of the WindowProxy itself.
-JSObject* web_html_window_cross_origin_window_proxy(DOM::EventTarget* target, RemoteWindow* remote_window, void* realm, WindowCrossOriginValue which)
+// NB: The WindowProxy that a member of a Window, or of the RemoteWindow that stands for one, returns, which cross-origin
+//     access allows, or null if it returns null. A RemoteWindow declares those members as Window does.
+WindowProxy* web_html_window_cross_origin_window_proxy(DOM::EventTarget* target, RemoteWindow* remote_window, WindowCrossOriginValue which)
 {
     auto window_proxy = [&](auto& window) -> GC::Ptr<WindowProxy const> {
         switch (which) {
@@ -470,16 +488,7 @@ JSObject* web_html_window_cross_origin_window_proxy(DOM::EventTarget* target, Re
             VERIFY_NOT_REACHED();
         }
     };
-    auto* proxy = const_cast<WindowProxy*>(remote_window ? window_proxy(*remote_window).ptr() : window_proxy(as_window(target)).ptr());
-    if (!proxy)
-        return nullptr;
-    if (which != WindowCrossOriginValue::Opener) {
-        if (auto browsing_context = proxy->associated_browsing_context()) {
-            auto& js_realm = *static_cast<JS::Realm*>(realm);
-            return JS::HostABI::object_to_abi(&browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(js_realm), js_realm)->object());
-        }
-    }
-    return JS::HostABI::object_to_abi(&proxy->object());
+    return const_cast<WindowProxy*>(remote_window ? window_proxy(*remote_window).ptr() : window_proxy(as_window(target)).ptr());
 }
 
 GC::Cell* web_html_window_cross_origin_location(DOM::EventTarget* target, RemoteWindow* remote_window)

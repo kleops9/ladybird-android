@@ -25,6 +25,8 @@ class HostObject;
 
 namespace Web::HTML {
 
+class WindowOrWorkerGlobalScopeMixin;
+
 struct WEB_API Agent : public JS::Agent {
     Bindings::WrapperWorld& main_world();
     Bindings::WrapperWorld const& main_world() const;
@@ -39,9 +41,6 @@ struct WEB_API Agent : public JS::Agent {
     RefPtr<Fetch::Engine::FetchExecutor> fetch_executor;
 
     NonnullRefPtr<Fetch::Engine::NetworkActivityObservers> network_activity_observers { Fetch::Engine::NetworkActivityObservers::create() };
-
-    // Rooted by Bindings::create_global_object_wrapper() until Bindings::cache_global_object_wrapper() runs.
-    Vector<GC::Root<JS::HostObject>> global_object_wrappers_of_realms_being_set_up;
 
     Fetch::Infrastructure::FetchControllerRegistry fetch_controller_registry;
 
@@ -74,7 +73,8 @@ private:
 // The agent of the current thread, which has one if it runs any web code at all.
 WEB_API Agent& surrounding_agent();
 
-Agent& relevant_agent(JS::Object const&);
 Agent& relevant_agent(DOM::Node const&);
+Agent& relevant_agent(WindowOrWorkerGlobalScopeMixin const&);
+Agent& relevant_agent(EnvironmentSettingsObject const&);
 
 }

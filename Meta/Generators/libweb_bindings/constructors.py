@@ -21,7 +21,8 @@ from Utils.webidl_parser import Interface
 def bindings_constructor_call(interface: Interface, arguments: str, needs_realm: bool) -> str:
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     if needs_realm:
-        return f"Web::Bindings::construct_{idl_identifier_cpp_name(interface)}(realm{arguments_with_leading_comma})"
+        # NB: The steps receive the settings object of the realm of the constructor, that of its principal realm.
+        return f"Web::Bindings::construct_{idl_identifier_cpp_name(interface)}(HTML::principal_realm_settings_object(realm){arguments_with_leading_comma})"
     return f"Web::Bindings::construct_{idl_identifier_cpp_name(interface)}({arguments})"
 
 
@@ -33,12 +34,11 @@ def cpp_construction_steps(
     arguments: str,
 ) -> List[str]:
     """The C++ steps of a constructor of an interface implemented in C++, which the Rust bindings run through the export
-    of the interface once they have the prototype of the new object, in `prototype`, and the IDL values of the
-    arguments, in the variables named after the parameters, which `arguments` passes. They create the object, wrap it in
-    the current realm, give the wrapper the prototype and return it, see rust_cpp_steps.write_cpp_steps_export()."""
+    of the interface once they have the prototype of the new object and the IDL values of the arguments, in the
+    variables named after the parameters, which `arguments` passes. They create the object and return it, and the Rust
+    bindings create its wrapper, see rust_cpp_steps.write_cpp_steps_export()."""
     includes.add("AK/Concepts.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
-    includes.add("LibWeb/Bindings/WrapperWorld.h")
     lines = []
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     arguments_with_vm = f"vm{arguments_with_leading_comma}"
@@ -103,21 +103,20 @@ def cpp_construction_steps(
     implementation_type = fully_qualified_name_for_interface(interface)
     if "ImplementedInBindings" in constructor.extended_attributes:
         includes.add(bindings_glue_header_for_interface(interface))
+        includes.add("LibWeb/HTML/Scripting/Environments.h")
         construct_impl_call = bindings_constructor_call(
             interface,
             arguments,
             "RealmFreeConstructor" not in constructor.extended_attributes,
         )
-        lines.append(
-            f"auto impl = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {construct_impl_call}; }}));"
-        )
+        lines.append(f"auto impl = TRY(WebIDL::exception_or_of([&] {{ return {construct_impl_call}; }}));")
     else:
         lines.append(
             f"""auto construct_impl = [&]<typename Implementation = {implementation_type}>() {{
                 return Web::Bindings::invoke_first_available_static<Implementation>(
 {constructor_call_list});
             }};
-            auto impl = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return construct_impl(); }}));"""
+            auto impl = TRY(WebIDL::exception_or_of([&] {{ return construct_impl(); }}));"""
         )
     if is_event_interface:
         lines.extend(
@@ -129,13 +128,10 @@ def cpp_construction_steps(
         )
     lines.extend(
         [
-            "auto* wrapper = web_bindings_wrap(&realm, impl.ptr());",
-            "// 7. Set instance.[[Prototype]] to prototype.",
-            f"TRY(JS::HostABI::completion_from_abi<void>(web_bindings_set_prototype_of_constructed_wrapper(JS::HostABI::object_to_abi(wrapper), JS::HostABI::object_to_abi(&prototype), to_underlying(InterfaceName::{interface.name}))));",
             f'// FIXME: Steps 8...11. of the "internally create a new object implementing the interface {interface.name}" algorithm',
             "//        (https://webidl.spec.whatwg.org/#js-platform-objects) are currently not handled, or are handled within",
             f"//        {fully_qualified_name_for_interface(interface)}::construct_impl().",
-            "return JS::Value(wrapper);",
+            "return static_cast<u64>(reinterpret_cast<FlatPtr>(static_cast<Bindings::Wrappable*>(impl.ptr())));",
         ]
     )
     return lines
@@ -255,7 +251,7 @@ def write_html_constructor_steps(
 
         // 2. Set prototype to the interface prototype object of realm whose interface is the same as the interface of the active function object.
         VERIFY(function_realm);
-        prototype = &Bindings::ensure_web_prototype<{interface.prototype_class}>(*function_realm, interface_name);
+        prototype = JS::HostABI::object_from_abi(web_bindings_ensure_intrinsic(function_realm, IntrinsicKind::Prototype, interface_name.raw_identity(), create_web_prototype_and_constructor<{interface.prototype_class}>));
     }}
 
     VERIFY(prototype.is_object());

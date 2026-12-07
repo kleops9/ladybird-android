@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -24,10 +23,7 @@ Bindings::WrapperWorld const& Agent::main_world() const
     return const_cast<Agent&>(*this).main_world();
 }
 
-void Agent::spin_event_loop_until(GC::Root<GC::Function<bool()>> goal_condition)
-{
-    event_loop->spin_until(*goal_condition);
-}
+Agent::~Agent() = default;
 
 NonnullRefPtr<ScriptAbortHandle> Agent::script_abort_handle()
 {
@@ -42,9 +38,25 @@ void Agent::detach_script_abort_handle()
         m_script_abort_handle->detach();
 }
 
+// NB: Every agent has a thread of its own, which runs no other agent while it has one.
+static thread_local Agent* s_surrounding_agent;
+
 Agent& surrounding_agent()
 {
-    return *static_cast<Agent*>(JS::VM::the().agent());
+    VERIFY(s_surrounding_agent);
+    return *s_surrounding_agent;
+}
+
+void set_surrounding_agent(NonnullOwnPtr<Agent> agent)
+{
+    VERIFY(!s_surrounding_agent);
+    s_surrounding_agent = agent.leak_ptr();
+}
+
+NonnullOwnPtr<Agent> take_surrounding_agent()
+{
+    VERIFY(s_surrounding_agent);
+    return adopt_own(*exchange(s_surrounding_agent, nullptr));
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#relevant-agent

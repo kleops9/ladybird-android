@@ -63,7 +63,6 @@
 #include <LibWeb/ServiceWorker/CacheStorage.h>
 #include <LibWeb/ServiceWorker/HandleFetch.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
@@ -96,9 +95,9 @@ static NonnullOwnPtr<HTML::Agent> create_agent(GC::Heap& heap, HTML::AgentType t
     }
     case HTML::AgentType::DedicatedWorker:
     case HTML::AgentType::SharedWorker:
-        return HTML::WorkerAgent::create(heap, JS::Agent::CanBlock::Yes);
+        return HTML::WorkerAgent::create(heap, HTML::Agent::CanBlock::Yes);
     case HTML::AgentType::ServiceWorker:
-        return HTML::WorkerAgent::create(heap, JS::Agent::CanBlock::No);
+        return HTML::WorkerAgent::create(heap, HTML::Agent::CanBlock::No);
     default:
         break;
     }
@@ -109,7 +108,7 @@ HTML::SimilarOriginWindowAgent& main_thread_similar_origin_window_agent()
 {
     auto* agent = main_thread_similar_origin_window_agent_ptr();
     VERIFY(agent);
-    VERIFY(JS::VM::the().agent() == agent);
+    VERIFY(&HTML::surrounding_agent() == agent);
     return *agent;
 }
 
@@ -177,7 +176,7 @@ void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer)
 
 // NB: The Rust bindings implement the microtask queue and the host hooks of promise jobs, in
 //     Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs, which this sets up for the agent.
-extern "C" void web_html_initialize_agent(HTML::EventLoop&, HTML::MicrotaskCheckpointState&, AsyncWaitEventLoop*);
+extern "C" void web_html_initialize_agent(HTML::EventLoop&, HTML::MicrotaskCheckpointState&, AsyncWaitEventLoop*, bool can_block);
 
 void initialize_agent(HTML::AgentType type)
 {
@@ -191,10 +190,11 @@ void initialize_agent(HTML::AgentType type)
         ++s_worker_agent_count;
         ladybird_did_start_short_lived_thread();
     }
-    vm.set_agent(create_agent(vm.heap(), type));
-    auto& event_loop = *static_cast<HTML::Agent&>(*vm.agent()).event_loop;
+    HTML::set_surrounding_agent(create_agent(vm.heap(), type));
+    auto& agent = HTML::surrounding_agent();
+    auto& event_loop = *agent.event_loop;
     auto* async_wait_event_loop = Core::EventLoop::is_running() ? new AsyncWaitEventLoop { Core::EventLoop::current_weak() } : nullptr;
-    web_html_initialize_agent(event_loop, event_loop.microtask_checkpoint_state(), async_wait_event_loop);
+    web_html_initialize_agent(event_loop, event_loop.microtask_checkpoint_state(), async_wait_event_loop, agent.can_block() == HTML::Agent::CanBlock::Yes);
 
     vm.heap().set_should_collect_on_every_allocation(s_collect_garbage_on_every_allocation);
 
@@ -219,7 +219,7 @@ void shut_down_agent()
     // NB: A window agent lives as long as its process does.
     VERIFY(&vm != main_thread_vm_ptr().ptr());
 
-    auto& agent = static_cast<HTML::Agent&>(*vm.agent());
+    auto& agent = HTML::surrounding_agent();
     agent.detach_script_abort_handle();
 
     // What the agent keeps outside its heap refers to cells in it, so that goes while the heap is alive.
@@ -254,7 +254,9 @@ void shut_down_agent()
     ResourceLoader::shut_down();
     Platform::ImageCodecPlugin::shut_down();
 
-    // NB: The VM stays reachable while it is destroyed, as the finalizers of the cells in its heap use it.
+    // NB: The agent goes before the heap does, as it holds roots. The VM stays reachable while it is destroyed, as the
+    //     finalizers of the cells in its heap use it.
+    (void)HTML::take_surrounding_agent();
     vm.unref();
 
     // NB: What this agent used is of no use to this process unless another worker comes along, which may be never. What

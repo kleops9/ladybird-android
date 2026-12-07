@@ -36,7 +36,6 @@
 #include <LibWeb/WebGL/WebGL2RenderingContext.h>
 #include <LibWeb/WebGL/WebGLRenderingContext.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::HTML {
@@ -83,11 +82,6 @@ OffscreenCanvas::OffscreenCanvas(GC::Ref<DOM::EventTarget> relevant_global_objec
 }
 
 OffscreenCanvas::~OffscreenCanvas() = default;
-
-JS::Object& OffscreenCanvas::relevant_global_object() const
-{
-    return HTML::relevant_realm(HTML::relevant_window_or_worker_global_scope(*m_global_object)).global_object();
-}
 
 EnvironmentSettingsObject& OffscreenCanvas::relevant_settings_object() const
 {
@@ -293,7 +287,7 @@ WebGL::WebGLRenderingContextBase* OffscreenCanvas::canvas_webgl_context() const
 
 Page& OffscreenCanvas::canvas_page()
 {
-    return Bindings::principal_host_defined_page(relevant_global_object().shape().realm());
+    return Bindings::principal_host_defined_page(relevant_settings_object().realm());
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-source
@@ -414,13 +408,12 @@ OffscreenCanvas::HasOrCreatedContext OffscreenCanvas::create_2d_context(CanvasRe
     return HasOrCreatedContext::Yes;
 }
 
-JS::ThrowCompletionOr<void> OffscreenCanvas::throw_if_detached() const
+WebIDL::ExceptionOr<void> OffscreenCanvas::throw_if_detached() const
 {
     if (!is_detached())
         return {};
 
-    auto& realm = relevant_global_object().shape().realm();
-    return throw_completion(realm, WebIDL::InvalidStateError::create("OffscreenCanvas is detached"_utf16));
+    return WebIDL::InvalidStateError::create("OffscreenCanvas is detached"_utf16);
 }
 
 template<typename ContextType>
@@ -429,8 +422,7 @@ OffscreenCanvas::HasOrCreatedContext OffscreenCanvas::create_webgl_context(WebGL
     if (!m_context.has<Empty>())
         return m_context.has<GC::Ref<ContextType>>() ? HasOrCreatedContext::Yes : HasOrCreatedContext::No;
 
-    auto& realm = relevant_global_object().shape().realm();
-    auto maybe_context = ContextType::create(realm, WebGL::CanvasOwner { GC::Ref { *this } }, context_attributes);
+    auto maybe_context = ContextType::create(WebGL::CanvasOwner { GC::Ref { *this } }, context_attributes);
     if (!maybe_context)
         return HasOrCreatedContext::No;
 
@@ -443,13 +435,13 @@ OffscreenCanvas::HasOrCreatedContext OffscreenCanvas::create_webgl_context(WebGL
 
 namespace Web::Bindings {
 
-WebIDL::ExceptionOr<GC::Ref<HTML::OffscreenCanvas>> construct_offscreen_canvas(JS::Realm& realm, WebIDL::UnsignedLongLong width, WebIDL::UnsignedLongLong height)
+WebIDL::ExceptionOr<GC::Ref<HTML::OffscreenCanvas>> construct_offscreen_canvas(HTML::EnvironmentSettingsObject& settings_object, WebIDL::UnsignedLongLong width, WebIDL::UnsignedLongLong height)
 {
-    auto& global_scope = HTML::global_window_or_worker_global_scope(HTML::principal_realm_settings_object(realm));
+    auto& global_scope = HTML::global_window_or_worker_global_scope(settings_object);
     return HTML::OffscreenCanvas::create(global_scope.this_impl(), width, height);
 }
 
-JS::ThrowCompletionOr<HTML::OffscreenRenderingContext> get_context(HTML::OffscreenCanvas& offscreen_canvas, OffscreenRenderingContextId context_id, JS::Value options)
+WebIDL::ExceptionOr<HTML::OffscreenRenderingContext> get_context(HTML::OffscreenCanvas& offscreen_canvas, OffscreenRenderingContextId context_id, JS::Value options)
 {
     // 1. Let settings be the result of converting rendering context options given contextId and options.
     auto settings = TRY(HTML::convert_rendering_context_options(JS::VM::the(), idl_enum_to_string(context_id), options));
@@ -501,7 +493,7 @@ struct OffscreenCanvasTransferredFields {
 };
 
 bool web_offscreen_canvas_transfer_steps(Web::DOM::RustFFI::HookException*, Web::HTML::OffscreenCanvas&, OffscreenCanvasTransferredFields*);
-Web::HTML::OffscreenCanvas* web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCanvasTransferredFields const*);
+Web::HTML::OffscreenCanvas* web_offscreen_canvas_create_from_transfer(Web::HTML::EnvironmentSettingsObject&, OffscreenCanvasTransferredFields const*);
 
 u16 web_offscreen_canvas_interface_name()
 {
@@ -529,10 +521,11 @@ bool web_offscreen_canvas_transfer_steps(Web::DOM::RustFFI::HookException* excep
     return true;
 }
 
-// A new OffscreenCanvas in the realm, after its transfer-receiving steps given the fields of the data holder.
-Web::HTML::OffscreenCanvas* web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCanvasTransferredFields const* fields)
+// A new OffscreenCanvas of the global object of the settings object, after its transfer-receiving steps given the
+// fields of the data holder.
+Web::HTML::OffscreenCanvas* web_offscreen_canvas_create_from_transfer(Web::HTML::EnvironmentSettingsObject& settings_object, OffscreenCanvasTransferredFields const* fields)
 {
-    auto& global_scope = Web::HTML::global_window_or_worker_global_scope(Web::HTML::principal_realm_settings_object(*static_cast<JS::Realm*>(realm)));
+    auto& global_scope = Web::HTML::global_window_or_worker_global_scope(settings_object);
     auto offscreen_canvas = Web::HTML::OffscreenCanvas::create(global_scope.this_impl(), 0, 0);
     Optional<Web::Compositor::PlaceholderCanvasLink> placeholder_link;
     if (fields->has_placeholder_canvas)

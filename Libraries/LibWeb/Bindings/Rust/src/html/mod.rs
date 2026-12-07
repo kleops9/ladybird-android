@@ -150,6 +150,8 @@ pub(crate) mod html_base_element;
 #[cfg(not(test))]
 pub(crate) mod html_button_element;
 #[cfg(not(test))]
+pub(crate) mod html_canvas_element;
+#[cfg(not(test))]
 pub(crate) mod html_data_list_element;
 #[cfg(not(test))]
 pub(crate) mod html_dialog_element;
@@ -233,6 +235,8 @@ pub(crate) mod image_data;
 pub(crate) mod import_map;
 #[cfg(not(test))]
 pub(crate) mod import_meta;
+#[cfg(not(test))]
+pub(crate) mod javascript_tokens;
 #[cfg(not(test))]
 pub(crate) mod location;
 #[cfg(not(test))]

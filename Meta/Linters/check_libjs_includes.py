@@ -26,7 +26,6 @@ ALLOWED_HEADERS = {
     "LibJS/HostObjectABI.h",
     "LibJS/Print.h",
     "LibJS/Runtime/AbstractOperations.h",
-    "LibJS/Runtime/Agent.h",
     "LibJS/Runtime/Array.h",
     "LibJS/Runtime/ArrayBuffer.h",
     "LibJS/Runtime/BigInt.h",
@@ -70,8 +69,6 @@ ALLOWED_HEADERS = {
     "LibJS/Script.h",
     "LibJS/ScriptCompilation.h",
     "LibJS/SourceCode.h",
-    "LibJS/SyntaxHighlighter.h",
-    "LibJS/Token.h",
     "LibJS/ToolEntryPoints.h",
 }
 

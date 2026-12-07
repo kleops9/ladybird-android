@@ -18,7 +18,10 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks, wrap};
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::interface::{
+    Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks, wrap,
+};
 use crate::bindings::promise::{
     WebIdlPromise, create_promise, create_resolved_promise, deferred_invoke, get_promise_for_wait_for_all,
     promise_realm, react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
@@ -49,12 +52,12 @@ unsafe extern "C" {
         callback: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>) -> bool,
     ) -> bool;
     fn web_service_worker_response_is_blocked_by_cross_origin_resource_policy(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         response: *mut c_void,
     ) -> bool;
-    fn web_service_worker_fetch(realm: *mut c_void, request: *mut c_void, fetch: *mut c_void) -> *mut c_void;
+    fn web_service_worker_fetch(settings_object: *mut c_void, request: *mut c_void, fetch: *mut c_void) -> *mut c_void;
     fn web_service_worker_cache_query(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         request_id: u64,
         cache_id: u64,
         kind: u8,
@@ -66,7 +69,7 @@ unsafe extern "C" {
     /// `cache_object` is the Cache object of the request response list, which LibWeb keeps alive until the Hub has the
     /// operations.
     fn web_service_worker_cache_batch(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         request_id: u64,
         cache_id: u64,
         cache_object: *mut c_void,
@@ -513,10 +516,14 @@ impl Cache {
                 }
 
                 // * Append the result of fetching r.
-                // SAFETY: The realm, the request and the cell are live, and LibWeb returns a live fetch controller.
+                // NB: The fetch creates the response's body streams in the realm of the call, with
+                //     web_rust_service_worker_cache_create_body_stream().
+                let settings_object = settings_object_of_realm(vm, fetch.add_all.realm);
+                // SAFETY: The settings object, the request and the cell are live, and LibWeb returns a live fetch
+                //         controller.
                 let fetch_controller = unsafe {
                     CppFetchController::from_raw(web_service_worker_fetch(
-                        fetch.add_all.realm.as_ptr().cast(),
+                        settings_object.as_ptr(),
                         fetch.request.as_ptr(),
                         fetch.as_ptr().cast(),
                     ))
@@ -877,7 +884,7 @@ fn query(
     // SAFETY: The realm is live, and so is the request, if there is one.
     unsafe {
         web_service_worker_cache_query(
-            realm.as_ptr().cast(),
+            settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
             request_id,
             cache_id,
             query_kind as u8,
@@ -929,7 +936,7 @@ fn run_cache_job(vm: &Vm, job: CacheJobRef, result: CacheJobResult) {
     // SAFETY: The realm is live, and the requests and responses of the operations are live for the call.
     unsafe {
         web_service_worker_cache_batch(
-            job.realm.as_ptr().cast(),
+            settings_object_of_realm(Vm::of_this_thread(), job.realm).as_ptr(),
             request_id,
             job.cache.cache_id,
             job.cache.as_ptr().cast(),
@@ -988,6 +995,20 @@ static ADD_ALL_FETCH_CLASS: EmbedderClass<AddAllFetch> = EmbedderClass::new("Cac
 
 impl EmbedderValue for AddAllFetch {
     const CLASS: &'static EmbedderClass<Self> = &ADD_ALL_FETCH_CLASS;
+}
+
+/// A new ReadableStream in the realm of the addAll() call, for a body of the response of one of its fetches.
+///
+/// # Safety
+///
+/// `fetch` must be the live cell that web_service_worker_fetch() was given.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_service_worker_cache_create_body_stream(fetch: NonNull<c_void>) -> *mut c_void {
+    // SAFETY: Guaranteed by the caller.
+    let fetch = unsafe { ADD_ALL_FETCH_CLASS.downcast(fetch) }.expect("LibWeb passes the cell of a fetch of addAll()");
+    cell_into_abi(allocate(Vm::of_this_thread(), |_| {
+        ReadableStream::new(fetch.add_all.realm)
+    }))
 }
 
 /// processResponse of a fetch of addAll(), https://w3c.github.io/ServiceWorker/#cache-addAll
@@ -1076,7 +1097,8 @@ const CACHE_REQUEST_KINDS: [ServiceWorkerRequestKind; 9] = [
 /// The steps that the Hub ran for the request threw. `error` is 0 for a TypeError, 1 for an "InvalidStateError"
 /// DOMException, 2 for a "SecurityError" DOMException and 3 for a QuotaExceededError.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_service_worker_cache_operation_failed(vm: &Vm, request_id: u64, error: u8) {
+pub extern "C" fn web_rust_service_worker_cache_operation_failed(request_id: u64, error: u8) {
+    let vm = Vm::of_this_thread();
     let Some((request, _root)) = take_pending_request_of_kinds(vm, request_id, &CACHE_REQUEST_KINDS) else {
         return;
     };
@@ -1112,11 +1134,8 @@ pub extern "C" fn web_rust_service_worker_cache_operation_failed(vm: &Vm, reques
 
 /// The steps that the Hub ran for the request gave a boolean.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_boolean(
-    vm: &Vm,
-    request_id: u64,
-    boolean: bool,
-) {
+pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_boolean(request_id: u64, boolean: bool) {
+    let vm = Vm::of_this_thread();
     let Some((request, _root)) = take_pending_request_of_kinds(vm, request_id, &CACHE_REQUEST_KINDS) else {
         return;
     };
@@ -1134,11 +1153,11 @@ pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_boolean(
 /// `object_id`.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_cache(
-    vm: &Vm,
     request_id: u64,
     cache_id: u64,
     object_id: u64,
 ) {
+    let vm = Vm::of_this_thread();
     let Some((request, _root)) = take_pending_request_of_kinds(vm, request_id, &CACHE_REQUEST_KINDS) else {
         web_service_worker_cache_object_was_collected(object_id);
         return;
@@ -1156,10 +1175,10 @@ pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_cache(
 /// The Hub got the keys of the name to cache map for CacheStorage.keys().
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_names(
-    vm: &Vm,
     request_id: u64,
     names: ak::Span<'_, ak::Span<'_, u16>>,
 ) {
+    let vm = Vm::of_this_thread();
     let Some((request, _root)) = take_pending_request_of_kinds(vm, request_id, &CACHE_REQUEST_KINDS) else {
         return;
     };
@@ -1181,11 +1200,11 @@ pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_names(
 /// reference to the request of each item, and lends its response.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_items(
-    vm: &Vm,
     request_id: u64,
     requests: ak::Span<'_, *mut c_void>,
     responses: ak::Span<'_, *mut c_void>,
 ) {
+    let vm = Vm::of_this_thread();
     // The references to the requests are adopted whether or not anything still waits for them.
     let requests: Vec<CppRequest> = requests
         .as_slice()
@@ -1217,7 +1236,7 @@ pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_items(
             // SAFETY: The realm and the response are live.
             unsafe {
                 web_service_worker_response_is_blocked_by_cross_origin_resource_policy(
-                    realm.as_ptr().cast(),
+                    settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
                     response.as_ptr(),
                 )
             }

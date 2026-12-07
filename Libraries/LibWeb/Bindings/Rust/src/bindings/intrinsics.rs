@@ -18,10 +18,11 @@ use std::collections::HashMap;
 
 use ak::{FastHasher, Utf16FlyString};
 use libjs_rust::api::{
-    Attribute, ErrorKind, ErrorType, Gc, GcRefCell, HostFunction, HostObject, HostObjectAllocator, JSCompletion,
-    JSHostClass, JSHostFunctionHooks, JSObject, JSVM, Object, PrimitiveString, PropertyAttributes, PropertyKey,
-    RawNativeFunction, RawNativeFunctionPointer, Realm, Shape, Trace, Value, Visitor, Vm, completion_from_abi,
-    completion_into_abi, host_class_of, object_from_abi, vm_from_abi,
+    Attribute, ErrorKind, ErrorType, Gc, GcRefCell, HostFunction, HostObject, HostObjectAllocator,
+    JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JS_HOST_CLASS_OBJECT, JSCompletion, JSHostClass,
+    JSHostFunctionHooks, JSObject, JSVM, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
+    RawNativeFunctionPointer, Realm, Shape, Trace, Value, Visitor, Vm, completion_from_abi, completion_into_abi,
+    host_class_of, object_from_abi, vm_from_abi,
 };
 
 use crate::bindings::cpp_cell::vm_of_cell;
@@ -242,8 +243,7 @@ unsafe impl Trace for UnforgeableFunctionType {
 /// # Safety
 ///
 /// `realm` must be a live realm of LibWeb, and `name` the raw word of a live AK::Utf16FlyString.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_intrinsic(realm: *mut c_void, kind: IntrinsicKind, name: usize) -> *mut JSObject {
+unsafe fn intrinsic(realm: *mut c_void, kind: IntrinsicKind, name: usize) -> *mut JSObject {
     // SAFETY: Guaranteed by the caller.
     let (vm, realm) = unsafe { realm_argument(realm) };
     // SAFETY: Guaranteed by the caller.
@@ -274,6 +274,36 @@ pub unsafe extern "C" fn web_bindings_set_intrinsic(
     let (name, object) = unsafe { (Utf16FlyString::from_raw_borrowed(name), object_from_abi(object)) };
     let data = realm_data(vm, realm);
     data.intrinsics.objects.borrow_mut(vm).insert((kind, name), object);
+}
+
+/// The object of the kind and name in the realm, which `create` creates and remembers in the realm the first time it is
+/// asked for, for the generated C++ bindings of the interfaces implemented in C++ and of the namespaces.
+///
+/// # Safety
+///
+/// `realm` must be a live realm of LibWeb, `name` the raw word of a live AK::Utf16FlyString, and `create` a function
+/// that remembers the object of the kind and name in the realm that it is given.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_ensure_intrinsic(
+    realm: *mut c_void,
+    kind: IntrinsicKind,
+    name: usize,
+    create: unsafe extern "C" fn(realm: *mut c_void),
+) -> *mut JSObject {
+    // SAFETY: Guaranteed by the caller.
+    let object = unsafe { intrinsic(realm, kind, name) };
+    if !object.is_null() {
+        return object;
+    }
+    // SAFETY: Guaranteed by the caller.
+    unsafe { create(realm) };
+    // SAFETY: Guaranteed by the caller.
+    let object = unsafe { intrinsic(realm, kind, name) };
+    assert!(
+        !object.is_null(),
+        "the bindings create the object that they are asked for"
+    );
+    object
 }
 
 /// The accessor function of the type of the [LegacyUnforgeable] attribute of the interface in the realm, which every
@@ -563,3 +593,27 @@ pub static web_bindings_interface_object_hooks: JSHostFunctionHooks = JSHostFunc
     construct: Some(construct_interface_object),
     finalize: None,
 };
+
+/// The parent of the class of every interface prototype object. The classes share the parent's allocator, as each of
+/// them has only one object per realm.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals, reason = "C++ names the class by this symbol")]
+pub static web_bindings_interface_prototype_object_parent_host_class: JSHostClass = JSHostClass::new(
+    JS_HOST_CLASS_OBJECT,
+    "InterfacePrototypeObject",
+    None,
+    core::ptr::null(),
+    0,
+);
+
+/// The parent of the class of every interface object and legacy factory function. The classes share the parent's
+/// allocator, as each of them has only one object per realm.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals, reason = "C++ names the class by this symbol")]
+pub static web_bindings_interface_constructor_parent_host_class: JSHostClass = JSHostClass::new(
+    JS_HOST_CLASS_FUNCTION,
+    "InterfaceConstructor",
+    None,
+    (&raw const web_bindings_interface_object_hooks).cast(),
+    JS_HOST_CLASS_HAS_CONSTRUCTOR,
+);

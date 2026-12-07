@@ -5,10 +5,6 @@
  */
 
 #include <LibFetch/Fetch/Fetching/Checks.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
@@ -66,76 +62,71 @@ struct FfiServiceWorkerRegistrationSnapshot {
 
 extern "C" {
 
-void web_service_worker_service_worker_client(void* realm, void* ctx, void (*on_client)(void*, ReadonlyBytes, URL::FFI::FfiOrigin const*));
-void web_service_worker_active_service_worker(void* realm, void* ctx, void (*on_service_worker)(void*, u64, ReadonlyBytes, u8));
-void web_service_worker_schedule_job(void* realm, u64 request_id, u8 job_type, ReadonlyBytes scope_url, ReadonlyBytes script_url, u8 worker_type, u8 update_via_cache, bool has_registration_id, u64 registration_id);
-void web_service_worker_request_registrations(void* realm, u64 request_id, ReadonlyBytes client_url);
-void web_service_worker_request_ready(void* realm, u64 request_id);
-void web_service_worker_post_message_to_service_worker(void* realm, u64 service_worker_id, HTML::SerializedTransferRecord* record);
-void web_service_worker_post_message_to_client(void* realm, ReadonlyBytes client_id, HTML::SerializedTransferRecord* record);
-void web_service_worker_request_navigation_preload(void* realm, u64 request_id, u64 registration_id, u8 operation, ReadonlyBytes header_value);
-void web_service_worker_request_clients(void* realm, u64 request_id, ReadonlyBytes client_id, bool is_get, bool include_uncontrolled, u8 type);
-bool web_service_worker_claim(void* realm, u64 request_id);
-void web_service_worker_navigate_client(void* realm, u64 request_id, ReadonlyBytes client_id, ReadonlyBytes url);
-bool web_service_worker_global_scope_is_installing(void* realm);
-bool web_service_worker_response_is_blocked_by_cross_origin_resource_policy(void* realm, Fetch::Infrastructure::ResponseView*);
+void web_service_worker_service_worker_client(HTML::EnvironmentSettingsObject* settings_object, void* ctx, void (*on_client)(void*, ReadonlyBytes, URL::FFI::FfiOrigin const*));
+void web_service_worker_active_service_worker(HTML::EnvironmentSettingsObject* settings_object, void* ctx, void (*on_service_worker)(void*, u64, ReadonlyBytes, u8));
+void web_service_worker_schedule_job(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, u8 job_type, ReadonlyBytes scope_url, ReadonlyBytes script_url, u8 worker_type, u8 update_via_cache, bool has_registration_id, u64 registration_id);
+void web_service_worker_request_registrations(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, ReadonlyBytes client_url);
+void web_service_worker_request_ready(HTML::EnvironmentSettingsObject* settings_object, u64 request_id);
+void web_service_worker_post_message_to_service_worker(HTML::EnvironmentSettingsObject* settings_object, u64 service_worker_id, HTML::SerializedTransferRecord* record);
+void web_service_worker_post_message_to_client(HTML::EnvironmentSettingsObject* settings_object, ReadonlyBytes client_id, HTML::SerializedTransferRecord* record);
+void web_service_worker_request_navigation_preload(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, u64 registration_id, u8 operation, ReadonlyBytes header_value);
+void web_service_worker_request_clients(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, ReadonlyBytes client_id, bool is_get, bool include_uncontrolled, u8 type);
+bool web_service_worker_claim(HTML::EnvironmentSettingsObject* settings_object, u64 request_id);
+void web_service_worker_navigate_client(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, ReadonlyBytes client_id, ReadonlyBytes url);
+bool web_service_worker_global_scope_is_installing(HTML::EnvironmentSettingsObject* settings_object);
+bool web_service_worker_response_is_blocked_by_cross_origin_resource_policy(HTML::EnvironmentSettingsObject* settings_object, Fetch::Infrastructure::ResponseView*);
 
 // Defined on the Rust side.
-void* web_rust_service_worker_container_of_service_worker_client(JSVM*, void* realm);
-void web_rust_service_worker_job_settled(JSVM*, u64 request_id, u8 kind, FfiServiceWorkerRegistrationSnapshot const*, bool boolean);
-void web_rust_service_worker_registration_lookup_finished(JSVM*, u64 request_id, ReadonlySpan<FfiServiceWorkerRegistrationSnapshot>);
-void web_rust_service_worker_registration_state_changed(JSVM*, u64 registration_id, u8 target, FfiServiceWorkerDescriptor const*);
-void web_rust_service_worker_state_changed(JSVM*, FfiServiceWorkerDescriptor const*);
-void web_rust_service_worker_update_found(JSVM*, u64 registration_id);
-void web_rust_service_worker_registration_update_via_cache_changed(JSVM*, u64 registration_id, u8 update_via_cache);
-void web_rust_service_worker_ready(JSVM*, u64 request_id, FfiServiceWorkerRegistrationSnapshot const*);
-void web_rust_service_worker_message_to_client(JSVM*, void* realm, FfiServiceWorkerDescriptor const* source, ReadonlyBytes origin, HTML::SerializedTransferRecord* record);
-void web_rust_service_worker_enable_client_message_queue(JSVM*, void* realm);
-void web_rust_service_worker_notify_controller_change(JSVM*, void* realm);
-void web_rust_service_worker_dispatch_lifecycle_event(JSVM*, void* realm, DOM::EventTarget* global, u8 kind, void* ctx, void (*on_finished)(void*, bool failed));
-void web_rust_service_worker_time_out_lifecycle_event(JSVM*);
-u64 web_rust_service_worker_dispatch_message_event(JSVM*, void* realm, DOM::EventTarget* global, FfiServiceWorkerClientSnapshot const*, FfiServiceWorkerDescriptor const*, URL::FFI::FfiOrigin const* origin, HTML::SerializedTransferRecord* record, void* ctx, void (*on_pending_events_changed)(void*, bool));
-u64 web_rust_service_worker_dispatch_fetch_event(JSVM*, void* realm, DOM::EventTarget* global, Fetch::Request* request, ReadonlyBytes client_id, ReadonlyBytes resulting_client_id, ReadonlyBytes replaces_client_id, WebIDL::Promise* preload_response, void* ctx, void (*on_settled)(void*, u8 outcome, void* response, void* response_body_reader), void (*on_ended)(void*), void* pending_events_ctx, void (*on_pending_events_changed)(void*, bool));
-void web_rust_service_worker_time_out_extended_event(JSVM*, u64 event_id);
+void* web_rust_service_worker_container_of_service_worker_client(void* realm);
+void web_rust_service_worker_job_settled(u64 request_id, u8 kind, FfiServiceWorkerRegistrationSnapshot const*, bool boolean);
+void web_rust_service_worker_registration_lookup_finished(u64 request_id, ReadonlySpan<FfiServiceWorkerRegistrationSnapshot>);
+void web_rust_service_worker_registration_state_changed(u64 registration_id, u8 target, FfiServiceWorkerDescriptor const*);
+void web_rust_service_worker_state_changed(FfiServiceWorkerDescriptor const*);
+void web_rust_service_worker_update_found(u64 registration_id);
+void web_rust_service_worker_registration_update_via_cache_changed(u64 registration_id, u8 update_via_cache);
+void web_rust_service_worker_ready(u64 request_id, FfiServiceWorkerRegistrationSnapshot const*);
+void web_rust_service_worker_message_to_client(void* realm, FfiServiceWorkerDescriptor const* source, ReadonlyBytes origin, HTML::SerializedTransferRecord* record);
+void web_rust_service_worker_enable_client_message_queue(void* realm);
+void web_rust_service_worker_notify_controller_change(void* realm);
+void web_rust_service_worker_dispatch_lifecycle_event(void* realm, DOM::EventTarget* global, u8 kind, void* ctx, void (*on_finished)(void*, bool failed));
+void web_rust_service_worker_time_out_lifecycle_event();
+u64 web_rust_service_worker_dispatch_message_event(void* realm, DOM::EventTarget* global, FfiServiceWorkerClientSnapshot const*, FfiServiceWorkerDescriptor const*, URL::FFI::FfiOrigin const* origin, HTML::SerializedTransferRecord* record, void* ctx, void (*on_pending_events_changed)(void*, bool));
+u64 web_rust_service_worker_dispatch_fetch_event(void* realm, DOM::EventTarget* global, Fetch::Request* request, ReadonlyBytes client_id, ReadonlyBytes resulting_client_id, ReadonlyBytes replaces_client_id, WebIDL::Promise* preload_response, void* ctx, void (*on_settled)(void*, u8 outcome, void* response, void* response_body_reader), void (*on_ended)(void*), void* pending_events_ctx, void (*on_pending_events_changed)(void*, bool));
+void web_rust_service_worker_time_out_extended_event(u64 event_id);
 void web_rust_service_worker_set_on_extended_event_left_set(void* ctx, void (*on_extended_event_left_set)(void*, u64 event_id));
 u64 web_rust_service_worker_id(ServiceWorker const*);
-void web_rust_service_worker_navigation_preload_settled(JSVM*, u64 request_id, bool succeeded, bool enabled, ReadonlyBytes header_value);
-void web_rust_service_worker_clients_matched(JSVM*, u64 request_id, ReadonlySpan<FfiServiceWorkerClientSnapshot>);
-void web_rust_service_worker_claim_finished(JSVM*, u64 request_id, bool succeeded);
-void web_rust_service_worker_client_navigated(JSVM*, u64 request_id, u8 error, FfiServiceWorkerClientSnapshot const*);
-void* web_rust_service_worker_create_clients(JSVM*, void* realm);
-void* web_rust_service_worker_registration_object(JSVM*, void* realm, FfiServiceWorkerRegistrationSnapshot const*);
-void* web_rust_service_worker_service_worker_object(JSVM*, void* realm, FfiServiceWorkerDescriptor const*);
+void web_rust_service_worker_navigation_preload_settled(u64 request_id, bool succeeded, bool enabled, ReadonlyBytes header_value);
+void web_rust_service_worker_clients_matched(u64 request_id, ReadonlySpan<FfiServiceWorkerClientSnapshot>);
+void web_rust_service_worker_claim_finished(u64 request_id, bool succeeded);
+void web_rust_service_worker_client_navigated(u64 request_id, u8 error, FfiServiceWorkerClientSnapshot const*);
+void* web_rust_service_worker_create_clients(void* realm);
+void* web_rust_service_worker_registration_object(void* realm, FfiServiceWorkerRegistrationSnapshot const*);
+void* web_rust_service_worker_service_worker_object(void* realm, FfiServiceWorkerDescriptor const*);
 }
 
-static JS::Realm& realm_from_abi(void* realm)
+static Page& page_of(HTML::EnvironmentSettingsObject& settings)
 {
-    return *static_cast<JS::Realm*>(realm);
-}
-
-static HTML::EnvironmentSettingsObject& relevant_settings_object_of(void* realm)
-{
-    return HTML::principal_realm_settings_object(realm_from_abi(realm));
+    return Bindings::principal_host_defined_page(settings.realm());
 }
 
 GC::Ref<ServiceWorkerContainer> ServiceWorkerContainer::of_service_worker_client(HTML::EnvironmentSettingsObject& settings)
 {
     auto& realm = settings.realm();
-    return *static_cast<ServiceWorkerContainer*>(web_rust_service_worker_container_of_service_worker_client(JS::HostABI::vm_to_abi(realm.vm()), &realm));
+    return *static_cast<ServiceWorkerContainer*>(web_rust_service_worker_container_of_service_worker_client(&realm));
 }
 
-void web_service_worker_service_worker_client(void* realm, void* ctx, void (*on_client)(void*, ReadonlyBytes, URL::FFI::FfiOrigin const*))
+void web_service_worker_service_worker_client(HTML::EnvironmentSettingsObject* settings_object, void* ctx, void (*on_client)(void*, ReadonlyBytes, URL::FFI::FfiOrigin const*))
 {
-    auto& settings = relevant_settings_object_of(realm);
+    auto& settings = *settings_object;
     auto api_base_url = settings.api_base_url().serialize();
     URL::RustIntegration::lend_origin_to_ffi(settings.origin(), [&](URL::FFI::FfiOrigin const& origin) {
         on_client(ctx, api_base_url.bytes(), &origin);
     });
 }
 
-void web_service_worker_active_service_worker(void* realm, void* ctx, void (*on_service_worker)(void*, u64, ReadonlyBytes, u8))
+void web_service_worker_active_service_worker(HTML::EnvironmentSettingsObject* settings_object, void* ctx, void (*on_service_worker)(void*, u64, ReadonlyBytes, u8))
 {
-    auto const& active_service_worker = relevant_settings_object_of(realm).active_service_worker;
+    auto const& active_service_worker = settings_object->active_service_worker;
     if (!active_service_worker.has_value())
         return;
     auto script_url = active_service_worker->script_url.serialize();
@@ -156,9 +147,9 @@ static bool has_dispatched_dom_content_loaded_for_service_worker_jobs(HTML::Envi
     return false;
 }
 
-void web_service_worker_schedule_job(void* realm, u64 request_id, u8 job_type, ReadonlyBytes scope_url, ReadonlyBytes script_url, u8 worker_type, u8 update_via_cache, bool has_registration_id, u64 registration_id)
+void web_service_worker_schedule_job(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, u8 job_type, ReadonlyBytes scope_url, ReadonlyBytes script_url, u8 worker_type, u8 update_via_cache, bool has_registration_id, u64 registration_id)
 {
-    auto& settings = relevant_settings_object_of(realm);
+    auto& settings = *settings_object;
     ServiceWorkerJobRequest request {
         .request_id = request_id,
         .job_type = static_cast<ServiceWorkerJobType>(job_type),
@@ -170,19 +161,19 @@ void web_service_worker_schedule_job(void* realm, u64 request_id, u8 job_type, R
         .client_has_dispatched_dom_content_loaded = has_dispatched_dom_content_loaded_for_service_worker_jobs(settings),
         .registration_id = has_registration_id ? Optional<ServiceWorkerRegistrationId> { registration_id } : Optional<ServiceWorkerRegistrationId> {},
     };
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_schedule_service_worker_job(request);
+    page_of(*settings_object).client().page_did_schedule_service_worker_job(request);
 }
 
-void web_service_worker_request_ready(void* realm, u64 request_id)
+void web_service_worker_request_ready(HTML::EnvironmentSettingsObject* settings_object, u64 request_id)
 {
-    auto& settings = relevant_settings_object_of(realm);
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_request_service_worker_ready(settings.id, request_id, settings.creation_url);
+    auto& settings = *settings_object;
+    page_of(*settings_object).client().page_did_request_service_worker_ready(settings.id, request_id, settings.creation_url);
 }
 
-void web_service_worker_request_registrations(void* realm, u64 request_id, ReadonlyBytes client_url)
+void web_service_worker_request_registrations(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, ReadonlyBytes client_url)
 {
-    auto& settings = relevant_settings_object_of(realm);
-    auto& client = Bindings::principal_host_defined_page(realm_from_abi(realm)).client();
+    auto& settings = *settings_object;
+    auto& client = page_of(*settings_object).client();
     if (client_url.is_empty()) {
         client.page_did_request_service_worker_registrations(settings.id, request_id);
         return;
@@ -236,7 +227,7 @@ static ServiceWorkerClientSnapshot client_snapshot_of(HTML::EnvironmentSettingsO
     return snapshot;
 }
 
-void web_service_worker_post_message_to_service_worker(void* realm, u64 service_worker_id, HTML::SerializedTransferRecord* record)
+void web_service_worker_post_message_to_service_worker(HTML::EnvironmentSettingsObject* settings_object, u64 service_worker_id, HTML::SerializedTransferRecord* record)
 {
     auto message = adopt_own(*record);
 
@@ -245,48 +236,48 @@ void web_service_worker_post_message_to_service_worker(void* realm, u64 service_
     // AD-HOC: This is the relevant settings object of the ServiceWorker object instead, which is the client that web
     //         content expects the reply to go to.
     // NB: The Hub substitutes the service worker for the client of a ServiceWorkerGlobalScope.
-    auto& settings = relevant_settings_object_of(realm);
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_post_message_to_service_worker(client_snapshot_of(settings), service_worker_id, move(*message));
+    auto& settings = *settings_object;
+    page_of(*settings_object).client().page_did_post_message_to_service_worker(client_snapshot_of(settings), service_worker_id, move(*message));
 }
 
-void web_service_worker_post_message_to_client(void* realm, ReadonlyBytes client_id, HTML::SerializedTransferRecord* record)
+void web_service_worker_post_message_to_client(HTML::EnvironmentSettingsObject* settings_object, ReadonlyBytes client_id, HTML::SerializedTransferRecord* record)
 {
     auto message = adopt_own(*record);
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_post_message_to_service_worker_client(String::from_utf8_without_validation(client_id), move(*message));
+    page_of(*settings_object).client().page_did_post_message_to_service_worker_client(String::from_utf8_without_validation(client_id), move(*message));
 }
 
-void web_service_worker_request_navigation_preload(void* realm, u64 request_id, u64 registration_id, u8 operation, ReadonlyBytes header_value)
+void web_service_worker_request_navigation_preload(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, u64 registration_id, u8 operation, ReadonlyBytes header_value)
 {
-    auto& settings = relevant_settings_object_of(realm);
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_request_navigation_preload(settings.id, request_id, registration_id, static_cast<ServiceWorkerNavigationPreloadOperation>(operation), ByteString { header_value });
+    auto& settings = *settings_object;
+    page_of(*settings_object).client().page_did_request_navigation_preload(settings.id, request_id, registration_id, static_cast<ServiceWorkerNavigationPreloadOperation>(operation), ByteString { header_value });
 }
 
-void web_service_worker_request_clients(void* realm, u64 request_id, ReadonlyBytes client_id, bool is_get, bool include_uncontrolled, u8 type)
+void web_service_worker_request_clients(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, ReadonlyBytes client_id, bool is_get, bool include_uncontrolled, u8 type)
 {
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_request_service_worker_clients(request_id, String::from_utf8_without_validation(client_id), is_get, include_uncontrolled, static_cast<Bindings::ClientType>(type));
+    page_of(*settings_object).client().page_did_request_service_worker_clients(request_id, String::from_utf8_without_validation(client_id), is_get, include_uncontrolled, static_cast<Bindings::ClientType>(type));
 }
 
-bool web_service_worker_global_scope_is_installing(void* realm)
+bool web_service_worker_global_scope_is_installing(HTML::EnvironmentSettingsObject* settings_object)
 {
-    auto* global_scope = Bindings::impl_from<ServiceWorkerGlobalScope>(&realm_from_abi(realm).global_object());
+    auto* global_scope = as_if<ServiceWorkerGlobalScope>(settings_object->global_object_impl());
     return global_scope && global_scope->service_worker_descriptor().state == ServiceWorkerState::Installing;
 }
 
 // https://w3c.github.io/ServiceWorker/#cache-matchall
-bool web_service_worker_response_is_blocked_by_cross_origin_resource_policy(void* realm, Fetch::Infrastructure::ResponseView* response)
+bool web_service_worker_response_is_blocked_by_cross_origin_resource_policy(HTML::EnvironmentSettingsObject* settings_object, Fetch::Infrastructure::ResponseView* response)
 {
     // 5.4.1. If response's type is "opaque" and cross-origin resource policy check with promise's relevant settings
     //        object's origin, promise's relevant settings object, "", and response's internal response returns
     //        blocked, then reject promise with a TypeError and abort these steps.
     if (response->type() != Fetch::Infrastructure::Response::Type::Opaque)
         return false;
-    auto const& settings = relevant_settings_object_of(realm);
+    auto const& settings = *settings_object;
     return Fetch::Fetching::cross_origin_resource_policy_check(settings.origin(), settings.policy_container()->embedder_policy, *response->record()->unsafe_response()) == Fetch::Infrastructure::RequestOrResponseBlocking::Blocked;
 }
 
-bool web_service_worker_claim(void* realm, u64 request_id)
+bool web_service_worker_claim(HTML::EnvironmentSettingsObject* settings_object, u64 request_id)
 {
-    auto* global_scope = Bindings::impl_from<ServiceWorkerGlobalScope>(&realm_from_abi(realm).global_object());
+    auto* global_scope = as_if<ServiceWorkerGlobalScope>(settings_object->global_object_impl());
     VERIFY(global_scope);
 
     // https://w3c.github.io/ServiceWorker/#clients-claim
@@ -294,20 +285,20 @@ bool web_service_worker_claim(void* realm, u64 request_id)
     //    DOMException.
     if (!global_scope->is_active_worker())
         return false;
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_request_service_worker_claim(request_id);
+    page_of(*settings_object).client().page_did_request_service_worker_claim(request_id);
     return true;
 }
 
 void service_worker_claim_finished(ServiceWorkerRequestId request_id, bool succeeded)
 {
-    web_rust_service_worker_claim_finished(JS::HostABI::vm_to_abi(JS::VM::the()), request_id, succeeded);
+    web_rust_service_worker_claim_finished(request_id, succeeded);
 }
 
-void web_service_worker_navigate_client(void* realm, u64 request_id, ReadonlyBytes client_id, ReadonlyBytes url)
+void web_service_worker_navigate_client(HTML::EnvironmentSettingsObject* settings_object, u64 request_id, ReadonlyBytes client_id, ReadonlyBytes url)
 {
     auto parsed_url = URL::Parser::basic_parse(StringView { url });
     VERIFY(parsed_url.has_value());
-    Bindings::principal_host_defined_page(realm_from_abi(realm)).client().page_did_request_service_worker_client_navigation(request_id, String::from_utf8_without_validation(client_id), parsed_url.release_value());
+    page_of(*settings_object).client().page_did_request_service_worker_client_navigation(request_id, String::from_utf8_without_validation(client_id), parsed_url.release_value());
 }
 
 struct SerializedRegistrationSnapshotURLs {
@@ -345,18 +336,17 @@ static FfiServiceWorkerRegistrationSnapshot snapshot_to_ffi(ServiceWorkerRegistr
 
 void service_worker_job_settled(ServiceWorkerRequestId request_id, ServiceWorkerJobResult result)
 {
-    auto* vm = JS::HostABI::vm_to_abi(JS::VM::the());
     result.visit(
         [&](ServiceWorkerRegistrationSnapshot const& registration) {
             SerializedRegistrationSnapshotURLs urls;
             auto snapshot = snapshot_to_ffi(registration, urls);
-            web_rust_service_worker_job_settled(vm, request_id, 0, &snapshot, false);
+            web_rust_service_worker_job_settled(request_id, 0, &snapshot, false);
         },
         [&](bool value) {
-            web_rust_service_worker_job_settled(vm, request_id, 1, nullptr, value);
+            web_rust_service_worker_job_settled(request_id, 1, nullptr, value);
         },
         [&](ServiceWorkerJobError error) {
-            web_rust_service_worker_job_settled(vm, request_id, error == ServiceWorkerJobError::TypeError ? 2 : 3, nullptr, false);
+            web_rust_service_worker_job_settled(request_id, error == ServiceWorkerJobError::TypeError ? 2 : 3, nullptr, false);
         });
 }
 
@@ -368,7 +358,7 @@ void service_worker_registration_lookup_finished(ServiceWorkerRequestId request_
     snapshots.ensure_capacity(registrations.size());
     for (size_t i = 0; i < registrations.size(); ++i)
         snapshots.unchecked_append(snapshot_to_ffi(registrations[i], urls[i]));
-    web_rust_service_worker_registration_lookup_finished(JS::HostABI::vm_to_abi(JS::VM::the()), request_id, snapshots.span());
+    web_rust_service_worker_registration_lookup_finished(request_id, snapshots.span());
 }
 
 // The steps that the Hub asks a process to queue a task for run in the order the process is told of them.
@@ -382,7 +372,7 @@ void service_worker_registration_state_changed(ServiceWorkerRegistrationId regis
     queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id, target, move(source)), [](auto registration_id, auto target, auto const& source) {
         String script_url;
         auto worker = descriptor_to_ffi(source, script_url);
-        web_rust_service_worker_registration_state_changed(JS::HostABI::vm_to_abi(JS::VM::the()), registration_id, to_underlying(target), &worker);
+        web_rust_service_worker_registration_state_changed(registration_id, to_underlying(target), &worker);
     }));
 }
 
@@ -397,21 +387,21 @@ void service_worker_state_changed(ServiceWorkerDescriptor worker)
 
         String script_url;
         auto ffi_worker = descriptor_to_ffi(worker, script_url);
-        web_rust_service_worker_state_changed(JS::HostABI::vm_to_abi(JS::VM::the()), &ffi_worker);
+        web_rust_service_worker_state_changed(&ffi_worker);
     }));
 }
 
 void service_worker_update_found(ServiceWorkerRegistrationId registration_id)
 {
     queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id), [](auto registration_id) {
-        web_rust_service_worker_update_found(JS::HostABI::vm_to_abi(JS::VM::the()), registration_id);
+        web_rust_service_worker_update_found(registration_id);
     }));
 }
 
 void service_worker_registration_update_via_cache_changed(ServiceWorkerRegistrationId registration_id, ServiceWorkerUpdateViaCache update_via_cache)
 {
     queue_a_task_for_state_change(GC::create_function(GC::Heap::the(), GC::captures(registration_id, update_via_cache), [](auto registration_id, auto update_via_cache) {
-        web_rust_service_worker_registration_update_via_cache_changed(JS::HostABI::vm_to_abi(JS::VM::the()), registration_id, to_underlying(update_via_cache));
+        web_rust_service_worker_registration_update_via_cache_changed(registration_id, to_underlying(update_via_cache));
     }));
 }
 
@@ -419,7 +409,7 @@ void service_worker_ready(ServiceWorkerRequestId request_id, ServiceWorkerRegist
 {
     SerializedRegistrationSnapshotURLs urls;
     auto snapshot = snapshot_to_ffi(registration, urls);
-    web_rust_service_worker_ready(JS::HostABI::vm_to_abi(JS::VM::the()), request_id, &snapshot);
+    web_rust_service_worker_ready(request_id, &snapshot);
 }
 
 // https://w3c.github.io/ServiceWorker/#client-postmessage-options
@@ -433,7 +423,7 @@ void service_worker_message_to_client(HTML::EnvironmentId const& client_id, Serv
     String script_url;
     auto ffi_source = descriptor_to_ffi(source, script_url);
     auto serialized_origin = origin.serialize();
-    web_rust_service_worker_message_to_client(JS::HostABI::vm_to_abi(JS::VM::the()), &settings->realm(), &ffi_source, serialized_origin.bytes(), new HTML::SerializedTransferRecord(move(message)));
+    web_rust_service_worker_message_to_client(&settings->realm(), &ffi_source, serialized_origin.bytes(), new HTML::SerializedTransferRecord(move(message)));
 }
 
 void service_worker_controller_changed(HTML::EnvironmentId const& client_id, ServiceWorkerDescriptor controller)
@@ -449,12 +439,12 @@ void service_worker_controller_changed(HTML::EnvironmentId const& client_id, Ser
     settings->active_service_worker = move(controller);
 
     // 8.2. Invoke Notify Controller Change algorithm with client as the argument.
-    web_rust_service_worker_notify_controller_change(JS::HostABI::vm_to_abi(settings->realm().vm()), &settings->realm());
+    web_rust_service_worker_notify_controller_change(&settings->realm());
 }
 
 void enable_client_message_queue(HTML::EnvironmentSettingsObject& settings)
 {
-    web_rust_service_worker_enable_client_message_queue(JS::HostABI::vm_to_abi(settings.realm().vm()), &settings.realm());
+    web_rust_service_worker_enable_client_message_queue(&settings.realm());
 }
 
 // https://w3c.github.io/ServiceWorker/#get-the-service-worker-object
@@ -463,7 +453,7 @@ GC::Ref<ServiceWorker> get_the_service_worker_object(HTML::EnvironmentSettingsOb
     auto& realm = settings.realm();
     String script_url;
     auto ffi_worker = descriptor_to_ffi(worker, script_url);
-    return *static_cast<ServiceWorker*>(web_rust_service_worker_service_worker_object(JS::HostABI::vm_to_abi(realm.vm()), &realm, &ffi_worker));
+    return *static_cast<ServiceWorker*>(web_rust_service_worker_service_worker_object(&realm, &ffi_worker));
 }
 
 // https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object
@@ -472,24 +462,23 @@ GC::Ref<ServiceWorkerRegistration> get_the_service_worker_registration_object(HT
     auto& realm = settings.realm();
     SerializedRegistrationSnapshotURLs urls;
     auto ffi_registration = snapshot_to_ffi(registration, urls);
-    return *static_cast<ServiceWorkerRegistration*>(web_rust_service_worker_registration_object(JS::HostABI::vm_to_abi(realm.vm()), &realm, &ffi_registration));
+    return *static_cast<ServiceWorkerRegistration*>(web_rust_service_worker_registration_object(&realm, &ffi_registration));
 }
 
 void dispatch_lifecycle_event(ServiceWorkerGlobalScope& global, ServiceWorkerLifecycleEvent event, void* ctx, void (*on_finished)(void*, bool failed))
 {
     auto& realm = HTML::relevant_realm(global);
-    web_rust_service_worker_dispatch_lifecycle_event(JS::HostABI::vm_to_abi(realm.vm()), &realm, &global, to_underlying(event), ctx, on_finished);
+    web_rust_service_worker_dispatch_lifecycle_event(&realm, &global, to_underlying(event), ctx, on_finished);
 }
 
 void time_out_lifecycle_event()
 {
-    web_rust_service_worker_time_out_lifecycle_event(JS::HostABI::vm_to_abi(JS::VM::the()));
+    web_rust_service_worker_time_out_lifecycle_event();
 }
 
 u64 dispatch_message_event(ServiceWorkerGlobalScope& global, ServiceWorkerMessageSource const& source, URL::Origin const& origin, HTML::SerializedTransferRecord message, void* ctx, void (*on_pending_events_changed)(void*, bool))
 {
     auto& realm = HTML::relevant_realm(global);
-    auto* vm = JS::HostABI::vm_to_abi(realm.vm());
     auto* record = new HTML::SerializedTransferRecord(move(message));
     u64 event_id = 0;
     URL::RustIntegration::lend_origin_to_ffi(origin, [&](URL::FFI::FfiOrigin const& ffi_origin) {
@@ -508,12 +497,12 @@ u64 dispatch_message_event(ServiceWorkerGlobalScope& global, ServiceWorkerMessag
                     .focused = client.focused,
                     .ancestor_origins = ancestor_origins.span(),
                 };
-                return web_rust_service_worker_dispatch_message_event(vm, &realm, &global, &ffi_client, nullptr, &ffi_origin, record, ctx, on_pending_events_changed);
+                return web_rust_service_worker_dispatch_message_event(&realm, &global, &ffi_client, nullptr, &ffi_origin, record, ctx, on_pending_events_changed);
             },
             [&](ServiceWorkerDescriptor const& worker) {
                 String script_url;
                 auto ffi_worker = descriptor_to_ffi(worker, script_url);
-                return web_rust_service_worker_dispatch_message_event(vm, &realm, &global, nullptr, &ffi_worker, &ffi_origin, record, ctx, on_pending_events_changed);
+                return web_rust_service_worker_dispatch_message_event(&realm, &global, nullptr, &ffi_worker, &ffi_origin, record, ctx, on_pending_events_changed);
             });
     });
     return event_id;
@@ -522,12 +511,12 @@ u64 dispatch_message_event(ServiceWorkerGlobalScope& global, ServiceWorkerMessag
 u64 dispatch_fetch_event(ServiceWorkerGlobalScope& global, Fetch::Request& request, ReadonlyBytes client_id, ReadonlyBytes resulting_client_id, ReadonlyBytes replaces_client_id, WebIDL::Promise* preload_response, void* ctx, void (*on_settled)(void*, u8 outcome, void* response, void* response_body_reader), void (*on_ended)(void*), void* pending_events_ctx, void (*on_pending_events_changed)(void*, bool))
 {
     auto& realm = HTML::relevant_realm(global);
-    return web_rust_service_worker_dispatch_fetch_event(JS::HostABI::vm_to_abi(realm.vm()), &realm, &global, &request, client_id, resulting_client_id, replaces_client_id, preload_response, ctx, on_settled, on_ended, pending_events_ctx, on_pending_events_changed);
+    return web_rust_service_worker_dispatch_fetch_event(&realm, &global, &request, client_id, resulting_client_id, replaces_client_id, preload_response, ctx, on_settled, on_ended, pending_events_ctx, on_pending_events_changed);
 }
 
 void time_out_extended_event(u64 event_id)
 {
-    web_rust_service_worker_time_out_extended_event(JS::HostABI::vm_to_abi(JS::VM::the()), event_id);
+    web_rust_service_worker_time_out_extended_event(event_id);
 }
 
 void set_on_extended_event_left_set(void* ctx, void (*on_extended_event_left_set)(void*, u64 event_id))
@@ -543,7 +532,7 @@ ServiceWorkerId service_worker_id(ServiceWorker const& worker)
 GC::Ref<Clients> create_clients(HTML::EnvironmentSettingsObject& settings)
 {
     auto& realm = settings.realm();
-    return *static_cast<Clients*>(web_rust_service_worker_create_clients(JS::HostABI::vm_to_abi(realm.vm()), &realm));
+    return *static_cast<Clients*>(web_rust_service_worker_create_clients(&realm));
 }
 
 struct SerializedClientSnapshotStrings {
@@ -574,7 +563,7 @@ void service_worker_clients_matched(ServiceWorkerRequestId request_id, Vector<Se
     Vector<FfiServiceWorkerClientSnapshot> ffi_clients;
     for (size_t i = 0; i < clients.size(); ++i)
         ffi_clients.append(client_snapshot_to_ffi(clients[i], strings[i]));
-    web_rust_service_worker_clients_matched(JS::HostABI::vm_to_abi(JS::VM::the()), request_id, ffi_clients.span());
+    web_rust_service_worker_clients_matched(request_id, ffi_clients.span());
 }
 
 // https://w3c.github.io/ServiceWorker/#clients-matchall
@@ -614,15 +603,14 @@ Vector<ServiceWorkerClientSnapshot> service_worker_client_snapshots(Vector<HTML:
 
 void service_worker_client_navigated(ServiceWorkerRequestId request_id, Optional<ServiceWorkerJobError> error, Optional<ServiceWorkerClientSnapshot> const& client)
 {
-    auto* vm = JS::HostABI::vm_to_abi(JS::VM::the());
     auto error_code = error.has_value() ? static_cast<u8>(to_underlying(*error) + 1) : 0;
     if (!client.has_value()) {
-        web_rust_service_worker_client_navigated(vm, request_id, error_code, nullptr);
+        web_rust_service_worker_client_navigated(request_id, error_code, nullptr);
         return;
     }
     SerializedClientSnapshotStrings strings;
     auto ffi_client = client_snapshot_to_ffi(*client, strings);
-    web_rust_service_worker_client_navigated(vm, request_id, error_code, &ffi_client);
+    web_rust_service_worker_client_navigated(request_id, error_code, &ffi_client);
 }
 
 // https://w3c.github.io/ServiceWorker/#client-navigate
@@ -688,12 +676,11 @@ void navigate_window_client(HTML::EnvironmentId const& client_id, URL::URL const
 
 void navigation_preload_settled(ServiceWorkerRequestId request_id, Optional<ServiceWorkerNavigationPreloadState> const& state)
 {
-    auto* vm = JS::HostABI::vm_to_abi(JS::VM::the());
     if (!state.has_value()) {
-        web_rust_service_worker_navigation_preload_settled(vm, request_id, false, false, {});
+        web_rust_service_worker_navigation_preload_settled(request_id, false, false, {});
         return;
     }
-    web_rust_service_worker_navigation_preload_settled(vm, request_id, true, state->enabled, state->header_value.bytes());
+    web_rust_service_worker_navigation_preload_settled(request_id, true, state->enabled, state->header_value.bytes());
 }
 
 }

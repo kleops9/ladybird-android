@@ -38,7 +38,6 @@ set(SOURCES
     ParserError.cpp
     Print.cpp
     Runtime/AbstractOperations.cpp
-    Runtime/Agent.cpp
     Runtime/Array.cpp
     Runtime/ArrayBuffer.cpp
     Runtime/BigInt.cpp
@@ -87,7 +86,6 @@ set(SOURCES
     Script.cpp
     ScriptCompilation.cpp
     SourceCode.cpp
-    SyntaxHighlighter.cpp
     ToolEntryPoints.cpp
 )
 

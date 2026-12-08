@@ -38,37 +38,37 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Put the build on the second disk
+      # Upstream's build doesn't fit on the runner's first disk. The whole tree is copied to the second one, as a real
+      # directory: with Build/ or Build/release symlinked there, vcpkg's VCPKG_ROOT check and the include paths that moc
+      # writes, which climb from the build to the sources, both break.
+      - name: Put the tree on the second disk
         run: |
           set -eu
           df -h / /mnt || true
-          # Only the build and the caches go there: vcpkg resolves the path of its own directory, Build/vcpkg-release,
-          # and ladybird.py's VCPKG_ROOT must name the same path.
-          mkdir -p Build
+          src=$GITHUB_WORKSPACE
           if [ -d /mnt ] && [ "$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)" -gt 30 ]; then
-            mkdir -p /mnt/release /mnt/caches
-            ln -s /mnt/release Build/release
-            ln -s /mnt/caches Build/caches
+            src=/mnt/ladybird
+            mkdir -p "$src"
+            cp -a "$GITHUB_WORKSPACE/." "$src/"
           fi
-          mkdir -p Build/release Build/caches
-
-          # github.workspace is the runner's path, which the container mounts elsewhere: GITHUB_WORKSPACE is its own.
+          mkdir -p "$src/Build/release" "$src/Build/caches"
           {
-            echo "CCACHE_DIR=$GITHUB_WORKSPACE/Build/caches/ccache"
-            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "SRC=$src"
+            echo "CCACHE_DIR=$src/Build/caches/ccache"
+            echo "CCACHE_BASEDIR=$src"
             # test-wasm finds its tests through it.
-            echo "LADYBIRD_SOURCE_DIR=$GITHUB_WORKSPACE"
+            echo "LADYBIRD_SOURCE_DIR=$src"
           } >> "$GITHUB_ENV"
 
       - uses: actions/cache/restore@v6.1.0
         with:
-          path: Build/caches/vcpkg-binary-cache
+          path: ${{ env.SRC }}/Build/caches/vcpkg-binary-cache
           key: linux-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**') }}
           restore-keys: linux-vcpkg-
 
       - uses: actions/cache/restore@v6.1.0
         with:
-          path: Build/caches/ccache
+          path: ${{ env.SRC }}/Build/caches/ccache
           key: linux-ccache-${{ github.sha }}
           restore-keys: linux-ccache-
 
@@ -78,10 +78,11 @@ jobs:
         run: |
           set -eu
           useradd --create-home builder
-          chown -R builder: "$GITHUB_WORKSPACE" Build/release/ Build/caches/ "$RUSTUP_HOME" "$CARGO_HOME"
+          chown -R builder: "$SRC" "$RUSTUP_HOME" "$CARGO_HOME"
 
       - name: Build
         id: build
+        working-directory: ${{ env.SRC }}
         run: |
           as_builder() { runuser -u builder -- env HOME=/home/builder PATH="$PATH" "$@"; }
           as_builder ccache --zero-stats || true
@@ -92,13 +93,13 @@ jobs:
       - uses: actions/cache/save@v6.1.0
         if: always() && steps.build.outcome != 'skipped'
         with:
-          path: Build/caches/vcpkg-binary-cache
+          path: ${{ env.SRC }}/Build/caches/vcpkg-binary-cache
           key: linux-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**') }}
 
       - uses: actions/cache/save@v6.1.0
         if: always() && steps.build.outcome != 'skipped'
         with:
-          path: Build/caches/ccache
+          path: ${{ env.SRC }}/Build/caches/ccache
           key: linux-ccache-${{ github.sha }}
 
       - name: Start PulseAudio
@@ -109,6 +110,7 @@ jobs:
             --load="module-null-sink sink_name=virtual_sink"
 
       - name: Test
+        working-directory: ${{ env.SRC }}
         run: |
           runuser -u builder -- env HOME=/home/builder PATH="$PATH" \
             ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build/release --timeout 1800
@@ -118,6 +120,6 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: libweb-test-dumps-${{ github.sha }}
-          path: Build/release/Tests/LibWeb/test-web/test-dumps/
+          path: ${{ env.SRC }}/Build/release/Tests/LibWeb/test-web/test-dumps/
           retention-days: 7
           if-no-files-found: ignore

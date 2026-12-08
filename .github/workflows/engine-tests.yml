@@ -90,6 +90,11 @@ jobs:
         run: |
           as_builder() { runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" "$@"; }
           as_builder ccache --zero-stats || true
+          # Built for the runner's own CPU, as by default, the objects that ccache keeps rarely match the next runner's,
+          # as GitHub's runners have different CPUs. Upstream's CI builds for a baseline CPU too. ladybird.py takes no
+          # CMake options, so it only configures the build first (rebuild_cache is CMake's target that configures).
+          as_builder python3 Meta/ladybird.py build --preset Release rebuild_cache
+          as_builder cmake -B Build/release -DLADYBIRD_BASELINE_CPU_TARGET=ON
           as_builder python3 Meta/ladybird.py build --preset Release
           as_builder ccache --show-stats || true
 

@@ -42,11 +42,15 @@ jobs:
         run: |
           set -eu
           df -h / /mnt || true
+          # Only the build and the caches go there: vcpkg resolves the path of its own directory, Build/vcpkg-release,
+          # and ladybird.py's VCPKG_ROOT must name the same path.
+          mkdir -p Build
           if [ -d /mnt ] && [ "$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)" -gt 30 ]; then
-            mkdir -p /mnt/Build
-            ln -s /mnt/Build Build
+            mkdir -p /mnt/release /mnt/caches
+            ln -s /mnt/release Build/release
+            ln -s /mnt/caches Build/caches
           fi
-          mkdir -p Build/caches
+          mkdir -p Build/release Build/caches
 
           # github.workspace is the runner's path, which the container mounts elsewhere: GITHUB_WORKSPACE is its own.
           {
@@ -74,7 +78,7 @@ jobs:
         run: |
           set -eu
           useradd --create-home builder
-          chown -R builder: "$GITHUB_WORKSPACE" Build/ "$RUSTUP_HOME" "$CARGO_HOME"
+          chown -R builder: "$GITHUB_WORKSPACE" Build/release/ Build/caches/ "$RUSTUP_HOME" "$CARGO_HOME"
 
       - name: Build
         id: build

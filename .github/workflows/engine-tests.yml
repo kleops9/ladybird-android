@@ -51,7 +51,6 @@ jobs:
             ln -s /mnt/Build Build
           fi
           mkdir -p Build/caches
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - uses: actions/cache/restore@v6.1.0
         with:
@@ -65,12 +64,21 @@ jobs:
           key: linux-ccache-${{ github.sha }}
           restore-keys: linux-ccache-
 
+      # ladybird.py refuses to run as root, which a job in a container is. The build and the tests run as a user of
+      # their own, as they do on a developer's machine. It owns what the caches restored too.
+      - name: Add a user to build as
+        run: |
+          set -eu
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE" Build/ "$RUSTUP_HOME" "$CARGO_HOME"
+
       - name: Build
         id: build
         run: |
-          ccache --zero-stats || true
-          python3 Meta/ladybird.py build --preset Release
-          ccache --show-stats || true
+          as_builder() { runuser -u builder -- env HOME=/home/builder PATH="$PATH" "$@"; }
+          as_builder ccache --zero-stats || true
+          as_builder python3 Meta/ladybird.py build --preset Release
+          as_builder ccache --show-stats || true
 
       # Kept when the build fails too, as what was built still makes the next try quicker.
       - uses: actions/cache/save@v6.1.0
@@ -93,7 +101,9 @@ jobs:
             --load="module-null-sink sink_name=virtual_sink"
 
       - name: Test
-        run: ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build/release --timeout 1800
+        run: |
+          runuser -u builder -- env HOME=/home/builder PATH="$PATH" \
+            ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build/release --timeout 1800
 
       - name: Upload the LibWeb test results
         if: failure()

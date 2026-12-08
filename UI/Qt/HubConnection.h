@@ -94,6 +94,9 @@ private:
     virtual void notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) override;
     virtual void notification_close(u64 id) override;
     virtual void media_session_update(Optional<Web::MediaSession::MediaSessionState>) override;
+    // NB: Only the Android app acts on these, and the ones below that are marked so.
+    virtual void media_is_any_playing_change(bool) override { }
+    virtual void did_upgrade_to_https(String, bool) override { }
     virtual void geolocation_start() override;
     virtual void geolocation_request_position(u64 id) override;
     virtual void geolocation_cancel_position_request(u64 id) override;
@@ -106,6 +109,11 @@ private:
     virtual void translator_close_session(u64 session_id) override;
     virtual void translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) override;
     virtual void translator_open_language_download_settings() override;
+    // NB: Android only. The Hub asks the UI to verify the user only after the UI says it can.
+    virtual void platform_authenticator_verify_user(u64, String) override { }
+    virtual void platform_authenticator_cancel_user_verification(u64) override { }
+    virtual void platform_authenticator_save_credentials(ByteString) override { }
+    virtual void isolated_process_launcher_taken() override { }
     virtual void capture_request_authorization(WebView::CaptureDevice device) override;
     virtual void default_browser_make_default() override;
     virtual void gamepad_start(bool ignore_system_gamepads) override;
@@ -199,6 +207,12 @@ private:
     virtual void view_close(u64 view_id) override;
     virtual void view_discard(u64 view_id) override;
     virtual void view_did_take_full_screenshot(u64, u64, Optional<ByteString>) override { }
+    // NB: Android only.
+    virtual void view_theme_color_change(u64, Gfx::Color) override { }
+    virtual void view_page_content(u64, u64, Optional<URL::URL>, Optional<URL::URL>, String, String) override { }
+    virtual void view_scrolled_to_top_change(u64, bool) override { }
+    virtual void view_autofill_form_change(u64, Optional<WebView::AutofillFormOfSite>) override { }
+    virtual void view_autofill_form_submit(u64, WebView::AutofillFormOfSite) override { }
     virtual void view_link_hover(u64 view_id, URL::URL url) override;
     virtual void view_link_unhover(u64 view_id) override;
     virtual void view_title_change(u64 view_id, Utf16String title) override;

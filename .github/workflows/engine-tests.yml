@@ -73,18 +73,22 @@ jobs:
           restore-keys: linux-ccache-
 
       # ladybird.py refuses to run as root, which a job in a container is. The build and the tests run as a user of
-      # their own, as they do on a developer's machine. It owns what the caches restored too.
+      # their own, as they do on a developer's machine. It owns what the caches restored too. Without a login, nothing
+      # makes the user's runtime directory, where Ladybird's processes put their sockets, and only root can.
       - name: Add a user to build as
         run: |
           set -eu
           useradd --create-home builder
           chown -R builder: "$SRC" "$RUSTUP_HOME" "$CARGO_HOME"
+          runtime_dir=/run/user/$(id -u builder)
+          install -d -m 700 -o builder -g builder "$runtime_dir"
+          echo "BUILDER_RUNTIME_DIR=$runtime_dir" >> "$GITHUB_ENV"
 
       - name: Build
         id: build
         working-directory: ${{ env.SRC }}
         run: |
-          as_builder() { runuser -u builder -- env HOME=/home/builder PATH="$PATH" "$@"; }
+          as_builder() { runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" "$@"; }
           as_builder ccache --zero-stats || true
           as_builder python3 Meta/ladybird.py build --preset Release
           as_builder ccache --show-stats || true
@@ -112,7 +116,7 @@ jobs:
       - name: Test
         working-directory: ${{ env.SRC }}
         run: |
-          runuser -u builder -- env HOME=/home/builder PATH="$PATH" \
+          runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" \
             ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build/release --timeout 1800
 
       - name: Upload the LibWeb test results

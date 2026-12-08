@@ -33,11 +33,7 @@ jobs:
       volumes:
         - /mnt:/mnt
     env:
-      CCACHE_DIR: ${{ github.workspace }}/Build/caches/ccache
       CCACHE_MAXSIZE: 3G
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      # test-wasm finds its tests through it.
-      LADYBIRD_SOURCE_DIR: ${{ github.workspace }}
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -51,6 +47,14 @@ jobs:
             ln -s /mnt/Build Build
           fi
           mkdir -p Build/caches
+
+          # github.workspace is the runner's path, which the container mounts elsewhere: GITHUB_WORKSPACE is its own.
+          {
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/Build/caches/ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            # test-wasm finds its tests through it.
+            echo "LADYBIRD_SOURCE_DIR=$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
 
       - uses: actions/cache/restore@v6.1.0
         with:

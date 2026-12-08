@@ -3,6 +3,13 @@
 An unofficial Android port of [Ladybird](https://ladybird.org), the truly independent web browser that uses a novel
 engine based on web standards.
 
+<p align="center">
+  <img src="UI/Android/images/demo.gif" width="190" alt="Ladybird for Android scrolling ladybird.org, opening a Wikipedia article in a new tab, and showing its tabs">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" width="190" alt="A Wikipedia article in Ladybird for Android, in dark mode">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" width="190" alt="This project's GitHub page in Ladybird for Android">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/3.png" width="190" alt="The tab switcher of Ladybird for Android, with seven tabs">
+</p>
+
 > [!IMPORTANT]
 > This port is made outside the Ladybird project, which doesn't support it. Please report problems with it
 > [here](https://github.com/kleops9/ladybird-android/issues), not to the Ladybird project. Like Ladybird itself, it's

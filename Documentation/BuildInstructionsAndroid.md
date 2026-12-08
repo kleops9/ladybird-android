@@ -39,6 +39,23 @@ directory.
 
 Debug builds are optimized with line tables, so backtraces show functions and lines. Their version ends in `-dev`.
 
+## Testing
+
+The smoke test starts the app on an emulator or phone and loads a page in it. The page comes from a server in the test,
+so it needs no internet. The test passes when the page's script has run and its color shows on the screen. On the x86_64
+emulator:
+
+```sh
+UI/Android/build-native.sh x86_64
+cd UI/Android
+./gradlew assembleDebug assembleDebugAndroidTest -PladybirdNativeBuildDir=../../Build/android-x86_64
+adb install -r build/outputs/apk/debug/Ladybird-debug.apk
+adb install -r build/outputs/apk/androidTest/debug/Ladybird-debug-androidTest.apk
+adb shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+`./gradlew connectedDebugAndroidTest` runs it too, but uninstalls the app afterwards, along with its data.
+
 ## How the port works
 
 - The app is a thin client of the **Hub**, upstream's process that owns the browser's views and starts the other helper

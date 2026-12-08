@@ -3,6 +3,13 @@
 An unofficial Android port of [Ladybird](https://ladybird.org), the truly independent web browser that uses a novel
 engine based on web standards.
 
+<p align="center">
+  <img src="UI/Android/images/demo.gif" width="190" alt="Ladybird for Android scrolling ladybird.org, opening a Wikipedia article in a new tab, and showing its tabs">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" width="190" alt="A Wikipedia article in Ladybird for Android, in dark mode">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" width="190" alt="This project's GitHub page in Ladybird for Android">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/3.png" width="190" alt="The tab switcher of Ladybird for Android, with seven tabs">
+</p>
+
 > [!IMPORTANT]
 > This port is made outside the Ladybird project, which doesn't support it. Please report problems with it
 > [here](https://github.com/kleops9/ladybird-android/issues), not to the Ladybird project. Like Ladybird itself, it's
@@ -28,6 +35,34 @@ To get updates on your phone, use one of these. Both install the same APKs, sign
   "Include prereleases" to test versions before they're released, which F-Droid doesn't offer.
 
 The [changelog](UI/Android/CHANGELOG.md) lists what each release brings and what doesn't work yet.
+
+## How it compares
+
+These numbers are a reference point to measure later releases against, not a verdict. They come from a Samsung Galaxy
+A15 (SM-A156B, 90 Hz screen) on 2026-12-08:
+- Ladybird 0.2.7, Chrome 158 and Firefox 161.
+- No ad blocking, and Cloudflare's 1.1.1.1 for DNS in all three.
+- Every browser started with no tabs open and ran three times, in turns. The numbers are the averages.
+
+Browsing the same five pages for about three minutes each time (Wikipedia, BBC News, GitHub, The Verge, CNN):
+
+| | Ladybird | Chrome | Firefox |
+|---|---|---|---|
+| Memory (PSS of all its processes) | 1477 MB | 1219 MB | 1223 MB |
+| CPU time | 235 s | 271 s | 279 s |
+| Battery, as Android estimates it | 13.0 mAh | 14.1 mAh | 14.0 mAh |
+
+Frames per second on a test page, out of the screen's 90:
+
+| | Ladybird | Chrome | Firefox |
+|---|---|---|---|
+| 600 elements moved by JavaScript | 14 | 88 | 24 |
+| 1500 circles drawn on a canvas | 14 | 80 | 40 |
+| Scrolling a long article | 41 | 90 | 90 |
+
+Ladybird uses the least CPU and battery here, partly because it draws far fewer frames. It's slow at animation and
+scrolling, and it uses the most memory: its memory changes with the number of processes it runs, between 29 and 32
+here.
 
 ## What's here
 

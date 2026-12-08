@@ -6,6 +6,8 @@
 
 #include <AK/Array.h>
 #include <AK/Platform.h>
+#include <AK/ScopeGuard.h>
+#include <AK/StringConversions.h>
 #include <LibCore/CrashHandler.h>
 #include <LibSandbox/ConnectBroker.h>
 #include <LibSandbox/ControlMessages.h>
@@ -14,6 +16,7 @@
 #include <LibSandbox/Sandbox.h>
 #include <LibSandbox/Seccomp.h>
 #include <asm/termbits.h>
+#include <dirent.h>
 #include <errno.h>
 #include <linux/audit.h>
 #include <linux/netlink.h>
@@ -25,6 +28,8 @@
 #include <netinet/udp.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -32,6 +37,7 @@
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYS_SECCOMP
@@ -2131,6 +2137,96 @@ static ErrorOr<void> install_sigsys_handler()
     return {};
 }
 
+// The ID of a thread of this process that has SIGSYS blocked, if any has.
+static Optional<StringView> thread_blocking_sigsys(DIR* tasks, char (&thread_id)[16])
+{
+    rewinddir(tasks);
+    while (auto const* entry = readdir(tasks)) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        char path[64];
+        if (snprintf(path, sizeof(path), "%s/status", entry->d_name) >= static_cast<int>(sizeof(path)))
+            continue;
+        // NB: A thread that has ended since the directory was read has no status left.
+        auto fd = openat(dirfd(tasks), path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        char status[4096];
+        auto length = read(fd, status, sizeof(status) - 1);
+        close(fd);
+        if (length <= 0)
+            continue;
+        StringView contents { status, static_cast<size_t>(length) };
+        auto field = contents.find("\nSigBlk:\t"sv);
+        if (!field.has_value())
+            continue;
+        auto mask = AK::parse_hexadecimal_number<u64>(contents.substring_view(*field + 9, min<size_t>(16, contents.length() - *field - 9)));
+        if (!mask.has_value() || (*mask & (1ull << (SIGSYS - 1))) == 0)
+            continue;
+        auto id_length = min(strlen(entry->d_name), sizeof(thread_id) - 1);
+        memcpy(thread_id, entry->d_name, id_length);
+        thread_id[id_length] = '\0';
+        return StringView { thread_id, id_length };
+    }
+    return {};
+}
+
+// The filters keep SIGSYS out of every mask by trapping rt_sigprocmask(), and the kernel kills a process for a trap that
+// arrives while SIGSYS is blocked. A filter applies to every thread at once, and another thread can have SIGSYS blocked
+// as it is installed: bionic and glibc block every signal in pthread_create() until the new thread has started, and the
+// new thread unblocks them with an rt_sigprocmask() that would then trap. A library can start a thread at any time, as
+// Android's binder does when its driver asks for another, so the GPU process died now and then as it started. So the
+// first filter only traps blocking, after which no thread can block SIGSYS anew, and waits until no thread has it
+// blocked before the filters that trap the rest are installed.
+static ErrorOr<void> let_every_thread_unblock_sigsys()
+{
+#if defined(__NR_rt_sigprocmask) && defined(__NR_seccomp)
+    sock_filter filter[] = {
+        SECCOMP_LOAD_ARCHITECTURE,
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, audit_architecture, 1, 0),
+        SECCOMP_ALLOW,
+        SECCOMP_LOAD_SYSCALL_NR,
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigprocmask, 0, 3),
+        SECCOMP_LOAD_ARGUMENT(0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_BLOCK, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | signal_mask_trap),
+        SECCOMP_ALLOW,
+    };
+    sock_fprog program {
+        .len = static_cast<unsigned short>(array_size(filter)),
+        .filter = filter,
+    };
+    auto result = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result < 0)
+        return Error::from_syscall("seccomp(SECCOMP_SET_MODE_FILTER)"sv, errno);
+    if (result > 0)
+        return Error::from_string_literal("A thread has a seccomp filter of its own");
+
+    auto* tasks = opendir("/proc/self/task");
+    if (!tasks)
+        return Error::from_syscall("opendir(/proc/self/task)"sv, errno);
+    ScopeGuard close_tasks = [&] { closedir(tasks); };
+
+    // NB: A thread that keeps every signal blocked on purpose would be waited for in vain, and dies at its first trap
+    //     as it would have before.
+    static constexpr int attempts = 500;
+    char thread_id[16];
+    for (int attempt = 0;; ++attempt) {
+        auto thread = thread_blocking_sigsys(tasks, thread_id);
+        if (!thread.has_value())
+            return {};
+        if (attempt == attempts) {
+            warnln("Thread {} keeps SIGSYS blocked, so the sandbox ends this process at its first trapped system call", *thread);
+            return {};
+        }
+        timespec const pause { 0, 1'000'000 };
+        nanosleep(&pause, nullptr);
+    }
+#else
+    return {};
+#endif
+}
+
 }
 
 sock_filter SeccompPolicy::path_syscall_action()
@@ -3295,6 +3391,7 @@ ErrorOr<void> SeccompPolicy::install()
         sigaddset(&trap_signal, SIGSYS);
         if (auto error = pthread_sigmask(SIG_UNBLOCK, &trap_signal, nullptr); error != 0)
             return Error::from_syscall("pthread_sigmask"sv, error);
+        TRY(let_every_thread_unblock_sigsys());
     }
 #endif
 
@@ -3403,6 +3500,7 @@ ErrorOr<void> install_file_system_filter()
     sigaddset(&trap_signal, SIGSYS);
     if (auto error = pthread_sigmask(SIG_UNBLOCK, &trap_signal, nullptr); error != 0)
         return Error::from_syscall("pthread_sigmask"sv, error);
+    TRY(let_every_thread_unblock_sigsys());
 
     struct Answer {
         u32 syscall_number;

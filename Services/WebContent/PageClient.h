@@ -138,24 +138,22 @@ public:
     bool has_devtools_client() const { return m_has_devtools_client; }
     virtual bool has_active_devtools_client() const override { return has_devtools_client(); }
     void start_sending_console_output(bool messages, bool errors);
-    void buffer_console_output(WebView::ConsoleOutput);
-    bool devtools_takes_console_messages() const { return m_devtools_takes_console_messages; }
-    bool devtools_takes_console_errors() const { return m_devtools_takes_console_errors; }
+    virtual void buffer_console_output(WebView::ConsoleOutput const&) override;
+    virtual bool devtools_takes_console_messages() const override { return m_devtools_takes_console_messages; }
+    virtual bool devtools_takes_console_errors() const override { return m_devtools_takes_console_errors; }
 
-    void initialize_js_console(Web::DOM::Document& document);
-    GC::Ptr<WebContentConsoleClient> attach_js_console(Web::DOM::Document&);
-    void for_each_devtools_console_client(Function<void(DevToolsConsoleClient&)> const&);
+    void for_each_document_with_devtools_console(Function<void(Web::DOM::Document&)> const&);
     void js_console_input(StringView js_source);
     Optional<Web::HTML::ConsoleInputCompletion> complete_js_console_input(StringView input);
-    void did_execute_js_console_input(WebView::DebuggerValue const&);
+    virtual void did_execute_js_console_input(WebView::DebuggerValue const&) override;
     ErrorOr<WebView::DebuggerObjectProperties> console_object_properties(u64 object_id);
     void run_javascript(StringView js_source);
-    void did_output_js_console_message(WebView::ConsoleOutput);
+    virtual void did_output_js_console_message(WebView::ConsoleOutput const&) override;
 
     Vector<Web::CSS::StyleSheetIdentifier> list_style_sheets() const;
     Vector<Web::HTML::ScriptRegistry::Description> list_devtools_sources() const;
-    Optional<Web::HTML::ScriptRegistry::Description> devtools_source_description(JS::SourceCode const&) const;
-    Optional<NonnullRefPtr<JS::SourceCode const>> devtools_source_code(Web::HTML::ScriptRegistry::Identifier const&) const;
+    Optional<Web::HTML::ScriptRegistry::Description> devtools_source_description_of_paused_frame(size_t frame) const;
+    Web::HTML::ScriptRegistry const* devtools_script_registry(Web::HTML::ScriptRegistry::Identifier const&) const;
     Optional<Web::HTML::ScriptRegistry::Content> devtools_source_content(Web::HTML::ScriptRegistry::Identifier const&) const;
     Vector<WebView::DebuggerSourcePosition> devtools_source_breakpoint_positions(Web::HTML::ScriptRegistry::Identifier const&) const;
 
@@ -203,7 +201,7 @@ private:
 
     PageClient(PageHost&, Web::PageId id, Optional<Web::HTML::CrossProcessId>);
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
     virtual void finalize() override;
 
     enum class FrameTimerPurpose {
@@ -535,7 +533,7 @@ private:
 
     // Weak, since the page can stop showing a document here without showing another, when another process hosts the
     // tab's next document.
-    GC::Weak<WebContentConsoleClient> m_top_level_document_console_client;
+    GC::Weak<Web::DOM::Document> m_top_level_console_document;
 
     RefPtr<Core::Timer> m_frame_timer;
     FrameTimerPurpose m_frame_timer_purpose { FrameTimerPurpose::Inactive };

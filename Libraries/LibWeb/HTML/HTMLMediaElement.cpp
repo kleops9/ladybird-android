@@ -97,6 +97,9 @@ extern "C" {
 // Defined in Bindings/Rust/src/html/text_track_list.rs.
 void web_rust_text_track_list_time_marches_on(void* list, HTMLMediaElement::TimeMarchesOnReason);
 void web_rust_text_track_list_unset_active_flag_of_cues(void* list);
+void web_rust_text_track_list_set_blocked_on_parser(void* list);
+void web_rust_text_track_list_media_element_popped_off_parser_stack(void* list);
+void web_rust_text_track_list_media_element_tasks_removed(void* list);
 
 // Declared in Bindings/Rust/src/html/text_track_list.rs.
 double web_html_media_element_current_playback_position(HTMLMediaElement&);
@@ -105,6 +108,7 @@ void web_html_media_element_pause_element(HTMLMediaElement&);
 void web_html_media_element_queue_time_update_event_if_due(HTMLMediaElement&);
 void web_html_media_element_text_track_mode_changed(HTMLMediaElement&);
 void web_html_media_element_queue_text_track_event_task(HTMLMediaElement&, TextTrackEventTask, GC::Cell* target, void* other);
+void web_html_media_element_queue_task(HTMLMediaElement&, GC::Cell*, void (*steps)(void*));
 }
 
 class HTMLMediaElement::ActiveVideoSink {
@@ -244,6 +248,7 @@ struct HTMLMediaElement::RemoteFetchData {
     GC::Ptr<GC::Function<void(Utf16String)>> failure_callback;
     bool accepts_byte_ranges { false };
     u64 offset { 0 };
+    Optional<u64> resource_length;
     bool resource_was_complete { false };
     bool download_is_suspended { false };
     bool may_suspend_after_first_frame { true };
@@ -267,6 +272,13 @@ static HighResolutionTime::DOMHighResTimeStamp event_time_stamp_for_element(HTML
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
     return DOM::Event::create(event_name, event_time_stamp_for_element(element));
+}
+
+static double media_duration_in_seconds(AK::Duration duration)
+{
+    if (duration == AK::Duration::max())
+        return AK::Infinity<double>;
+    return duration.to_seconds_f64();
 }
 
 HTMLMediaElement::HTMLMediaElement(DOM::RustMadePrefix prefix)
@@ -722,6 +734,10 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
             return task.source() == self.media_element_event_task_source();
         });
         self.m_play_promises_held_for_kept_tasks.clear();
+        // AD-HOC: The task that performs automatic text track selection after a track element's text track is added
+        //         is on the same task source, but nothing in the load algorithm queues it again. Queue it again, so
+        //         that a track added in the same task as a load is still selected.
+        web_rust_text_track_list_media_element_tasks_removed(self.m_text_tracks.ptr());
         return false;
     case Step::CancelTheFetchingProcess:
         self.cancel_the_fetching_process();
@@ -755,15 +771,19 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
     case Step::FireEvent:
         self.dispatch_event(create_event_for_element(self, event_name_of_media_task(static_cast<DOM::RustFFI::MediaTask>(argument))));
         return false;
-    case Step::RemoteFetchMaySuspend:
-        return self.m_remote_fetch_data && !self.m_remote_fetch_data->resource_was_complete && self.m_remote_fetch_data->may_suspend_after_first_frame;
+    case Step::RemoteFetchMaySuspend: {
+        auto const& fetch_data = self.m_remote_fetch_data;
+        if (!fetch_data || fetch_data->resource_was_complete || !fetch_data->may_suspend_after_first_frame)
+            return false;
+        return fetch_data->accepts_byte_ranges;
+    }
     case Step::IsCurrentFetchGeneration:
         return argument == self.m_current_fetch_generation;
     case Step::NodeDocumentIsCompletelyLoaded:
         return self.document().readiness() == DocumentReadyState::Complete;
     case Step::FetchTheEntireRemoteResource:
         VERIFY(self.m_remote_fetch_data);
-        self.run_remote_mode_resource_fetch_steps(EntireResource {}, ++self.m_current_fetch_generation);
+        self.run_remote_mode_resource_fetch_steps(0, ++self.m_current_fetch_generation);
         return false;
     case Step::HasRemoteFetch:
         return self.m_remote_fetch_data != nullptr;
@@ -784,7 +804,7 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
         return false;
     case Step::FollowDurationChangesOfPlaybackManager:
         self.m_playback_manager->on_duration_change = GC::weak_callback(self, [](auto& self, AK::Duration duration) {
-            self.set_duration(duration.to_seconds_f64());
+            self.set_duration(media_duration_in_seconds(duration));
         });
         return false;
     case Step::SetVideoDimensionsFromSelectedVideoTrack:
@@ -857,7 +877,7 @@ double HTMLMediaElement::rust_media_position(DOM::Node* node, DOM::RustFFI::Medi
     case DOM::RustFFI::MediaPosition::PlaybackManagerEarliestPossiblePosition:
         return self.m_playback_manager->earliest_possible_position().to_seconds_f64();
     case DOM::RustFFI::MediaPosition::PlaybackManagerDuration:
-        return self.m_playback_manager->duration().to_seconds_f64();
+        return media_duration_in_seconds(self.m_playback_manager->duration());
     }
     VERIFY_NOT_REACHED();
 }
@@ -1467,7 +1487,7 @@ void HTMLMediaElement::load_url_resource(URL::URL const& url_record, GC::Ref<GC:
     // AD-HOC: If the poster is cleared, that means we've started playing or seeked, so continue the download.
     m_remote_fetch_data->may_suspend_after_first_frame = show_poster();
 
-    load_remote_resource(EntireResource {});
+    load_remote_resource(0);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
@@ -1521,14 +1541,14 @@ void HTMLMediaElement::stop_suspending_the_download_after_a_track_change()
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
-void HTMLMediaElement::load_remote_resource(ByteRange const& byte_range)
+void HTMLMediaElement::load_remote_resource(u64 first_byte)
 {
     auto fetch_generation = ++m_current_fetch_generation;
     if (DOM::RustFFI::rust_html_media_fetch_remote_resource(this, fetch_generation))
-        run_remote_mode_resource_fetch_steps(byte_range, fetch_generation);
+        run_remote_mode_resource_fetch_steps(first_byte, fetch_generation);
 }
 
-void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range, u32 fetch_generation)
+void HTMLMediaElement::run_remote_mode_resource_fetch_steps(u64 first_byte, u32 fetch_generation)
 {
     auto const& url_record = m_remote_fetch_data->url_record;
 
@@ -1557,28 +1577,21 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
     //    to fetch the resource in full, in which case byteRange would be "entire resource", to fetch from a byte offset until the end, in which case
     //    byteRange would be (number, "until end"), or to fetch a range between two byte offsets, in which case byteRange would be a (number, number)
     //    tuple representing the two offsets.
-    // NB: byte_range is passed as a parameter.
 
     // 7. If byteRange is not "entire resource", then:
-    m_remote_fetch_data->offset = 0;
+    // NB: byteRange never "entire resource". We request a range even from the start of the resource,
+    //     since some servers end the response early when it has no Range header.
 
-    if (!byte_range.has<EntireResource>()) {
-        // 1. If byteRange[1] is "until end", then add a range header to request given byteRange[0].
-        if (byte_range.has<UntilEnd>()) {
-            auto const& range = byte_range.get<UntilEnd>();
-            request->add_range_header(range.first, {});
-            m_remote_fetch_data->offset = range.first;
-        } else {
-            // 2. Otherwise, add a range header to request given byteRange[0] and byteRange[1].
-            // NB: We don't currently have any need to request a range with a delimited end.
-            VERIFY_NOT_REACHED();
-        }
-    }
+    //    1. If byteRange[1] is "until end", then add a range header to request given byteRange[0].
+    request->add_range_header(first_byte, {});
+    m_remote_fetch_data->offset = first_byte;
+    //    2. Otherwise, add a range header to request given byteRange[0] and byteRange[1].
+    //    NB: We don't currently have any need to request a range with a delimited end.
 
     // 8. Fetch request, with processResponse set to the following steps given response response:
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
 
-    fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Weak(*this), move(byte_range), fetch_generation), [](auto& weak_self, auto& byte_range, auto& fetch_generation, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
+    fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Weak(*this), first_byte, fetch_generation), [](auto& weak_self, auto& first_byte, auto& fetch_generation, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
         if (!weak_self)
             return;
         GC::Ref self = *weak_self;
@@ -1599,11 +1612,18 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
 
         // 4. If the result of verifying response given the current media resource and byteRange is false, then abort these steps.
         // NOTE: We do this step before creating the updateMedia task so that we can invoke the failure callback.
-        auto maybe_verify_response_failure = self->verify_response_or_get_failure_reason(response, byte_range);
+        auto maybe_verify_response_failure = self->verify_response_or_get_failure_reason(response, first_byte);
         if (maybe_verify_response_failure.has_value()) {
             // NB: A response to a range fetch that a later one has replaced has nothing left to report.
             if (fetch_generation != self->m_current_fetch_generation)
                 return;
+
+            // AD-HOC: A server answers 416 when no bytes exist from the start of the range, so the resource ends there.
+            if (response->status() == 416) {
+                fetch_data->fetch_controller = nullptr;
+                fetch_data->stream->close();
+                return;
+            }
 
             // -> If the media data cannot be fetched at all, due to network errors, causing the user agent to give up trying to
             //    fetch the resource
@@ -1648,14 +1668,26 @@ void HTMLMediaElement::run_remote_mode_resource_fetch_steps(ByteRange byte_range
         //    and if all of the data is available to the user agent without network access, then, the user agent must move on to the final step below.
         //    This might never happen, e.g. when streaming an infinite resource such as web radio, or if the resource is longer than the user agent's
         //    ability to cache data.
-        auto process_end_of_media = GC::create_function(self->heap(), GC::captures(GC::Weak(self), fetch_generation), [](auto& weak_self, auto& fetch_generation) {
+        auto response_is_partial = response->status() == 206;
+        auto process_end_of_media = GC::create_function(self->heap(), GC::captures(GC::Weak(self), first_byte, fetch_generation, response_is_partial), [](auto& weak_self, auto& first_byte, auto& fetch_generation, auto& response_is_partial) {
             if (!weak_self)
                 return;
             if (fetch_generation != weak_self->m_current_fetch_generation)
                 return;
 
-            weak_self->m_remote_fetch_data->fetch_controller = nullptr;
-            weak_self->m_remote_fetch_data->stream->close();
+            auto& fetch_data = weak_self->m_remote_fetch_data;
+            fetch_data->fetch_controller = nullptr;
+
+            // AD-HOC: A server may send only part of the range that was requested, and leave the client to request the
+            //         rest (RFC 9110, section 15.3.7).
+            auto received_data = fetch_data->offset > first_byte;
+            auto reached_resource_end = fetch_data->resource_length.has_value() && fetch_data->offset >= fetch_data->resource_length.value();
+            if (response_is_partial && received_data && !reached_resource_end) {
+                weak_self->run_remote_mode_resource_fetch_steps(fetch_data->offset, ++weak_self->m_current_fetch_generation);
+                return;
+            }
+
+            fetch_data->stream->close();
         });
 
         // 5. Otherwise, incrementally read response's body given updateMedia, processEndOfMedia, an empty algorithm, and global.
@@ -1854,7 +1886,7 @@ void HTMLMediaElement::load_local_resource(MediaProvider const& media_provider, 
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#verify-a-media-response
-Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView> response, ByteRange const& byte_range)
+Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView> response, u64 first_byte)
 {
     // 1. If response is a network error, then return false.
     if (response->is_network_error()) {
@@ -1862,16 +1894,8 @@ Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC
         return Utf16String::from_utf8(*response->network_error_message());
     }
 
-    auto set_expected_size_from_content_length = [&] {
-        if (auto content_length = response->header_list()->extract_length(); content_length.has<u64>())
-            m_remote_fetch_data->stream->set_expected_size(content_length.get<u64>());
-    };
-
     // 2. If byteRange is "entire resource", then return true.
-    if (byte_range.has<EntireResource>()) {
-        set_expected_size_from_content_length();
-        return {};
-    }
+    // NB: We always fetch a range.
 
     // 3. Let internalResponse be response's unsafe response.
     auto internal_response = response->unsafe_response();
@@ -1879,7 +1903,8 @@ Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC
     // 4. If internalResponse's status is 200, then return true.
     if (internal_response->status() == 200) {
         m_remote_fetch_data->offset = 0;
-        set_expected_size_from_content_length();
+        if (auto content_length = internal_response->header_list()->extract_length(); content_length.has<u64>())
+            m_remote_fetch_data->stream->set_expected_size(content_length.get<u64>());
         // NB: The server sent the entire resource for a range request, whatever its Accept-Ranges header says. So
         //     later requests for data wait for this fetch to reach it, rather than starting it over from the beginning.
         m_remote_fetch_data->accepts_byte_ranges = false;
@@ -1903,12 +1928,14 @@ Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC
         return Utf16String::formatted("Content-Range ends before it begins: {}", internal_response->header_list()->get("Content-Range"sv));
     if (content_range.complete_length.has_value() && content_range.last_byte_pos >= content_range.complete_length.value())
         return Utf16String::formatted("Content-Range extends past the complete length: {}", internal_response->header_list()->get("Content-Range"sv));
-    if (content_range.first_byte_pos != byte_range.get<UntilEnd>().first)
-        return Utf16String::formatted("Content-Range does not begin at the requested byte {}: {}", byte_range.get<UntilEnd>().first, internal_response->header_list()->get("Content-Range"sv));
+    if (content_range.first_byte_pos != first_byte)
+        return Utf16String::formatted("Content-Range does not begin at the requested byte {}: {}", first_byte, internal_response->header_list()->get("Content-Range"sv));
 
     m_remote_fetch_data->offset = content_range.first_byte_pos;
-    if (content_range.complete_length.has_value())
+    if (content_range.complete_length.has_value()) {
+        m_remote_fetch_data->resource_length = content_range.complete_length.value();
         m_remote_fetch_data->stream->set_expected_size(content_range.complete_length.value());
+    }
 
     return {};
 }
@@ -1952,12 +1979,14 @@ void HTMLMediaElement::handle_data_request(Optional<u64> offset)
             fetch_controller->stop_fetch();
             fetch_controller = nullptr;
         }
+        // Tasks that the stopped fetch already queued must not continue it.
+        m_current_fetch_generation++;
         return;
     }
 
     if (!m_remote_fetch_data->accepts_byte_ranges) {
         if (!fetch_controller)
-            load_remote_resource(EntireResource {});
+            load_remote_resource(0);
         return;
     }
 
@@ -1966,7 +1995,7 @@ void HTMLMediaElement::handle_data_request(Optional<u64> offset)
         fetch_controller = nullptr;
     }
 
-    load_remote_resource(UntilEnd { *offset });
+    load_remote_resource(offset.value());
 }
 
 void HTMLMediaElement::set_audio_track_enabled(AudioTrack& audio_track, bool enabled)
@@ -2936,6 +2965,18 @@ void HTMLMediaElement::dispatch_time_update_event()
     dispatch_event(create_event_for_element(*this, HTML::EventNames::timeupdate));
 }
 
+// https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+void HTMLMediaElement::set_blocked_on_parser()
+{
+    web_rust_text_track_list_set_blocked_on_parser(m_text_tracks.ptr());
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+void HTMLMediaElement::did_pop_off_parser_stack_of_open_elements()
+{
+    web_rust_text_track_list_media_element_popped_off_parser_stack(m_text_tracks.ptr());
+}
+
 // https://html.spec.whatwg.org/multipage/media.html#time-marches-on
 void HTMLMediaElement::time_marches_on(TimeMarchesOnReason reason)
 {
@@ -2986,6 +3027,15 @@ void web_html_media_element_queue_time_update_event_if_due(HTMLMediaElement& ele
 void web_html_media_element_text_track_mode_changed(HTMLMediaElement& element)
 {
     DOM::RustFFI::rust_html_media_text_track_mode_changed(&element);
+}
+
+void web_html_media_element_queue_task(HTMLMediaElement& element, GC::Cell* cell, void (*steps)(void*))
+{
+    // NB: Losing the task with its document would leave the text tracks of the element unselected after it is adopted.
+    element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps, HTMLMediaElement&) {
+        steps(cell.ptr());
+    }),
+        Task::Retention::KeptUntilRunnable);
 }
 
 void web_html_media_element_queue_text_track_event_task(HTMLMediaElement& element, TextTrackEventTask task, GC::Cell* target, void* other)
@@ -3042,10 +3092,8 @@ GC::RootVector<GC::Ref<WebIDL::Promise>> HTMLMediaElement::take_play_promises_he
 // https://html.spec.whatwg.org/multipage/media.html#resolve-pending-play-promises
 void HTMLMediaElement::resolve_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL::Promise>> promises)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     // AD-HOC: An execution context is required for Promise resolving hooks.
-    TemporaryExecutionContext execution_context { realm };
+    TemporaryExecutionContext execution_context { relevant_settings_object(*this) };
 
     // To resolve pending play promises for a media element with a list of promises promises, the user agent
     // must resolve each promise in promises with undefined.
@@ -3056,10 +3104,8 @@ void HTMLMediaElement::resolve_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL
 // https://html.spec.whatwg.org/multipage/media.html#reject-pending-play-promises
 void HTMLMediaElement::reject_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL::Promise>> promises, GC::Ref<WebIDL::DOMException> error)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     // AD-HOC: An execution context is required for Promise rejection hooks.
-    TemporaryExecutionContext execution_context { realm };
+    TemporaryExecutionContext execution_context { relevant_settings_object(*this) };
 
     // To reject pending play promises for a media element with a list of promise promises and an exception name
     // error, the user agent must reject each promise in promises with error.

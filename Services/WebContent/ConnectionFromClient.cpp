@@ -34,12 +34,9 @@
 #include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
 #include <LibJS/Runtime/ConsoleObject.h>
-#include <LibJS/Runtime/Date.h>
-#include <LibJS/Runtime/HostObject.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/ScriptCompilation.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/Parser/ErrorReporter.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -183,7 +180,7 @@ void ConnectionFromClient::release_memory()
     Web::CSS::StyleScope::release_kept_data();
     Web::CSS::StyleScope::release_shaped_texts();
     // NB: The JIT hints are shared by every thread of the process, so they go here, once, with the HTTP memory caches.
-    JS::clear_jit_hints();
+    Web::Bindings::clear_javascript_jit_hints();
 
     WebWorker::post_to_worker_threads(release_memory_of_this_thread);
     // NB: This is deferred so that garbage collection runs with as little on the stack as possible.
@@ -1198,23 +1195,13 @@ static bool is_held_by_script(GC::Heap::RetainingPath const& path)
     auto window = document.window();
     if (window && &window->associated_document() != &document)
         window = nullptr;
-    JS::Realm const* realm = window ? &window->principal_realm() : nullptr;
-
-    auto as_object = [](GC::Cell const& cell) -> JS::Object const* {
-        if (cell.cell_kind() != GC::CellKind::Object)
-            return nullptr;
-        return GC::static_cell_cast<JS::Object const>(&cell);
-    };
 
     auto is_of_document_realm = [&](GC::Cell const& cell) {
         if (&cell == &document)
             return true;
         if (!window)
             return false;
-        if (&cell == window.ptr() || &cell == GC::as_cell(realm))
-            return true;
-        auto const* object = as_object(cell);
-        return object && &object->shape().realm() == realm;
+        return &cell == window.ptr() || Web::Bindings::is_of_principal_realm_of_window(cell, *window);
     };
 
     auto entry = path.steps.find_first_index_if([&](auto const& step) { return is_of_document_realm(*step.cell); });
@@ -1222,17 +1209,14 @@ static bool is_held_by_script(GC::Heap::RetainingPath const& path)
     for (size_t i = *entry; i > 0; --i) {
         auto const& holder = *path.steps[i - 1].cell;
         // NB: As for documents, the class the heap block records tells a callback apart without a cast.
-        if (as_object(holder) || GC::class_name_of(holder) == "CallbackType"sv)
+        if (holder.cell_kind() == GC::CellKind::Object || GC::class_name_of(holder) == "CallbackType"sv)
             return true;
         // NB: The heap block of a cell that is not a C++ object records the type its foreign implementation gave it.
         if (!GC::HeapBlockBase::from_cell(&holder)->foreign_type())
             return false;
         // NB: The wrapper of a platform object that is implemented in Rust holds the object as its host data.
-        if (i >= 2) {
-            auto const* wrapper = as_object(*path.steps[i - 2].cell);
-            if (wrapper && JS::host_data_of(*wrapper).ptr() == &holder)
-                return false;
-        }
+        if (i >= 2 && Web::Bindings::is_wrapper_with_host_data(*path.steps[i - 2].cell, holder))
+            return false;
     }
     return false;
 }
@@ -1285,7 +1269,7 @@ struct LeakedDocumentPaths {
 static void report_leaked_documents()
 {
     static constexpr size_t max_documents = 1000;
-    auto paths = Web::Bindings::main_thread_vm().heap().find_retaining_paths([](GC::Cell& cell) {
+    auto paths = GC::Heap::the().find_retaining_paths([](GC::Cell& cell) {
         // NB: Most cells are not C++ objects, so check the class their heap block records before casting.
         if (!GC::class_name_of(cell).is_one_of("Document"sv, "HTMLDocument"sv, "XMLDocument"sv))
             return false;
@@ -1442,7 +1426,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "collect-garbage") {
         // NOTE: We use deferred_invoke here to ensure that GC runs with as little on the stack as possible.
         Core::deferred_invoke([] {
-            Web::Bindings::main_thread_vm().heap().collect_garbage(GC::Heap::CollectionType::CollectGarbage, true);
+            GC::Heap::the().collect_garbage(GC::Heap::CollectionType::CollectGarbage, true);
         });
         return;
     }
@@ -1484,7 +1468,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "clear-cache") {
         Web::Fetch::Fetching::clear_http_memory_cache();
         WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_http_memory_cache);
-        JS::clear_jit_hints();
+        Web::Bindings::clear_javascript_jit_hints();
         Web::CSS::StyleScope::release_kept_data();
         return;
     }
@@ -2909,7 +2893,7 @@ static void append_display_list(Web::Page& page, StringBuilder& builder)
 
 static void append_gc_graph(StringBuilder& builder)
 {
-    auto gc_graph = Web::Bindings::main_thread_vm().heap().dump_graph();
+    auto gc_graph = GC::Heap::the().dump_graph();
     gc_graph.serialize(builder);
 }
 
@@ -4018,7 +4002,7 @@ void ConnectionFromClient::toggle_media_controls_state(Web::PageId page_id)
 
 void ConnectionFromClient::system_time_zone_changed()
 {
-    JS::clear_system_time_zone_cache();
+    Web::Bindings::clear_javascript_system_time_zone_cache();
     Unicode::clear_system_time_zone_cache();
 }
 
@@ -4242,7 +4226,7 @@ void ConnectionFromClient::request_close_preflight(Web::PageId page_id, u64 requ
         return;
     }
 
-    traversable->request_close_preflight(GC::create_function(Web::Bindings::main_thread_vm().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id, bool approved) {
+    traversable->request_close_preflight(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id, bool approved) {
         if (!connection)
             return;
         connection->async_did_complete_close_preflight(page_id, request_id, approved);

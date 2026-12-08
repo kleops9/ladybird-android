@@ -1897,6 +1897,7 @@ dependencies = [
  "libipc_rust",
  "rustc-demangle",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -2293,6 +2294,7 @@ dependencies = [
  "libgc_api",
  "libgfx_rust",
  "libipc_rust",
+ "libtextcodec_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
  "libwebcommon_rust",

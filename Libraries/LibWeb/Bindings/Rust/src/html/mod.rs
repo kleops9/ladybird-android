@@ -92,7 +92,11 @@ pub(crate) mod data_transfer_item;
 #[cfg(not(test))]
 pub(crate) mod data_transfer_item_list;
 #[cfg(not(test))]
+pub(crate) mod debug_output;
+#[cfg(not(test))]
 pub(crate) mod dedicated_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod devtools_console;
 #[cfg(not(test))]
 pub(crate) mod devtools_object_table;
 #[cfg(not(test))]
@@ -151,6 +155,8 @@ pub(crate) mod html_base_element;
 pub(crate) mod html_button_element;
 #[cfg(not(test))]
 pub(crate) mod html_canvas_element;
+#[cfg(not(test))]
+pub(crate) mod html_constructor;
 #[cfg(not(test))]
 pub(crate) mod html_data_list_element;
 #[cfg(not(test))]
@@ -230,6 +236,8 @@ pub(crate) mod image_bitmap;
 #[cfg(not(test))]
 pub(crate) mod image_bitmap_rendering_context;
 #[cfg(not(test))]
+pub(crate) mod image_bitmap_rendering_context_settings;
+#[cfg(not(test))]
 pub(crate) mod image_data;
 #[cfg(not(test))]
 pub(crate) mod import_map;
@@ -292,6 +300,8 @@ pub(crate) mod numbers;
 #[cfg(not(test))]
 pub(crate) mod offscreen_canvas;
 #[cfg(not(test))]
+pub(crate) mod offscreen_canvas_base;
+#[cfg(not(test))]
 pub(crate) mod offscreen_canvas_rendering_context2d;
 #[cfg(not(test))]
 pub(crate) mod page_swap_event;
@@ -323,6 +333,8 @@ pub(crate) mod sanitizer;
 pub(crate) mod sanitizer_configuration;
 #[cfg(not(test))]
 pub(crate) mod script_compilation;
+#[cfg(not(test))]
+pub(crate) mod script_debugger;
 #[cfg(not(test))]
 pub(crate) mod script_interrupter;
 #[cfg(not(test))]

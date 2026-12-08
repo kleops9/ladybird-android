@@ -96,8 +96,7 @@ impl ContextUpdateResult {
     }
 }
 
-/// A step of a wheel gesture at a position in this context's device pixels. The delta is in CSS pixels, with the axes
-/// already swapped for Shift.
+/// A step of a wheel gesture at a position in this context's device pixels. The delta is in CSS pixels.
 pub struct WheelStep {
     pub position: FloatPoint,
     pub delta_in_css_pixels: FloatPoint,
@@ -174,6 +173,8 @@ pub struct ScrollCapabilities {
     pub scrolls_elastically: bool,
     pub scrollbar_track_press_jumps: bool,
     pub scrollbars_always_shown: bool,
+    // Whether user scrolls jump to their destinations rather than animating there, as reduced motion asks.
+    pub user_scrolls_jump: bool,
     pub touchpad_gesture_end: TouchpadGestureEnd,
 }
 
@@ -184,6 +185,7 @@ impl Default for ScrollCapabilities {
             scrolls_elastically: false,
             scrollbar_track_press_jumps: false,
             scrollbars_always_shown: false,
+            user_scrolls_jump: false,
             touchpad_gesture_end: TouchpadGestureEnd::AfterIdleDelay,
         }
     }
@@ -343,6 +345,7 @@ pub struct ContextState {
     scrollbar_press_scroll_operation: Option<AsyncScrollOperationID>,
     scrollbar_paging: Option<ScrollbarPaging>,
     scrollbar_track_press_jumps: bool,
+    user_scrolls_jump: bool,
     presentation_synthesizes_scroll_momentum: bool,
     scrollbar_paging_timer_is_armed: bool,
     pointer_in_nested_contexts: PointerInNestedContexts,
@@ -448,6 +451,7 @@ impl ContextState {
             scrollbar_press_scroll_operation: Default::default(),
             scrollbar_paging: Default::default(),
             scrollbar_track_press_jumps: Default::default(),
+            user_scrolls_jump: Default::default(),
             presentation_synthesizes_scroll_momentum: Default::default(),
             scrollbar_paging_timer_is_armed: Default::default(),
             pointer_in_nested_contexts: Default::default(),

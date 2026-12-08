@@ -2331,6 +2331,7 @@ ErrorOr<void> Application::launch_compositor_process()
     m_compositor_presentation_id = presentation.presentation_id();
     m_compositor_presentation_client->async_set_scrollbar_track_press_jumps(platform_scrollbar_track_press_jumps());
     platform_scrollbar_visibility_changed();
+    send_motion_preference_to_compositor();
     m_compositor_presentation_client->on_death = [this, presentation_client = m_compositor_presentation_client->make_weak_ptr<CompositorPresentationClient>()] {
         // NB: This runs on a later turn, by which time a new Compositor can have replaced the one this belonged to.
         if (!presentation_client || presentation_client.ptr() != m_compositor_presentation_client.ptr())
@@ -2378,6 +2379,14 @@ void Application::platform_scrollbar_visibility_changed()
 {
     if (m_compositor_presentation_client)
         m_compositor_presentation_client->async_set_scrollbars_always_shown(m_settings->appearance().always_show_scrollbars || platform_scrollbars_always_shown());
+}
+
+void Application::send_motion_preference_to_compositor()
+{
+    if (!m_compositor_presentation_client)
+        return;
+    auto reduces_motion = m_motion == Web::CSS::PreferredMotion::Reduce || (m_motion == Web::CSS::PreferredMotion::Auto && platform_prefers_reduced_motion());
+    m_compositor_presentation_client->async_set_reduces_motion(reduces_motion);
 }
 
 void Application::notify_compositor_gpu_presentation_unavailable()
@@ -2876,7 +2885,15 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
         return Core::Promise<LexicalPath>::resolved(download_path.release_value());
     }
 
-    return ask_user_for_download_path(Web::sanitize_suggested_download_filename(file).to_byte_string())->map<LexicalPath>([](auto& download_path) {
+    // NB: Suggest an absolute path whose name is free in the downloads directory, so that accepting the suggestion does
+    //     not replace an existing file, and so that the dialog opens in the directory that was checked.
+    auto suggested_file = Web::sanitize_suggested_download_filename(file).to_byte_string();
+    if (auto download_path = default_path_for_downloaded_file(file); !download_path.is_error()) {
+        if (auto absolute_path = FileSystem::absolute_path(download_path.value().string()); !absolute_path.is_error())
+            suggested_file = absolute_path.release_value();
+    }
+
+    return ask_user_for_download_path(suggested_file)->map<LexicalPath>([](auto& download_path) {
         return LexicalPath { download_path };
     });
 }
@@ -3092,6 +3109,7 @@ void Application::set_preferred_motion(Web::CSS::PreferredMotion motion)
         view.set_preferred_motion(m_motion);
         return IterationDecision::Continue;
     });
+    send_motion_preference_to_compositor();
 }
 
 void Application::platform_motion_preference_changed()
@@ -3103,6 +3121,7 @@ void Application::platform_motion_preference_changed()
         view.set_preferred_motion(m_motion);
         return IterationDecision::Continue;
     });
+    send_motion_preference_to_compositor();
 }
 
 void Application::set_user_agent_string(String user_agent)

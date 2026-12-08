@@ -2511,6 +2511,7 @@ impl<'a> Planner<'a> {
         let flags = flags | stamped_row.flags;
         let row = self.tree.row_mut(node);
         *row.flags.get_mut() = flags;
+        *row.element_facts.get_mut() = stamped_row.element_facts;
         *row.style.get_mut() = Some(payloads);
         *row.dom_paint_facts.get_mut() = stamped_row.dom_paint_facts;
         row.table_column_span = stamped_row.spans.column_span;
@@ -4146,6 +4147,7 @@ struct PreparedBox {
 struct StampedRow {
     /// The flags the row's style and scroll offset add.
     flags: u32,
+    element_facts: u8,
     dom_paint_facts: u8,
     spans: crate::css::style::tree::TableSpans,
     unique_node_id: i64,
@@ -4296,6 +4298,7 @@ fn prepare_element(
         }
         StampedRow {
             flags,
+            element_facts: node_facts::construction_element_facts(construction_facts),
             dom_paint_facts: engine.node_dom_paint_facts(element),
             spans: engine.element_table_spans(element),
             unique_node_id: engine.element_unique_node_id(element),
@@ -4343,7 +4346,9 @@ fn box_can_have_generated_children(kind: NodeKind, flags: u32, construction_fact
     if flags & NodeFlag::IsHtmlInputElement as u32 != 0 && flags & NodeFlag::UsesButtonLayout as u32 != 0 {
         return false;
     }
-    construction_facts & element_construction_fact::IS_HTML_SELECT_ELEMENT == 0
+    // NB: A text field generates no ::before or ::after, even when appearance: none lays it out as an ordinary box.
+    construction_facts & (element_construction_fact::IS_HTML_SELECT_ELEMENT | element_construction_fact::IS_TEXT_FIELD)
+        == 0
 }
 
 /// Whether the children of a box of `kind` are its flex or grid items, as `formatting_context_type_created_by_node_data`

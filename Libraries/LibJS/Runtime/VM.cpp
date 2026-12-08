@@ -205,6 +205,24 @@ void VM::unref() const
         delete const_cast<VM*>(this);
 }
 
+// NB: An embedder whose Rust code owns the VM of its thread creates it with js_embedder_create_vm(), which hands out a
+//     reference to it, and gives that reference up with js_embedder_release_vm() on the same thread.
+extern "C" {
+JS_API void js_embedder_create_vm();
+JS_API void js_embedder_release_vm();
+}
+
+void js_embedder_create_vm()
+{
+    auto vm = VM::create();
+    vm->ref();
+}
+
+void js_embedder_release_vm()
+{
+    VM::the().unref();
+}
+
 void VM::install_default_host_hooks()
 {
     // The runtime tracks no rejections for an embedder by itself.
@@ -335,11 +353,6 @@ Vector<StackTraceElement> VM::stack_trace() const
     };
     js_vm_stack_trace(vm_abi(*this), &stack_trace_sink);
     return stack_trace;
-}
-
-void VM::set_keeps_long_stack_traces(bool keeps_long_stack_traces)
-{
-    js_vm_set_keeps_long_stack_traces(vm_abi(*this), keeps_long_stack_traces);
 }
 
 Optional<SourceRange> VM::innermost_source_range() const

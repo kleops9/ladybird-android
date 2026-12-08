@@ -43,6 +43,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWeb/ValueParserRustFFI.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/Promise.h>
 
@@ -168,6 +169,21 @@ static int compute_width(StyleValue const& value)
         return clamp(100, min(first, second), max(first, second));
     }
     return 100;
+}
+
+// NB: The single width a font-width descriptor declares, if it declares one. A range of widths leaves wdth unclamped.
+static Optional<float> width_descriptor_value(StyleValue const& value)
+{
+    auto const* single_value = &value;
+    if (value.is_value_list()) {
+        auto const& width_values = value.as_value_list().values();
+        if (width_values.size() != 1)
+            return {};
+        single_value = width_values[0].ptr();
+    }
+    if (single_value->to_keyword() == Keyword::Auto)
+        return {};
+    return StyleComputer::compute_font_width(*single_value)->as_percentage().raw_value();
 }
 
 static NonnullRefPtr<Core::Promise<NonnullRefPtr<Gfx::Typeface const>>> load_vector_font(ByteBuffer data)
@@ -780,7 +796,7 @@ WebIDL::ExceptionOr<void> FontFaceState::set_descriptor(DescriptorID descriptor,
     if (auto font_computer = registered_font_computer(); font_computer.has_value()) {
         if (changes_matching_key)
             font_computer->register_font_face(*this);
-        else if (first_is_one_of(descriptor, DescriptorID::UnicodeRange, DescriptorID::SizeAdjust))
+        else if (first_is_one_of(descriptor, DescriptorID::UnicodeRange, DescriptorID::SizeAdjust, DescriptorID::AscentOverride, DescriptorID::DescentOverride, DescriptorID::LineGapOverride, DescriptorID::FontFeatureSettings, DescriptorID::FontVariationSettings))
             font_computer->did_load_font(m_family);
     }
     return {};
@@ -810,6 +826,7 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
         break;
     case DescriptorID::FontWidth:
         m_cached_width = compute_width(*absolutized());
+        m_width_descriptor = width_descriptor_value(*absolutized());
         break;
     case DescriptorID::UnicodeRange: {
         text = serialize_style_value_to_utf16(value);
@@ -827,6 +844,45 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
             : computed_value->as_calculated().resolve_percentage({}).value().as_fraction();
         break;
     }
+    case DescriptorID::AscentOverride:
+    case DescriptorID::DescentOverride:
+    case DescriptorID::LineGapOverride: {
+        auto computed_value = absolutized();
+        Optional<float> fraction;
+        if (computed_value->is_percentage())
+            fraction = computed_value->as_percentage().percentage().as_fraction();
+        else if (computed_value->is_calculated())
+            fraction = computed_value->as_calculated().resolve_percentage({}).value().as_fraction();
+        // AD-HOC: A calc() that resolves to infinity would clamp to the largest value, but a metric that large has no
+        //         use, so an infinite or NaN override counts as normal.
+        if (fraction.has_value() && !isfinite(*fraction))
+            fraction = {};
+        auto& override = descriptor == DescriptorID::AscentOverride ? m_metrics_overrides.ascent
+            : descriptor == DescriptorID::DescentOverride           ? m_metrics_overrides.descent
+                                                                    : m_metrics_overrides.line_gap;
+        override = fraction;
+        break;
+    }
+    case DescriptorID::FontFeatureSettings:
+        text = serialize_style_value_to_utf16(value);
+        m_feature_settings.clear();
+        Parser::ValueParserFFI::rust_font_feature_settings(value.absolutized(computation_context())->rust_style_value_data(), &m_feature_settings, [](void* features, u32 tag, u32 setting) {
+            auto four_cc = Gfx::FourCC::from_u32(tag);
+            auto& feature_list = *static_cast<Gfx::ShapeFeatures*>(features);
+            // https://drafts.csswg.org/css-fonts-4/#font-feature-settings-prop
+            // If the same feature tag appears more than once, the value associated with the last appearance supersedes
+            // any previous value for that axis.
+            feature_list.remove_all_matching([&](auto const& feature) { return memcmp(feature.tag, four_cc.cc, 4) == 0; });
+            feature_list.append({ { four_cc.cc[0], four_cc.cc[1], four_cc.cc[2], four_cc.cc[3] }, setting });
+        });
+        break;
+    case DescriptorID::FontVariationSettings:
+        text = serialize_style_value_to_utf16(value);
+        m_variation_settings = {};
+        Parser::ValueParserFFI::rust_font_variation_axes(value.absolutized(computation_context())->rust_style_value_data(), &m_variation_settings, [](void* variations, u32 tag, double axis_value) {
+            static_cast<Gfx::FontVariationSettings*>(variations)->axes.set(Gfx::FourCC::from_u32(tag), axis_value);
+        });
+        break;
     case DescriptorID::FontDisplay:
         text = serialize_style_value_to_utf16(value);
         m_font_display = keyword_to_font_display(value.to_keyword()).value_or(FontDisplay::Auto);

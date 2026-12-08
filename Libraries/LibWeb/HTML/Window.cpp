@@ -12,18 +12,13 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibIPC/File.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/GlobalEnvironment.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/RustIntegration.h>
-#include <LibWeb/Bindings/Intrinsics.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Window.h>
-#include <LibWeb/Bindings/WindowExposedInterfaces.h>
-#include <LibWeb/Bindings/WindowGlobalMixin.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
@@ -90,36 +85,27 @@
 
 namespace Web::Bindings {
 
-// Defined on the Rust side, see Bindings/Rust/src/internals/internals.rs.
-extern "C" void web_rust_define_internals_property(void* realm, Wrappable* internals);
+// Defined on the Rust side, see Bindings/Rust/src/html/environments.rs.
+extern "C" void web_html_initialize_window_web_interfaces(GC::Cell* realm_execution_context, Wrappable* internals);
 
-WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window)
+// Sets up the web interfaces of the window in the realm of a realm execution context from
+// create_a_new_javascript_realm(), whose global object is a wrapper of the window.
+WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window, GC::Cell& realm_execution_context)
 {
-    auto& realm = window.principal_realm();
-    return initialize_window_web_interfaces(window, realm);
+    GC::Ptr<Internals::Internals> internals;
+    if (window.is_internals_object_exposed())
+        internals = GC::Heap::the().allocate<Internals::Internals>(window);
+    web_html_initialize_window_web_interfaces(&realm_execution_context, internals.ptr());
+    return {};
 }
 
-WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window, JS::Realm& realm)
+GC::Ref<GC::Cell> create_a_realm_of_wrapper_world_for_window(HTML::Window& window, WrapperWorld& wrapper_world)
 {
-    auto& global_object = realm.global_object();
-
-    if (!global_object.shape().prototype())
-        global_object.set_prototype(JS::HostABI::object_from_abi(Bindings::web_bindings_ensure_intrinsic(&realm, Bindings::IntrinsicKind::Prototype, "Window"_utf16_fly_string.raw_identity(), Bindings::create_web_prototype_and_constructor<Bindings::WindowPrototype>)));
-
-    // OPTIMIZATION: The Window wrapper becomes the internal prototype of its WindowProxy. Mark it
-    // as a prototype before adding its many own properties so that attaching it does not copy them.
-    global_object.convert_to_prototype_if_needed();
-
-    Bindings::add_window_exposed_interfaces(global_object);
-
-    Bindings::WindowGlobalMixin window_global_mixin;
-    window_global_mixin.initialize(realm, global_object);
-    window_global_mixin.define_unforgeable_attributes(realm, global_object);
-
-    if (window.is_internals_object_exposed())
-        web_rust_define_internals_property(&realm, GC::Heap::the().allocate<Internals::Internals>(window).ptr());
-
-    return {};
+    auto& principal_host_defined = window.relevant_settings_object().principal_host_defined();
+    auto execution_context = create_a_new_javascript_realm(principal_host_defined.environment_settings_object->agent_cluster_cross_origin_isolation_mode(), window, window.browsing_context(), wrapper_world);
+    set_host_defined_of_new_realm(execution_context, GC::Heap::the().allocate<HostDefined>(wrapper_world, principal_host_defined));
+    MUST(initialize_window_web_interfaces(window, execution_context));
+    return execution_context;
 }
 
 }
@@ -234,20 +220,12 @@ Window::Window()
     all_windows().set(*this);
 }
 
-JS::Realm& Window::principal_realm() const
-{
-    if (m_environment_settings_object)
-        return m_environment_settings_object->realm();
-
-    return *Bindings::web_bindings_main_world_wrapper_realm(this);
-}
-
+// NB: The window environment settings object of a window is set up right after the principal realm of the window, and
+//     before anything can ask for it.
 EnvironmentSettingsObject& Window::relevant_settings_object() const
 {
-    if (m_environment_settings_object)
-        return *m_environment_settings_object;
-
-    return Bindings::principal_host_defined_environment_settings_object(principal_realm());
+    VERIFY(m_environment_settings_object);
+    return *m_environment_settings_object;
 }
 
 void Window::visit_edges(GC::Cell::Visitor& visitor)
@@ -1369,7 +1347,7 @@ EnvironmentSettingsObject* web_window_post_message_incumbent_settings();
 void web_window_post_message_settings_origin(EnvironmentSettingsObject*, void*, void (*)(void*, URL::FFI::FfiOrigin const*));
 WindowProxy* web_window_post_message_source(EnvironmentSettingsObject*);
 void web_window_post_message_parse_target_origin(FlatPtr, void*, void (*)(void*, URL::FFI::FfiOrigin const*));
-void* web_window_post_message_realm(Window*);
+EnvironmentSettingsObject* web_window_post_message_settings_object(Window*);
 void web_window_post_message_document_origin(Window*, void*, void (*)(void*, URL::FFI::FfiOrigin const*));
 }
 
@@ -1396,9 +1374,9 @@ void web_window_post_message_parse_target_origin(FlatPtr raw_target_origin, void
         URL::RustIntegration::lend_origin_to_ffi(url->origin(), [&](auto const& origin) { receive(context, &origin); });
 }
 
-void* web_window_post_message_realm(Window* window)
+EnvironmentSettingsObject* web_window_post_message_settings_object(Window* window)
 {
-    return &window->principal_realm();
+    return &window->relevant_settings_object();
 }
 
 void web_window_post_message_document_origin(Window* window, void* context, void (*receive)(void*, URL::FFI::FfiOrigin const*))

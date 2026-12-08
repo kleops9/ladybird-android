@@ -10,7 +10,6 @@
 #include <AK/Vector.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/HTML/Canvas/CanvasHost.h>
@@ -54,14 +53,12 @@ void web_webgl_context_set_size(void* context, i32 width, i32 height);
 void web_webgl_context_present_for_compositing(void* context);
 void web_webgl_context_clear_drawing_buffer(void* context);
 void* web_webgl_context_read_back_drawing_buffer(void* context, i32 x, i32 y, i32 width, i32 height);
-bool web_webgl_context_attributes_from_value(JSValue, ContextAttributes* out_context_attributes);
 
 // What the Rust implementation asks of LibWeb, declared in Bindings/Rust/src/web_gl/canvas.rs.
 void web_webgl_canvas_did_change_content(void* canvas_host);
 void web_webgl_canvas_did_create_backing_storage(void* canvas_host);
 DOM::EventTarget* web_webgl_canvas_event_target(void* canvas_host);
 void web_webgl_canvas_bitmap_size(void* canvas_host, i32* out_width, i32* out_height);
-void* web_webgl_canvas_relevant_realm(void* canvas_host);
 bool web_webgl_expose_experimental_interfaces();
 Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source, TexImageSourceKind);
 }
@@ -69,14 +66,6 @@ Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source, TexImageSour
 static void* cell_of(WebGLRenderingContextBase const& context)
 {
     return const_cast<WebGLRenderingContextBase*>(&context);
-}
-
-WebIDL::ExceptionOr<ContextAttributes> convert_to_context_attributes(JS::Value value)
-{
-    ContextAttributes context_attributes;
-    if (!web_webgl_context_attributes_from_value(JS::HostABI::value_to_abi(value), &context_attributes))
-        return WebIDL::PendingJavaScriptException {};
-    return context_attributes;
 }
 
 HTML::CanvasHost& canvas_host_for(CanvasOwner const& canvas)
@@ -163,11 +152,6 @@ void web_webgl_canvas_bitmap_size(void* canvas_host, i32* out_width, i32* out_he
     auto size = static_cast<HTML::CanvasHost*>(canvas_host)->bitmap_size_for_canvas();
     *out_width = size.width();
     *out_height = size.height();
-}
-
-void* web_webgl_canvas_relevant_realm(void* canvas_host)
-{
-    return &static_cast<HTML::CanvasHost*>(canvas_host)->canvas_relevant_settings_object().realm();
 }
 
 bool web_webgl_expose_experimental_interfaces()

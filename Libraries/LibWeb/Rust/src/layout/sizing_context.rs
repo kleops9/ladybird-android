@@ -4051,7 +4051,8 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         // NB: A text input that lays out its content as an ordinary box centers its content too, including content
         //     that overflows a content box made shorter by a max-height.
         let text_input_content_is_ordinary_box = facts.lays_out_text_input_content_as_ordinary_box();
-        if !facts.uses_button_layout() && !text_input_content_is_ordinary_box {
+        // NB: A select centers its label within the box its shadow tree's percentage-height wrapper fills.
+        if !facts.uses_button_layout() && !text_input_content_is_ordinary_box && !facts.is_select_box() {
             return;
         }
         // Flex/grid-inside controls are their own flex/grid container, which aligns their content itself, so there is
@@ -4418,6 +4419,10 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
                     return self
                         .calculate_min_content_block_size(sized, inline_size, constraints)
                         .max(stretch);
+                }
+                // When sizing under a min-content constraint, equal to the min-content size.
+                if available_space.block_size == AvailableSize::MinContent {
+                    return self.calculate_min_content_block_size(sized, inline_size, constraints);
                 }
                 // Otherwise, equal to the max-content size in that axis.
                 self.calculate_max_content_block_size(sized, inline_size, constraints)

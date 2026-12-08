@@ -13,8 +13,6 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
-struct JSObject;
-
 namespace Web::HTML {
 
 // 7.2.3 The WindowProxy exotic object, https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-windowproxy-exotic-object
@@ -65,9 +63,5 @@ private:
     GC::Ptr<Window> m_window;
     GC::Ptr<RemoteWindow> m_remote_window;
 };
-
-// The WindowProxy whose exotic object the object is, or null for any other object, for the generated C++ bindings.
-// Defined in Libraries/LibWeb/Bindings/Rust/src/html/window_proxy.rs.
-extern "C" WindowProxy* web_html_window_proxy_of_object(JSObject*);
 
 }

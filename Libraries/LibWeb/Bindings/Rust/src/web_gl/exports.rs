@@ -27,7 +27,7 @@ use super::web_gl_rendering_context_base::WebGLContextAttributes;
 use crate::bindings::interface::{InterfaceCell, allocate, cell_into_abi};
 
 /// Mirrors `Web::WebGL::ContextAttributes`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct ContextAttributes {
     alpha: bool,
@@ -104,6 +104,7 @@ pub(super) fn create_remote_context(
             width: drawing_buffer_dimension(width),
             height: drawing_buffer_dimension(height),
         },
+        alpha: context_attributes.alpha,
         depth: context_attributes.depth,
         stencil: context_attributes.stencil,
         antialias: context_attributes.antialias,
@@ -239,27 +240,4 @@ pub extern "C" fn web_webgl_lose_contexts_of_this_thread() {
 pub extern "C" fn web_webgl_restore_contexts_of_this_thread() {
     let vm = Vm::of_this_thread();
     restore_contexts_of_this_thread(vm);
-}
-
-/// Converts the options of getContext() to the dictionary, and answers whether it did. Otherwise, what the conversion
-/// threw becomes the pending exception.
-#[cfg(web_idl_bindings)]
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_attributes_from_value(
-    value: libjs_rust::api::Value,
-    out_context_attributes: &mut ContextAttributes,
-) -> bool {
-    let vm = Vm::of_this_thread();
-    use crate::bindings::conversions::FromJs;
-
-    match WebGLContextAttributes::from_js(vm, value) {
-        Ok(context_attributes) => {
-            *out_context_attributes = context_attributes.into();
-            true
-        }
-        Err(throw) => {
-            crate::bindings::pending_exception::set_pending_exception(throw.value());
-            false
-        }
-    }
 }

@@ -44,7 +44,6 @@
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/Fetch/BodyInit.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
@@ -192,7 +191,7 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
     // AD-HOC: The blob URL entry of request’s URL is resolved here, when the fetch starts, so that scheme fetch needs no
     //         page. It is the entry of request’s current URL there, since no redirect leads to a blob URL.
     if (request.url().scheme() == "blob"sv) {
-        auto& page = Bindings::principal_host_defined_page(settings_object.realm());
+        auto& page = settings_object.page();
         auto blob_url_entry = FileAPI::blob_url_entry_in_the_user_agent_store(page, request.url());
         fetch_params->set_blob_url_entry(move(blob_url_entry));
     }
@@ -796,8 +795,12 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(HTML::EnvironmentSe
 
     HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
+    // Every document reads the whole body of its navigation response, so holding that body back saves no memory. It
+    // only makes the rest of the body wait until the document gets to read the start of it.
+    static constexpr Engine::FetchByteChannel::Watermarks navigation_body_watermarks { .low = 4 * MiB, .high = 16 * MiB };
+
     // No bytes are delivered until the document is created.
-    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held);
+    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, navigation_body_watermarks);
     body_pump->set_response(response);
 
     auto network_transport = Engine::NetworkTransportHandle::create(*request);

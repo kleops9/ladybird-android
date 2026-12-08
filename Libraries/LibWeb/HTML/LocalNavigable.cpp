@@ -1611,6 +1611,10 @@ void PendingDocument::initialize_document()
     auto type = m_algorithm == DocumentLoadingAlgorithm::XML ? DOM::Document::Type::XML : DOM::Document::Type::HTML;
     auto const& transport = m_response_to_load->network_transport();
     m_document = DOM::Document::create_and_initialize(type, m_content_type, *m_navigation_params, transport.has_value() ? transport->handle : nullptr).release_value_but_fixme_should_propagate_errors();
+
+    // Let the body arrive while the displayed document unloads, rather than after.
+    if (transport.has_value())
+        m_response_to_load->resume_body_delivery();
 }
 
 GC::Ref<DOM::Document> PendingDocument::take_document_for_activation()
@@ -1620,8 +1624,6 @@ GC::Ref<DOM::Document> PendingDocument::take_document_for_activation()
     GC::Ref document = *m_document;
     m_document = nullptr;
     m_load_steps->function()(document, *m_navigation_params);
-    if (m_response_to_load->network_transport().has_value())
-        m_response_to_load->resume_body_delivery();
     m_navigation_params = nullptr;
     m_load_steps = nullptr;
     m_response_to_load = nullptr;
@@ -3268,11 +3270,9 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
 static void queue_async_scroll_operation_promise_resolution(GC::Ref<WebIDL::Promise> promise)
 {
-    auto& realm = promise->promise()->shape().realm();
-    HTML::queue_a_microtask(nullptr, GC::create_function(realm.heap(), GC::captures(promise), [](auto& promise) {
-        auto& realm = promise->promise()->shape().realm();
+    HTML::queue_a_microtask(nullptr, GC::create_function(GC::Heap::the(), GC::captures(promise), [](auto& promise) {
         HTML::TemporaryExecutionContext execution_context {
-            realm,
+            WebIDL::promise_relevant_settings_object(*promise),
             HTML::TemporaryExecutionContext::CallbacksEnabled::Yes
         };
         WebIDL::resolve_promise(promise);
@@ -3850,7 +3850,7 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
             ? document->document_element()
             : element_for_async_scroll_node_stable_id(*document, *stable_node_id);
 
-        TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*document) };
+        TemporaryExecutionContext temporary_execution_context { document->relevant_settings_object() };
         perform_a_scroll_of_a_scrolling_box(*stable_node_id, {
                                                                  .position = snap_destination.position,
                                                                  .behavior = behavior,
@@ -4013,7 +4013,7 @@ bool LocalNavigable::snap_at_end_of_user_scroll_gesture(ScrollSequence& sequence
     if (snap_destination.position == current_scroll_offset.value())
         return false;
 
-    TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*document) };
+    TemporaryExecutionContext temporary_execution_context { document->relevant_settings_object() };
     perform_a_scroll_of_a_scrolling_box(stable_node_id, {
                                                             .position = snap_destination.position,
                                                             .behavior = Bindings::ScrollBehavior::Smooth,
@@ -6135,7 +6135,7 @@ bool LocalNavigable::perform_a_scroll_step_for_key_input(Layout::Node& scroll_co
         scroll_viewport_by_delta(destination - step_start, Bindings::ScrollBehavior::Smooth, Painting::ScrollKind::Relative);
         return true;
     }
-    TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*document) };
+    TemporaryExecutionContext temporary_execution_context { document->relevant_settings_object() };
     perform_a_scroll_of_a_scrolling_box(*stable_node_id, {
                                                              .position = destination,
                                                              .behavior = Bindings::ScrollBehavior::Smooth,
@@ -6208,7 +6208,7 @@ bool LocalNavigable::perform_a_snapped_relative_user_scroll(Layout::Node& scroll
     if (step_rests_at_its_snap_position)
         return true;
 
-    TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*document) };
+    TemporaryExecutionContext temporary_execution_context { document->relevant_settings_object() };
     perform_a_scroll_of_a_scrolling_box(*stable_node_id, {
                                                              .position = snap_destination.position,
                                                              .behavior = Bindings::ScrollBehavior::Smooth,
@@ -6283,7 +6283,7 @@ bool LocalNavigable::scroll_scrolling_box_by_delta(Layout::Node& scrolling_box, 
     Optional<CSSPixelPoint> relative_displacement;
     if (scroll_kind == Painting::ScrollKind::Relative)
         relative_displacement = delta;
-    TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*document) };
+    TemporaryExecutionContext temporary_execution_context { document->relevant_settings_object() };
     perform_a_scroll_of_a_scrolling_box(*stable_node_id, {
                                                              .position = position,
                                                              .behavior = Bindings::ScrollBehavior::Smooth,
@@ -6385,7 +6385,7 @@ GC::Ref<WebIDL::Promise> LocalNavigable::perform_a_scroll_of_the_viewport(CSSPix
     // 14. Perform a scroll of the viewport’s scrolling box to its current scroll position + (layout dx, layout dy)
     //     with element as the associated element, and behavior as the scroll behavior. Let scrollPromise1 be the
     //     Promise returned from this step.
-    TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*doc) };
+    TemporaryExecutionContext temporary_execution_context { doc->relevant_settings_object() };
     auto layout_viewport_scroll = perform_a_scroll_of_the_layout_viewport({ layout_dx, layout_dy }, behavior, trigger, relative_displacement, scroll_kind, animation_kind, instant_scroll_requester);
 
     // 15. Perform a scroll of vv’s scrolling box to its current scroll position + (visual dx, visual dy) with element
@@ -6449,7 +6449,7 @@ LocalNavigable::PerformedScroll LocalNavigable::perform_a_scroll_of_the_layout_v
         }
     }
 
-    TemporaryExecutionContext temporary_execution_context { HTML::relevant_realm(*doc) };
+    TemporaryExecutionContext temporary_execution_context { doc->relevant_settings_object() };
     return perform_a_scroll_of_a_scrolling_box(viewport_stable_node_id, {
                                                                             .position = new_viewport_scroll_offset.to_type<CSSPixels>(),
                                                                             .behavior = behavior,

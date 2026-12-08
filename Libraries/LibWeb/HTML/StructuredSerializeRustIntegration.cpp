@@ -14,8 +14,6 @@
 #include <LibIPC/File.h>
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/HTML/ImageBitmap.h>
@@ -59,7 +57,6 @@ void web_structured_serialize_transfer_record_destroy(SerializedTransferRecord*)
 void web_structured_serialize_transfer_record_take(SerializedTransferRecord*, void*, void (*)(void*, ReadonlyBytes, void const* side_table, Core::Handle::NativeType const*, size_t const*, size_t, Core::Handle::NativeType), void (*)(void*, TransferDataEncoder*));
 ReceivedImageBitmapSharedPixels* web_structured_serialize_shared_pixels_create(Core::Handle::NativeType const*, size_t const*, size_t);
 void web_structured_serialize_shared_pixels_destroy(ReceivedImageBitmapSharedPixels*);
-void web_structured_serialize_transferred_values_append(Vector<GC::Root<JS::Object>>*, JSObject*);
 }
 
 // The same-agent SharedArrayBuffer aliases of an IPCSerializationRecord, which the Rust side table that this owns keeps
@@ -144,7 +141,7 @@ bool web_structured_serialize_cpp_interface_name(Bindings::Wrappable* wrappable,
 
 bool web_structured_serialize_is_exposed(u16 interface_name, EnvironmentSettingsObject* settings_object)
 {
-    return Bindings::is_exposed(static_cast<Bindings::InterfaceName>(interface_name), settings_object->realm());
+    return Bindings::is_exposed(static_cast<Bindings::InterfaceName>(interface_name), *settings_object);
 }
 
 // AD-HOC: Gather the pixels of the transferred ImageBitmaps in one buffer of shared memory. Without it, as when there
@@ -260,9 +257,4 @@ ReceivedImageBitmapSharedPixels* web_structured_serialize_shared_pixels_create(C
 void web_structured_serialize_shared_pixels_destroy(ReceivedImageBitmapSharedPixels* received_shared_pixels)
 {
     delete received_shared_pixels;
-}
-
-void web_structured_serialize_transferred_values_append(Vector<GC::Root<JS::Object>>* transferred_values, JSObject* value)
-{
-    transferred_values->append(GC::make_root(*JS::HostABI::object_from_abi(value)));
 }

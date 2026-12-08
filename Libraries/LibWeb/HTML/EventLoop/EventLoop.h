@@ -183,6 +183,9 @@ public:
     void unregister_document(Badge<DOM::Document>, DOM::Document&);
     void document_navigable_did_change(Badge<DOM::Document>);
 
+    // An SVG image document with animations asked for a frame, so the next rendering update updates its animations.
+    void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
+
     [[nodiscard]] Vector<GC::Root<DOM::Document>> documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const;
     void add_stats(JsonObject&) const;
 
@@ -323,6 +326,9 @@ private:
     mutable bool m_documents_sort_dirty { false };
     void ensure_documents_sorted() const;
 
+    // NB: A document removes itself from this through unregister_document() when it is finalized.
+    OrderedHashTable<RawPtr<DOM::Document>> m_decoded_svg_documents_that_requested_frames;
+
     // Used to implement step 4 of "perform a microtask checkpoint".
     // NOTE: These are weak references! ESO registers and unregisters itself from the event loop manually.
     OrderedHashMap<EnvironmentSettingsObjectAddress, RawPtr<EnvironmentSettingsObject>> m_related_environment_settings_objects;
@@ -389,5 +395,7 @@ WEB_API TaskID queue_a_task(HTML::Task::Source, GC::Ptr<EventLoop>, GC::Ptr<DOM:
 WEB_API TaskID queue_global_task(HTML::Task::Source, EnvironmentSettingsObject&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
 WEB_API void queue_a_microtask(GC::Ptr<DOM::Document const>, GC::Ref<GC::Function<void()>> steps);
 void perform_a_microtask_checkpoint();
+// NB: Whether the JavaScript execution context stack of the current agent is empty.
+WEB_API bool javascript_execution_context_stack_is_empty();
 
 }

@@ -5,11 +5,7 @@
  */
 
 #include <LibCore/MimeData.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/HostObject.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibURL/RustIntegration.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -51,13 +47,7 @@ namespace Web::Bindings {
 extern "C" {
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable*);
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable*, u16* interface_name);
-JSObject* web_bindings_create_wrapper(void* realm, Wrappable*);
 HTML::CustomElementDefinition* web_bindings_custom_element_definition_of_custom_element(DOM::Element*);
-}
-
-JS::Object& wrap(JS::Realm& realm, InterfaceName interface_name, RustInterfaceCell& cell)
-{
-    return *web_rust_bindings_wrap(&realm, to_underlying(interface_name), &cell);
 }
 
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable* wrappable)
@@ -73,11 +63,6 @@ RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable* wrappa
     return owner;
 }
 
-JSObject* web_bindings_create_wrapper(void* realm, Wrappable* wrappable)
-{
-    return JS::HostABI::object_to_abi(create_wrapper_for_wrappable(*static_cast<JS::Realm*>(realm), *wrappable).ptr());
-}
-
 HTML::CustomElementDefinition* web_bindings_custom_element_definition_of_custom_element(DOM::Element* element)
 {
     return custom_element_definition_of_custom_element(*element).ptr();
@@ -85,7 +70,7 @@ HTML::CustomElementDefinition* web_bindings_custom_element_definition_of_custom_
 
 extern "C" {
 
-void* web_bindings_wrapper_world(void* realm, bool* is_main_world);
+void* web_bindings_wrapper_world(HostDefined*, bool* is_main_world);
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
 void web_bindings_run_in_parallel(HTML::EnvironmentSettingsObject*, void* cell, void (*steps)(void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
@@ -93,13 +78,6 @@ u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_set
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
 void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*));
-void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise);
-WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context);
-WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context)
-{
-    return GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callable), *callback_context).ptr();
-}
-
 bool web_bindings_settings_objects_are_same_origin_domain(HTML::EnvironmentSettingsObject*, HTML::EnvironmentSettingsObject*);
 bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject*);
 HTML::CustomElementReactionsStack* web_bindings_push_element_queue();
@@ -169,7 +147,7 @@ NavigationTiming::PerformanceNavigationTiming* web_bindings_document_navigation_
 void web_bindings_document_set_navigation_timing_entry(DOM::Document*, NavigationTiming::PerformanceNavigationTiming*);
 bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_suffix_string, URL::FFI::FfiUrlHost const* original_host);
 HTML::WorkerGlobalScope* web_bindings_wrappable_as_worker_global_scope(Wrappable*);
-HTML::EnvironmentSettingsObject* web_bindings_principal_realm_settings_object(void* realm);
+HTML::EnvironmentSettingsObject* web_bindings_principal_realm_settings_object(HostDefined*);
 double web_bindings_environment_settings_object_time_origin(HTML::EnvironmentSettingsObject*);
 bool web_bindings_environment_settings_object_is_secure_context(HTML::EnvironmentSettingsObject*);
 bool web_bindings_environment_settings_object_agent_cluster(HTML::EnvironmentSettingsObject*, u64* agent_cluster);
@@ -194,13 +172,10 @@ size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(v
 u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
 bool web_bindings_extract_an_origin(Wrappable* wrappable, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 
-// The wrapper world of the realm, or null while the realm has no host defined data yet.
-void* web_bindings_wrapper_world(void* realm, bool* is_main_world)
+// The wrapper world of the host defined data of a realm.
+void* web_bindings_wrapper_world(HostDefined* host_defined, bool* is_main_world)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    if (!js_realm.host_defined())
-        return nullptr;
-    auto& wrapper_world = host_defined_wrapper_world(js_realm);
+    auto& wrapper_world = *host_defined->wrapper_world;
     *is_main_world = wrapper_world.is_main_world();
     return &wrapper_world;
 }
@@ -346,7 +321,7 @@ void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environme
     request.capacity = ffi_request->capacity;
 
     // NB: The process that keeps the files derives the storage key from the environment, and answers for its bucket.
-    auto response = Bindings::principal_host_defined_page(environment->realm()).client().page_did_request_file_system_operation(*environment, request);
+    auto response = environment->page().client().page_did_request_file_system_operation(*environment, request);
 
     auto took_lock = request.operation == FileSystem::Operation::OpenForSyncAccess || request.operation == FileSystem::Operation::OpenForWriting;
     if (took_lock && response.error == FileSystem::Error::None)
@@ -465,9 +440,10 @@ bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_
     return DOM::is_a_registrable_domain_suffix_of_or_is_equal_to(Utf16String::from_raw(host_suffix_string), URL::RustIntegration::host_from_ffi(*original_host).value());
 }
 
-HTML::EnvironmentSettingsObject* web_bindings_principal_realm_settings_object(void* realm)
+// The settings object of the realm whose host defined data this is, which is that of its principal realm.
+HTML::EnvironmentSettingsObject* web_bindings_principal_realm_settings_object(HostDefined* host_defined)
 {
-    return &HTML::principal_realm_settings_object(*static_cast<JS::Realm*>(realm));
+    return host_defined->principal_host_defined().environment_settings_object.ptr();
 }
 
 double web_bindings_environment_settings_object_time_origin(HTML::EnvironmentSettingsObject* settings_object)
@@ -684,12 +660,6 @@ u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject* setting
     return task_id->value();
 }
 
-void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise)
-{
-    auto& object = *JS::HostABI::object_from_abi(callable);
-    return GC::Heap::the().allocate<WebIDL::CallbackType>(object, HTML::incumbent_settings_object(), returns_promise ? WebIDL::OperationReturnsPromise::Yes : WebIDL::OperationReturnsPromise::No).ptr();
-}
-
 bool web_bindings_settings_objects_are_same_origin_domain(HTML::EnvironmentSettingsObject* settings_object, HTML::EnvironmentSettingsObject* other_settings_object)
 {
     return settings_object->origin().is_same_origin_domain(other_settings_object->origin());
@@ -706,6 +676,29 @@ bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSetting
     // Only a Window's settings object has a responsible document: the Window's associated Document.
     auto document = settings_object->responsible_document();
     return document && !document->is_fully_active();
+}
+}
+
+// NB: The Rust bindings read and destroy the sequences of objects that the C++ steps of a [RustBindings] member return,
+//     in Libraries/LibWeb/Bindings/Rust/src/bindings/cpp_steps.rs.
+extern "C" {
+
+size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const*);
+size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const* sequence)
+{
+    return sequence->words.size();
+}
+
+u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const*, size_t index);
+u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const* sequence, size_t index)
+{
+    return sequence->words[index];
+}
+
+void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence*);
+void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence* sequence)
+{
+    delete sequence;
 }
 }
 

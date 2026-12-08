@@ -16,7 +16,6 @@ use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, ContextRef, DisplayListCommandRun, EffectNodeIndex, SpatialNodeIndex,
     VISUAL_VIEWPORT_NODE_INDEX,
 };
-use crate::display_list::effect_clip_plan::EffectClipPlan;
 use crate::display_list::effect_geometry::{Extent, FiltersOfEffects, changed_extent_through_filters};
 use crate::display_list::reach::Reach;
 use crate::visual_context::queries::TreeCullingScratch;
@@ -852,25 +851,24 @@ pub struct FiltersAndClipsOfList<'a> {
     /// The filters of the whole effect chain of each effect: of every sample of the animations of the tree, as placing
     /// follows them, or those the tree holds, as keying the tiles of a frame follows them.
     pub filters: &'a FiltersOfEffects,
-    pub effect_clips: &'a EffectClipPlan,
 }
 
 impl FiltersAndClipsOfList<'_> {
     /// The clip that bounds how far the filters that content of `context` is drawn through spread it: the clip outside
     /// every such filter, or the clip of the context where no filter spreads it.
     pub(crate) fn clip_bounding_filter_spread(&self, context: ContextRef) -> ClipNodeIndex {
-        clip_bounding_spread_of_filters(self.filters, self.effect_clips, context)
+        clip_bounding_spread_of_filters(self.filters, self.tree, context)
     }
 }
 
 fn clip_bounding_spread_of_filters(
     filters: &FiltersOfEffects,
-    effect_clips: &EffectClipPlan,
+    tree: &VisualContextTree,
     context: ContextRef,
 ) -> ClipNodeIndex {
     filters
         .effect_bounding_spread_of(context.effect)
-        .map_or(context.clip, |effect| effect_clips.output_clip(effect))
+        .map_or(context.clip, |effect| tree.effect_output_clip(effect))
 }
 
 /// What `bounds_by_clip` holds for `clip`, or none for no clip.
@@ -1147,11 +1145,8 @@ impl<'a> RasterSpaceGeometry<'a> {
             return Reach::Nothing;
         };
         let clip_bounding_filter_spread =
-            clip_bounding_spread_of_filters(filters_inside_composited_effects, list.effect_clips, context);
-        let clip_composited_effect_is_entered_within = list
-            .effect_clips
-            .output_clip_if_participating(composited_effect)
-            .unwrap_or(ClipNodeIndex::NONE);
+            clip_bounding_spread_of_filters(filters_inside_composited_effects, list.tree, context);
+        let clip_composited_effect_is_entered_within = list.tree.effect_output_clip(composited_effect);
         let bounds_of_clips_inside_composited_effect =
             bounds_of_rastered_clips(clip_bounding_filter_spread, clip_composited_effect_is_entered_within);
         let clips_entered_within_widened_by_what_filters_left_out_read =
@@ -1230,142 +1225,21 @@ pub(crate) fn intersect_bounds(bounds: Option<FloatRect>, limit: Option<FloatRec
     }
 }
 
-/// The index of a run group among the `RunGroups` of a list, and in `ListPlacement::run_groups`, which places them in
-/// the same order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RunGroupIndex(pub usize);
-
-/// Runs that are placed together, as they hold every run of the group effects and of the 3D sorting contexts that sort
-/// their planes by depth among them, in paint order.
-pub struct RunGroups {
-    first_and_last_run_of_groups: Vec<(u32, u32)>,
-    group_of_run: Vec<u32>,
+/// Depth-sorting information shared by placement, tile selection and replay.
+pub struct DepthSorting {
     roots_of_contexts_sorting_planes_by_depth: Vec<Option<SpatialNodeIndex>>,
     run_is_sorted_by_depth: Vec<bool>,
 }
 
-// By the tree's structure rather than effect values, so that groups stay put while an opacity animates. An effect that
-// `effect_leaves_its_runs_ungrouped_by_effect_index` marks groups nothing, which holds only where no effect around it
-// groups.
-fn outermost_grouping_effects(
-    tree: &VisualContextTree,
-    effect_leaves_its_runs_ungrouped_by_effect_index: &[bool],
-) -> Vec<EffectNodeIndex> {
-    let mut outermost_grouping_effect_of_effect = vec![EffectNodeIndex::NONE; tree.effect_nodes.len()];
-    tree.visit_effect_nodes_parents_first(|index| {
-        let node = &tree.effect_nodes[index];
-        let outermost_of_parent = if node.parent.is_none() {
-            EffectNodeIndex::NONE
-        } else {
-            outermost_grouping_effect_of_effect[node.parent.0 as usize]
-        };
-        let leaves_its_runs_ungrouped = effect_leaves_its_runs_ungrouped_by_effect_index
-            .get(index)
-            .copied()
-            .unwrap_or(false);
-        let is_grouping = node.data.pushes_layer()
-            && tree.root_isolation_effect != Some(EffectNodeIndex(index as u32))
-            && !leaves_its_runs_ungrouped;
-        outermost_grouping_effect_of_effect[index] = if !outermost_of_parent.is_none() {
-            outermost_of_parent
-        } else if is_grouping {
-            EffectNodeIndex(index as u32)
-        } else {
-            EffectNodeIndex::NONE
-        };
-    });
-    outermost_grouping_effect_of_effect
-}
-
-fn first_and_last_run_of_groups_holding_whole_grouping_effects_and_sorting_contexts(
-    grouping_effect_of_run: &[EffectNodeIndex],
-    sorting_context_of_run: &[Option<SpatialNodeIndex>],
-) -> Vec<(u32, u32)> {
-    let mut last_run_of_grouping_effect = HashMap::new();
-    let mut last_run_of_sorting_context = HashMap::new();
-    for (run_index, (grouping_effect, sorting_context)) in
-        grouping_effect_of_run.iter().zip(sorting_context_of_run).enumerate()
-    {
-        if !grouping_effect.is_none() {
-            last_run_of_grouping_effect.insert(grouping_effect.0, run_index);
-        }
-        if let Some(sorting_context) = sorting_context {
-            last_run_of_sorting_context.insert(sorting_context.0, run_index);
-        }
-    }
-    let mut first_and_last_run_of_groups = Vec::new();
-    let mut run_index = 0;
-    while run_index < grouping_effect_of_run.len() {
-        let first = run_index;
-        let mut last = run_index;
-        let mut run_that_may_extend_group = run_index;
-        while run_that_may_extend_group <= last {
-            let grouping_effect = grouping_effect_of_run[run_that_may_extend_group];
-            if !grouping_effect.is_none() {
-                last = last.max(last_run_of_grouping_effect[&grouping_effect.0]);
-            }
-            if let Some(sorting_context) = sorting_context_of_run[run_that_may_extend_group] {
-                last = last.max(last_run_of_sorting_context[&sorting_context.0]);
-            }
-            run_that_may_extend_group += 1;
-        }
-        first_and_last_run_of_groups.push((first as u32, last as u32));
-        run_index = last + 1;
-    }
-    first_and_last_run_of_groups
-}
-
-impl RunGroups {
-    /// The groups of the runs of a list, which the structure of its tree decides, with the 3D sorting contexts of the
-    /// tree that sort their planes by depth, which the transforms of their planes decide.
-    pub fn new<'a>(
-        tree: &VisualContextTree,
-        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun>,
-    ) -> Self {
-        Self::new_leaving_runs_of_effects_ungrouped(tree, command_runs, &[])
-    }
-
-    /// As `new`, but the runs of each effect that `effect_leaves_its_runs_ungrouped_by_effect_index` marks are grouped
-    /// only as the effects inside it group them. No effect around a marked effect may group its runs.
-    pub fn new_leaving_runs_of_effects_ungrouped<'a>(
-        tree: &VisualContextTree,
-        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun>,
-        effect_leaves_its_runs_ungrouped_by_effect_index: &[bool],
-    ) -> Self {
-        let roots_of_contexts_sorting_planes_by_depth = tree.roots_of_contexts_sorting_planes_by_depth();
-        let mut sorting_context_of_run = Vec::new();
-        let outermost_grouping_effects =
-            outermost_grouping_effects(tree, effect_leaves_its_runs_ungrouped_by_effect_index);
-        let grouping_effect_of_run: Vec<EffectNodeIndex> = command_runs
+impl DepthSorting {
+    pub fn new<'a>(tree: &VisualContextTree, runs: impl IntoIterator<Item = &'a DisplayListCommandRun>) -> Self {
+        let roots = tree.roots_of_contexts_sorting_planes_by_depth();
+        let run_is_sorted_by_depth = runs
             .into_iter()
-            .map(|run| {
-                sorting_context_of_run.push(
-                    roots_of_contexts_sorting_planes_by_depth
-                        .get(run.context.spatial.0 as usize)
-                        .copied()
-                        .flatten(),
-                );
-                if run.context.effect.is_none() {
-                    EffectNodeIndex::NONE
-                } else {
-                    outermost_grouping_effects[run.context.effect.0 as usize]
-                }
-            })
+            .map(|run| roots.get(run.context.spatial.0 as usize).copied().flatten().is_some())
             .collect();
-        let first_and_last_run_of_groups =
-            first_and_last_run_of_groups_holding_whole_grouping_effects_and_sorting_contexts(
-                &grouping_effect_of_run,
-                &sorting_context_of_run,
-            );
-        let mut group_of_run = vec![0u32; grouping_effect_of_run.len()];
-        for (group_index, &(first, last)) in first_and_last_run_of_groups.iter().enumerate() {
-            group_of_run[first as usize..=last as usize].fill(group_index as u32);
-        }
-        let run_is_sorted_by_depth: Vec<bool> = sorting_context_of_run.iter().map(Option::is_some).collect();
         Self {
-            first_and_last_run_of_groups,
-            group_of_run,
-            roots_of_contexts_sorting_planes_by_depth,
+            roots_of_contexts_sorting_planes_by_depth: roots,
             run_is_sorted_by_depth,
         }
     }
@@ -1377,7 +1251,7 @@ impl RunGroups {
             .flatten()
     }
 
-    /// Whether the groups are those of a tree whose 3D sorting contexts sort the same content by depth.
+    /// Whether a different tree sorts the same spatial nodes by depth.
     pub fn match_depth_sorting_roots(
         &self,
         roots_of_contexts_sorting_planes_by_depth: &[Option<SpatialNodeIndex>],
@@ -1389,13 +1263,5 @@ impl RunGroups {
     /// wherever any of them shows, as sorting the planes reads all of them.
     pub fn run_is_sorted_by_depth(&self, run_index: usize) -> bool {
         self.run_is_sorted_by_depth[run_index]
-    }
-
-    pub fn first_and_last_run_of_groups(&self) -> &[(u32, u32)] {
-        &self.first_and_last_run_of_groups
-    }
-
-    pub fn group_of_run(&self, run_index: usize) -> RunGroupIndex {
-        RunGroupIndex(self.group_of_run[run_index] as usize)
     }
 }

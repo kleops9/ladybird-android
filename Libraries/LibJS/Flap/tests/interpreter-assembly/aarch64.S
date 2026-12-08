@@ -155,7 +155,6 @@ asm_dispatch_table:
     .quad asm_handler_GetObjectPropertyIterator
     .quad asm_handler_ObjectPropertyIteratorNext
     .quad asm_handler_IteratorClose
-    .quad asm_handler_IteratorNext
     .quad asm_handler_IteratorStep
     .quad asm_handler_IteratorNextUnpack
     .quad asm_handler_IteratorToArray
@@ -245,6 +244,7 @@ asm_dispatch_table:
     .quad asm_handler_JumpStrictlyInequalsLoopRhsInt32
     .quad asm_handler_JumpLooselyEqualsLoopRhsInt32
     .quad asm_handler_JumpLooselyInequalsLoopRhsInt32
+    .quad asm_handler_fallback
     .quad asm_handler_fallback
     .quad asm_handler_fallback
     .quad asm_handler_fallback
@@ -1101,10 +1101,6 @@ CSYM(js_interpreter_handler_ranges):
     .quad asm_handler_IteratorClose_hot_end
     .quad asm_handler_IteratorClose_cold
     .quad asm_handler_IteratorClose_cold_end
-    .quad asm_handler_IteratorNext
-    .quad asm_handler_IteratorNext_hot_end
-    .quad asm_handler_IteratorNext_cold
-    .quad asm_handler_IteratorNext_cold_end
     .quad asm_handler_IteratorStep
     .quad asm_handler_IteratorStep_hot_end
     .quad asm_handler_IteratorStep_cold
@@ -1461,6 +1457,10 @@ CSYM(js_interpreter_handler_ranges):
     .quad asm_handler_JumpLooselyInequalsLoopRhsInt32_hot_end
     .quad asm_handler_JumpLooselyInequalsLoopRhsInt32_cold
     .quad asm_handler_JumpLooselyInequalsLoopRhsInt32_cold_end
+    .quad asm_handler_fallback
+    .quad asm_handler_fallback_hot_end
+    .quad asm_handler_fallback_cold
+    .quad asm_handler_fallback_cold_end
     .quad asm_handler_fallback
     .quad asm_handler_fallback_hot_end
     .quad asm_handler_fallback_cold
@@ -6816,7 +6816,7 @@ asm_handler_IteratorClose_hot_end:
 
 .p2align 4
 asm_handler_IteratorNextUnpack:
-    ldrb w2, [x21, #3]
+    ldrb w2, [x21, #2]
     ldr x0, [x27, x2, lsl #3]
     lsr x9, x0, #48
     cmp x9, x22
@@ -6825,12 +6825,12 @@ asm_handler_IteratorNextUnpack:
     tbz w0, #31, 1f
     b .Lasm_IteratorNextUnpack.ssa_block_1
 1:
-    ldrb w3, [x21, #5]
+    ldrb w3, [x21, #4]
     ldr x1, [x27, x3, lsl #3]
     tbz x1, #0, 1f
     b .Lasm_IteratorNextUnpack.ssa_block_1
 1:
-    ldrb w1, [x21, #4]
+    ldrb w1, [x21, #3]
     ldr x1, [x27, x1, lsl #3]
     lsr x9, x1, #48
     mov w10, #65529
@@ -6851,15 +6851,11 @@ asm_handler_IteratorNextUnpack:
     ldrb w9, [x21, #1]
     movz x10, #0x7ffe, lsl #48
     str x10, [x27, x9, lsl #3]
-    ldrb w9, [x21, #2]
-    movz x10, #0x1, lsl #0
-    movk x10, #0x7ff9, lsl #48
-    str x10, [x27, x9, lsl #3]
     movz x9, #0x1, lsl #0
     movk x9, #0x7ff9, lsl #48
     str x9, [x27, x3, lsl #3]
-    ldrb w9, [x21, #6]
-    add x21, x21, #6
+    ldrb w9, [x21, #5]
+    add x21, x21, #5
     ldr x10, [x19, x9, lsl #3]
     br x10
 .Lasm_IteratorNextUnpack.ssa_block_7:
@@ -6881,13 +6877,10 @@ asm_handler_IteratorNextUnpack:
     b.vs .Lasm_IteratorNextUnpack.ssa_block_1
     ldrb w9, [x21, #1]
     str x1, [x27, x9, lsl #3]
-    ldrb w9, [x21, #2]
-    movz x10, #0x7ff9, lsl #48
-    str x10, [x27, x9, lsl #3]
     movk x0, #0x7ffa, lsl #48
     str x0, [x27, x2, lsl #3]
-    ldrb w9, [x21, #6]
-    add x21, x21, #6
+    ldrb w9, [x21, #5]
+    add x21, x21, #5
     ldr x10, [x19, x9, lsl #3]
     br x10
 asm_handler_IteratorNextUnpack_hot_end:
@@ -9457,7 +9450,11 @@ asm_handler_NewClass:
     ldr x11, [x27, x12, lsl #3]
 .Lasm_NewClass.value_ready_5:
     str x11, [sp, #32]
+    movz x11, #0x7ffb, lsl #48
     ldrb w12, [x21, #4]
+    mov w13, #255
+    cmp w12, w13
+    b.eq .Lasm_NewClass.value_ready_6
     ldr x11, [x27, x12, lsl #3]
 .Lasm_NewClass.value_ready_6:
     str x11, [sp, #40]
@@ -9477,10 +9474,6 @@ asm_handler_NewClass:
     cmp x9, x10
     b.hs .Lasm_NewClass.array_values_end_10
     ldrb w12, [x3, x9]
-    movz x11, #0x7ffb, lsl #48
-    mov w13, #255
-    cmp w12, w13
-    b.eq .Lasm_NewClass.array_value_ready_9
     ldr x11, [x27, x12, lsl #3]
 .Lasm_NewClass.array_value_ready_9:
     str x11, [x14, x9, lsl #3]
@@ -16194,90 +16187,20 @@ asm_handler_IteratorClose_cold:
     br x10
 asm_handler_IteratorClose_cold_end:
 .p2align 4
-asm_handler_IteratorNext:
-    mov x0, x20
-    sub w1, w21, w26
-    str w1, [x28, #64]
-    sub sp, sp, #32
-    ldrb w12, [x21, #2]
-    ldr x11, [x27, x12, lsl #3]
-.Lasm_IteratorNext.value_ready_1:
-    mov x4, x11
-    ldrb w12, [x21, #3]
-    ldr x11, [x27, x12, lsl #3]
-.Lasm_IteratorNext.value_ready_2:
-    mov x5, x11
-    ldrb w12, [x21, #4]
-    ldr x11, [x27, x12, lsl #3]
-.Lasm_IteratorNext.value_ready_3:
-    mov x6, x11
-    mov x0, x20
-    sub w1, w21, w26
-    mov x2, x21
-    add x3, sp, #0
-    bl CSYM(asm_slow_path_iterator_next)
-    tbnz x0, #63, .Lasm_IteratorNext.values_exceptional_outputs_5
-    tbz x0, #32, .Lasm_IteratorNext.values_exceptional_outputs_5
-    ldrb w12, [x21, #1]
-    ldr x11, [sp]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorNext.skip_output_value_6:
-    ldrb w12, [x21, #4]
-    ldr x11, [sp, #24]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorNext.skip_output_value_7:
-    add sp, sp, #32
-    add x21, x26, w0, uxtw
-    ldrb w9, [x21]
-    ldr x10, [x19, x9, lsl #3]
-    br x10
-.Lasm_IteratorNext.values_exceptional_outputs_5:
-    ldr x9, [x20]
-    cmp x9, x28
-    b.ne .Lasm_IteratorNext.values_restore_stack_4
-    ldrb w12, [x21, #4]
-    ldr x11, [sp, #24]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorNext.skip_exceptional_output_8:
-.Lasm_IteratorNext.values_restore_stack_4:
-    add sp, sp, #32
-.Lasm_IteratorNext.values_call_done_0:
-    tbz x0, #63, 1f
-    b .Lexit
-1:
-    tbz x0, #32, .Lasm_IteratorNext.slow_path_transfer_9
-    add x21, x26, w0, uxtw
-    ldrb w9, [x21]
-    ldr x10, [x19, x9, lsl #3]
-    br x10
-.Lasm_IteratorNext.slow_path_transfer_9:
-    ldr x28, [x20]
-    ldr x9, [x28, #88]
-    ldr x26, [x9, #40]
-    add x27, x28, #136
-    add x21, x26, w0, uxtw
-    ldrb w9, [x21]
-    ldr x10, [x19, x9, lsl #3]
-    br x10
-asm_handler_IteratorNext_hot_end:
-asm_handler_IteratorNext_cold:
-asm_handler_IteratorNext_cold_end:
-
-.p2align 4
 asm_handler_IteratorStep:
     mov x0, x20
     sub w1, w21, w26
     str w1, [x28, #64]
     sub sp, sp, #32
-    ldrb w12, [x21, #2]
+    ldrb w12, [x21, #1]
     ldr x11, [x27, x12, lsl #3]
 .Lasm_IteratorStep.value_ready_1:
     mov x4, x11
-    ldrb w12, [x21, #3]
+    ldrb w12, [x21, #2]
     ldr x11, [x27, x12, lsl #3]
 .Lasm_IteratorStep.value_ready_2:
     mov x5, x11
-    ldrb w12, [x21, #4]
+    ldrb w12, [x21, #3]
     ldr x11, [x27, x12, lsl #3]
 .Lasm_IteratorStep.value_ready_3:
     mov x6, x11
@@ -16292,14 +16215,10 @@ asm_handler_IteratorStep:
     ldr x11, [sp]
     str x11, [x27, x12, lsl #3]
 .Lasm_IteratorStep.skip_output_value_6:
-    ldrb w12, [x21, #2]
-    ldr x11, [sp, #8]
+    ldrb w12, [x21, #3]
+    ldr x11, [sp, #16]
     str x11, [x27, x12, lsl #3]
 .Lasm_IteratorStep.skip_output_value_7:
-    ldrb w12, [x21, #4]
-    ldr x11, [sp, #24]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorStep.skip_output_value_8:
     add sp, sp, #32
     add x21, x26, w0, uxtw
     ldrb w9, [x21]
@@ -16309,26 +16228,26 @@ asm_handler_IteratorStep:
     ldr x9, [x20]
     cmp x9, x28
     b.ne .Lasm_IteratorStep.values_restore_stack_4
-    ldrb w12, [x21, #2]
-    ldr x11, [sp, #8]
+    ldrb w12, [x21, #1]
+    ldr x11, [sp]
+    str x11, [x27, x12, lsl #3]
+.Lasm_IteratorStep.skip_exceptional_output_8:
+    ldrb w12, [x21, #3]
+    ldr x11, [sp, #16]
     str x11, [x27, x12, lsl #3]
 .Lasm_IteratorStep.skip_exceptional_output_9:
-    ldrb w12, [x21, #4]
-    ldr x11, [sp, #24]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorStep.skip_exceptional_output_10:
 .Lasm_IteratorStep.values_restore_stack_4:
     add sp, sp, #32
 .Lasm_IteratorStep.values_call_done_0:
     tbz x0, #63, 1f
     b .Lexit
 1:
-    tbz x0, #32, .Lasm_IteratorStep.slow_path_transfer_11
+    tbz x0, #32, .Lasm_IteratorStep.slow_path_transfer_10
     add x21, x26, w0, uxtw
     ldrb w9, [x21]
     ldr x10, [x19, x9, lsl #3]
     br x10
-.Lasm_IteratorStep.slow_path_transfer_11:
+.Lasm_IteratorStep.slow_path_transfer_10:
     ldr x28, [x20]
     ldr x9, [x28, #88]
     ldr x26, [x9, #40]
@@ -16347,16 +16266,16 @@ asm_handler_IteratorNextUnpack_cold:
     mov x0, x20
     sub w1, w21, w26
     str w1, [x28, #64]
-    sub sp, sp, #48
-    ldrb w12, [x21, #3]
+    sub sp, sp, #32
+    ldrb w12, [x21, #2]
     ldr x11, [x27, x12, lsl #3]
 .Lasm_IteratorNextUnpack.value_ready_1:
     mov x4, x11
-    ldrb w12, [x21, #4]
+    ldrb w12, [x21, #3]
     ldr x11, [x27, x12, lsl #3]
 .Lasm_IteratorNextUnpack.value_ready_2:
     mov x5, x11
-    ldrb w12, [x21, #5]
+    ldrb w12, [x21, #4]
     ldr x11, [x27, x12, lsl #3]
 .Lasm_IteratorNextUnpack.value_ready_3:
     mov x6, x11
@@ -16379,15 +16298,11 @@ asm_handler_IteratorNextUnpack_cold:
     ldr x11, [sp, #8]
     str x11, [x27, x12, lsl #3]
 .Lasm_IteratorNextUnpack.skip_output_value_7:
-    ldrb w12, [x21, #3]
-    ldr x11, [sp, #16]
+    ldrb w12, [x21, #4]
+    ldr x11, [sp, #24]
     str x11, [x27, x12, lsl #3]
 .Lasm_IteratorNextUnpack.skip_output_value_8:
-    ldrb w12, [x21, #5]
-    ldr x11, [sp, #32]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorNextUnpack.skip_output_value_9:
-    add sp, sp, #48
+    add sp, sp, #32
     add x21, x26, w0, uxtw
     ldrb w9, [x21]
     ldr x10, [x19, x9, lsl #3]
@@ -16396,28 +16311,28 @@ asm_handler_IteratorNextUnpack_cold:
     ldr x9, [x20]
     cmp x9, x28
     b.ne .Lasm_IteratorNextUnpack.values_restore_stack_4
-    ldrb w12, [x21, #3]
-    ldr x11, [sp, #16]
+    ldrb w12, [x21, #2]
+    ldr x11, [sp, #8]
+    str x11, [x27, x12, lsl #3]
+.Lasm_IteratorNextUnpack.skip_exceptional_output_9:
+    ldrb w12, [x21, #4]
+    ldr x11, [sp, #24]
     str x11, [x27, x12, lsl #3]
 .Lasm_IteratorNextUnpack.skip_exceptional_output_10:
-    ldrb w12, [x21, #5]
-    ldr x11, [sp, #32]
-    str x11, [x27, x12, lsl #3]
-.Lasm_IteratorNextUnpack.skip_exceptional_output_11:
 .Lasm_IteratorNextUnpack.values_restore_stack_4:
-    add sp, sp, #48
+    add sp, sp, #32
 .Lasm_IteratorNextUnpack.values_call_done_0:
     tbz x0, #63, 1f
     b .Lexit
 1:
     tbnz x0, #32, 1f
-    b .Lasm_IteratorNextUnpack.slow_path_transfer_12
+    b .Lasm_IteratorNextUnpack.slow_path_transfer_11
 1:
     add x21, x26, w0, uxtw
     ldrb w9, [x21]
     ldr x10, [x19, x9, lsl #3]
     br x10
-.Lasm_IteratorNextUnpack.slow_path_transfer_12:
+.Lasm_IteratorNextUnpack.slow_path_transfer_11:
     ldr x28, [x20]
     ldr x9, [x28, #88]
     ldr x26, [x9, #40]

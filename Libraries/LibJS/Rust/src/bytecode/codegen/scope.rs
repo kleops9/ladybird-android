@@ -805,8 +805,6 @@ impl Generator<'_> {
         });
         self.pop_tracked_lexical_environment();
         self.context.scope.scope_environment_depth -= 1;
-        let parent = environment.parent;
-        self.restore_lexical_environment(parent);
         self.enter_scope_environment(bindings, false, Some(environment.register));
         for (identifier, value) in names {
             emit_initialize_lexical_binding(self, identifier, value);
@@ -1954,17 +1952,21 @@ impl Generator<'_> {
         if self.context.scope.program.is_some() {
             // NB: Which names hoist at all is known from the first parse.
             let is_in_the_way = next.is_some_and(|index| self.context.scope.binding(index).block != BlockId::default());
-            if !is_in_the_way && self.context.annexb_function_names.contains(&name) {
+            if !is_in_the_way
+                && let Some(candidate) = self
+                    .context
+                    .annexb_function_names
+                    .iter()
+                    .position(|&candidate| candidate == name)
+            {
                 let inner_ident = self.identifier_of_binding(inner);
                 self.value_of_identifier(inner_ident);
                 let (value, _) = self.pop_operand();
                 let identifier = self.intern_identifier(name);
-                // NB: Whether the function gets stored is decided again when it is evaluated.
-                let program_environment_depth = self.context.scope.scope_environment_depth;
                 self.put(op::SetVariableBindingOfBlockFunction {
                     identifier,
                     src: value,
-                    program_environment_depth,
+                    candidate: u32_from_usize(candidate),
                 });
                 self.end_of_statement();
             }
@@ -2010,7 +2012,7 @@ impl Generator<'_> {
     }
 
     /// The scope of a class starts, whose name is a binding of its own that everything in the class sees.
-    pub(super) fn begin_class_scope(&mut self, name: Option<Name>) -> ScopeEnvironment {
+    pub(super) fn begin_class_scope(&mut self, name: Name) -> ScopeEnvironment {
         self.note_creates_environment();
         let parent = self.current_lexical_environment();
         let held = self.hold_registers();
@@ -2019,7 +2021,7 @@ impl Generator<'_> {
         self.put(op::CreateLexicalEnvironment {
             dst: register,
             parent,
-            capacity: u32::from(name.is_some()),
+            capacity: 1,
             shape_cache,
             is_catch_environment: false,
         });
@@ -2027,31 +2029,29 @@ impl Generator<'_> {
         let scope = &mut self.context.scope;
         scope.scope_environment_depth += 1;
         scope.block_begin();
-        if let Some(name) = name {
-            let identifier = self.intern_identifier(name);
-            self.put(op::CreateVariable {
-                identifier,
-                mode: libjs_abi::EnvironmentMode::Lexical as u8,
-                is_immutable: true,
-                is_global: false,
-                is_strict: true,
-            });
-            let scope = &mut self.context.scope;
-            let shadowed = scope.binding_of(name);
-            let block = scope.current_block;
-            scope.add_binding(Binding {
-                name,
-                location: Location::Environment,
-                kind: Some(DeclarationKind::Const),
-                is_global: false,
-                block,
-                shadowed,
-                is_catch_parameter: false,
-                in_parameters: false,
-                is_parameter: false,
-                has_value_from_start: false,
-            });
-        }
+        let identifier = self.intern_identifier(name);
+        self.put(op::CreateVariable {
+            identifier,
+            mode: libjs_abi::EnvironmentMode::Lexical as u8,
+            is_immutable: true,
+            is_global: false,
+            is_strict: true,
+        });
+        let scope = &mut self.context.scope;
+        let shadowed = scope.binding_of(name);
+        let block = scope.current_block;
+        scope.add_binding(Binding {
+            name,
+            location: Location::Environment,
+            kind: Some(DeclarationKind::Const),
+            is_global: false,
+            block,
+            shadowed,
+            is_catch_parameter: false,
+            in_parameters: false,
+            is_parameter: false,
+            has_value_from_start: false,
+        });
         let environment = ScopeEnvironment { register, parent, held };
         self.push_control(Control::Block {
             environment: Some(environment),
@@ -2100,6 +2100,12 @@ impl Generator<'_> {
             enclosing_code
         };
         self.seal_stream();
+        let scope = &self.context.scope;
+        let variable_name_count = scope.locals.len() + scope.parameters.len();
+        let other_tables_size = self.context.names.room_for_tables()
+            + SliceBlock::room_for::<ak::Utf16FlyString>(variable_name_count)
+            + SliceBlock::room_for::<LocalVariableMetadata>(scope.locals.len());
+        let (assembled, mut block) = self.finish_stream(other_tables_size);
         // SAFETY: The slices and the block end up in an ExecutableData, which drops the slices first.
         let mut link_block = unsafe {
             SliceBlock::builder(
@@ -2138,12 +2144,6 @@ impl Generator<'_> {
             pending
         }));
 
-        let scope = &self.context.scope;
-        let variable_name_count = scope.locals.len() + scope.parameters.len();
-        let other_tables_size = self.context.names.room_for_tables()
-            + SliceBlock::room_for::<ak::Utf16FlyString>(variable_name_count)
-            + SliceBlock::room_for::<LocalVariableMetadata>(scope.locals.len());
-        let (assembled, mut block) = self.finish_stream(other_tables_size);
         let (identifier_table, property_key_table, string_table) =
             self.context.names.take_tables(tree, &mut block, &mut link_block);
         let context = &mut *self.context;

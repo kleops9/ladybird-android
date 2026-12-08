@@ -47,6 +47,7 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventNames.h>
+#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -236,7 +237,7 @@ CSS::ElementBoxKind HTMLInputElement::box_kind() const
     // NOTE: Image inputs are `appearance: none` per the default UA style, but they still need an image box, or no
     //       image will get loaded.
     case TypeAttributeState::ImageButton:
-        if (image_button_renders_as_alt_text() && !get_attribute_value(HTML::AttributeNames::alt).is_empty())
+        if (image_button_renders_as_alt_text() && !image_button_alternative_text().is_empty())
             return CSS::ElementBoxKind::FromDisplay;
         return CSS::ElementBoxKind::Image;
     case TypeAttributeState::SubmitButton:
@@ -541,6 +542,11 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
         //          was activated.
         if (type_state() == TypeAttributeState::RadioButton && has_text_control_flag(DOM::RustFFI::INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR))
             return {};
+
+        // INTEROP: The spec doesn't set user validity here, but other engines count a user's click on a checkbox or radio
+        //          button as interaction with it.
+        if (event.is_trusted())
+            set_user_validity(true);
 
         // 2. Fire an event named input at the element with the bubbles and composed attributes initialized to true.
         auto input_event = create_event_for_element(*this, HTML::EventNames::input);
@@ -925,6 +931,9 @@ void HTMLInputElement::commit_pending_changes()
     case TypeAttributeState::URL:
     case TypeAttributeState::Checkbox:
     case TypeAttributeState::RadioButton:
+    case TypeAttributeState::Range:
+    case TypeAttributeState::Color:
+    case TypeAttributeState::FileUpload:
         if (!has_uncommitted_changes())
             return;
         break;
@@ -1135,7 +1144,7 @@ void HTMLInputElement::create_shadow_tree_if_needed()
         create_button_input_shadow_tree();
         break;
     case TypeAttributeState::ImageButton:
-        if (image_button_renders_as_alt_text() && !get_attribute_value(HTML::AttributeNames::alt).is_empty())
+        if (image_button_renders_as_alt_text() && !image_button_alternative_text().is_empty())
             create_image_button_alt_text_shadow_tree();
         break;
     case TypeAttributeState::Color:
@@ -1206,9 +1215,22 @@ void HTMLInputElement::create_image_button_alt_text_shadow_tree()
     // ordinary phrasing content.
     wrapper->set_attribute_value(HTML::AttributeNames::style, "display: inline; unicode-bidi: normal;"_utf16);
     auto& state = ensure_type_specific_state();
-    state.image_button_alt_text_node = DOM::Text::create(document(), get_attribute_value(HTML::AttributeNames::alt));
+    state.image_button_alt_text_node = DOM::Text::create(document(), image_button_alternative_text());
     MUST(wrapper->append_child(*state.image_button_alt_text_node));
     MUST(shadow_root->append_child(*wrapper));
+}
+
+// https://html.spec.whatwg.org/multipage/rendering.html#images-3
+// [...] a button whose content is the element's alternative text.
+// INTEROP: Without an alt attribute, other engines fall back to the value attribute, most of them to the title attribute
+//          before it, and then to a "Submit" label, so that an image button without an image still renders as a button.
+Utf16String HTMLInputElement::image_button_alternative_text() const
+{
+    for (auto const& name : { HTML::AttributeNames::alt, HTML::AttributeNames::title, HTML::AttributeNames::value }) {
+        if (auto value = attribute(name); value.has_value())
+            return *value;
+    }
+    return "Submit"_utf16;
 }
 
 void HTMLInputElement::remove_image_button_alt_text_shadow_tree()
@@ -1229,7 +1251,7 @@ void HTMLInputElement::update_image_button_alt_text_shadow_tree()
     if (!shadow_root() && !installed_style_needs_shadow_tree())
         return;
 
-    auto alt_text = get_attribute_value(HTML::AttributeNames::alt);
+    auto alt_text = image_button_alternative_text();
     if (type_state() != TypeAttributeState::ImageButton || !image_button_renders_as_alt_text() || alt_text.is_empty()) {
         remove_image_button_alt_text_shadow_tree();
         return;
@@ -1666,6 +1688,40 @@ bool HTMLInputElement::handle_range_key(UIEvents::KeyCode key, u32 modifiers)
     return true;
 }
 
+bool HTMLInputElement::handle_radio_button_key(UIEvents::KeyCode key, u32 modifiers)
+{
+    if (type_state() != TypeAttributeState::RadioButton)
+        return false;
+    if (modifiers & (UIEvents::Mod_Alt | UIEvents::Mod_Ctrl | UIEvents::Mod_Super))
+        return false;
+
+    bool forward;
+    switch (key) {
+    case UIEvents::KeyCode::Key_Down:
+        forward = true;
+        break;
+    case UIEvents::KeyCode::Key_Up:
+        forward = false;
+        break;
+    case UIEvents::KeyCode::Key_Right:
+    case UIEvents::KeyCode::Key_Left:
+        forward = (key == UIEvents::KeyCode::Key_Right) == (directionality() == Directionality::Ltr);
+        break;
+    default:
+        return false;
+    }
+
+    auto* neighbor = const_cast<DOM::Node*>(DOM::RustFFI::rust_html_radio_button_group_neighbor(this, forward));
+    if (!neighbor)
+        return false;
+    GC::Ref<HTMLInputElement> neighbor_input = as<HTMLInputElement>(*neighbor);
+    run_focusing_steps(neighbor_input, nullptr, FocusTrigger::Key);
+    // NB: A focus event listener can have changed the input's type, and then the click mustn't activate it.
+    if (neighbor_input->type_state() == TypeAttributeState::RadioButton)
+        HTMLElement::fire_a_synthetic_pointer_event(EventNames::click, neighbor_input, NotTrusted::No, modifiers);
+    return true;
+}
+
 void HTMLInputElement::set_slider_value_from_position(CSSPixelPoint viewport_position)
 {
     auto const* state = m_type_specific_state.ptr();
@@ -1942,6 +1998,8 @@ void HTMLInputElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
     } else if (name == HTML::AttributeNames::value) {
         may_change_validity = true;
         value_attribute_changed(value);
+        if (type_state() == TypeAttributeState::ImageButton)
+            update_image_button_alt_text_shadow_tree();
     } else if (name == HTML::AttributeNames::list) {
         suggestions_source_element_did_change();
     } else if (name == HTML::AttributeNames::alpha || name == HTML::AttributeNames::colorspace) {
@@ -1967,7 +2025,7 @@ void HTMLInputElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
         }
     } else if (name == HTML::AttributeNames::src) {
         handle_src_attribute(value.has_value() ? value->utf16_view() : u""sv).release_value_but_fixme_should_propagate_errors();
-    } else if (name == HTML::AttributeNames::alt) {
+    } else if (name == HTML::AttributeNames::alt || name == HTML::AttributeNames::title) {
         if (type_state() == TypeAttributeState::ImageButton)
             update_image_button_alt_text_shadow_tree();
     } else if (name == HTML::AttributeNames::maxlength) {
@@ -2594,11 +2652,35 @@ void HTMLInputElement::form_owner_changed()
 
 EventResult HTMLInputElement::handle_return_key(Utf16FlyString const&)
 {
-    if (auto* form = this->form())
+    // NB: Without a default button, only a field that blocks implicit submission submits its form on Enter.
+    auto* form = this->form();
+    if (form && (form_default_button(*form) || blocks_implicit_submission()))
         implicitly_submit_form(*form);
-    else
+    else if (has_uncommitted_changes())
         commit_pending_changes();
     return EventResult::Handled;
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#field-that-blocks-implicit-submission
+bool HTMLInputElement::blocks_implicit_submission() const
+{
+    switch (type_state()) {
+    case TypeAttributeState::Text:
+    case TypeAttributeState::Search:
+    case TypeAttributeState::Telephone:
+    case TypeAttributeState::URL:
+    case TypeAttributeState::Email:
+    case TypeAttributeState::Password:
+    case TypeAttributeState::Date:
+    case TypeAttributeState::Month:
+    case TypeAttributeState::Week:
+    case TypeAttributeState::Time:
+    case TypeAttributeState::LocalDateAndTime:
+    case TypeAttributeState::Number:
+        return true;
+    default:
+        return false;
+    }
 }
 
 // NB: libweb_rust runs the legacy activation behaviors, see Rust/src/html/radio_button_group.rs.

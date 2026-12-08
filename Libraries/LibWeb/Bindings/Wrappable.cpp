@@ -53,26 +53,4 @@ void GCAllocatedWrappable::visit_preserved_wrapper_edges(GC::Cell::Visitor& visi
     }
 }
 
-JS::Object& wrap(JS::Realm& realm, Wrappable& wrappable)
-{
-    return *web_bindings_wrap(&realm, &wrappable);
-}
-
-// NB: A WindowProxy is a platform object without a wrappable.
-Wrappable* wrappable_impl_from(JS::Object* object)
-{
-    auto* platform_object = object ? as_platform_object(*object) : nullptr;
-    if (!platform_object)
-        return nullptr;
-    return static_cast<Wrappable*>(platform_object->wrappable().ptr());
-}
-
-Wrappable const* wrappable_impl_from(JS::Object const* object)
-{
-    auto const* platform_object = object ? as_platform_object(*object) : nullptr;
-    if (!platform_object)
-        return nullptr;
-    return static_cast<Wrappable const*>(platform_object->wrappable().ptr());
-}
-
 }

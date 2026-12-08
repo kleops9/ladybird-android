@@ -32,7 +32,6 @@
 #include <LibGC/WeakHashSet.h>
 #include <LibGfx/Point.h>
 #include <LibHTTP/Cache/CacheMode.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibUnicode/Forward.h>
@@ -504,7 +503,9 @@ public:
         All,
     };
     void set_hovered_node(GC::Ptr<Node>, Optional<HoverEventData> = {});
-    void dispatch_boundary_events(GC::Ptr<Node> old_target, GC::Ptr<Node> target, Optional<HoverEventData>, BoundaryEventTypes);
+    // NB: A removed old target leaves its nearest connected ancestor, whose inclusive ancestors the pointer has not
+    //     left, as removed_old_target_ancestor.
+    void dispatch_boundary_events(GC::Ptr<Node> old_target, GC::Ptr<Node> target, Optional<HoverEventData>, BoundaryEventTypes, GC::Ptr<Node> removed_old_target_ancestor = {});
     Node* hovered_node() { return m_hovered_node.ptr(); }
     Node const* hovered_node() const { return m_hovered_node.ptr(); }
 
@@ -1628,6 +1629,8 @@ public:
     }
 
     bool has_top_layer_elements() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS; }
+    // NB: The removal of a node of the document then tells its event handler, see EventHandler::did_remove_nodes_from().
+    void note_pointer_boundary_target() { m_document_core.style_flags |= RustFFI::DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET; }
 
     // Notes that the element joined or left the top layer, for the layout tree update to plan its box again.
     void append_pending_top_layer_membership_change(Element& element) { m_elements_with_pending_top_layer_membership_change.append(element); }
@@ -1662,8 +1665,10 @@ public:
 
     void parse_html_from_a_string(Utf16View, HTML::SanitizerConfiguration const* = nullptr);
 
-    void set_console_client(GC::Ptr<JS::ConsoleClient> console_client) { m_console_client = console_client; }
-    GC::Ptr<JS::ConsoleClient> console_client() const { return m_console_client; }
+    // The DevTools console of the document, a cell of the Rust bindings (see HTML/Scripting/DevToolsConsole.h), or
+    // null until the document is first active.
+    GC::Ptr<GC::ForeignCell> devtools_console() const { return m_devtools_console; }
+    void set_devtools_console(GC::Ref<GC::ForeignCell> devtools_console) { m_devtools_console = devtools_console; }
 
     InputEventsTarget* active_input_events_target(DOM::Node const* for_node = nullptr);
     GC::Ptr<DOM::Position> cursor_position() const;
@@ -2587,7 +2592,7 @@ private:
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool m_has_scheduled_selectionchange_event { false };
 
-    GC::Ptr<JS::ConsoleClient> m_console_client;
+    GC::Ptr<GC::ForeignCell> m_devtools_console;
 
     i64 m_cursor_blink_cycle_start_time_ns { 0 };
 

@@ -105,6 +105,8 @@ public:
     void update_hover_at(CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> hover_target = {});
     // Call once per rendering update, after its layout and before it paints.
     void update_hover_after_rendering_update();
+    // Called after nodes left parent, which is connected.
+    void did_remove_nodes_from(DOM::Node& parent);
     // Whether a frame that landed may have moved what is under the pointer: it has other hit-test items than the frame
     // before it, or it places the items it kept through other visual contexts.
     enum class FramePlacement {
@@ -174,6 +176,7 @@ public:
     Optional<SelectionDragForLanes> selection_drag_for_lanes(Layout::BegunRead const&) const;
 
     void reset_mouse_input_tracking(Badge<Page>);
+    void end_primary_press(Badge<Page>);
     // The hover stood still while the pointer was locked, and catches up with where the pointer rests.
     void note_hover_may_be_stale_after_pointer_lock(Badge<Page>) { note_hover_may_be_stale(); }
     void reset_hover_for_document_replacement(Badge<HTML::LocalNavigable>);
@@ -253,6 +256,8 @@ private:
         Optional<PointerEventPosition> last_position;
         Optional<PointerEventSnapshot> last_event;
         GC::Weak<DOM::Node> hovered_node;
+        // The nearest connected ancestor of the hovered node when it was removed, which the pointer is still over.
+        GC::Weak<DOM::Node> removed_hovered_node_ancestor;
         GC::Weak<DOM::Node> down_target;
         GC::Weak<DOM::Node> nested_target;
         // https://w3c.github.io/pointerevents/#dfn-pending-pointer-capture-target-override
@@ -270,6 +275,7 @@ private:
     void update_pointer_hover(Layout::BegunRead const&, PointerState&, GC::Ptr<DOM::Node>, MouseEventCoordinates const&, CSSPixelPoint screen_position);
     bool dispatch_touch_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position);
     bool has_pointer_capture_in_subtree(i32 pointer_id) const;
+    bool mouse_press_began_in_subtree() const;
     PointerState const* pointer_state(i32 pointer_id) const;
     PointerState* pointer_state(i32 pointer_id);
 
@@ -370,6 +376,7 @@ private:
     void fire_pointer_capture_event(Layout::BegunRead const&, PointerState&, Utf16FlyString const& event_name, DOM::Node& target);
     void release_pointer_capture_implicitly(Layout::BegunRead const&, PointerState&);
     void track_the_effective_position_of_the_legacy_mouse_pointer(GC::Ptr<DOM::Node>, Optional<DOM::HoverEventData> = {});
+    void move_effective_legacy_mouse_pointer_position(DOM::Document&, GC::Ptr<DOM::Node>, DOM::HoverEventData const&);
     void report_hovered_node_to_client(GC::Ptr<DOM::Node>);
     void report_hovered_link_to_client(GC::Ptr<DOM::Node>);
 
@@ -394,6 +401,11 @@ private:
     GC::Weak<DOM::Node> m_effective_legacy_mouse_pointer_position;
     PointerType m_effective_legacy_mouse_pointer_type { PointerType::Mouse };
     GC::Ptr<DOM::Node> m_native_mouse_hover_target;
+    // The nearest connected ancestors of the targets above when they were removed, which the pointer is still over.
+    GC::Ptr<DOM::Node> m_removed_legacy_mouse_target_ancestor;
+    GC::Ptr<DOM::Node> m_removed_native_mouse_hover_target_ancestor;
+    // The ancestor above while the pointer boundary events toward a new target are dispatched, before the mouse ones.
+    GC::Ptr<DOM::Node> m_legacy_mouse_boundary_ancestor_in_dispatch;
 
     GC::Weak<DOM::Node> m_last_mousedown_target;
     GC::Weak<DOM::Node> m_mousedown_target;

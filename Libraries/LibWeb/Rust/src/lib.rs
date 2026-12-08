@@ -16,7 +16,11 @@ mod rust_panic;
 
 pub(crate) mod cow_column;
 pub(crate) mod cow_map;
+#[cfg(not(test))]
+pub mod encoding_declaration_prescan;
 pub mod encoding_detection;
+#[cfg(not(test))]
+pub mod encoding_sniffing;
 pub(crate) mod fork;
 pub(crate) mod fork_vec;
 #[cfg(test)]
@@ -24,6 +28,8 @@ mod gc_test_stubs;
 #[cfg(test)]
 mod gfx_test_stubs;
 pub(crate) mod heap_size;
+#[cfg(not(test))]
+pub mod incremental_document_parser;
 #[cfg(test)]
 mod url_test_stubs;
 pub(crate) use libcompositing_rust::fast_hash;

@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/AbortSignal.h>
@@ -13,7 +12,6 @@
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/HTML/RemoteWindow.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -172,8 +170,7 @@ void web_bindings_set_event_listener_list_changed_steps(RustEventTarget*, RustEv
 bool web_bindings_has_event_listener(DOM::EventTarget*, ReadonlyBytes type);
 bool web_bindings_has_event_listeners(DOM::EventTarget*);
 WebIDL::CallbackType* web_bindings_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, DOM::UncompiledEventHandler*);
-void web_bindings_set_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, JSObject* value);
-void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise);
+void web_bindings_set_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, WebIDL::CallbackType* callback);
 void web_bindings_add_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 void web_bindings_remove_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 DOM::Event* web_bindings_create_event(ReadonlyBytes type, bool bubbles, bool cancelable, bool composed, HighResolutionTime::DOMHighResTimeStamp time_stamp);
@@ -234,13 +231,9 @@ WebIDL::CallbackType* web_bindings_event_handler_attribute(RustEventTarget* even
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-// NB: The Rust bindings pass the value converted to an EventHandler as its object, or null. EventHandler is
-//     [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null.
-void web_bindings_set_event_handler_attribute(RustEventTarget* event_target, ReadonlyBytes name, JSObject* value)
+// NB: The Rust bindings pass the value converted to an EventHandler, or null.
+void web_bindings_set_event_handler_attribute(RustEventTarget* event_target, ReadonlyBytes name, WebIDL::CallbackType* callback)
 {
-    GC::Ptr<WebIDL::CallbackType> callback;
-    if (value)
-        callback = static_cast<WebIDL::CallbackType*>(web_bindings_create_callback_function(value, false));
     event_target->set_event_handler_attribute(Utf16FlyString::from_utf8_without_validation(name), callback);
 }
 
@@ -388,7 +381,7 @@ extern "C" {
 
 DOM::EventTarget* web_bindings_window_of_window_proxy(HTML::WindowProxy&);
 DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(HTML::WindowProxy&, HTML::RemoteWindow** remote_window);
-void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
+void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, WebIDL::CallbackType* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
 }
 
 DOM::EventTarget* web_bindings_window_of_window_proxy(HTML::WindowProxy& window_proxy)
@@ -406,17 +399,11 @@ DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(HTML::Win
     return window_proxy.window().ptr();
 }
 
-void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
+void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, WebIDL::CallbackType* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
 {
-    // NB: This makes the IDL callback interface type value of the callback that the bindings converted the callback
-    //     argument to, with the incumbent settings object as its callback context, which is the one that was incumbent
-    //     then.
-    //     https://webidl.spec.whatwg.org/#js-callback-interface
-    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), HTML::incumbent_settings_object());
-
     auto listener = GC::Heap::the().allocate<DOM::DOMEventListener>();
     listener->type = Utf16FlyString::from_raw(static_cast<FlatPtr>(type));
-    listener->callback = DOM::IDLEventListener::create(callback_type);
+    listener->callback = DOM::IDLEventListener::create(*callback);
     listener->signal = signal;
     listener->set_capture(capture);
     listener->set_passive(passive);

@@ -20,6 +20,7 @@ use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, wrap_wrappable};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::promise::exception_value;
@@ -36,8 +37,8 @@ unsafe extern "C" {
     /// Sets the custom element state of the element to "precustomized".
     fn web_html_set_custom_element_state_precustomized(element: *mut c_void);
 
-    /// The realm of the relevant settings object of the document.
-    fn web_html_document_relevant_realm(document: *mut c_void) -> *mut c_void;
+    /// The relevant settings object of the document.
+    fn web_html_document_relevant_settings_object(document: *mut c_void) -> *mut c_void;
 
     /// The node document of the node.
     fn web_html_node_document(node: *mut c_void) -> *mut c_void;
@@ -113,27 +114,15 @@ fn remove_active_custom_element_constructor(constructor: Gc<Object>) {
 
 /// Steps 3.1 and 3.2 of the HTMLConstructor steps, https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor:
 /// the registry that the active custom element constructor map of the surrounding agent has for NewTarget, a function
-/// object, which this removes from it, or null if it has none, or has a null registry for it, which it keeps.
-///
-/// # Safety
-///
-/// `new_target` must be a live object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_take_active_custom_element_constructor_registry(
-    new_target: NonNull<c_void>,
-) -> *mut c_void {
+/// object, which this removes from it, or None if it has none, or has a null registry for it, which it keeps.
+pub(crate) fn take_active_custom_element_constructor_registry(new_target: Gc<Object>) -> Option<CppCell> {
     let vm = Vm::of_this_thread();
-    // SAFETY: Guaranteed by the caller.
-    let new_target = unsafe { Gc::<Object>::from_non_null(new_target.cast()) };
     with_active_custom_element_constructor_map(vm, |map| {
         let mut map = map.borrow_mut(vm);
-        let Some(index) = map
+        let index = map
             .iter()
-            .position(|entry| entry.constructor == new_target && entry.registry.is_some())
-        else {
-            return core::ptr::null_mut();
-        };
-        map.remove(index).registry.expect("the entry has a registry").as_ptr()
+            .position(|entry| entry.constructor == new_target && entry.registry.is_some())?;
+        map.remove(index).registry
     })
 }
 
@@ -143,12 +132,8 @@ fn cell_ptr<Class>(cell: &LentCppCell<Class>) -> *mut c_void {
 
 /// The realm of the relevant settings object of the document.
 pub(crate) fn document_relevant_realm(document: *mut c_void) -> Gc<Realm> {
-    // SAFETY: The caller passes a live document, whose relevant settings object has a live realm.
-    unsafe {
-        Gc::from_non_null(
-            NonNull::new(web_html_document_relevant_realm(document).cast()).expect("a settings object has a realm"),
-        )
-    }
+    // SAFETY: The caller passes a live document, whose relevant settings object is live.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_html_document_relevant_settings_object(document)) }.realm()
 }
 
 /// A "NotSupportedError" DOMException with the message, created in the realm.

@@ -33,7 +33,6 @@
 #include <LibGC/RootVector.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
-#include <LibJS/Console.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
@@ -1224,7 +1223,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_elements_whose_assigned_slot_change_flew_past);
     visitor.visit(m_picture_in_picture_element);
     visitor.visit(m_elements_with_pending_top_layer_membership_change);
-    visitor.visit(m_console_client);
+    visitor.visit(m_devtools_console);
     visitor.visit(m_previously_repainted_cursor_position);
     visitor.visit(m_editing_host_manager);
     visitor.visit(m_editing_history);
@@ -1608,7 +1607,7 @@ WebIDL::ExceptionOr<void> Document::run_the_document_write_steps(Utf16View text,
     };
 
     // 9. If the insertion point is undefined, then:
-    if (!(m_parser && m_parser->tokenizer().is_insertion_point_defined())) {
+    if (!(m_parser && m_parser->is_insertion_point_defined())) {
         // 1. If document's unload counter is greater than 0 or document's ignore-destructive-writes counter is greater than 0, then return.
         if (m_unload_counter > 0 || m_ignore_destructive_writes_counter > 0)
             return {};
@@ -1618,14 +1617,14 @@ WebIDL::ExceptionOr<void> Document::run_the_document_write_steps(Utf16View text,
     }
 
     // 10. Insert string into the input stream just before the insertion point.
-    m_parser->tokenizer().insert_input_at_insertion_point(string.view());
+    m_parser->insert_input_at_insertion_point(string.view());
 
     // 11. If document's pending parsing-blocking script is null, then have the HTML parser process string, one code
     //     point at a time, processing resulting tokens as they are emitted, and stopping when the tokenizer reaches
     //     the insertion point or when the processing of the tokenizer is aborted by the tree construction stage (this
     //     can happen if a script end tag token is emitted by the tokenizer).
     if (!has_pending_parsing_blocking_script())
-        m_parser->run(HTML::HTMLTokenizer::StopAtInsertionPoint::Yes);
+        m_parser->run(HTML::HTMLParser::StopAtInsertionPoint::Yes);
 
     return {};
 }
@@ -1765,11 +1764,7 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     m_parser->set_allow_declarative_shadow_roots(allow_declarative_shadow_roots());
 
     // 18. Set the insertion point to point at just before the end of the input stream (which at this point will be empty).
-    m_parser->tokenizer().update_insertion_point();
-
-    // FIXME: Preserve the parser's inherited allow declarative shadow roots value; the document open steps do not
-    //        override it.
-    m_parser->set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
+    m_parser->update_insertion_point();
 
     // 19. Update the current document readiness of document to "loading".
     update_readiness(HTML::DocumentReadyState::Loading);
@@ -1806,13 +1801,13 @@ WebIDL::ExceptionOr<void> Document::close()
         return WebIDL::InvalidStateError::create("throw-on-dynamic-markup-insertion-counter greater than zero."_utf16);
 
     // 3. If there is no script-created parser associated with the document, then return.
-    if (!m_parser || !m_parser->is_script_created() || m_parser->tokenizer().is_input_stream_closed())
+    if (!m_parser || !m_parser->is_script_created() || m_parser->is_input_stream_closed())
         return {};
 
     auto parser = m_parser;
 
     // 4. Insert an explicit "EOF" character at the end of the parser's input stream.
-    parser->tokenizer().insert_eof();
+    parser->insert_eof();
 
     auto finish_script_created_parser = [parser] {
         HTML::HTMLParser::the_end(parser->document(), parser);
@@ -3709,10 +3704,7 @@ static void populate_mouse_event_options_from_hover_event_data(UIEvents::MouseEv
     options.client_x = hover_event_data.viewport_position.x().to_double();
     options.client_y = hover_event_data.viewport_position.y().to_double();
     options.view = window_proxy;
-    if (hover_event_data.movement.has_value()) {
-        options.movement_x = hover_event_data.movement->x().to_double();
-        options.movement_y = hover_event_data.movement->y().to_double();
-    }
+    // NB: Boundary events are not moves, so their movementX and movementY stay 0.
     options.button = UIEvents::mouse_button_to_button_code(static_cast<UIEvents::MouseButton>(hover_event_data.button));
     options.buttons = hover_event_data.buttons;
 }
@@ -3747,19 +3739,28 @@ void Document::set_hovered_node(GC::Ptr<Node> node, Optional<HoverEventData> hov
     dispatch_boundary_events(m_hovered_node, node, hover_event_data, BoundaryEventTypes::All);
 }
 
-void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<Node> node, Optional<HoverEventData> hover_event_data, BoundaryEventTypes types)
+void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<Node> node, Optional<HoverEventData> hover_event_data, BoundaryEventTypes types, GC::Ptr<Node> removed_old_target_ancestor)
 {
     // The style's hover follows the node the events hover. A hover beside the host may have moved it already, while
     // the hovered node of the events stayed.
     CSS::move_style_hover(*this, node);
     m_hovered_node = node;
-    if (old_hovered_node == node)
+    if (node)
+        note_pointer_boundary_target();
+    if (old_hovered_node == node && !removed_old_target_ancestor)
         return;
     Layout::ForcedReadScope read { *this };
+    // https://w3c.github.io/pointerevents/#firing-events-using-the-pointerevent-interface
+    // If the previousTarget at any point will no longer be connected, update the previousTarget to the nearest still
+    // connected parent following the event path corresponding to dispatching events to the previousTarget, and set the
+    // needsOverEvent flag to true.
+    // INTEROP: Other engines fire no out event at that parent, and no enter events at its ancestors, which the pointer
+    //          never left.
+    auto left_node = old_hovered_node ? old_hovered_node : removed_old_target_ancestor;
     // AD-HOC: The boundary event steps in the Pointer Events spec walk the target's inclusive ancestors, which stop at
     //         the shadow root and ignore slot assignment. Chromium and Gecko walk the flat tree instead, so content
     //         assigned to a slot is inside the elements around that slot.
-    auto* common_ancestor = find_common_flat_tree_ancestor(old_hovered_node.ptr(), node.ptr());
+    auto* common_ancestor = find_common_flat_tree_ancestor(left_node.ptr(), node.ptr());
     GC::Ptr<HTML::WindowProxy> window_proxy;
     if (auto navigable = this->navigable())
         window_proxy = navigable->active_window_proxy();
@@ -3787,7 +3788,7 @@ void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<
         hovered_node_offset = hover_event_offset_for_target(read, hover_event_data, *node);
 
     GC::RootVector<HoverEventTarget> left_ancestors;
-    for (auto* target = old_hovered_node.ptr(); target && target != common_ancestor; target = target->flat_tree_parent())
+    for (auto* target = left_node.ptr(); target && target != common_ancestor; target = target->flat_tree_parent())
         left_ancestors.append(make_hover_event_target(*target));
 
     GC::RootVector<HoverEventTarget> entered_ancestors;
@@ -4253,11 +4254,25 @@ void Document::adopt_node_from_other_document(Node& node, Document& old_document
 
     GC::RootVector<GC::Ref<ShadowRoot>> shadow_roots_with_adopted_sheets;
 
+    // INTEROP: The adopted style sheets of a shadow root are constructed for its document, so other engines empty them
+    //          when the shadow root moves to another document. A move between a document and the document of its
+    //          template contents keeps them.
+    auto is_template_contents_document_of = [](Document& template_contents_document, Document& document) {
+        return template_contents_document.created_for_appropriate_template_contents() && !document.created_for_appropriate_template_contents()
+            && document.appropriate_template_contents_owner_document().ptr() == &template_contents_document;
+    };
+    bool keeps_adopted_style_sheets = is_template_contents_document_of(*this, old_document) || is_template_contents_document_of(old_document, *this);
+
     // A sheet adopted into a shadow root travels with it, and its identity in the style engine
     // belongs to the document it is leaving. Give it up here, while that document is still the
     // one the sheet answers to, and take a new one below.
     node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
         if (auto* shadow_root = as_if<ShadowRoot>(inclusive_descendant)) {
+            // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
+            if (!keeps_adopted_style_sheets) {
+                clear_adopted_style_sheets(AdoptedStyleSheetsAccess::adopted_style_sheets(*shadow_root));
+                return TraversalDecision::Continue;
+            }
             shadow_roots_with_adopted_sheets.append(*shadow_root);
             for_each_adopted_style_sheet(AdoptedStyleSheetsAccess::adopted_style_sheets(*shadow_root), [&](CSS::StyleSheetState& sheet) {
                 CSS::record_stylesheet_detached(sheet, *shadow_root);
@@ -8787,7 +8802,7 @@ bool CompositorAnimationUpdatePass::transform_affects_intersection_observation(v
         auto const* root_layout_node = !is_implicit_root && &root->document() == &animated_target.document()
             ? root->unsafe_layout_node(pass.read)
             : nullptr;
-        bool subtree_is_clipped_outside_root = pass.transform_subtree_is_clipped_outside(animated_target, IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read), &observer.view, root_layout_node);
+        bool subtree_is_clipped_outside_root = pass.transform_subtree_is_clipped_outside(animated_target, IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read).value_or({}), &observer.view, root_layout_node);
         for (size_t target_index = 0; target_index < observer.target_count; ++target_index) {
             auto target = pass.intersection_observation_targets[observer.first_target + target_index];
             if (!animated_target.is_shadow_including_inclusive_ancestor_of(*target) || subtree_is_clipped_outside_root)
@@ -8800,7 +8815,7 @@ bool CompositorAnimationUpdatePass::transform_affects_intersection_observation(v
                 auto const& target_rect = pass.observation_target_rect_cache.ensure(target, [&] {
                     return target->bounding_client_rect_assuming_layout_clean();
                 });
-                auto root_rect = IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read);
+                auto root_rect = IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read).value_or({});
                 bool vertical_bands_are_disjoint = target_rect.bottom() < root_rect.top() || target_rect.top() > root_rect.bottom();
                 if (vertical_bands_are_disjoint)
                     continue;
@@ -8825,6 +8840,8 @@ void Document::schedule_compositor_animation_wakeup(double delay_ms)
             // Canceling a finite effect can leave this deadline armed. The single wake-up is harmless: it finds
             // nothing due and leaves the timer idle unless another effect supplies a deadline.
             document.m_compositor_animation_wakeup_deadline.clear();
+            // NB: The time origin of an SVG image document is that of its window while it is the window's document.
+            auto scope = SVG::ScopedSVGImageDocument::create_if_needed(&document, SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage);
             auto timestamp = HighResolutionTime::relative_high_resolution_time(
                 HighResolutionTime::unsafe_shared_current_time(), document.relevant_settings_object());
             document.service_compositor_animation_wakeup(timestamp);

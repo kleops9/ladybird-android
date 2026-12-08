@@ -83,10 +83,14 @@ public:
     }
 
     [[nodiscard]] double size_adjust() const { return m_size_adjust; }
+    [[nodiscard]] Gfx::FontMetricsOverrides const& metrics_overrides() const { return m_metrics_overrides; }
+    [[nodiscard]] Gfx::ShapeFeatures const& feature_settings() const { return m_feature_settings; }
+    [[nodiscard]] Gfx::FontVariationSettings const& variation_settings() const { return m_variation_settings; }
 
     // Whether the font-weight descriptor is auto, which takes the weight range of the font file in place of the
     // range the matching key carries.
     [[nodiscard]] bool weight_descriptor_is_auto() const { return m_weight_descriptor_is_auto; }
+    [[nodiscard]] Optional<float> width_descriptor() const { return m_width_descriptor; }
 
     bool should_be_registered_with_font_computer() const;
 
@@ -149,7 +153,11 @@ private:
 
     FontWeightRange m_cached_weight_range { 400, 400 };
     bool m_weight_descriptor_is_auto { true };
+    Optional<float> m_width_descriptor;
     double m_size_adjust { 1 };
+    Gfx::FontMetricsOverrides m_metrics_overrides;
+    Gfx::ShapeFeatures m_feature_settings;
+    Gfx::FontVariationSettings m_variation_settings;
     int m_cached_slope { 0 };
     int m_cached_width { 100 };
     GC::Ptr<FontLoader> m_font_loader;

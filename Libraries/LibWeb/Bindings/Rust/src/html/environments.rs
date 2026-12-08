@@ -484,17 +484,43 @@ pub unsafe extern "C" fn web_html_global_of_realm_execution_context(
     wrappable_of(&global_object).expect("the global object of a realm of LibWeb wraps a global")
 }
 
-/// The realm of the realm execution context, a RealmExecutionContext cell.
+/// Sets up the web interfaces of a window in the realm of the realm execution context, a RealmExecutionContext cell
+/// from create_a_new_javascript_realm(), whose global object is a wrapper of the window, and gives the global object
+/// the internals property if C++ created an Internals object for the window.
+///
+/// # Safety
+///
+/// `realm_execution_context` must be a live RealmExecutionContext cell whose realm has its host defined data, and
+/// `internals` null or the cell of a live Internals object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
+    realm_execution_context: NonNull<c_void>,
+    internals: Option<NonNull<c_void>>,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let realm = unsafe { realm_of_cell(realm_execution_context) };
+    crate::bindings::intrinsics::initialize_window_global_object(Vm::of_this_thread(), realm);
+    if let Some(internals) = internals {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { crate::internals::internals::define_internals_property(realm, internals) };
+    }
+}
+
+/// The [[HostDefined]] field of the realm of the realm execution context, a RealmExecutionContext cell: the
+/// Web::Bindings::HostDefined that LibWeb set, or null if it set none yet.
 ///
 /// # Safety
 ///
 /// `realm_execution_context` must be a live RealmExecutionContext cell.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_realm_of_realm_execution_context(
+pub unsafe extern "C" fn web_html_host_defined_of_realm_execution_context(
     realm_execution_context: NonNull<c_void>,
 ) -> *mut c_void {
     // SAFETY: Guaranteed by the caller.
-    unsafe { realm_of_cell(realm_execution_context) }.as_ptr().cast()
+    let realm = unsafe { realm_of_cell(realm_execution_context) };
+    realm
+        .host_defined()
+        .map_or(core::ptr::null_mut(), |host_defined| host_defined.as_ptr())
 }
 
 /// Pushes the realm execution context, a RealmExecutionContext cell, onto the execution context stack.
@@ -507,4 +533,29 @@ pub unsafe extern "C" fn web_html_realm_of_realm_execution_context(
 pub unsafe extern "C" fn web_html_push_realm_execution_context(realm_execution_context: NonNull<c_void>) {
     // SAFETY: Guaranteed by the caller.
     Vm::of_this_thread().push_execution_context(unsafe { realm_execution_context_of_cell(realm_execution_context) });
+}
+
+/// Stops the script that runs in the agent of the current thread for good, as when its worker is terminated.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_request_interrupt_of_surrounding_agent() {
+    Vm::of_this_thread().request_interrupt();
+}
+
+/// Drops the hints that the JavaScript engine keeps for every thread of the process to compile scripts.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_clear_javascript_jit_hints() {
+    libjs_rust::api::clear_jit_hints();
+}
+
+/// Has the JavaScript engine of every thread of the process look up the system time zone again.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_clear_javascript_system_time_zone_cache() {
+    libjs_rust::api::clear_system_time_zone_cache();
+}
+
+/// Sets whether the errors of the agent of the current thread keep long stack traces, for a debugger that lists their
+/// frames. What script can observe stays the same.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_set_keeps_long_stack_traces_of_surrounding_agent(keeps_long_stack_traces: bool) {
+    Vm::of_this_thread().set_keeps_long_stack_traces(keeps_long_stack_traces);
 }

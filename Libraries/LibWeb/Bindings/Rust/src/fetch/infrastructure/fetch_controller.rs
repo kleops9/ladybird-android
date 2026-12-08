@@ -5,7 +5,6 @@
  */
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Root, Trace, Value, Vm};
@@ -126,20 +125,14 @@ impl CppFetchController {
     }
 }
 
-/// Aborts the fetch controller with the error, or without one if it is null, creating the fallback error in the realm,
+/// Aborts the fetch controller without an error, creating the fallback error in the realm of the settings object,
 /// https://fetch.spec.whatwg.org/#fetch-controller-abort
-///
-/// # Safety
-///
-/// `realm` must be a live realm, and `error` null or a live value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_fetch_controller_abort(
+pub extern "C" fn web_rust_fetch_controller_abort(
     controller: &LentCppCell<cpp_class::FetchController>,
-    realm: NonNull<c_void>,
-    error: *const Value,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
 ) {
     let vm = Vm::of_this_thread();
-    // SAFETY: Guaranteed by the caller.
-    let (realm, error) = unsafe { (Gc::from_non_null(realm.cast()), error.as_ref().copied()) };
-    CppFetchController::from_lent(controller).abort_with_error(vm, realm, error);
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    CppFetchController::from_lent(controller).abort_with_error(vm, realm, None);
 }

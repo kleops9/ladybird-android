@@ -23,6 +23,7 @@
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibJS/Runtime/ExternalMemory.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/CSS.h>
@@ -1030,8 +1031,11 @@ void Element::append_presentational_hints(Vector<CSS::PresentationalHint>& hints
 
 bool Element::presentational_hint_properties_need_publication(ReadonlySpan<CSS::PresentationalHint> properties) const
 {
-    auto const* rare_data = element_rare_data();
-    auto published = rare_data ? rare_data->published_presentational_hint_properties.span() : ReadonlySpan<CSS::PresentationalHint> {};
+    ReadonlySpan<CSS::PresentationalHint> published;
+    if (auto const* own = own_published_presentational_hint_properties())
+        published = own->span();
+    else if (auto const* rare_data = element_rare_data())
+        published = rare_data->published_presentational_hint_properties.span();
     if (published.size() == properties.size()) {
         bool properties_are_unchanged = true;
         for (size_t index = 0; index < properties.size(); ++index)
@@ -1045,21 +1049,26 @@ bool Element::presentational_hint_properties_need_publication(ReadonlySpan<CSS::
 
 void Element::did_publish_presentational_hint_properties(ReadonlySpan<CSS::PresentationalHint> properties)
 {
-    // NB: An element without rare data published no hints.
-    if (properties.is_empty()) {
-        if (auto* rare_data = element_rare_data())
-            rare_data->published_presentational_hint_properties.clear();
-        return;
+    auto* published = own_published_presentational_hint_properties();
+    if (!published) {
+        // NB: An element without rare data published no hints.
+        if (properties.is_empty()) {
+            if (auto* rare_data = element_rare_data())
+                rare_data->published_presentational_hint_properties.clear();
+            return;
+        }
+        published = &ensure_element_rare_data().published_presentational_hint_properties;
     }
-    auto& published = ensure_element_rare_data().published_presentational_hint_properties;
-    published.clear();
-    published.ensure_capacity(properties.size());
+    published->clear();
+    published->ensure_capacity(properties.size());
     for (auto const& property : properties)
-        published.unchecked_append(property);
+        published->unchecked_append(property);
 }
 
 size_t Element::published_presentational_hint_properties_heap_size() const
 {
+    if (auto const* own = own_published_presentational_hint_properties())
+        return own->capacity() * sizeof(CSS::PresentationalHint);
     auto const* rare_data = element_rare_data();
     return rare_data ? rare_data->published_presentational_hint_properties.capacity() * sizeof(CSS::PresentationalHint) : 0;
 }
@@ -2606,6 +2615,8 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
     if (m_core.style_node_id == style_node_id)
         return;
+    if (auto* own = own_published_presentational_hint_properties())
+        own->clear();
     if (auto* rare_data = element_rare_data())
         rare_data->published_presentational_hint_properties.clear();
     forget_published_effect_descriptions();
@@ -6046,9 +6057,14 @@ bool Element::should_indicate_focus() const
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#tabindex-value
+// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+// Elements that have their tabindex focus flag set, that are not actually disabled, that are not expressly inert, and
+// that are either being rendered, delegating its rendering to its children, or being used as relevant canvas fallback
+// content.
 bool Element::is_focusable() const
 {
     return HTML::parse_integer(attribute(HTML::AttributeNames::tabindex).value_or({})).has_value()
+        && !is_actually_disabled()
         && meets_focusable_area_rendering_requirements();
 }
 

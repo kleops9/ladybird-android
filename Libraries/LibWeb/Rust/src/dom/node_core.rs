@@ -424,6 +424,9 @@ pub const DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY: u8 = 1 << 3;
 /// display:none subtree, which C++ keeps as the style engine's state of either changes. Under it, a node that waits to
 /// arrive with its parent element needs no arrival of its own recorded.
 pub const DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN: u8 = 1 << 4;
+/// Whether the boundary events of a pointer have targeted a node of the document, which C++ sets. The removal of a node
+/// of the document then runs the C++ steps that move such a target to its nearest connected ancestor.
+pub const DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET: u8 = 1 << 5;
 
 /// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
 /// of it.
@@ -569,6 +572,13 @@ impl DocumentCore {
     #[inline(always)]
     pub(super) fn may_have_deferred_style_change_event(&self) -> bool {
         self.style_flags.get() & DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT != 0
+    }
+
+    /// Whether the boundary events of a pointer have targeted a node of the document, see
+    /// DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET.
+    #[inline(always)]
+    pub(super) fn has_had_pointer_boundary_target(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET != 0
     }
 
     /// Sets whether the document's top layer contains an element, see DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS.
@@ -744,6 +754,9 @@ pub const NODE_IS_CLOSED_SHADOW_ROOT: u8 = 1 << 3;
 pub const NODE_AWAITS_CONNECTION_STEPS: u8 = 1 << 4;
 /// Whether the node is a Text node that holds the value of a password input, which only C++ reads and writes.
 pub const NODE_IS_PASSWORD_INPUT_TEXT: u8 = 1 << 5;
+/// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
+/// since, see source.rs.
+pub const NODE_IS_SOURCE_IN_PICTURE: u8 = 1 << 6;
 
 /// The type of a node, laid out as C++'s DOM::NodeType, which is what C++ sees it as.
 /// https://dom.spec.whatwg.org/#dom-node-nodetype
@@ -869,6 +882,18 @@ impl NodeCore {
         let flags = self.flags.get();
         self.flags.set(flags & !NODE_AWAITS_CONNECTION_STEPS);
         flags & NODE_AWAITS_CONNECTION_STEPS != 0
+    }
+
+    /// Sets or clears NODE_IS_SOURCE_IN_PICTURE, and answers whether it was set.
+    #[inline(always)]
+    pub(crate) fn replace_is_source_in_picture(&self, is_source_in_picture: bool) -> bool {
+        let flags = self.flags.get();
+        if is_source_in_picture {
+            self.flags.set(flags | NODE_IS_SOURCE_IN_PICTURE);
+        } else {
+            self.flags.set(flags & !NODE_IS_SOURCE_IN_PICTURE);
+        }
+        flags & NODE_IS_SOURCE_IN_PICTURE != 0
     }
 
     #[inline(always)]

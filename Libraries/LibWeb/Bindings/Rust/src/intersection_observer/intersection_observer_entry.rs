@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{Must, NativeFunction, PropertyKey, Trace, Value, length_of_array_like};
 
+use crate::bindings::callback::create_callback_type;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::wrap_wrappable;
@@ -109,9 +110,6 @@ unsafe extern "C" {
         target: *mut c_void,
         is_intersecting: bool,
     );
-
-    /// A new WebIDL::CallbackType of the object, whose callback context is the settings object.
-    fn web_bindings_create_callback_with_context(callable: *mut c_void, callback_context: *mut c_void) -> *mut c_void;
 }
 
 /// The callback of the lazy load intersection observer of the document, for C++: a WebIDL::CallbackType of a built-in
@@ -153,6 +151,5 @@ pub extern "C" fn web_intersection_observer_create_lazy_load_callback(
             Ok(Value::UNDEFINED)
         },
     );
-    // SAFETY: The function and the settings object are live, and LibWeb returns a live callback.
-    unsafe { web_bindings_create_callback_with_context(function.as_ptr().cast(), settings_object.as_ptr()) }
+    create_callback_type(vm, function.upcast(), &settings_object)
 }

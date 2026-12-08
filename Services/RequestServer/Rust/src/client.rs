@@ -27,8 +27,8 @@ use crate::ipc_types::{
 };
 use crate::network_guards::{CausedBy, LocalNetworkGuard};
 use crate::request::{
-    FetchParameters, Request, RequestRef, RequestType, build_curl_resolve_list, can_pin_host_in_curl_resolve_list,
-    port_or_default,
+    FetchParameters, Request, RequestRef, RequestType, addresses_to_connect_to, build_curl_resolve_list,
+    can_pin_host_in_curl_resolve_list, port_or_default,
 };
 use crate::server::{Server, Transfer};
 use crate::tls;
@@ -334,7 +334,11 @@ impl Client {
                 };
                 match result {
                     Ok(result) if result.has_addresses() => {
-                        let addresses: Vec<String> = result.addresses().iter().map(ToString::to_string).collect();
+                        let addresses = addresses_to_connect_to(&host, result.addresses());
+                        if addresses.is_empty() {
+                            ak::warnln!("WebSocketConnect: '{host}' resolves only to unspecified addresses");
+                            return client.fail_pending_websocket(websocket_id);
+                        }
                         let port = port_or_default(&pending.url);
                         resolve_entry = Some(build_curl_resolve_list(&addresses, &host, port));
                     }
@@ -509,7 +513,13 @@ impl Client {
             }
             return None;
         }
-        let addresses: Vec<String> = result.addresses().iter().map(ToString::to_string).collect();
+        let addresses = addresses_to_connect_to(&host, result.addresses());
+        if addresses.is_empty() {
+            if REQUESTSERVER_DEBUG {
+                ak::dbgln!("AIA: {url} resolves only to unspecified addresses");
+            }
+            return None;
+        }
         Some((fetch_url, proxy, Some(build_curl_resolve_list(&addresses, &host, port))))
     }
 

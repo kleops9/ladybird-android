@@ -549,8 +549,15 @@ Page::MousePointer Page::mouse_pointer(HTML::LocalNavigable& root, DevicePixelPo
 EventResult Page::handle_mouseup(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target)
 {
     // INTEROP: Releasing outside an iframe still ends selection and drag tracking in the child document where the
-    //          interaction began, while the mouseup event itself remains targeted at the document under the pointer.
+    //          interaction began, even when its mouseup went to another document.
     ScopeGuard reset_mouse_input_tracking = [&] {
+        // NB: A release while another button stays pressed leaves the press going, whose last release ends it. A primary
+        //     release still ends what only the primary button does, also where the mouseup could not reach.
+        if (buttons != 0) {
+            if (auto navigable = m_mouse_event_tracking_navigable; navigable && button == UIEvents::MouseButton::Primary)
+                navigable->event_handler().end_primary_press({});
+            return;
+        }
         if (auto navigable = m_mouse_event_tracking_navigable) {
             m_mouse_event_tracking_navigable = nullptr;
             navigable->event_handler().reset_mouse_input_tracking({});
@@ -571,7 +578,8 @@ EventResult Page::handle_mouseup(DevicePixelPoint position, DevicePixelPoint scr
 
 EventResult Page::handle_mousedown(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, int click_count, Optional<Web::ScrollbarDraggedByCompositor> const& scrollbar_dragged_by_compositor, Optional<RemoteInputEventTarget>* remote_target)
 {
-    if (button == UIEvents::MouseButton::Primary) {
+    // NB: A primary press while another button is held continues that press, which keeps its tracking.
+    if (button == UIEvents::MouseButton::Primary && (buttons & ~button) == 0) {
         if (auto navigable = m_mouse_event_tracking_navigable)
             navigable->event_handler().reset_mouse_input_tracking({});
         m_mouse_event_tracking_navigable = nullptr;
@@ -3009,8 +3017,7 @@ void Page::process_pending_fullscreen_operations()
                 if (enter.container_chain == ContainerChain::InAnotherProcess)
                     return false;
 
-                auto& realm = HTML::relevant_realm(*enter.pending_doc);
-                HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+                HTML::TemporaryExecutionContext context(enter.pending_doc->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
                 if (enter.container_chain == ContainerChain::NotStarted) {
                     // 8. If error is false, then resize pendingDoc's node navigable's top-level traversable's
@@ -3063,8 +3070,7 @@ void Page::process_pending_fullscreen_operations()
                 return true;
             },
             [&](PendingFullscreenExit& exit) -> bool {
-                auto& realm = HTML::relevant_realm(*exit.doc);
-                HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+                HTML::TemporaryExecutionContext context(exit.doc->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
                 // https://fullscreen.spec.whatwg.org/#exit-fullscreen
 

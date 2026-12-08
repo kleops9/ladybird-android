@@ -15,7 +15,6 @@
 #include <LibGfx/Forward.h>
 #include <LibHTTP/Forward.h>
 #include <LibIPC/Forward.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Forward.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
@@ -566,8 +565,6 @@ class Request;
 class Response;
 class ResponseView;
 
-struct BodyWithType;
-
 }
 
 namespace Web::FileAPI {
@@ -790,7 +787,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct DeserializedTransferRecord;
 struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
@@ -1070,12 +1066,6 @@ class UIEvent;
 
 }
 
-namespace Web::DOMURL {
-
-class URLSearchParams;
-
-}
-
 namespace Web::ViewTransition {
 
 class ViewTransition;
@@ -1130,7 +1120,7 @@ class DOMException;
 template<typename ValueType>
 class ExceptionOr;
 
-using Promise = JS::PromiseCapability;
+class Promise;
 
 }
 

@@ -87,6 +87,7 @@
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLButtonElement.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
+#include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
@@ -136,6 +137,7 @@
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/Namespace.h>
+#include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -1156,6 +1158,11 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document, G
 
 void Node::set_document(Badge<Document, NamedNodeMap>, Document& document)
 {
+    // https://dom.spec.whatwg.org/#create-a-node
+    // NB: A node keeps the realm it was created in when it moves to a document of another realm.
+    if (&this->document().relevant_settings_object() != &document.relevant_settings_object())
+        Bindings::web_bindings_preserve_main_world_wrapper_of_node(this);
+
     set_document(document);
 }
 
@@ -2838,9 +2845,21 @@ public:
         return children_removal;
     }
 
+    // NB: The pointer may have been over a removed node.
+    static void tell_event_handler_of_removal(Node& parent)
+    {
+        auto const* shadow_root = as_if<ShadowRoot>(parent);
+        if (!(shadow_root && shadow_root->host() ? shadow_root->host()->is_connected() : parent.is_connected()))
+            return;
+        if (auto navigable = parent.document().navigable())
+            navigable->event_handler().did_remove_nodes_from(parent);
+    }
+
     // https://dom.spec.whatwg.org/#concept-node-remove
     static void end_removing_all_children(Node* parent)
     {
+        tell_event_handler_of_removal(*parent);
+
         // 17. Run the children changed steps for parent.
         Node::ChildrenChangedMetadata metadata { Node::ChildrenChangedMetadata::Type::AllChildrenRemoved, *parent };
         parent->children_changed(metadata);
@@ -2913,6 +2932,7 @@ public:
     static void finish_removal(Node* node, Node* parent, Node* old_previous_sibling)
     {
         // NB: libweb_rust runs steps 15 and 16 before this, see Rust/src/dom/remove.rs.
+        tell_event_handler_of_removal(*parent);
 
         // 17. Run the children changed steps for parent.
         Node::ChildrenChangedMetadata metadata { Node::ChildrenChangedMetadata::Type::Removal, *node, old_previous_sibling };
@@ -3355,9 +3375,9 @@ public:
         };
         auto generated_content = [&](CSS::PseudoElement pseudo_element) {
             auto const& element = as<Element>(*node);
-            // FIXME: Do we need to update layout before checking this? If so we can avoid using the unsafe layout node
-            //        getter here.
-            if (!element.pseudo_element_unsafe_layout_node(context.read, pseudo_element))
+            // NB: The generated content of a pseudo-element is only known once layout has built its box.
+            const_cast<Document&>(*context.document).update_layout(UpdateLayoutReason::NodeNameOrDescription);
+            if (!element.pseudo_element_layout_node(context.read, pseudo_element))
                 return false;
             // NB: The build that registers this box also resolves its content — and it stays put until the box is
             //     rebuilt. So, a registered box in an up-to-date layout tree always has one.
@@ -4040,6 +4060,9 @@ public:
         case RustFFI::FullscreenStep::FullscreenFlagChanged: {
             auto& element = as<Element>(*node);
             CSS::record_element_state_changed(element, CSS::PseudoClass::Fullscreen, flag);
+            // NB: A fullscreen element is modal, as a dialog shown as modal is.
+            auto const* dialog_element = as_if<HTML::HTMLDialogElement>(element);
+            CSS::record_element_state_changed(element, CSS::PseudoClass::Modal, flag || (dialog_element && HTML::dialog_is_modal(*dialog_element)));
 
             // https://w3c.github.io/picture-in-picture/#fullscreen
             // It is RECOMMENDED that when a Picture-in-Picture element's fullscreen flag is set, the user agent runs
@@ -4108,7 +4131,8 @@ public:
         auto& element = as<HTML::HTMLElement>(*dialog);
         switch (step) {
         case RustFFI::DialogStep::ModalStateChanged:
-            CSS::Invalidation::invalidate_style_after_modal_state_change(element, flag);
+            // NB: A fullscreen element is modal whether or not it is a dialog shown as modal.
+            CSS::Invalidation::invalidate_style_after_modal_state_change(element, flag || element.is_fullscreen_element());
             return;
         case RustFFI::DialogStep::BlockingChanged:
             HTML::HTMLElement::update_inertness_after_modal_blocking_change(element);

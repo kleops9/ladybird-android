@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libcompositing_rust::css_pixels::{CssPixelRect, FfiCssPixelPoint, FfiCssPixelRect};
-use libjs_rust::api::{Gc, Realm, Vm};
+use libjs_rust::api::Vm;
 use libweb_rust::{NativeMediaList, NativeRule, NativeRuleList};
 
 use super::css_container_rule::CSSContainerRule;
@@ -50,6 +50,7 @@ use super::style_property_map_read_only::StylePropertyMapReadOnly;
 use super::style_sheet_list::StyleSheetList;
 use super::visual_viewport::VisualViewport;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_into_abi};
 
 /// A new MediaList that shares the media queries of `media`.
@@ -86,12 +87,13 @@ pub extern "C" fn web_media_list_share_native_list(list: &InterfaceCell) -> *mut
 /// A new MediaQueryList of the document, whose media query list shares the queries of the one that C++ passes.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_media_query_list_create(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     document: &LentCppCell<cpp_class::Document>,
     media: &NativeMediaList,
 ) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    // NB: The relevant realm of the document.
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let document = CppCell::from_lent(document);
     cell_into_abi(MediaQueryList::create(vm, realm, document, media.share()))
 }
@@ -111,11 +113,11 @@ pub extern "C" fn web_media_query_list_evaluate_and_report_change(list: &Interfa
 /// A new FontFaceSet of the environment settings object.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_font_face_set_create(
-    realm: Gc<Realm>,
     environment: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
 ) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = Vm::of_this_thread();
+    // NB: The set is created in the principal realm of the settings object, as script of every world shares it.
+    let realm = CppEnvironmentSettingsObject::from_lent(environment).realm();
     let environment = CppCell::from_lent(environment);
     cell_into_abi(FontFaceSet::create(vm, realm, environment))
 }
@@ -270,9 +272,13 @@ pub extern "C" fn web_style_property_map_read_only_create(element: &LentCppCell<
 
 /// A new Screen of the window.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_screen_create(realm: Gc<Realm>, window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+pub extern "C" fn web_screen_create(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    window: &LentCppCell<cpp_class::Window>,
+) -> *mut c_void {
+    let vm = settings.vm();
+    // NB: The relevant realm of the window.
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let window = CppCell::from_lent(window);
     cell_into_abi(Screen::create(vm, realm, window))
 }
@@ -505,11 +511,12 @@ pub unsafe extern "C" fn web_css_style_sheet_list_create(
 /// A new VisualViewport of the document.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_visual_viewport_create(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     document: &LentCppCell<cpp_class::Document>,
 ) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    // NB: The relevant realm of the document.
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let document = CppCell::from_lent(document);
     cell_into_abi(VisualViewport::create(vm, realm, document))
 }

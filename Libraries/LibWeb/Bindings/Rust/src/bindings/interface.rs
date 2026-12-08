@@ -24,10 +24,9 @@ use ak::Utf16FlyString;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetterConfiguration, DirectGetterFunction, EmbedderCell, EmbedderClass,
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
-    JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSCompletion, JSHostClass, JSObject, Object, OwnedExecutionContext,
-    PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
-    ThrowCompletionOr, Trace, Value, Vm, completion_into_abi, get_function_realm, host_class_of, host_data_of,
-    is_host_instance_of, object_from_abi,
+    JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, Object, OwnedExecutionContext, PrimitiveString, PropertyAttributes,
+    PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Trace, Value, Vm,
+    get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
 
 use crate::bindings::CallContext;
@@ -36,12 +35,12 @@ use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::global_object_is_window;
 use crate::bindings::intrinsics::{
-    add_interface_prototype_to_table, create_wrapper_with_kept_shape, interface_prototype_in_table,
+    add_interface_prototype_to_table, create_wrapper_with_kept_shape, define_unforgeable_members,
+    ensure_interface_object, ensure_interface_prototype_object, interface_prototype_in_table,
 };
 use crate::bindings::platform_object::preserve_identity_of_wrapper;
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::services::{
-    web_bindings_define_unforgeable_attributes, web_bindings_ensure_web_constructor, web_bindings_ensure_web_prototype,
     web_bindings_settings_object_exposes_experimental_member, web_bindings_with_temporary_execution_context,
 };
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
@@ -509,27 +508,16 @@ fn set_prototype_of_new_cpp_wrapper(
 }
 
 /// Steps 3.2, 3.3 and 9 of internally creating a new object implementing the interface, for the [HTMLConstructor]
-/// steps of an interface implemented in C++,
+/// steps of an interface implemented in C++, whose new wrapper `wrapper` is,
 /// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-///
-/// # Safety
-///
-/// `wrapper` must be the live new wrapper of an object of the interface that `interface_name` names, and `new_target`
-/// a live constructor.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_set_prototype_from_new_target(
-    wrapper: *mut JSObject,
-    new_target: *mut JSObject,
+pub(crate) fn set_prototype_from_new_target(
+    vm: &Vm,
+    wrapper: Gc<Object>,
+    new_target: Gc<Object>,
     interface_name: u16,
-) -> JSCompletion {
-    // SAFETY: Guaranteed by the caller.
-    let (wrapper, new_target) = unsafe { (object_from_abi(wrapper), object_from_abi(new_target)) };
-    // SAFETY: The wrapper is live.
-    let vm = unsafe { vm_of_cell(wrapper.as_ptr().cast()) };
-    completion_into_abi(
-        prototype_from_new_target(vm, new_target, interface_name)
-            .and_then(|prototype| set_prototype_of_new_cpp_wrapper(vm, wrapper, prototype, interface_name)),
-    )
+) -> ThrowCompletionOr<()> {
+    let prototype = prototype_from_new_target(vm, new_target, interface_name)?;
+    set_prototype_of_new_cpp_wrapper(vm, wrapper, prototype, interface_name)
 }
 
 /// The cell of the object, as the map of a wrapper world keys it.
@@ -569,10 +557,7 @@ fn create_wrapper<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc
         )
     };
     if let Some(interface_name) = T::UNFORGEABLE_ATTRIBUTES_INTERFACE {
-        // SAFETY: The realm and the wrapper are live, and the interface is one the wrapper's interface inherits from.
-        unsafe {
-            web_bindings_define_unforgeable_attributes(realm.as_ptr().cast(), wrapper.as_ptr().cast(), interface_name);
-        }
+        define_unforgeable_members(vm, realm, wrapper.upcast(), interface_name);
     }
     wrapper
 }
@@ -781,16 +766,14 @@ fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, c
 
 /// The interface prototype object of the interface in the realm.
 pub(crate) fn interface_prototype_object(realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
-    // OPTIMIZATION: The table of interfaces of the realm has the prototype of each interface that LibWeb was asked for
-    //               before, which it then gives without a call into C++.
+    // OPTIMIZATION: The table of interfaces of the realm has the prototype of each interface that the bindings were
+    //               asked for before, which it then gives without a look at the map of the realm's intrinsics.
     if let Some(prototype) = interface_prototype_in_table(realm, interface_name) {
         return prototype;
     }
-    // SAFETY: The realm is live, and the interface is implemented in Rust.
-    let prototype = unsafe { web_bindings_ensure_web_prototype(realm.as_ptr().cast(), interface_name) };
-    let prototype = NonNull::new(prototype.cast::<Object>()).expect("the realm has the interface prototype object");
-    // SAFETY: LibWeb returns the live prototype.
-    let prototype = unsafe { Gc::from_non_null(prototype) };
+    // SAFETY: The realm is live.
+    let vm = unsafe { vm_of_cell(realm.as_ptr().cast()) };
+    let prototype = ensure_interface_prototype_object(vm, realm, interface_name);
     add_interface_prototype_to_table(realm, interface_name, prototype);
     prototype
 }
@@ -958,6 +941,43 @@ pub(crate) fn define_direct_getter_attribute(
     );
 }
 
+/// Defines a regular attribute that is read only and [DirectGetter] on the interface prototype object of an interface
+/// implemented in C++ whose getter steps are C++: the engine reads the pointer to a cell at `field_offset` in the
+/// object that the wrapper wraps, and returns that cell's wrapper in the main world, calling the getter only where either
+/// is missing.
+pub(crate) fn define_direct_getter_attribute_of_cpp_field(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    prototype: Gc<Object>,
+    name: &str,
+    getter: RawNativeFunctionPointer,
+    field_offset: usize,
+) {
+    let property_key = PropertyKey::from_utf8(name);
+    let getter = DirectGetterFunction::create(
+        vm,
+        realm,
+        getter,
+        0,
+        &property_key,
+        DirectGetterConfiguration {
+            wrapper_implementation_offset: JS_HOST_OBJECT_WRAPPABLE_OFFSET,
+            implementation_value_offset: field_offset,
+            main_world_wrapper_offset: libweb_rust::dom::bindings::MAIN_WORLD_WRAPPER_OFFSET,
+            weak_impl_value_offset: libgc_api::layout::WEAK_IMPL_POINTER_OFFSET,
+            implementation_value_is_compressed: false,
+        },
+        Some("get"),
+    );
+    prototype.define_direct_accessor(
+        vm,
+        &property_key,
+        Some(getter.upcast()),
+        None,
+        PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE | Attribute::WRITABLE),
+    );
+}
+
 /// Defines a regular attribute that is read only and [CachedAccessor] on the interface prototype object: its getter
 /// returns the same value for as long as the object lives, so the engine keeps the value on the object after the first
 /// get and does not call the getter again, as LibWeb's C++ bindings define such an attribute.
@@ -1073,6 +1093,40 @@ pub(crate) fn define_constants(vm: &Vm, target: Gc<Object>, constants: &[(&str, 
     }
 }
 
+/// Defines @@unscopables on the interface prototype object, an object with a property of the value true for each name,
+/// https://webidl.spec.whatwg.org/#interface-prototype-object
+pub(crate) fn define_unscopables(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>, names: &[&str]) {
+    let unscopable_object = Object::create(vm, realm, None);
+    for name in names {
+        unscopable_object
+            .create_data_property(vm, &PropertyKey::from_utf8(name), Value::from_bool(true), None, None)
+            .expect("an ordinary object without a prototype accepts new data properties");
+    }
+    prototype.define_direct_property(
+        vm,
+        &PropertyKey::from(vm.well_known_symbols().unscopables),
+        Value::from_object(unscopable_object),
+        PropertyAttributes::new(Attribute::CONFIGURABLE),
+    );
+}
+
+/// Defines the "length" and "name" properties of the interface object of a callback interface,
+/// https://webidl.spec.whatwg.org/#legacy-callback-interface-object
+pub(crate) fn define_callback_interface_object_properties(vm: &Vm, constructor: Gc<Object>, name: &str) {
+    constructor.define_direct_property(
+        vm,
+        &vm.names.length,
+        Value::from_i32(0),
+        PropertyAttributes::new(Attribute::CONFIGURABLE),
+    );
+    constructor.define_direct_property(
+        vm,
+        &vm.names.name,
+        ascii_string(vm, name),
+        PropertyAttributes::new(Attribute::CONFIGURABLE),
+    );
+}
+
 /// Defines @@toStringTag on the interface prototype object, https://webidl.spec.whatwg.org/#es-interface-prototype-object
 pub(crate) fn define_to_string_tag(vm: &Vm, prototype: Gc<Object>, name: &str) {
     prototype.define_direct_property(
@@ -1096,11 +1150,8 @@ pub(crate) fn define_interface_object_properties(
     inherited_interface_name: Option<u16>,
 ) {
     if let Some(inherited_interface_name) = inherited_interface_name {
-        // SAFETY: The realm is live, and the interface is implemented in Rust.
-        let parent = unsafe { web_bindings_ensure_web_constructor(realm.as_ptr().cast(), inherited_interface_name) };
-        let parent = NonNull::new(parent.cast::<Object>()).expect("the realm has the interface object");
-        // SAFETY: LibWeb returns the live interface object.
-        constructor.set_prototype(vm, Some(unsafe { Gc::from_non_null(parent) }));
+        let parent = ensure_interface_object(vm, realm, inherited_interface_name);
+        constructor.set_prototype(vm, Some(parent));
     }
     constructor.define_direct_property(
         vm,

@@ -274,7 +274,10 @@ struct StackNode {
 
 fn requires_element_popped_callback(node: &StackNode) -> bool {
     node.local_name == tag_name!("style")
-        || (node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name!("option"))
+        || (node.namespace_ == RustFfiHtmlNamespace::Html
+            && (node.local_name == tag_name!("option")
+                || node.local_name == tag_name!("video")
+                || node.local_name == tag_name!("audio")))
 }
 
 trait HtmlNameMatcher {
@@ -1654,16 +1657,6 @@ impl TreeBuilder {
             }
             self.insert_html_element_for(token);
             self.switch_tokenizer_to(State::PLAINTEXT);
-            return;
-        }
-
-        // FIXME: A "ruby" start tag belongs to the "any other start tag" rule: reconstruct the active formatting
-        //        elements, then insert an HTML element for the token. It must not close an open paragraph here.
-        if token.is_start_tag_named(tag_id!("ruby")) {
-            if self.has_in_button_scope(tag_name!("p")) {
-                self.close_a_p_element();
-            }
-            self.insert_html_element_for(token);
             return;
         }
 
@@ -4821,7 +4814,8 @@ impl TreeBuilder {
                 // 5. If node is not in the list of active formatting elements,
                 let Some(active_index) = active_index else {
                     // then remove node from the stack of open elements and continue.
-                    self.stack_of_open_elements.remove(node_index);
+                    let node = self.stack_of_open_elements.remove(node_index);
+                    self.handle_element_popped(&node);
                     continue;
                 };
 
@@ -5935,6 +5929,8 @@ pub extern "C" fn rust_html_parser_create() -> *mut RustFfiHtmlParserHandle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_parser_begin_fragment(
     handle: Option<&mut RustFfiHtmlParserHandle>,
+    tokenizer: Option<&mut RustFfiTokenizerHandle>,
+    scripting_mode_is_disabled: bool,
     root: usize,
     root_insertion_target: usize,
     context_element: usize,
@@ -5956,6 +5952,55 @@ pub unsafe extern "C" fn rust_html_parser_begin_fragment(
     }
 
     let context_local_name = unsafe { HtmlName::from_borrowed_raw(context_local_name) };
+
+    // 10. Set the state of the HTML parser's tokenization stage as follows, switching on context:
+    if let Some(tokenizer) = tokenizer
+        && context_namespace == RustFfiHtmlNamespace::Html
+    {
+        let tokenizer = &mut tokenizer.tokenizer;
+        // - title
+        // - textarea
+        if context_local_name.is_one_of(&[tag_name!("title"), tag_name!("textarea")]) {
+            // Switch the tokenizer to the RCDATA state.
+            tokenizer.switch_to(State::RCDATA);
+        }
+        // - style
+        // - xmp
+        // - iframe
+        // - noembed
+        // - noframes
+        else if context_local_name.is_one_of(&[
+            tag_name!("style"),
+            tag_name!("xmp"),
+            tag_name!("iframe"),
+            tag_name!("noembed"),
+            tag_name!("noframes"),
+        ]) {
+            // Switch the tokenizer to the RAWTEXT state.
+            tokenizer.switch_to(State::RAWTEXT);
+        }
+        // - script
+        else if context_local_name == tag_name!("script") {
+            // Switch the tokenizer to the script data state.
+            tokenizer.switch_to(State::ScriptData);
+        }
+        // - noscript
+        else if context_local_name == tag_name!("noscript") {
+            // If scripting mode is not Disabled, switch the tokenizer to the RAWTEXT state. Otherwise, leave the
+            // tokenizer in the data state.
+            if !scripting_mode_is_disabled {
+                tokenizer.switch_to(State::RAWTEXT);
+            }
+        }
+        // - plaintext
+        else if context_local_name == tag_name!("plaintext") {
+            // Switch the tokenizer to the PLAINTEXT state.
+            tokenizer.switch_to(State::PLAINTEXT);
+        }
+        // Any other element
+        //     Leave the tokenizer in the data state.
+    }
+
     let context_namespace_uri = unsafe {
         utf16_namespace_uri_from_ffi(context_namespace, context_namespace_uri_ptr, context_namespace_uri_len)
     };

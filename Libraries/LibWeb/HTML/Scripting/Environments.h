@@ -14,7 +14,6 @@
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
@@ -27,6 +26,12 @@
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
+
+namespace Web::Bindings {
+
+class PrincipalHostDefined;
+
+}
 
 namespace Web::HTML {
 
@@ -130,7 +135,9 @@ public:
     Optional<URL::URL> parse_url(Utf16View);
     Optional<URL::URL> encoding_parse_url(Utf16View);
 
-    JS::Realm& realm();
+    Page& page();
+    // NB: The [[HostDefined]] field of the principal realm, which every realm of a wrapper world for the global names.
+    Bindings::PrincipalHostDefined& principal_host_defined();
     // The object that the global object wraps, which is the same in every world.
     Bindings::Wrappable& global_object_impl();
     Bindings::Wrappable const& global_object_impl() const;
@@ -226,13 +233,9 @@ WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(E
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API Window& incumbent_window();
 
-WEB_API EnvironmentSettingsObject& principal_realm_settings_object(JS::Realm&);
 EnvironmentSettingsObject& current_settings_object();
 
 WEB_API Window& current_window();
-
-WEB_API JS::Realm& relevant_realm(DOM::Node const&);
-WEB_API JS::Realm& relevant_realm(WindowOrWorkerGlobalScopeMixin const&);
 
 WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(Window const&);

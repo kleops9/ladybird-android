@@ -724,6 +724,7 @@ pub struct DrawRepeatedTile {
     pub tile: DisplayListDataSpan,
     pub scaling_mode: ScalingMode,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
     pub repeat: Repeat,
 }
 display_list_record_fields!(DrawRepeatedTile {
@@ -734,6 +735,7 @@ display_list_record_fields!(DrawRepeatedTile {
     tile,
     scaling_mode,
     compositing_and_blending_operator,
+    isolated_backdrop_color,
     repeat
 });
 
@@ -850,6 +852,7 @@ pub struct PaintLinearGradient {
     pub repeat_length: f32,
     pub interpolation_method: GradientInterpolationMethod,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintLinearGradient {
     gradient_rect,
@@ -858,7 +861,8 @@ display_list_record_fields!(PaintLinearGradient {
     first_stop_position,
     repeat_length,
     interpolation_method,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    isolated_backdrop_color
 });
 
 impl DisplayListCommand for PaintLinearGradient {
@@ -1122,7 +1126,6 @@ pub struct FillPath {
     pub paint_style: DisplayListPaintStyle,
     pub winding_rule: WindingRule,
     pub should_anti_alias: ShouldAntiAlias,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
 }
 display_list_record_fields!(FillPath {
     path_bounding_rect,
@@ -1132,8 +1135,7 @@ display_list_record_fields!(FillPath {
     color,
     paint_style,
     winding_rule,
-    should_anti_alias,
-    compositing_and_blending_operator
+    should_anti_alias
 });
 
 impl DisplayListCommand for FillPath {
@@ -1288,6 +1290,7 @@ pub struct PaintRadialGradient {
     pub center: IntPoint,
     pub size: IntSize,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintRadialGradient {
     rect,
@@ -1295,7 +1298,8 @@ display_list_record_fields!(PaintRadialGradient {
     interpolation_method,
     center,
     size,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    isolated_backdrop_color
 });
 
 impl DisplayListCommand for PaintRadialGradient {
@@ -1316,6 +1320,7 @@ pub struct PaintConicGradient {
     pub interpolation_method: GradientInterpolationMethod,
     pub position: IntPoint,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintConicGradient {
     rect,
@@ -1325,7 +1330,8 @@ display_list_record_fields!(PaintConicGradient {
     repeat_length,
     interpolation_method,
     position,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    isolated_backdrop_color
 });
 
 impl DisplayListCommand for PaintConicGradient {
@@ -1568,13 +1574,15 @@ ffi_enum_bytes!(Canvas2DPatternRepetition as u8);
 
 /// The fill or stroke style of a 2D canvas draw. Only the fields of its kind are read: the color, the points and the
 /// radii of a gradient, which are in the coordinates the draw is transformed from, or the image of a pattern. A
-/// pattern without an image is one whose image was not available when script created it.
+/// pattern without an image is one whose image was not available when script created it. A pattern samples its image
+/// with the nearest neighbor where the context has image smoothing disabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Canvas2DPaint {
     pub kind: Canvas2DPaintKind,
     pub pattern_repetition: Canvas2DPatternRepetition,
     pub pattern_has_image: bool,
+    pub pattern_smoothing_disabled: bool,
     pub color: Color,
     pub start_point: FloatPoint,
     pub end_point: FloatPoint,
@@ -1589,6 +1597,7 @@ display_list_record_fields!(Canvas2DPaint {
     kind,
     pattern_repetition,
     pattern_has_image,
+    pattern_smoothing_disabled,
     color,
     start_point,
     end_point,

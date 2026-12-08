@@ -7,6 +7,10 @@ made.
 
 ## Unreleased
 
+### Fixed
+- The app now starts every time. Before, it now and then said that it couldn't start its browser process, most often
+  when opened after the phone had slept for a long time, and started the next time it was opened.
+
 ## 0.2.7 (2026-12-07)
 
 ### Changed

@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.9 (2026-12-09)
+
 ### Changed
 - A new look, closer to ladybird.org and with more colour: the toolbar is Ladybird's indigo with white icons, and the
   new tab page opens with the site's indigo band, a search field, a light heading and the most visited sites as cards

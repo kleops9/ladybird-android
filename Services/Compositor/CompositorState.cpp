@@ -1432,7 +1432,7 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     m_frame_being_submitted = token;
     if (surface) {
         int acquire_fence = -1;
-        DisplayListPlayerSkia::flush_async(*surface, move(did_finish), acquire_fence);
+        DisplayListPlayerSkia::flush_async(*surface, move(did_finish), &acquire_fence);
         if (acquire_fence >= 0)
             m_acquire_fences.set(token, IPC::File::adopt_fd(acquire_fence));
     }

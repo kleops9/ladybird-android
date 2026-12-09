@@ -178,8 +178,11 @@ private:
     SurfaceControlPresenter m_surface_control_presenter;
     Vector<SurfaceControlPresenter::BufferID> m_backing_stores_to_release_once_not_shown;
     // The fences that signal once the GPU has painted the frames that come next in these backing stores.
-    Vector<SurfaceControlPresenter::BufferID> m_acquire_fence_buffers;
-    Vector<IPC::File> m_acquire_fences;
+    struct AcquireFence {
+        SurfaceControlPresenter::BufferID buffer;
+        IPC::File fence;
+    };
+    Vector<AcquireFence> m_acquire_fences;
 };
 
 }

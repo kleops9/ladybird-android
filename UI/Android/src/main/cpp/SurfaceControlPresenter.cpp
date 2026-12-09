@@ -111,30 +111,19 @@ void SurfaceControlPresenter::did_complete_transaction(void* raw_completion, ASu
         ::close(release_fence);
 }
 
-void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, Gfx::IntSize visible_size, int acquire_fence)
+void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, Gfx::IntSize visible_size, IPC::File acquire_fence)
 {
-    bool const replaces_buffer = m_shown != buffer_id;
-    // NB: A buffer that is shown already was painted before it was.
-    if (acquire_fence >= 0 && !replaces_buffer) {
-        ::close(acquire_fence);
-        acquire_fence = -1;
-    }
-    auto close_acquire_fence = [&] {
-        if (acquire_fence >= 0)
-            ::close(acquire_fence);
-    };
     if (visible_size.is_empty()) {
-        close_acquire_fence();
         hide();
         return;
     }
+    // NB: A buffer that is shown already was painted before it was, so its fence is not waited for.
+    bool const replaces_buffer = m_shown != buffer_id;
     if (!replaces_buffer && m_shown_visible_size == visible_size)
         return;
     bool const is_new_layer = !m_surface_control;
-    if (is_new_layer && !create_surface_control()) {
-        close_acquire_fence();
+    if (is_new_layer && !create_surface_control())
         return;
-    }
 
     auto* transaction = ASurfaceTransaction_create();
     if (is_new_layer) {
@@ -144,7 +133,7 @@ void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, 
     }
     auto* completion = new TransactionCompletion { m_shared_state, {} };
     if (replaces_buffer) {
-        ASurfaceTransaction_setBuffer(transaction, m_surface_control, buffer, acquire_fence);
+        ASurfaceTransaction_setBuffer(transaction, m_surface_control, buffer, acquire_fence.take_fd());
         completion->replaced = m_shown;
         if (!m_buffers_in_use.contains_slow(buffer_id))
             m_buffers_in_use.append(buffer_id);

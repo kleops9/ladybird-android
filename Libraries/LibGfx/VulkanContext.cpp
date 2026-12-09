@@ -320,6 +320,12 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         return Error::from_string_literal("vkGetImageDrmFormatModifierPropertiesEXT unavailable");
     }
 #endif
+#ifdef AK_OS_ANDROID
+    auto exports_sync_files = any_of(device_extensions_to_enable(physical_device), [](char const* extension) {
+        return strcmp(extension, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
+    });
+    auto get_semaphore_fd = exports_sync_files ? reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(logical_device, "vkGetSemaphoreFdKHR")) : nullptr;
+#endif
 
     return VulkanContext {
         .api_version = api_version,
@@ -341,6 +347,9 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
             .get_memory_fd_properties = pfn_vk_get_memory_fd_properties_khr,
             .get_image_drm_format_modifier_properties = pfn_vk_get_image_drm_format_modifier_properties_khr,
         },
+#endif
+#ifdef AK_OS_ANDROID
+        .get_semaphore_fd = get_semaphore_fd,
 #endif
     };
 }

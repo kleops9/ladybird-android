@@ -244,20 +244,12 @@ void DisplayListPlayerSkia::flush(Gfx::PaintingSurface& surface)
     surface.flush();
 }
 
-void DisplayListPlayerSkia::flush_async(Gfx::PaintingSurface& surface, Function<void()>&& callback, int& fence)
+void DisplayListPlayerSkia::flush_async(Gfx::PaintingSurface& surface, Function<void()>&& callback, int* acquire_fence)
 {
-    fence = -1;
+    if (acquire_fence)
+        *acquire_fence = -1;
     if (auto context = surface.skia_backend_context())
-        context->flush_and_submit_async(surface, move(callback), fence);
-    else
-        callback();
-    surface.flush();
-}
-
-void DisplayListPlayerSkia::flush_async(Gfx::PaintingSurface& surface, Function<void()>&& callback)
-{
-    if (auto context = surface.skia_backend_context())
-        context->flush_and_submit_async(surface, move(callback));
+        context->flush_and_submit_async(surface, move(callback), acquire_fence);
     else
         callback();
     surface.flush();

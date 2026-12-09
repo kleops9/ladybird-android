@@ -16,6 +16,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/File.h>
 
 struct AHardwareBuffer;
 struct ANativeWindow;
@@ -47,11 +48,10 @@ public:
 
     // Shows the frames over this window from now on, or nowhere while it is null.
     void set_window(ANativeWindow*);
-    bool has_window() const { return m_window; }
 
     // Shows the buffer's top left `visible_size`, which the caller keeps alive until it is released, once the acquire
-    // fence signals. This takes the fence over, which is -1 for a buffer that is ready.
-    void show(BufferID, AHardwareBuffer*, Gfx::IntSize visible_size, int acquire_fence = -1);
+    // fence signals. A buffer that is ready has none.
+    void show(BufferID, AHardwareBuffer*, Gfx::IntSize visible_size, IPC::File acquire_fence = {});
     // Stops showing a buffer, so the window's own contents show instead.
     void hide();
 

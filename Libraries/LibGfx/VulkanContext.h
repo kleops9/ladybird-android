@@ -45,6 +45,10 @@ struct VulkanContext {
         PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties { nullptr };
     } ext_procs;
 #    endif
+#    ifdef AK_OS_ANDROID
+    // Turns a semaphore into a sync file that Android's compositor can wait on. Null where the device can't.
+    PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
+#    endif
 };
 
 // The preferred device is picked when it is present, since memory the context shares can only be imported on the same one.

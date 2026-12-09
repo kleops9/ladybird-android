@@ -529,7 +529,6 @@ void RemoteViewAndroid::did_stop_showing(SurfaceControlPresenter::BufferID buffe
 void RemoteViewAndroid::did_install_backing_stores(u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
     // NB: Fences of frames in the backing stores these replace are for frames that will never be shown.
-    m_acquire_fence_buffers.clear();
     m_acquire_fences.clear();
     auto front_bitmap_id = bitmap_ids.first();
     if (auto result = m_backing_stores.install(move(bitmap_ids), move(backing_stores)); result.is_error()) {
@@ -555,12 +554,10 @@ void RemoteViewAndroid::did_retire_backing_stores(Vector<i32> bitmap_ids)
 void RemoteViewAndroid::did_receive_frame_acquire_fence(u64 page_id, i32 bitmap_id, IPC::File fence)
 {
     SurfaceControlPresenter::BufferID buffer { page_id, bitmap_id };
-    if (auto index = m_acquire_fence_buffers.find_first_index(buffer); index.has_value()) {
-        m_acquire_fences[*index] = move(fence);
-        return;
-    }
-    m_acquire_fence_buffers.append(buffer);
-    m_acquire_fences.append(move(fence));
+    if (auto index = m_acquire_fences.find_first_index_if([&](auto const& entry) { return entry.buffer == buffer; }); index.has_value())
+        m_acquire_fences[*index].fence = move(fence);
+    else
+        m_acquire_fences.append({ buffer, move(fence) });
 }
 
 void RemoteViewAndroid::did_present_backing_store(u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -578,6 +575,23 @@ void RemoteViewAndroid::did_accept_presented_backing_store()
     call_java(s_methods.invalidate_layout);
 }
 
+// Has fill_row write the frame's opaque pixels into the first `columns` of each of its first `rows`, and makes the rest
+// white.
+template<typename FillRow>
+static void fill_rgba_rows(u8* destination, size_t destination_pitch, int width, int height, int rows, int columns, FillRow fill_row)
+{
+    for (int y = 0; y < height; ++y) {
+        auto* out = reinterpret_cast<u32*>(destination + y * destination_pitch);
+        int x = 0;
+        if (y < rows) {
+            fill_row(out, y);
+            x = columns;
+        }
+        for (; x < width; ++x)
+            out[x] = 0xFFFFFFFFu;
+    }
+}
+
 bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_pitch, int width, int height) const
 {
     auto frame = m_backing_stores.displayed_frame();
@@ -592,16 +606,10 @@ bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_p
             auto columns = min(width, min(frame_size.width(), hardware_buffer->size().width()));
             if (!read_hardware_buffer(hardware_buffer->buffer(), { columns, rows }, destination, destination_pitch))
                 rows = columns = 0;
-            for (int y = 0; y < height; ++y) {
-                auto* out = reinterpret_cast<u32*>(destination + y * destination_pitch);
-                int x = 0;
-                if (y < rows) {
-                    for (; x < columns; ++x)
-                        out[x] |= 0xFF000000u;
-                }
-                for (; x < width; ++x)
-                    out[x] = 0xFFFFFFFFu;
-            }
+            fill_rgba_rows(destination, destination_pitch, width, height, rows, columns, [columns](u32* out, int) {
+                for (int x = 0; x < columns; ++x)
+                    out[x] |= 0xFF000000u;
+            });
             return rows > 0;
         }
     }
@@ -615,25 +623,19 @@ bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_p
         swap_red_and_blue = bitmap->format() == Gfx::BitmapFormat::BGRA8888 || bitmap->format() == Gfx::BitmapFormat::BGRx8888;
     }
 
-    for (int y = 0; y < height; ++y) {
-        auto* out = reinterpret_cast<u32*>(destination + y * destination_pitch);
-        int x = 0;
-        if (y < rows) {
-            auto const* in = reinterpret_cast<u32 const*>(bitmap->scanline_u8(y));
-            if (swap_red_and_blue) {
-                // BGRA in memory is 0xAARRGGBB as a little-endian u32; RGBA is 0xAABBGGRR.
-                for (; x < columns; ++x) {
-                    u32 pixel = in[x];
-                    out[x] = 0xFF000000u | (pixel & 0x0000FF00u) | ((pixel >> 16) & 0xFFu) | ((pixel & 0xFFu) << 16);
-                }
-            } else {
-                for (; x < columns; ++x)
-                    out[x] = in[x] | 0xFF000000u;
+    fill_rgba_rows(destination, destination_pitch, width, height, rows, columns, [&](u32* out, int y) {
+        auto const* in = reinterpret_cast<u32 const*>(bitmap->scanline_u8(y));
+        if (swap_red_and_blue) {
+            // BGRA in memory is 0xAARRGGBB as a little-endian u32; RGBA is 0xAABBGGRR.
+            for (int x = 0; x < columns; ++x) {
+                u32 pixel = in[x];
+                out[x] = 0xFF000000u | (pixel & 0x0000FF00u) | ((pixel >> 16) & 0xFFu) | ((pixel & 0xFFu) << 16);
             }
+        } else {
+            for (int x = 0; x < columns; ++x)
+                out[x] = in[x] | 0xFF000000u;
         }
-        for (; x < width; ++x)
-            out[x] = 0xFFFFFFFFu;
-    }
+    });
     return bitmap != nullptr;
 }
 
@@ -652,13 +654,10 @@ void RemoteViewAndroid::present()
             };
             SurfaceControlPresenter::BufferID buffer { m_backing_stores_page_id.value_or(0), frame->bitmap_id.value_or(-1) };
             // NB: The system's compositor waits for the GPU to finish painting the frame, rather than the frame waiting.
-            int acquire_fence = -1;
-            if (auto index = m_acquire_fence_buffers.find_first_index(buffer); index.has_value()) {
-                acquire_fence = m_acquire_fences[*index].take_fd();
-                m_acquire_fence_buffers.remove(*index);
-                m_acquire_fences.remove(*index);
-            }
-            m_surface_control_presenter.show(buffer, hardware_buffer->buffer(), visible_size, acquire_fence);
+            IPC::File acquire_fence;
+            if (auto index = m_acquire_fences.find_first_index_if([&](auto const& entry) { return entry.buffer == buffer; }); index.has_value())
+                acquire_fence = m_acquire_fences.take(*index).fence;
+            m_surface_control_presenter.show(buffer, hardware_buffer->buffer(), visible_size, move(acquire_fence));
             return;
         }
     }

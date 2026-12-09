@@ -119,16 +119,9 @@ static GrSemaphoresSubmitted flush_surface(SkiaBackendContext& backend_context, 
 
 #if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
 // A semaphore that the GPU signals once it is done, which becomes a sync file that Android's compositor waits on.
-static bool device_exports_sync_files(VulkanContext const& vulkan_context)
-{
-    return any_of(vulkan_context.enabled_device_extensions, [](char const* extension) {
-        return strcmp(extension, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
-    });
-}
-
 static VkSemaphore create_semaphore_exported_as_sync_file(VulkanContext const& vulkan_context)
 {
-    if (!device_exports_sync_files(vulkan_context))
+    if (!vulkan_context.get_semaphore_fd)
         return VK_NULL_HANDLE;
     VkExportSemaphoreCreateInfo export_info {};
     export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
@@ -145,15 +138,12 @@ static VkSemaphore create_semaphore_exported_as_sync_file(VulkanContext const& v
 // NB: The GPU work that signals the semaphore must have been submitted already.
 static int export_sync_file(VulkanContext const& vulkan_context, VkSemaphore semaphore)
 {
-    static auto get_semaphore_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(vulkan_context.logical_device, "vkGetSemaphoreFdKHR"));
-    if (!get_semaphore_fd)
-        return -1;
     VkSemaphoreGetFdInfoKHR get_fd_info {};
     get_fd_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
     get_fd_info.semaphore = semaphore;
     get_fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
     int fd = -1;
-    if (get_semaphore_fd(vulkan_context.logical_device, &get_fd_info, &fd) != VK_SUCCESS)
+    if (vulkan_context.get_semaphore_fd(vulkan_context.logical_device, &get_fd_info, &fd) != VK_SUCCESS)
         return -1;
     return fd;
 }
@@ -176,51 +166,38 @@ void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
     perform_post_flush_cleanup();
 }
 
-void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Function<void()>&& callback)
+void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Function<void()>&& callback, int* acquire_fence)
 {
     auto& context = *sk_context();
     GrFlushInfo flush_info {};
     flush_info.fFinishedProc = invoke_async_flush_callback;
-    flush_info.fFinishedContext = new Function<void()>(move(callback));
-    flush_surface(*this, surface, flush_info);
-    if (!context.submit(GrSyncCpu::kNo))
-        exit_for_lost_gpu_context();
-
-    perform_post_flush_cleanup();
-}
-
-void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Function<void()>&& callback, int& fence)
-{
-    fence = -1;
 #if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
-    auto const& vulkan_context = this->vulkan_context();
-    auto semaphore = surface.wraps_shared_image() ? create_semaphore_exported_as_sync_file(vulkan_context) : VK_NULL_HANDLE;
-    if (semaphore == VK_NULL_HANDLE) {
-        flush_and_submit_async(surface, move(callback));
-        return;
+    auto semaphore = acquire_fence && surface.wraps_shared_image() ? create_semaphore_exported_as_sync_file(vulkan_context()) : VK_NULL_HANDLE;
+    GrBackendSemaphore backend_semaphore;
+    if (semaphore != VK_NULL_HANDLE) {
+        // NB: The semaphore goes once the work that signals it is done.
+        callback = [callback = move(callback), device = vulkan_context().logical_device, semaphore] {
+            vkDestroySemaphore(device, semaphore, nullptr);
+            callback();
+        };
+        backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
+        flush_info.fNumSemaphores = 1;
+        flush_info.fSignalSemaphores = &backend_semaphore;
     }
-    auto& context = *sk_context();
-    // NB: The semaphore goes once the work that signals it is done.
-    auto device = vulkan_context.logical_device;
-    GrFlushInfo flush_info {};
-    flush_info.fFinishedProc = invoke_async_flush_callback;
-    flush_info.fFinishedContext = new Function<void()>([callback = move(callback), device, semaphore] {
-        vkDestroySemaphore(device, semaphore, nullptr);
-        callback();
-    });
-    auto backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
-    flush_info.fNumSemaphores = 1;
-    flush_info.fSignalSemaphores = &backend_semaphore;
-    auto semaphores_submitted = flush_surface(*this, surface, flush_info);
+#endif
+    flush_info.fFinishedContext = new Function<void()>(move(callback));
+    [[maybe_unused]] auto semaphores_submitted = flush_surface(*this, surface, flush_info);
     if (!context.submit(GrSyncCpu::kNo))
         exit_for_lost_gpu_context();
-    if (semaphores_submitted == GrSemaphoresSubmitted::kYes)
-        fence = export_sync_file(vulkan_context, semaphore);
+    if (acquire_fence) {
+        *acquire_fence = -1;
+#if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
+        if (semaphore != VK_NULL_HANDLE && semaphores_submitted == GrSemaphoresSubmitted::kYes)
+            *acquire_fence = export_sync_file(vulkan_context(), semaphore);
+#endif
+    }
 
     perform_post_flush_cleanup();
-#else
-    flush_and_submit_async(surface, move(callback));
-#endif
 }
 
 void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)

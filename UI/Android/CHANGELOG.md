@@ -7,6 +7,20 @@ made.
 
 ## Unreleased
 
+This release brings the changes of the 0.2.9 and 0.2.10 prereleases.
+
+### Changed
+- Scrolling keeps up with the display on phones that paint pages on the GPU: frames go to the screen as the GPU painted
+  them, without being copied, and nine in ten come at the display's full refresh rate, where it was half of that before.
+- A new look, closer to ladybird.org: an indigo toolbar with white icons, a new tab page with a search field and the
+  most visited sites as cards, black pages and menus in the dark theme, and charcoal incognito tabs.
+
+### Fixed
+- Phones with a Mali GPU, such as Samsung's Galaxy A and Exynos models, now paint pages on the GPU instead of the CPU.
+- Scrolling takes less than half the work per frame, which keeps the phone cooler.
+- The menu now scrolls when it's taller than the room below its button, so its last items can be reached with a large
+  font or display size.
+
 ## 0.2.10 (2026-12-09)
 
 ### Changed

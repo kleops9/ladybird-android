@@ -66,6 +66,9 @@ public:
 
     void flush_and_submit(PaintingSurface&);
     void flush_and_submit_async(PaintingSurface&, Function<void()>&&);
+    // As above, and for a surface shared with another process, gives a fence that signals once the GPU has painted it,
+    // where the GPU can tell of that. It is -1 otherwise, and the callback is all there is to wait for.
+    void flush_and_submit_async(PaintingSurface&, Function<void()>&&, int& fence);
     // Flushes the work drawn into every surface.
     void flush_and_submit_async(Function<void()>&&);
     void check_async_work_completion();

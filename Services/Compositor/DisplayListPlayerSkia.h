@@ -59,6 +59,8 @@ public:
 
     static void flush(Gfx::PaintingSurface&);
     static void flush_async(Gfx::PaintingSurface&, Function<void()>&&);
+    // As above, with a fence that signals once the GPU painted a surface shared with another process, or -1.
+    static void flush_async(Gfx::PaintingSurface&, Function<void()>&&, int& fence);
 
 private:
     struct PainterCallbacks;

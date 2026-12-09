@@ -528,6 +528,9 @@ void RemoteViewAndroid::did_stop_showing(SurfaceControlPresenter::BufferID buffe
 
 void RemoteViewAndroid::did_install_backing_stores(u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
+    // NB: Fences of frames in the backing stores these replace are for frames that will never be shown.
+    m_acquire_fence_buffers.clear();
+    m_acquire_fences.clear();
     auto front_bitmap_id = bitmap_ids.first();
     if (auto result = m_backing_stores.install(move(bitmap_ids), move(backing_stores)); result.is_error()) {
         warnln("Could not install backing stores for page {}: {}", page_id, result.error());
@@ -547,6 +550,17 @@ void RemoteViewAndroid::did_add_backing_stores(Vector<i32> bitmap_ids, Vector<Gf
 void RemoteViewAndroid::did_retire_backing_stores(Vector<i32> bitmap_ids)
 {
     m_backing_stores.retire(bitmap_ids);
+}
+
+void RemoteViewAndroid::did_receive_frame_acquire_fence(u64 page_id, i32 bitmap_id, IPC::File fence)
+{
+    SurfaceControlPresenter::BufferID buffer { page_id, bitmap_id };
+    if (auto index = m_acquire_fence_buffers.find_first_index(buffer); index.has_value()) {
+        m_acquire_fences[*index] = move(fence);
+        return;
+    }
+    m_acquire_fence_buffers.append(buffer);
+    m_acquire_fences.append(move(fence));
 }
 
 void RemoteViewAndroid::did_present_backing_store(u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -636,7 +650,15 @@ void RemoteViewAndroid::present()
                 min(min(frame->size.width(), hardware_buffer->size().width()), m_viewport_size.width()),
                 min(min(frame->size.height(), hardware_buffer->size().height()), m_viewport_size.height()),
             };
-            m_surface_control_presenter.show({ m_backing_stores_page_id.value_or(0), frame->bitmap_id.value_or(-1) }, hardware_buffer->buffer(), visible_size);
+            SurfaceControlPresenter::BufferID buffer { m_backing_stores_page_id.value_or(0), frame->bitmap_id.value_or(-1) };
+            // NB: The system's compositor waits for the GPU to finish painting the frame, rather than the frame waiting.
+            int acquire_fence = -1;
+            if (auto index = m_acquire_fence_buffers.find_first_index(buffer); index.has_value()) {
+                acquire_fence = m_acquire_fences[*index].take_fd();
+                m_acquire_fence_buffers.remove(*index);
+                m_acquire_fences.remove(*index);
+            }
+            m_surface_control_presenter.show(buffer, hardware_buffer->buffer(), visible_size, acquire_fence);
             return;
         }
     }

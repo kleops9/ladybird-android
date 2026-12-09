@@ -297,6 +297,9 @@ pub struct FfiRasterHost {
     pub submit_frame: unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface) -> u64,
     /// Calls `compositor_core_frame_ready_for_hand_off` with the token on a later turn, once the work is scheduled.
     pub hand_off_once_gpu_work_is_scheduled: unsafe extern "C" fn(*mut c_void, u64),
+    /// Answers the file descriptor of a fence that signals once the GPU has painted the frame of the token, which the
+    /// caller then owns, or -1 where there is none.
+    pub take_acquire_fence: unsafe extern "C" fn(*mut c_void, u64) -> i32,
     /// Writes the GPU that the main thread's Skia context paints with, where it paints with Direct3D 12, which the
     /// window server of Windows shows the surfaces of that context on. Answers false otherwise.
     pub window_server_gpu_device: unsafe extern "C" fn(*mut c_void, *mut FfiWindowServerGpuDevice) -> bool,
@@ -827,7 +830,8 @@ impl RasterHost {
 
     /// When a frame shown through the presentation can be handed to it.
     pub fn frame_hand_off_through_presentation() -> FrameHandOff {
-        if cfg!(target_os = "macos") {
+        // NB: On Android, only a frame with a fence for the presentation to wait on is handed off early.
+        if cfg!(any(target_os = "macos", target_os = "android")) {
             FrameHandOff::OnceGpuWorkIsScheduled
         } else {
             FrameHandOff::OnceGpuWorkIsFinished
@@ -843,6 +847,21 @@ impl RasterHost {
     pub fn hand_off_once_gpu_work_is_scheduled(&self, token: u64) {
         // SAFETY: The host outlives this.
         unsafe { (self.0.hand_off_once_gpu_work_is_scheduled)(self.host(), token) };
+    }
+
+    /// A fence for the presentation to wait on before it shows the frame of the token, where there is one.
+    #[cfg(unix)]
+    pub fn take_acquire_fence(&self, token: u64) -> Option<libipc_rust::wire::File> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: The host outlives this.
+        let fd = unsafe { (self.0.take_acquire_fence)(self.host(), token) };
+        // SAFETY: The host hands the descriptor over.
+        (fd >= 0).then(|| libipc_rust::wire::File(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    #[cfg(not(unix))]
+    pub fn take_acquire_fence(&self, _token: u64) -> Option<libipc_rust::wire::File> {
+        None
     }
 
     pub fn purge_unused_gpu_resources_once_idle(&self) {

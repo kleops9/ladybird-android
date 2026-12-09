@@ -1430,8 +1430,12 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     };
     // A flush that finds no GPU work to submit, with none submitted before still in flight, finishes before it returns.
     m_frame_being_submitted = token;
-    if (surface)
-        DisplayListPlayerSkia::flush_async(*surface, move(did_finish));
+    if (surface) {
+        int acquire_fence = -1;
+        DisplayListPlayerSkia::flush_async(*surface, move(did_finish), acquire_fence);
+        if (acquire_fence >= 0)
+            m_acquire_fences.set(token, IPC::File::adopt_fd(acquire_fence));
+    }
     else if (m_skia_backend_context)
         m_skia_backend_context->flush_and_submit_async(move(did_finish));
     else
@@ -1448,6 +1452,16 @@ void CompositorState::gpu_work_finished(u64 token)
     if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
+    // NB: A frame that nobody took the fence of is no longer waited on.
+    m_acquire_fences.remove(token);
+}
+
+int CompositorState::take_acquire_fence(u64 token)
+{
+    auto fence = m_acquire_fences.take(token);
+    if (!fence.has_value())
+        return -1;
+    return fence->take_fd();
 }
 
 void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
@@ -1455,7 +1469,7 @@ void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
     // The frame waits for no GPU work, and is delivered as finished on the next turn of the event loop.
     if (m_frame_submitted_with_no_gpu_work_in_flight == token)
         return;
-#if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
+#if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)) || defined(AK_OS_ANDROID)
     auto& event_loop = Core::EventLoop::current();
     auto deliver = [self = NonnullRefPtr { *this }, &event_loop, token] {
         event_loop.deferred_invoke([self, token] {
@@ -1468,6 +1482,11 @@ void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
     m_skia_backend_context->metal_context().when_committed_work_is_scheduled(move(deliver));
 #elif defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)
     deliver();
+#elif defined(AK_OS_ANDROID)
+    // Android's compositor waits for the GPU to paint a hardware buffer, through the fence the frame carries. A frame
+    // without one is delivered once its GPU work is done, as before.
+    if (m_acquire_fences.contains(token))
+        deliver();
 #else
     VERIFY_NOT_REACHED();
 #endif
@@ -1694,6 +1713,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, video_sink_handles, receiver, receive); },
         .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
         .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
+        .take_acquire_fence = [](void* host, u64 token) { return state_of(host).take_acquire_fence(token); },
         .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },
         .wrap_d3d12_resource_as_surface = [](void* host, void* resource, Gfx::IntSize size) { return state_of(host).wrap_d3d12_resource_as_surface(resource, size); },
         .flush_surface_for_presentation = [](Gfx::PaintingSurface const* surface) { flush_surface_for_presentation(mutable_surface(surface)); },

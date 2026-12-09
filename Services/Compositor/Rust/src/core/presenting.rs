@@ -626,7 +626,7 @@ impl CompositorCore {
         if let Some(mut present) = present
             && let Some(delivery) = self.take_delivery(&mut present)
         {
-            self.deliver_rendered_frame(delivery, now);
+            self.deliver_rendered_frame(delivery, token, now);
         }
         self.finish_entry(now);
     }
@@ -641,12 +641,12 @@ impl CompositorCore {
             .find(|present| present.token == token)
             .and_then(|present| self.take_delivery(present));
         if let Some(delivery) = delivery {
-            self.deliver_rendered_frame(delivery, now);
+            self.deliver_rendered_frame(delivery, token, now);
         }
         self.finish_entry(now);
     }
 
-    fn deliver_rendered_frame(&self, mut delivery: Delivery, now: MonotonicTime) {
+    fn deliver_rendered_frame(&self, mut delivery: Delivery, token: u64, now: MonotonicTime) {
         let context_id = delivery.context_id;
         let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
         else {
@@ -696,6 +696,7 @@ impl CompositorCore {
                     damage_rect: delivery.damage_rect,
                     bitmap_id: delivery.bitmap_id,
                     device_pixel_ratio: delivery.device_pixel_ratio,
+                    acquire_fence: self.raster.take_acquire_fence(token),
                 },
             );
         }

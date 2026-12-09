@@ -696,6 +696,12 @@ void WebContentPage::did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect 
     release_presented_bitmap(bitmap_id);
 }
 
+void WebContentPage::did_receive_frame_acquire_fence(i32 bitmap_id, IPC::File fence)
+{
+    if (displays_tab())
+        view().did_receive_frame_acquire_fence({}, m_id.value(), bitmap_id, move(fence));
+}
+
 void WebContentPage::did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio)
 {
     if (displays_tab())

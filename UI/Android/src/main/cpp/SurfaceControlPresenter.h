@@ -49,8 +49,9 @@ public:
     void set_window(ANativeWindow*);
     bool has_window() const { return m_window; }
 
-    // Shows the buffer's top left `visible_size`, which the caller keeps alive until it is released.
-    void show(BufferID, AHardwareBuffer*, Gfx::IntSize visible_size);
+    // Shows the buffer's top left `visible_size`, which the caller keeps alive until it is released, once the acquire
+    // fence signals. This takes the fence over, which is -1 for a buffer that is ready.
+    void show(BufferID, AHardwareBuffer*, Gfx::IntSize visible_size, int acquire_fence = -1);
     // Stops showing a buffer, so the window's own contents show instead.
     void hide();
 

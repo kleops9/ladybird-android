@@ -8,6 +8,7 @@
 
 #include <AK/DistinctNumeric.h>
 #include <AK/HashMap.h>
+#include <LibIPC/File.h>
 #include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
@@ -165,6 +166,8 @@ private:
     void finish_gpu_work();
     u64 submit_frame(Gfx::PaintingSurface*);
     void hand_off_once_gpu_work_is_scheduled(u64 token);
+    // The fence that signals once the GPU painted the frame of this submission, or -1, for the presentation to wait on.
+    int take_acquire_fence(u64 token);
     void release_store_later(Web::CompositorContextId, i32 bitmap_id);
     void gpu_work_finished(u64 token);
     void schedule_gpu_completion_check();
@@ -229,6 +232,7 @@ private:
     HashMap<Optional<u64>, OwnPtr<VSyncScheduler>> m_vsync_schedulers_by_display;
     double m_maximum_display_refresh_rate { 60.0 };
     HashTable<u64> m_gpu_work_in_flight;
+    HashMap<u64, IPC::File> m_acquire_fences;
     u64 m_next_gpu_work_token { 1 };
     Optional<u64> m_frame_being_submitted;
     Optional<u64> m_frame_submitted_with_no_gpu_work_in_flight;

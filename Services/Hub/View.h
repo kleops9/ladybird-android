@@ -66,6 +66,7 @@ private:
     virtual void did_change_state() override { push_state_to_ui(); }
     virtual bool supports_discarding() const override { return m_is_tab; }
     virtual void did_request_discard() override;
+    virtual void did_receive_frame_acquire_fence(Badge<WebView::WebContentPage>, u64 page_id, i32 bitmap_id, IPC::File) override;
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const override { return content_position; }

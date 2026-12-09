@@ -194,6 +194,12 @@ void View::did_request_discard()
         ui->async_view_discard(view_id());
 }
 
+void View::did_receive_frame_acquire_fence(Badge<WebView::WebContentPage>, u64 page_id, i32 bitmap_id, IPC::File fence)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_frame_acquire_fence(view_id(), page_id, bitmap_id, move(fence));
+}
+
 void View::forward_callbacks_to_ui(bool is_tab)
 {
     on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url) {

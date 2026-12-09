@@ -137,21 +137,31 @@ Optional<DrmRenderNode> render_node_of(VkPhysicalDevice physical_device)
     return DrmRenderNode { static_cast<u32>(drm_properties.renderMajor), static_cast<u32>(drm_properties.renderMinor) };
 }
 #elif defined(AK_OS_ANDROID)
-// NB: Painting into the hardware buffers that the system's compositor shows takes the first. The second hands them over
-//     to the compositor, and the driver may do without it, as Skia does. Each is only enabled on devices that have it.
-static constexpr Array<char const*, 2> s_enabled_device_extensions = {
+// NB: Painting into the hardware buffers that the system's compositor shows takes the first. The second gives it a fence
+//     to wait for the painting with, rather than the frame waiting for the GPU to finish. The third hands the buffers
+//     over to it, and the driver may do without that, as Skia does. Only the ones a device has are enabled, and none
+//     without the first.
+static constexpr Array<char const*, 3> s_enabled_device_extensions = {
     "VK_ANDROID_external_memory_android_hardware_buffer",
+    VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
     VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
 };
 
 static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice physical_device)
 {
-    ReadonlySpan<char const*> enabled_extensions = s_enabled_device_extensions;
-    if (!device_has_extension(physical_device, enabled_extensions[0]))
-        return {};
-    if (!device_has_extension(physical_device, enabled_extensions[1]))
-        return enabled_extensions.trim(1);
-    return enabled_extensions;
+    static Vector<char const*, s_enabled_device_extensions.size()> enabled_extensions;
+    static VkPhysicalDevice enabled_for = VK_NULL_HANDLE;
+    if (enabled_for != physical_device) {
+        enabled_for = physical_device;
+        enabled_extensions.clear();
+        if (device_has_extension(physical_device, s_enabled_device_extensions[0])) {
+            for (auto const* extension : s_enabled_device_extensions) {
+                if (device_has_extension(physical_device, extension))
+                    enabled_extensions.append(extension);
+            }
+        }
+    }
+    return enabled_extensions.span();
 }
 #else
 static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice)

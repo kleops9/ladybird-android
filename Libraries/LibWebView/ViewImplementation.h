@@ -32,6 +32,7 @@
 #include <LibCore/SharedVersion.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibGfx/Color.h>
+#include <LibIPC/File.h>
 #include <LibGfx/Cursor.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/SharedImage.h>
@@ -880,6 +881,9 @@ public:
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
+    // The frame that comes next in the backing store is shown once the fence signals. Views that show frames once the
+    // GPU is done painting them have no use for it.
+    virtual void did_receive_frame_acquire_fence(Badge<WebContentPage>, u64 /* page_id */, i32 /* bitmap_id */, IPC::File) { }
 
     // Whether the UI can discard the view, and how it is asked to.
     virtual bool supports_discarding() const { return false; }

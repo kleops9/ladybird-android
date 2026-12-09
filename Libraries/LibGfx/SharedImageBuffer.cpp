@@ -74,6 +74,13 @@ SharedImageBuffer::SharedImageBuffer(WindowsD3DHandle&& d3d_handle)
 {
 }
 #    endif
+
+#    ifdef AK_OS_ANDROID
+SharedImageBuffer::SharedImageBuffer(AndroidHardwareBufferHandle&& hardware_buffer)
+    : m_android_hardware_buffer(move(hardware_buffer))
+{
+}
+#    endif
 #endif
 
 SharedImageBuffer SharedImageBuffer::create(IntSize size)
@@ -139,6 +146,16 @@ ErrorOr<SharedImageBuffer> SharedImageBuffer::import_from_shared_image(SharedIma
             return SharedImageBuffer(move(d3d_handle));
 #    else
             (void)d3d_handle;
+            VERIFY_NOT_REACHED();
+#    endif
+        },
+        [](AndroidHardwareBufferHandle& hardware_buffer) -> SharedImageBuffer {
+#    ifdef AK_OS_ANDROID
+            // NB: The buffer is only for the GPU and the system's compositor, which show it as it is, so this buffer has
+            //     no bitmap view of its pixels either.
+            return SharedImageBuffer(move(hardware_buffer));
+#    else
+            (void)hardware_buffer;
             VERIFY_NOT_REACHED();
 #    endif
         });

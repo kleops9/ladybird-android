@@ -10,6 +10,7 @@
 #include <AK/Noncopyable.h>
 #include <AK/Variant.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/AndroidHardwareBufferHandle.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/LinuxDmaBufHandle.h>
 #include <LibGfx/ShareableBitmap.h>
@@ -58,13 +59,14 @@ public:
     explicit SharedImage(ShareableBitmap);
     explicit SharedImage(LinuxDmaBufHandle&&);
     explicit SharedImage(WindowsD3DHandle&&);
+    explicit SharedImage(AndroidHardwareBufferHandle&&);
 #endif
 
 private:
 #ifdef AK_OS_MACOS
     Core::MachPort m_port;
 #else
-    Variant<ShareableBitmap, LinuxDmaBufHandle, WindowsD3DHandle> m_data;
+    Variant<ShareableBitmap, LinuxDmaBufHandle, WindowsD3DHandle, AndroidHardwareBufferHandle> m_data;
 #endif
 
     friend class SharedImageBuffer;

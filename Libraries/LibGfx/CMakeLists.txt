@@ -1,5 +1,6 @@
 set(SOURCES
     AffineTransform.cpp
+    AndroidHardwareBufferHandle.cpp
     Bitmap.cpp
     BitmapSequence.cpp
     CMYKBitmap.cpp

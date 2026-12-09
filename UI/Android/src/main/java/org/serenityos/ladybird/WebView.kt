@@ -12,7 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
-import android.graphics.SurfaceTexture
+import android.graphics.PixelFormat
 import android.text.InputType
 import android.util.SparseArray
 import android.view.GestureDetector
@@ -24,7 +24,8 @@ import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewStructure
 import android.view.autofill.AutofillValue
@@ -88,9 +89,10 @@ interface WebViewClient {
  */
 // FIXME: This should (eventually) implement NestedScrollingChild3 and ScrollingView
 //
-// Frames are presented by native code straight into this TextureView's buffer as soon as the Compositor finishes them,
-// so drawing a page involves no Java code, no Bitmap and no per-frame texture upload.
-class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
+// Frames are presented by native code as soon as the Compositor finishes them, so drawing a page involves no Java code
+// and no Bitmap. One that the GPU painted is handed to the system's compositor as it is, in a layer over this SurfaceView,
+// and any other is copied into the SurfaceView's own buffer.
+class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     val impl = WebViewImplementation(this)
     var client: WebViewClient? = null
     private var zoomLevel = 1f
@@ -117,9 +119,9 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         isFocusableInTouchMode = true
         // The framework would otherwise grey out the whole page while it has focus.
         defaultFocusHighlightEnabled = false
-        isOpaque = true
         importantForAutofill = IMPORTANT_FOR_AUTOFILL_YES
-        surfaceTextureListener = this
+        holder.setFormat(PixelFormat.RGBA_8888)
+        holder.addCallback(this)
     }
 
     fun initialize(isPrivate: Boolean, existingViewId: Long = -1) {
@@ -136,27 +138,24 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         impl.dispose()
     }
 
-    // --- SurfaceTextureListener: the buffer native code presents into. It goes away while the view is detached
+    // --- SurfaceHolder.Callback: the window native code presents into. It goes away while the view is detached
     // (e.g. its tab is in the background) and comes back when it's shown again. ---
 
-    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-        val newSurface = Surface(texture)
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val newSurface = holder.surface
         surface = newSurface
         if (impl.isInitialized)
             impl.setSurface(newSurface)
     }
 
-    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
-    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // NB: Native code stops using the window before this returns, as the SurfaceView requires.
         if (impl.isInitialized)
             impl.setSurface(null)
-        surface?.release()
         surface = null
-        return true
     }
-
-    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
 
     fun loadURL(url: String) = impl.loadURL(url)
 
@@ -195,10 +194,7 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         if (!impl.isInitialized || pageWidth <= 0 || pageHeight <= 0)
             return null
         val thumbnailHeight = (pageHeight * maxWidth.toFloat() / pageWidth).roundToInt().coerceAtLeast(1)
-        // On screen, the GPU scales the texture down for us.
-        if (isAvailable && !isShowingPinchPreview)
-            getBitmap(maxWidth, thumbnailHeight)?.let { return it }
-        // A tab that was never shown has no texture: copy its last frame out of native code instead.
+        // NB: The frame on screen may be in a layer of the system's compositor, which only native code can read.
         val full = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
         impl.drawIntoBitmap(full)
         val scaled = Bitmap.createScaledBitmap(full, maxWidth, thumbnailHeight, true)
@@ -592,8 +588,6 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
             impl.pinch(detector.focusX, detector.focusY, 0f, false)
         }
     })
-
-    private val isShowingPinchPreview get() = false
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!impl.isInitialized)

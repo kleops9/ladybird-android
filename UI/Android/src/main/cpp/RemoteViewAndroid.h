@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "SurfaceControlPresenter.h"
 #include "SurfacePresenter.h"
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
@@ -148,7 +149,9 @@ public:
 
 private:
     void present();
-    void release_backing_store(i32 bitmap_id);
+    // Gives the backing store back to the Compositor to paint into, once the system's compositor no longer reads it.
+    void release_backing_store_once_not_shown(u64 page_id, i32 bitmap_id);
+    void did_stop_showing(SurfaceControlPresenter::BufferID);
     void call_java(jmethodID, ...) const;
     void call_java_with_string(jmethodID, StringView) const;
     void call_java_with_autofill_form(WebView::AutofillFormOfSite const&, bool is_submitted) const;
@@ -169,6 +172,10 @@ private:
     bool m_input_method_enabled { false };
     Utf16String m_input_method_type;
     u64 m_next_input_id { 1 };
+
+    // Frames the GPU painted are shown in their backing stores themselves. The others are copied into the window.
+    SurfaceControlPresenter m_surface_control_presenter;
+    Vector<SurfaceControlPresenter::BufferID> m_backing_stores_to_release_once_not_shown;
 };
 
 }

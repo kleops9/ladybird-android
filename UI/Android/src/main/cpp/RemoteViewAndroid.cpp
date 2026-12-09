@@ -6,6 +6,7 @@
 
 #include "RemoteViewAndroid.h"
 #include "HubConnection.h"
+#include "HardwareBufferReader.h"
 #include "JNIHelpers.h"
 #include <AK/HashMap.h>
 #include <LibCore/Resource.h>
@@ -15,6 +16,8 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/URL.h>
 #include <android/native_window.h>
+#include <string.h>
+#include <sys/system_properties.h>
 #include <stdarg.h>
 
 namespace Ladybird {
@@ -145,10 +148,22 @@ void RemoteViewAndroid::set_websites_prefer_dark(bool prefer_dark)
     }
 }
 
+// NB: Setting debug.ladybird.frames to "copied" has every frame copied into the window, to compare the two.
+static bool presents_hardware_buffers()
+{
+    static bool const presents = [] {
+        char value[PROP_VALUE_MAX] {};
+        __system_property_get("debug.ladybird.frames", value);
+        return StringView { value, strlen(value) } != "copied"sv;
+    }();
+    return presents;
+}
+
 RemoteViewAndroid::RemoteViewAndroid(jobject java_instance, WebView::IsPrivate is_private, Optional<u64> existing_view_id, double device_pixel_ratio, double refresh_rate)
     : m_java_instance(java_instance)
     , m_is_private(is_private)
     , m_device_pixel_ratio(device_pixel_ratio)
+    , m_surface_control_presenter([this](auto buffer) { did_stop_showing(buffer); })
 {
     auto& hub = HubConnection::the();
     if (existing_view_id.has_value()) {
@@ -172,8 +187,9 @@ RemoteViewAndroid::RemoteViewAndroid(jobject java_instance, WebView::IsPrivate i
     }
     s_views.set(m_view_id, this);
 
-    // The frames are copied out of shared memory into the tab's Surface, so the Compositor shares them there.
-    hub.async_view_set_presents_from_cpu_memory(m_view_id, true);
+    // Frames that the GPU paints are shown in the GPU's memory, as the Compositor shares them. Others are copied out of
+    // shared memory into the tab's Surface.
+    hub.async_view_set_presents_from_cpu_memory(m_view_id, !presents_hardware_buffers());
     hub.async_view_set_current_tab_of_window(m_view_id, true);
 }
 
@@ -381,6 +397,7 @@ void RemoteViewAndroid::autofill(Web::HTML::CrossProcessId document_id, Vector<W
 void RemoteViewAndroid::set_surface(ANativeWindow* window)
 {
     m_presenter.set_window(window);
+    m_surface_control_presenter.set_window(window);
     if (m_window)
         ANativeWindow_release(m_window);
     m_window = window;
@@ -489,12 +506,24 @@ void RemoteViewAndroid::key_event(Web::KeyEvent::Type type, Web::UIEvents::KeyCo
 
 // Frames
 
-void RemoteViewAndroid::release_backing_store(i32 bitmap_id)
+void RemoteViewAndroid::release_backing_store_once_not_shown(u64 page_id, i32 bitmap_id)
 {
-    if (bitmap_id < 0 || !m_backing_stores_page_id.has_value())
+    if (bitmap_id < 0)
+        return;
+    if (m_surface_control_presenter.may_read({ page_id, bitmap_id })) {
+        m_backing_stores_to_release_once_not_shown.append({ page_id, bitmap_id });
+        return;
+    }
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_release_backing_store(page_id, bitmap_id);
+}
+
+void RemoteViewAndroid::did_stop_showing(SurfaceControlPresenter::BufferID buffer)
+{
+    if (!m_backing_stores_to_release_once_not_shown.remove_first_matching([&](auto const& candidate) { return candidate == buffer; }))
         return;
     if (auto* hub = HubConnection::the_if_connected())
-        hub->async_release_backing_store(*m_backing_stores_page_id, bitmap_id);
+        hub->async_release_backing_store(buffer.page_id, buffer.bitmap_id);
 }
 
 void RemoteViewAndroid::did_install_backing_stores(u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
@@ -522,13 +551,11 @@ void RemoteViewAndroid::did_retire_backing_stores(Vector<i32> bitmap_ids)
 
 void RemoteViewAndroid::did_present_backing_store(u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
 {
-    // Nothing here reads the backing store this frame replaced, so the Compositor may paint into it again right away. The
-    // frame itself goes into the Surface once the Hub accepts it.
+    // A frame that was copied out of the backing store this frame replaced is no longer read, so the Compositor may paint
+    // into it again right away. One that the system's compositor shows goes back once it is done with it. The frame
+    // itself is shown once the Hub accepts it.
     auto result = m_backing_stores.present(bitmap_id, size, device_pixel_ratio);
-    if (result.bitmap_id_to_release >= 0) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_release_backing_store(page_id, result.bitmap_id_to_release);
-    }
+    release_backing_store_once_not_shown(page_id, result.bitmap_id_to_release);
 }
 
 void RemoteViewAndroid::did_accept_presented_backing_store()
@@ -545,6 +572,24 @@ bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_p
     if (frame.has_value() && frame->shared_image_buffer) {
         bitmap = frame->shared_image_buffer->bitmap_if_present();
         frame_size = frame->size;
+        // A frame that the GPU painted is only in the GPU's memory, so the GPU copies it, and the rest is filled in here.
+        if (auto const* hardware_buffer = frame->shared_image_buffer->android_hardware_buffer()) {
+            auto rows = min(height, min(frame_size.height(), hardware_buffer->size().height()));
+            auto columns = min(width, min(frame_size.width(), hardware_buffer->size().width()));
+            if (!read_hardware_buffer(hardware_buffer->buffer(), { columns, rows }, destination, destination_pitch))
+                rows = columns = 0;
+            for (int y = 0; y < height; ++y) {
+                auto* out = reinterpret_cast<u32*>(destination + y * destination_pitch);
+                int x = 0;
+                if (y < rows) {
+                    for (; x < columns; ++x)
+                        out[x] |= 0xFF000000u;
+                }
+                for (; x < width; ++x)
+                    out[x] = 0xFFFFFFFFu;
+            }
+            return rows > 0;
+        }
     }
 
     int rows = 0;
@@ -578,11 +623,24 @@ bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_p
     return bitmap != nullptr;
 }
 
-// Copies the frame on display out of its backing store, for the presenter to put into the tab's window.
+// Shows the frame on display in its backing store, if the GPU painted it, or else copies it out of the backing store for
+// the presenter to put into the tab's window.
 void RemoteViewAndroid::present()
 {
     if (!m_window || m_presentation_paused || m_viewport_size.is_empty())
         return;
+    auto frame = m_backing_stores.displayed_frame();
+    if (frame.has_value() && frame->shared_image_buffer) {
+        if (auto const* hardware_buffer = frame->shared_image_buffer->android_hardware_buffer()) {
+            auto visible_size = Gfx::IntSize {
+                min(min(frame->size.width(), hardware_buffer->size().width()), m_viewport_size.width()),
+                min(min(frame->size.height(), hardware_buffer->size().height()), m_viewport_size.height()),
+            };
+            m_surface_control_presenter.show({ m_backing_stores_page_id.value_or(0), frame->bitmap_id.value_or(-1) }, hardware_buffer->buffer(), visible_size);
+            return;
+        }
+    }
+    m_surface_control_presenter.hide();
     auto* pixels = m_presenter.begin_frame(m_viewport_size);
     copy_frame_to_rgba(reinterpret_cast<u8*>(pixels), m_viewport_size.width() * sizeof(u32), m_viewport_size.width(), m_viewport_size.height());
     m_presenter.submit_frame();

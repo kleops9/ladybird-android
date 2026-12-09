@@ -7,6 +7,10 @@ made.
 
 ## Unreleased
 
+### Changed
+- On phones that paint pages on the GPU, frames go to the screen as the GPU painted them, without being copied, and
+  scrolling keeps up with the display: most frames come at its full refresh rate, where it was half of that before.
+
 ### Fixed
 - Phones with a Mali GPU, such as Samsung's Galaxy A and Exynos models, now paint pages on the GPU. A message that the
   GPU's driver prints when it starts kept Ladybird from recognizing the GPU, so pages were painted on the CPU.

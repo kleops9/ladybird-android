@@ -363,9 +363,12 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             requestFocus()
             sendClick(e, WebViewImplementation.BUTTON_PRIMARY)
-            // Tapping an input that already has focus doesn't send a focus change, so bring the keyboard back here.
-            if (isFocusedEditable)
+            // Tapping an input that already has focus doesn't send a focus change, so bring the keyboard back here. The
+            // tap moves the caret, or focuses another field of the same type, which sends no focus change either.
+            if (isFocusedEditable) {
+                resetInputMethod()
                 context.getSystemService(InputMethodManager::class.java).showSoftInput(this@WebView, 0)
+            }
             return true
         }
 
@@ -403,10 +406,18 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
         }
     })
 
+    /** The page moved the caret or the selection: the word that the keyboard was composing no longer applies. */
+    private fun resetInputMethod() {
+        if (isFocusedEditable)
+            context.getSystemService(InputMethodManager::class.java).restartInput(this)
+    }
+
     // --- Selecting text ---
     //
     // A long press on the text of a page selects its word, as a double click does, and moving the finger before it
     // lifts selects more, as dragging the mouse does. Once it lifts, a toolbar offers to copy, share or look up the text.
+    // In a text field, the toolbar offers to cut, copy, paste or select all of it instead, as Android's own text fields
+    // do, and the keyboard stays.
 
     private class Press(val x: Float, val y: Float, val rawX: Float, val rawY: Float)
 
@@ -416,16 +427,19 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
     private var selectionDragging = false
     private var selectionToolbar: ActionMode? = null
     private var selectionRequest = 0L
+    /** Set when the selection is in a text field. */
+    private var selectionEditable = false
     /** Where the selection was started and ended, which the toolbar keeps clear of. */
     private var selectionStartX = 0f
     private var selectionStartY = 0f
     private var selectionEndX = 0f
     private var selectionEndY = 0f
 
-    /** Starts selecting at the long press, if the finger was just pressed long on the page. */
-    fun startTextSelection(): Boolean {
+    /** Starts selecting at the long press, if the finger was just pressed long on the page or on a text field. */
+    fun startTextSelection(editable: Boolean): Boolean {
         val press = longPress ?: return false
         longPress = null
+        selectionEditable = editable
         selectionStartX = press.x
         selectionStartY = press.y
         impl.mouseEvent(WebViewImplementation.MOUSE_SELECT_DOWN, press.x, press.y, press.rawX, press.rawY, WebViewImplementation.BUTTON_PRIMARY)
@@ -457,15 +471,32 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
     private fun requestSelectedText(x: Float, y: Float) {
         selectionEndX = x
         selectionEndY = y
+        if (selectionEditable)
+            resetInputMethod()
         impl.requestSelectedText(++selectionRequest)
     }
 
     fun onSelectedText(requestId: Long, text: String?) {
-        if (requestId != selectionRequest || text.isNullOrBlank() || fingerDown)
+        if (requestId != selectionRequest || fingerDown)
+            return
+        // A text field offers to paste into it even with nothing selected.
+        val editable = selectionEditable
+        if (text.isNullOrBlank() && !editable)
             return
         selectionToolbar?.finish()
         selectionToolbar = startActionMode(object : ActionMode.Callback2() {
             override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                if (editable) {
+                    if (!text.isNullOrEmpty()) {
+                        menu.add(Menu.NONE, android.R.id.cut, 0, android.R.string.cut)
+                        menu.add(Menu.NONE, android.R.id.copy, 1, android.R.string.copy)
+                    }
+                    menu.add(Menu.NONE, android.R.id.paste, 2, android.R.string.paste)
+                    menu.add(Menu.NONE, android.R.id.selectAll, 3, android.R.string.selectAll)
+                    if (autofill.canRequest)
+                        menu.add(Menu.NONE, android.R.id.autofill, 4, android.R.string.autofill)
+                    return true
+                }
                 menu.add(Menu.NONE, android.R.id.copy, 0, android.R.string.copy)
                 menu.add(Menu.NONE, SELECTION_SHARE, 1, R.string.share_selection)
                 menu.add(Menu.NONE, SELECTION_SEARCH, 2, R.string.web_search)
@@ -478,18 +509,32 @@ class WebView(context: Context) : TextureView(context), TextureView.SurfaceTextu
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
                 when (item.itemId) {
                     android.R.id.copy -> context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
+                    android.R.id.cut -> {
+                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
+                        // Backspace deletes the selection, as a cut does, and the page sees the edit as typing.
+                        sendKey(KEY_BACKSPACE, 0)
+                        resetInputMethod()
+                    }
+                    android.R.id.paste -> {
+                        impl.paste()
+                        resetInputMethod()
+                    }
+                    android.R.id.autofill -> post { autofill.request() }
                     SELECTION_SHARE -> {
                         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
                         context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
-                    SELECTION_SEARCH -> client?.onSearchText(text)
+                    SELECTION_SEARCH -> text?.let { client?.onSearchText(it) }
                     android.R.id.selectAll -> {
                         mode.finish()
                         impl.selectAll()
-                        // The whole page is selected, so the toolbar stays at the top.
-                        selectionStartX = width / 2f
-                        selectionStartY = 0f
-                        requestSelectedText(width / 2f, 0f)
+                        // The whole page is selected, so the toolbar stays at the top. In a text field, it stays where
+                        // it was.
+                        if (!editable) {
+                            selectionStartX = width / 2f
+                            selectionStartY = 0f
+                        }
+                        requestSelectedText(if (editable) selectionEndX else width / 2f, if (editable) selectionEndY else 0f)
                         return true
                     }
                     else -> return false

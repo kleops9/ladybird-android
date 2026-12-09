@@ -250,8 +250,9 @@ class WebViewImplementation(private val view: WebView) {
     }
 
     fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) {
-        // A long press on the text of a page selects it, rather than opening a menu.
-        if (kind == CONTEXT_MENU_PAGE && view.startTextSelection())
+        // A long press on the text of a page or of a text field selects it, rather than opening a menu: a toolbar offers
+        // what can be done with the selection once the finger lifts, as in Android's own text fields.
+        if ((kind == CONTEXT_MENU_PAGE || kind == CONTEXT_MENU_EDITABLE) && view.startTextSelection(editable = kind == CONTEXT_MENU_EDITABLE))
             return
         view.client?.onContextMenu(kind, url, x, y, hasImage)
     }

@@ -72,6 +72,7 @@
 #include <LibWeb/DOM/UserSelect.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/DOMURL/DOMURL.h>
+#include <LibWeb/Editing/EditCommand.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/FileAPI/FileList.h>
@@ -3433,6 +3434,26 @@ public:
         VERIFY_NOT_REACHED();
     }
 
+    static void editing_insert_data(Node* node, size_t offset, u16 const* data, size_t length)
+    {
+        MUST(Editing::insert_data(as<CharacterData>(*node), offset, Utf16View { reinterpret_cast<char16_t const*>(data), length }));
+    }
+
+    static void editing_delete_data(Node* node, size_t offset, size_t count)
+    {
+        MUST(Editing::delete_data(as<CharacterData>(*node), offset, count));
+    }
+
+    static void editing_remove_node(Node* node)
+    {
+        Editing::remove_node(*node);
+    }
+
+    static AbstractRange* create_range(Node* start_node, u32 start_offset, Node* end_node, u32 end_offset)
+    {
+        return Range::create(*start_node, start_offset, *end_node, end_offset).ptr();
+    }
+
     static void* cached_text_segmenter(Node* text, RustFFI::TextSegmenterGranularity granularity)
     {
         auto& character_data = as<CharacterData>(*text);
@@ -4035,15 +4056,25 @@ public:
         return as<Document>(*document).style_computer().node_for_style_node(CSS::StyleNodeID { style_node }).ptr();
     }
 
-    static bool unstyled_element_is_block_node(Node* element)
+    static RustFFI::ResolvedDisplay resolved_display(Node* element)
     {
-        return Editing::is_block_node(*element);
+        auto display = Editing::resolved_display(*element);
+        if (!display.has_value())
+            return {};
+        return {
+            .has_value = true,
+            .is_none = display->is_none(),
+            .is_inline_outside = display->is_inline_outside(),
+            .is_flow_inside = display->is_flow_inside(),
+            .is_flow_root_inside = display->is_flow_root_inside(),
+            .is_table_inside = display->is_table_inside(),
+        };
     }
 
-    static bool unstyled_element_preserves_newlines(Node* element)
+    static u16 resolved_keyword(Node* element, u16 property)
     {
-        auto white_space = Editing::resolved_keyword(*element, CSS::PropertyID::WhiteSpaceCollapse);
-        return white_space.has_value() && first_is_one_of(*white_space, CSS::Keyword::Preserve, CSS::Keyword::PreserveBreaks, CSS::Keyword::BreakSpaces);
+        auto keyword = Editing::resolved_keyword(*element, static_cast<CSS::PropertyID>(property));
+        return keyword.has_value() ? to_underlying(*keyword) : NumericLimits<u16>::max();
     }
 
     static void fire_an_untrusted_synthetic_click_event(Node* element)
@@ -4824,6 +4855,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .live_range_boundary_points_set = RustDOMHooks::live_range_boundary_points_set,
     .range_boundary_points_set = RustRangeHooks::range_boundary_points_set,
     .range_collapsed = RustRangeHooks::range_collapsed,
+    .create_range = RustDOMHooks::create_range,
     .collection_filter_matches = RustDOMHooks::collection_filter_matches,
     .collection_named_item = RustDOMHooks::collection_named_item,
     .ensure_rare_data = RustDOMHooks::ensure_rare_data,
@@ -4915,8 +4947,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .fire_cancel_event = RustDOMHooks::fire_cancel_event,
         .update_layout_for_caret_navigation = RustDOMHooks::update_layout_for_caret_navigation,
         .node_for_style_node = RustDOMHooks::node_for_style_node,
-        .unstyled_element_is_block_node = RustDOMHooks::unstyled_element_is_block_node,
-        .unstyled_element_preserves_newlines = RustDOMHooks::unstyled_element_preserves_newlines,
+        .resolved_display = RustDOMHooks::resolved_display,
+        .resolved_keyword = RustDOMHooks::resolved_keyword,
         .fire_an_untrusted_synthetic_click_event = RustDOMHooks::fire_an_untrusted_synthetic_click_event,
         .focus_step = RustDOMHooks::focus_step,
         .focus_action = RustDOMHooks::focus_action,
@@ -4951,6 +4983,11 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .accessible_name_elements = RustDOMHooks::accessible_name_elements,
         .directionality_step = RustDOMHooks::directionality_step,
         .cached_text_segmenter = RustDOMHooks::cached_text_segmenter,
+    },
+    .editing = {
+        .insert_data = RustDOMHooks::editing_insert_data,
+        .delete_data = RustDOMHooks::editing_delete_data,
+        .remove_node = RustDOMHooks::editing_remove_node,
     },
 };
 

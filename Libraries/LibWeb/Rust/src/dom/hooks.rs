@@ -371,6 +371,13 @@ pub struct DomHooks {
     pub range_boundary_points_set: unsafe extern "C" fn(range: NonNull<RangeCell>),
     /// See [`range_collapsed`].
     pub range_collapsed: unsafe extern "C" fn(range: NonNull<RangeCell>),
+    /// See [`create_range`].
+    pub create_range: unsafe extern "C" fn(
+        start_node: RawNodeRef,
+        start_offset: u32,
+        end_node: RawNodeRef,
+        end_offset: u32,
+    ) -> NonNull<RangeCell>,
     /// See [`collection_filter_matches`].
     pub collection_filter_matches: unsafe extern "C" fn(collection: &CollectionCell, node: RawNodeRef) -> bool,
     /// See [`collection_named_item`].
@@ -455,6 +462,20 @@ pub struct DomHooks {
     pub box_kind: unsafe extern "C" fn(element: RawNodeRef) -> u8,
     /// See [`ElementStepHooks`].
     pub element_steps: ElementStepHooks,
+    /// See [`EditingHooks`].
+    pub editing: EditingHooks,
+}
+
+/// The callbacks through which the editing algorithms change the tree, through the steps of Editing::EditCommand,
+/// which record each change in the editing history of the document, so that undoing the command reverts it.
+#[repr(C)]
+pub struct EditingHooks {
+    /// See [`editing_insert_data`].
+    pub insert_data: unsafe extern "C" fn(node: RawNodeRef, offset: usize, data: *const u16, length: usize),
+    /// See [`editing_delete_data`].
+    pub delete_data: unsafe extern "C" fn(node: RawNodeRef, offset: usize, count: usize),
+    /// See [`editing_remove_node`].
+    pub remove_node: unsafe extern "C" fn(node: RawNodeRef),
 }
 
 /// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
@@ -631,10 +652,10 @@ pub struct ElementStepHooks {
     pub update_layout_for_caret_navigation: unsafe extern "C" fn(node: RawNodeRef),
     /// See [`node_for_style_node`].
     pub node_for_style_node: unsafe extern "C" fn(document: RawNodeRef, style_node: u32) -> RawNullableNodeRef,
-    /// See [`unstyled_element_is_block_node`].
-    pub unstyled_element_is_block_node: unsafe extern "C" fn(element: RawNodeRef) -> bool,
-    /// See [`unstyled_element_preserves_newlines`].
-    pub unstyled_element_preserves_newlines: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`resolved_display`].
+    pub resolved_display: unsafe extern "C" fn(element: RawNodeRef) -> ResolvedDisplay,
+    /// See [`resolved_keyword`].
+    pub resolved_keyword: unsafe extern "C" fn(element: RawNodeRef, property: u16) -> u16,
     /// See [`fire_an_untrusted_synthetic_click_event`].
     pub fire_an_untrusted_synthetic_click_event: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`focus_step`].
@@ -1619,25 +1640,37 @@ pub(crate) fn node_for_style_node(
     unsafe { (hooks(main_thread).element_steps.node_for_style_node)(document, style_node) }.into()
 }
 
-/// Whether `element`, which has no computed style installed, is a block node, as the resolved value of its 'display'
-/// that the editing algorithms resolve on demand says.
-/// https://w3c.github.io/editing/docs/execCommand/#block-node
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn unstyled_element_is_block_node(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.unstyled_element_is_block_node)(element) }
+/// What the editing algorithms ask of the resolved value of the 'display' of an element, which C++ resolves as
+/// getComputedStyle() would, or none where it has none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedDisplay {
+    pub has_value: bool,
+    pub is_none: bool,
+    pub is_inline_outside: bool,
+    pub is_flow_inside: bool,
+    pub is_flow_root_inside: bool,
+    pub is_table_inside: bool,
 }
 
-/// Whether `element`, which has no computed style installed, preserves newlines, as the resolved value of its
-/// 'white-space-collapse' that the editing algorithms resolve on demand says.
+/// The resolved value of the 'display' of `element`, as the editing algorithms read it.
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn unstyled_element_preserves_newlines(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn resolved_display(main_thread: &mut MainThread<'_>, element: NodeRef) -> ResolvedDisplay {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.unstyled_element_preserves_newlines)(element) }
+    unsafe { (hooks(main_thread).element_steps.resolved_display)(element) }
+}
+
+/// The keyword that is the resolved value of the property numbered `property` of `element`, as the editing algorithms
+/// read it, or none where that value is no keyword.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn resolved_keyword(main_thread: &mut MainThread<'_>, element: NodeRef, property: u16) -> Option<u16> {
+    // SAFETY: The callback is called on the main thread with a live element.
+    let keyword = unsafe { (hooks(main_thread).element_steps.resolved_keyword)(element, property) };
+    (keyword != u16::MAX).then_some(keyword)
 }
 
 /// Fires a synthetic pointer event named click at `element`, with the not trusted flag set.
@@ -3757,6 +3790,22 @@ pub(crate) fn range_collapsed(main_thread: &mut MainThread<'_>, range: NonNull<R
     unsafe { (hooks(main_thread).range_collapsed)(range) }
 }
 
+/// A new live range whose start is (`start_node`, `start_offset`) and whose end is (`end_node`, `end_offset`), which
+/// C++ allocates.
+///
+/// Allocates from the heap. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn create_range(
+    main_thread: &mut MainThread<'_>,
+    start_node: NodeRef,
+    start_offset: u32,
+    end_node: NodeRef,
+    end_offset: u32,
+) -> NonNull<RangeCell> {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).create_range)(start_node, start_offset, end_node, end_offset) }
+}
+
 /// Whether the filter that C++ keeps for `collection` matches `node`.
 ///
 /// Can allocate. Runs no script, and leaves the tree as it is.
@@ -4456,6 +4505,35 @@ pub enum DirectionalityStep {
 pub(crate) fn directionality_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: DirectionalityStep) -> u8 {
     // SAFETY: The callback is called on the main thread with a live node.
     unsafe { (hooks(main_thread).element_steps.directionality_step)(node, step) }
+}
+
+/// Inserts `data` at `offset` into the data of the CharacterData node `node`, as insertData() does, and records the
+/// change in the editing history. The offset must be at most the length of the node.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn editing_insert_data(main_thread: &mut MainThread<'_>, node: NodeRef, offset: usize, data: &[u16]) {
+    // SAFETY: The callback is called on the main thread with a live node, and C++ copies the data during the call.
+    unsafe { (hooks(main_thread).editing.insert_data)(node, offset, data.as_ptr(), data.len()) }
+}
+
+/// Deletes `count` code units at `offset` from the data of the CharacterData node `node`, as deleteData() does, and
+/// records the change in the editing history. The offset must be at most the length of the node.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn editing_delete_data(main_thread: &mut MainThread<'_>, node: NodeRef, offset: usize, count: usize) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.delete_data)(node, offset, count) }
+}
+
+/// Removes `node`, which must have a parent, from its parent, and records the change in the editing history.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn editing_remove_node(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.remove_node)(node) }
 }
 
 /// The units into which a text node's cached segmenter splits its data.

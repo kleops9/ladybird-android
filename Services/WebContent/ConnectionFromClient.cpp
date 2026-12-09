@@ -3397,6 +3397,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     // Blocking there re-enters the run loop and can deadlock input-method server <-> UI <-> WebContent message flow.
     Optional<Web::DevicePixelRect> caret_rect;
     bool is_enabled = false;
+    bool is_sensitive = false;
     i32 cursor_position = 0;
     i32 anchor_position = 0;
     Utf16String text_before_cursor;
@@ -3412,7 +3413,8 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             // A control takes typed text whether or not the selection APIs apply to it: they don't to an email or a
             // number input, which a platform without a hardware keyboard has to show its keyboard for all the same.
             auto const& html_element = text_control->text_control_to_html_element();
-            if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element)) {
+            auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
+            if (input_element) {
                 using enum Web::HTML::HTMLInputElement::TypeAttributeState;
                 input_type = input_element->type().to_utf16_string();
                 is_enabled = input_element->is_mutable() && first_is_one_of(input_element->type_state(), Text, Search, Telephone, URL, Email, Password, Number);
@@ -3420,7 +3422,11 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
                 is_enabled = text_area_element->is_mutable();
             }
 
-            if (text_control->selection_applies()) {
+            if (input_element && input_element->type_state() == Web::HTML::HTMLInputElement::TypeAttributeState::Password) {
+                // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
+                //     works without surrounding text.
+                is_sensitive = true;
+            } else if (text_control->selection_applies()) {
                 auto value = text_control->relevant_value();
                 auto selection_start = text_control->selection_start();
                 auto selection_end = text_control->selection_end();
@@ -3471,7 +3477,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
         }
     }
 
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), move(input_type));
+    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), move(input_type));
     update_autofill_form(page_id);
 }
 

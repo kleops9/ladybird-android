@@ -2526,15 +2526,16 @@ void PageClient::page_did_complete_paste_action()
     client().update_input_method_state(m_id);
 }
 
-void PageClient::page_did_change_focused_area()
+void PageClient::page_did_change_input_method_context()
 {
-    // Input events report the state when they're handled; focus that moves without one, such as autofocus or a
-    // script's focus(), is reported once the task that moved it is done, however often it moved.
-    if (m_input_method_state_update_pending)
+    // NB: This runs during focus changes and DOM mutation, where computing the caret rect could force a layout. Push the
+    //     state from a coalesced deferred task instead, once however often it changed. Input events report the state
+    //     when they're handled; this covers focus that moves without one, such as autofocus or a script's focus().
+    if (m_has_pending_input_method_state_update)
         return;
-    m_input_method_state_update_pending = true;
+    m_has_pending_input_method_state_update = true;
     Web::Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& page_client) {
-        page_client->m_input_method_state_update_pending = false;
+        page_client->m_has_pending_input_method_state_update = false;
         if (!page_client->m_is_closed)
             page_client->client().update_input_method_state(page_client->m_id);
     }));

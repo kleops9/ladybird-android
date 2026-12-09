@@ -4552,7 +4552,7 @@ void Document::set_focused_area(GC::Ptr<Node> node, InvalidateFocusPseudoClasses
 
     // Focus that a script or autofocus moves needs the platform's keyboard as much as focus that a click moves.
     if (navigable())
-        page().client().page_did_change_focused_area();
+        page().client().page_did_change_input_method_context();
 }
 
 void Document::note_keyboard_interaction()

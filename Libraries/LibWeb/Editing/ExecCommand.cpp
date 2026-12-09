@@ -348,7 +348,7 @@ WebIDL::ExceptionOr<bool> Document::exec_command_internal(Utf16FlyString const& 
                              : value.contains(u"Apple-interchange-newline"sv));
     GC::Root<DOM::Node> paste_start_block;
     if (paste_started_in_text_node)
-        paste_start_block = Editing::block_node_of_node(*range_before_command->start_container());
+        paste_start_block = DOM::RustFFI::rust_editing_block_node_of_node(&*range_before_command->start_container());
 
     // INTEROP: Deleting out of the first or last ordinary paragraph is a no-op, including when the DOM caret
     //          lies in collapsed whitespace. Do this before canonicalization so neither the DOM nor the selection
@@ -356,13 +356,13 @@ WebIDL::ExceptionOr<bool> Document::exec_command_internal(Utf16FlyString const& 
     if (affected_editing_host && range_before_command && range_before_command->collapsed()
         && command_definition.command.is_one_of(Editing::CommandNames::delete_, Editing::CommandNames::forwardDelete)) {
         auto position = Editing::VisiblePosition::create(*this, range_before_command->start());
-        auto block = Editing::block_node_of_node(*range_before_command->start_container());
-        if (block && block->parent() == affected_editing_host.ptr() && Editing::is_non_list_single_line_container(*block)) {
+        GC::Ptr<DOM::Node> block = DOM::RustFFI::rust_editing_block_node_of_node(&*range_before_command->start_container());
+        if (block && block->parent() == affected_editing_host.ptr() && DOM::RustFFI::rust_editing_is_non_list_single_line_container(&*block)) {
             auto* previous = block->previous_sibling();
-            while (previous && (Editing::is_invisible_node(*previous) || Editing::is_whitespace_node(*previous)))
+            while (previous && (DOM::RustFFI::rust_editing_is_invisible_node(&*previous) || DOM::RustFFI::rust_editing_is_whitespace_node(&*previous)))
                 previous = previous->previous_sibling();
             auto* next = block->next_sibling();
-            while (next && (Editing::is_invisible_node(*next) || Editing::is_whitespace_node(*next)))
+            while (next && (DOM::RustFFI::rust_editing_is_invisible_node(&*next) || DOM::RustFFI::rust_editing_is_whitespace_node(&*next)))
                 next = next->next_sibling();
             if (command_definition.command == Editing::CommandNames::delete_ && !previous
                 && position.is_start_of_containing_block())
@@ -441,9 +441,9 @@ WebIDL::ExceptionOr<bool> Document::exec_command_internal(Utf16FlyString const& 
         if (auto range = Editing::active_range(*this)) {
             // INTEROP: A trailing break remains the list item's line terminator after a block fragment is merged into
             //          that item. Blink removes paragraph placeholders here, but preserves list-item terminators.
-            if (auto block = Editing::block_node_of_node(*range->start_container()); block && block.ptr() == paste_start_block.ptr()
+            if (GC::Ptr<DOM::Node> block = DOM::RustFFI::rust_editing_block_node_of_node(&*range->start_container()); block && block.ptr() == paste_start_block.ptr()
                 && !is<HTML::HTMLLIElement>(*block))
-                Editing::remove_extraneous_line_breaks_at_the_end_of_node(*block);
+                DOM::RustFFI::rust_editing_remove_extraneous_line_breaks(&*block, DOM::RustFFI::ExtraneousLineBreaks::AtTheEndOf);
         }
     }
 
@@ -670,10 +670,7 @@ WebIDL::ExceptionOr<bool> Document::query_command_indeterm(Utf16FlyString const&
             auto range = Editing::active_range(*this);
             bool has_at_least_one_match = false;
             bool has_at_least_one_mismatch = false;
-            Editing::for_each_node_effectively_contained_in_range(range, [&](GC::Ref<Node> descendant) {
-                if (!Editing::is_formattable_node(descendant))
-                    return TraversalDecision::Continue;
-
+            Editing::for_each_node_effectively_contained_in_range(range, DOM::RustFFI::EffectivelyContainedFilter::Formattable, [&](GC::Ref<DOM::Node> descendant) {
                 auto node_value = Editing::effective_command_value(descendant, command_definition.command);
                 if (!node_value.has_value())
                     return TraversalDecision::Continue;
@@ -723,9 +720,8 @@ WebIDL::ExceptionOr<bool> Document::query_command_state(Utf16FlyString const& co
             return false;
 
         GC::RootVector<GC::Ref<Node>> formattable_nodes;
-        Editing::for_each_node_effectively_contained_in_range(range, [&](GC::Ref<Node> descendant) {
-            if (Editing::is_formattable_node(descendant))
-                formattable_nodes.append(descendant);
+        Editing::for_each_node_effectively_contained_in_range(range, DOM::RustFFI::EffectivelyContainedFilter::Formattable, [&](GC::Ref<Node> descendant) {
+            formattable_nodes.append(descendant);
             return TraversalDecision::Continue;
         });
         if (formattable_nodes.is_empty())
@@ -781,8 +777,7 @@ WebIDL::ExceptionOr<Utf16String> Document::query_command_value(Utf16FlyString co
         // NB: The sizes are taken where the active range starts, as the effective command value is read there.
         auto range = Editing::active_range(*this);
         auto medium_font_size = range ? Editing::medium_font_size_at(*range->start_container()) : CSS::StyleComputer::default_user_font_size();
-        auto pixel_size = Editing::font_size_to_pixel_size(value_override.release_value(), medium_font_size);
-        return Editing::legacy_font_size(pixel_size.to_int(), medium_font_size);
+        return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_legacy_font_size(Utf16String::from_utf16(value_override.release_value()).into_raw(), medium_font_size.raw_value()));
     }
 
     // 3. If the value override for command is set, return it.

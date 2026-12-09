@@ -142,6 +142,11 @@
         <item name="tint">@color/icon_tint</item>
     </style>
 
+    <!-- The menu's row of icons: indigo on its tinted row. -->
+    <style name="MenuIconButton" parent="ToolbarIconButton">
+        <item name="tint">@color/menu_icon</item>
+    </style>
+
     <!-- A tab in a tab group's card in the tab switcher. -->
     <style name="TabGroupCell">
         <item name="android:layout_width">0dp</item>

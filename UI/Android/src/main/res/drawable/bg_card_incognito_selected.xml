@@ -1,5 +1,5 @@
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="@color/brand_indigo_900" />
+    <solid android:color="@color/incognito_toolbar" />
     <stroke android:width="2dp" android:color="@color/brand_violet_100" />
     <corners android:radius="12dp" />
 </shape>

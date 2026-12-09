@@ -48,7 +48,7 @@
                     android:layout_marginStart="8dp"
                     android:layout_marginEnd="2dp"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_omnibox"
+                    android:background="@drawable/bg_omnibox_chrome"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -70,7 +70,7 @@
                         android:layout_weight="1"
                         android:background="@null"
                         android:fontFamily="sans-serif"
-                        android:hint="@string/url_edit_default"
+                        android:hint="@string/url_edit_short"
                         android:imeOptions="actionGo|flagNoExtractUi"
                         android:importantForAutofill="no"
                         android:inputType="textUri"

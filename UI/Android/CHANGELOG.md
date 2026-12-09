@@ -7,6 +7,12 @@ made.
 
 ## Unreleased
 
+### Changed
+- A new look, closer to ladybird.org and with more colour: the toolbar is Ladybird's indigo with white icons, and the
+  new tab page opens with the site's indigo band, a search field, a light heading and the most visited sites as cards
+  with letters in the brand's colours. The menu is a plain card with a hairline border, as the site's are. In the dark
+  theme pages and menus are black and the toolbar a deeper indigo. Incognito tabs are charcoal, to stand apart.
+
 ### Fixed
 - The menu now scrolls when it's taller than the room below its button, as on a phone with a large font or display
   size. Before, its last items were cut off and couldn't be reached.

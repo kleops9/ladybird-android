@@ -5,13 +5,13 @@
     android:background="@drawable/bg_menu"
     android:elevation="8dp"
     android:orientation="vertical"
-    android:paddingTop="6dp"
-    android:paddingBottom="8dp">
+        android:paddingBottom="8dp">
 
     <LinearLayout
         android:id="@+id/menu_icon_row"
         android:layout_width="match_parent"
         android:layout_height="52dp"
+        android:background="@drawable/bg_menu_icon_row"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="4dp"
@@ -19,7 +19,7 @@
 
         <ImageButton
             android:id="@+id/menu_back"
-            style="@style/ToolbarIconButton"
+            style="@style/MenuIconButton"
             android:layout_width="0dp"
             android:layout_weight="1"
             android:contentDescription="@string/back"
@@ -27,7 +27,7 @@
 
         <ImageButton
             android:id="@+id/menu_forward"
-            style="@style/ToolbarIconButton"
+            style="@style/MenuIconButton"
             android:layout_width="0dp"
             android:layout_weight="1"
             android:contentDescription="@string/forward"
@@ -35,7 +35,7 @@
 
         <ImageButton
             android:id="@+id/menu_bookmark"
-            style="@style/ToolbarIconButton"
+            style="@style/MenuIconButton"
             android:layout_width="0dp"
             android:layout_weight="1"
             android:contentDescription="@string/bookmark"
@@ -43,7 +43,7 @@
 
         <ImageButton
             android:id="@+id/menu_info"
-            style="@style/ToolbarIconButton"
+            style="@style/MenuIconButton"
             android:layout_width="0dp"
             android:layout_weight="1"
             android:contentDescription="@string/page_info"
@@ -51,7 +51,7 @@
 
         <ImageButton
             android:id="@+id/menu_reload"
-            style="@style/ToolbarIconButton"
+            style="@style/MenuIconButton"
             android:layout_width="0dp"
             android:layout_weight="1"
             android:contentDescription="@string/reload"
@@ -62,7 +62,7 @@
         android:layout_width="match_parent"
         android:layout_height="1dp"
         android:layout_marginBottom="4dp"
-        android:background="@color/divider" />
+        android:background="@color/menu_divider" />
 
     <!-- The items scroll under the icon row when the screen is too short for all of them (see showMenu). Its
          weight lets it shrink to the height the popup is given. -->

@@ -1,11 +1,11 @@
-<!-- The ladybird.org brand band (used for incognito): indigo at 160°, with slate light from the top right. -->
+<!-- Incognito's band: charcoal, darker toward the bottom, with a little violet light from the top right. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item>
         <shape android:shape="rectangle">
             <gradient
                 android:angle="290"
-                android:endColor="@color/brand_indigo_900"
-                android:startColor="@color/brand_indigo" />
+                android:endColor="#FF141219"
+                android:startColor="@color/incognito_toolbar" />
         </shape>
     </item>
     <item>
@@ -13,9 +13,9 @@
             <gradient
                 android:centerX="1"
                 android:centerY="0"
-                android:endColor="#006D98CC"
+                android:endColor="#008A64E5"
                 android:gradientRadius="360dp"
-                android:startColor="#666D98CC"
+                android:startColor="#338A64E5"
                 android:type="radial" />
         </shape>
     </item>

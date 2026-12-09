@@ -29,23 +29,53 @@
     <color name="hero_glow">#248A64E5</color>
     <color name="accent_tint">#146A39DB</color>
 
-    <!-- Browser chrome, built from the tokens above -->
-    <color name="toolbar_bg">@color/page_bg</color>
+    <!-- Browser chrome: Ladybird's indigo around the page, with white icons and a violet loading bar and focus ring -->
+    <color name="toolbar_bg">@color/brand_indigo</color>
+    <color name="chrome_fg">#FFFFFFFF</color>
+    <color name="chrome_hint">@color/brand_violet_10</color>
+    <color name="chrome_omnibox">#2EFFFFFF</color>
+    <color name="chrome_omnibox_focused">#42FFFFFF</color>
+    <color name="chrome_focus_ring">@color/brand_violet_100</color>
+    <color name="chrome_progress">@color/brand_violet_100</color>
     <color name="omnibox_bg">@color/subtle_bg</color>
     <color name="icon_tint">@color/text_strong</color>
     <color name="divider">@color/border_light</color>
     <color name="switcher_bg">@color/subtle_bg</color>
     <color name="card_bg">@color/page_bg</color>
     <color name="card_selected">@color/accent</color>
-    <color name="menu_bg">@color/page_bg</color>
     <color name="tile_bg">@color/subtle_bg</color>
 
-    <!-- Incognito: the site's indigo brand band -->
-    <color name="incognito_toolbar">@color/brand_indigo_900</color>
-    <color name="incognito_omnibox">#FF2A1A66</color>
-    <color name="incognito_border">#FF3B2A85</color>
+    <!-- The menu: like ladybird.org's cards, a plain surface with a hairline border, and neutral icons -->
+    <color name="menu_bg">@color/page_bg</color>
+    <color name="menu_border">@color/border</color>
+    <color name="menu_icon_row">@color/subtle_bg</color>
+    <color name="menu_icon">@color/text_strong</color>
+    <color name="menu_divider">@color/border_light</color>
+
+    <!-- The new tab page: the site's brand band at the top, then the page with subtle cards for the tiles -->
+    <color name="ntp_hero_bottom">@color/brand_indigo_900</color>
+    <color name="ntp_hero_light">#4D6D98CC</color>
+    <color name="ntp_bg">@color/page_bg</color>
+    <color name="ntp_search">@color/page_bg</color>
+    <color name="ntp_search_border">@android:color/transparent</color>
+    <color name="ntp_tagline">@color/brand_violet_10</color>
+    <color name="ntp_card">@color/subtle_bg</color>
+    <color name="ntp_card_border">@color/border_light</color>
+    <color name="ntp_label">@color/text_primary</color>
+    <!-- The tiles' letters, picked by the site's host from the brand's colors; white type passes on each -->
+    <color name="tile_1">@color/brand_indigo</color>
+    <color name="tile_2">#FF6A39DB</color>
+    <color name="tile_3">#FF3C28A1</color>
+    <color name="tile_4">#FF3D6BA3</color>
+    <color name="tile_5">#FF7A52D6</color>
+    <color name="tile_6">#FF4B4796</color>
+
+    <!-- Incognito: charcoal, so that it stands apart from the indigo of ordinary tabs -->
+    <color name="incognito_toolbar">#FF1D1B24</color>
+    <color name="incognito_omnibox">#FF2C2935</color>
+    <color name="incognito_border">#FF403C4C</color>
     <color name="incognito_text">#FFFFFFFF</color>
-    <color name="incognito_text_secondary">@color/brand_violet_10</color>
+    <color name="incognito_text_secondary">#FFD2CDDC</color>
     <!-- The site's download button: color-mix(accent, white 14%) to color-mix(accent, indigo 22%) -->
     <color name="cta_top">#FF7F55E0</color>
     <color name="cta_bottom">#FF5C31C4</color>

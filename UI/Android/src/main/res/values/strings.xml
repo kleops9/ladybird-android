@@ -2,6 +2,8 @@
     <string name="app_name">Ladybird for Android</string>
     <string name="tagline">A truly independent web browser</string>
     <string name="url_edit_default">Search or type a web address</string>
+    <!-- The address bar's hint, short enough to fit beside the toolbar's buttons. -->
+    <string name="url_edit_short">Search or type URL</string>
     <string name="new_tab">New tab</string>
     <string name="new_incognito_tab">New incognito tab</string>
     <string name="close">Close</string>

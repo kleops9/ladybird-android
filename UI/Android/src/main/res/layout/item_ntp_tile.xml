@@ -8,26 +8,36 @@
     android:paddingTop="8dp"
     android:paddingBottom="8dp">
 
-    <TextView
-        android:id="@+id/tile_letter"
-        android:layout_width="56dp"
-        android:layout_height="56dp"
-        android:background="@drawable/bg_tile"
-        android:fontFamily="sans-serif-light"
-        android:gravity="center"
-        android:textColor="@color/accent"
-        android:textSize="24sp" />
+    <FrameLayout
+        android:layout_width="60dp"
+        android:layout_height="60dp"
+        android:background="@drawable/bg_ntp_tile">
+
+        <!-- refreshNewTabPage tints it with a color picked by the site's host. -->
+        <TextView
+            android:id="@+id/tile_letter"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_tile_letter"
+            android:fontFamily="sans-serif-medium"
+            android:gravity="center"
+            android:textColor="#FFFFFFFF"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+    </FrameLayout>
 
     <TextView
         android:id="@+id/tile_title"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="6dp"
         android:ellipsize="end"
         android:gravity="center"
         android:paddingStart="4dp"
         android:paddingEnd="4dp"
         android:singleLine="true"
         android:textAppearance="@style/TextAppearance.Ladybird.Muted"
+        android:textColor="@color/ntp_label"
         android:textSize="12sp" />
 </LinearLayout>

@@ -738,17 +738,18 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             else -> {
                 background = getColor(R.color.toolbar_bg)
-                foreground = getColor(R.color.icon_tint)
-                textColor = getColor(R.color.text_primary)
-                hintColor = getColor(R.color.text_secondary)
-                omnibox = getDrawable(if (isEditingUrl || isFinding) R.drawable.bg_omnibox_focused else R.drawable.bg_omnibox)!!
-                progressColor = getColor(R.color.accent)
-                lightBars = !isNight
+                foreground = getColor(R.color.chrome_fg)
+                textColor = getColor(R.color.chrome_fg)
+                hintColor = getColor(R.color.chrome_hint)
+                omnibox = getDrawable(if (isEditingUrl || isFinding) R.drawable.bg_omnibox_chrome_focused else R.drawable.bg_omnibox_chrome)!!
+                progressColor = getColor(R.color.chrome_progress)
+                lightBars = false
             }
         }
 
         binding.toolbarContainer.setBackgroundColor(background)
-        binding.toolbarDivider.isVisible = !incognito && themeColor == null
+        // Every toolbar is colored now, so none needs a line between it and the page.
+        binding.toolbarDivider.isVisible = false
         // An installed site's bar (and a custom tab's) has its name or address, but nothing to type in.
         binding.omnibox.background = if ((webApp != null || customTab != null) && !isFinding) null else omnibox
         updateTaskDescription(webApp, background)
@@ -1028,7 +1029,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         for (entry in entries) {
             val tile = layoutInflater.inflate(R.layout.item_ntp_tile, grid, false)
             val host = BrowserStore.hostOf(entry.url)
-            tile.findViewById<TextView>(R.id.tile_letter).text = host.firstOrNull()?.uppercase() ?: "?"
+            tile.findViewById<TextView>(R.id.tile_letter).apply {
+                text = host.firstOrNull()?.uppercase() ?: "?"
+                backgroundTintList = ColorStateList.valueOf(getColor(TILE_COLORS[Math.floorMod(host.hashCode(), TILE_COLORS.size)]))
+            }
             tile.findViewById<TextView>(R.id.tile_title).text = entry.title.ifBlank { host }
             tile.setOnClickListener { navigate(entry.url) }
             tile.layoutParams = GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f)).apply { width = 0 }
@@ -1667,7 +1671,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             setImageDrawable(spinner)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(getColor(R.color.toolbar_bg))
+                setColor(getColor(R.color.menu_bg))
             }
             elevation = dpf(6f)
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -3009,7 +3013,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return row
         }
         fun divider() = items.addView(View(this).apply {
-            setBackgroundColor(getColor(R.color.divider))
+            setBackgroundColor(getColor(R.color.menu_divider))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { setMargins(0, dp(4), 0, dp(4)) }
         })
         // An installed site's menu has what concerns its page, and a way to the browser.
@@ -3131,7 +3135,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun menuRow(icon: Int, label: String, action: () -> Unit): View {
         val row = layoutInflater.inflate(R.layout.item_menu, null, false)
-        row.findViewById<ImageView>(R.id.menu_item_icon).setImageResource(icon)
+        row.findViewById<ImageView>(R.id.menu_item_icon).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(getColor(R.color.menu_icon))
+        }
         row.findViewById<TextView>(R.id.menu_item_text).text = label
         row.setOnClickListener { action() }
         row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
@@ -4689,6 +4696,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun execMainEventLoop()
 
     companion object {
+        /** The colors of the new tab page's tiles, the brand's, one picked for each site by its host. */
+        private val TILE_COLORS = intArrayOf(R.color.tile_1, R.color.tile_2, R.color.tile_3, R.color.tile_4, R.color.tile_5, R.color.tile_6)
+
         /** The kinds of cards in the tab switcher. */
         private const val VIEW_TAB = 0
         private const val VIEW_GROUP = 1

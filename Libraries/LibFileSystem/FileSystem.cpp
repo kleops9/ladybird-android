@@ -411,7 +411,14 @@ ErrorOr<void> rename_without_replacing(StringView destination_path, StringView s
 
 ErrorOr<void> remove(StringView path, RecursionMode mode)
 {
-    if (mode == RecursionMode::Allowed && is_directory(path)) {
+    auto recurse = mode == RecursionMode::Allowed && is_directory(path);
+#ifndef AK_OS_WINDOWS
+    // A link to a directory is removed itself, as rm -r does: it isn't followed, as what it links to may be outside of
+    // the tree. is_directory() follows it, and rmdir() can't remove it.
+    recurse = recurse && !is_link(path);
+#endif
+
+    if (recurse) {
         auto di = Core::DirIterator(path, Core::DirIterator::SkipParentAndBaseDir);
         if (di.has_error())
             return di.error();

@@ -65,3 +65,29 @@ TEST_CASE(directory_open_and_stat)
 
     TRY_OR_FAIL(FileSystem::remove(directory_path, FileSystem::RecursionMode::Allowed));
 }
+
+#ifndef AK_OS_WINDOWS
+TEST_CASE(recursive_removal_removes_links_to_directories_without_following_them)
+{
+    auto directory = TRY_OR_FAIL(create_temp_directory());
+    auto directory_path = directory.path().string();
+
+    auto tree_path = LexicalPath::join(directory_path, "tree"sv).string();
+    auto outside_path = LexicalPath::join(directory_path, "outside"sv).string();
+    TRY_OR_FAIL(Core::System::mkdir(tree_path, 0700));
+    TRY_OR_FAIL(Core::System::mkdir(outside_path, 0700));
+
+    auto kept_path = LexicalPath::join(outside_path, "kept.txt"sv).string();
+    {
+        auto file = TRY_OR_FAIL(Core::File::open(kept_path, Core::File::OpenMode::Write));
+        TRY_OR_FAIL(file->write_until_depleted("kept"sv.bytes()));
+    }
+    TRY_OR_FAIL(Core::System::symlink("../outside"sv, LexicalPath::join(tree_path, "link"sv).string()));
+
+    TRY_OR_FAIL(FileSystem::remove(tree_path, FileSystem::RecursionMode::Allowed));
+    EXPECT(!FileSystem::exists(tree_path));
+    EXPECT(FileSystem::exists(kept_path));
+
+    TRY_OR_FAIL(FileSystem::remove(directory_path, FileSystem::RecursionMode::Allowed));
+}
+#endif

@@ -4,10 +4,10 @@ An unofficial Android port of [Ladybird](https://ladybird.org), the truly indepe
 engine based on web standards.
 
 <p align="center">
-  <img src="UI/Android/images/demo.gif" width="190" alt="Ladybird for Android scrolling ladybird.org, opening a Wikipedia article in a new tab, and showing its tabs">
-  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" width="190" alt="A Wikipedia article in Ladybird for Android, in dark mode">
-  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" width="190" alt="This project's GitHub page in Ladybird for Android">
-  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/3.png" width="190" alt="The tab switcher of Ladybird for Android, with seven tabs">
+  <img src="UI/Android/images/demo.gif" width="190" alt="Ladybird for Android opening ladybird.org from the new tab page, scrolling it, opening a Wikipedia article in a new tab, and showing its tabs">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" width="190" alt="The new tab page of Ladybird for Android, with its indigo band, a search field and the most visited sites">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" width="190" alt="A Wikipedia article in Ladybird for Android, in dark mode">
+  <img src="UI/Android/fastlane/metadata/android/en-US/images/phoneScreenshots/4.png" width="190" alt="The tab switcher of Ladybird for Android, with six tabs">
 </p>
 
 > [!IMPORTANT]

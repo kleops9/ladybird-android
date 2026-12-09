@@ -99,7 +99,7 @@ private:
     virtual void view_title_change(u64, Utf16String) override;
     virtual void view_url_change(u64, URL::URL) override;
     virtual void view_loading_state_change(u64, bool) override;
-    virtual void view_favicon_change(u64, Optional<Gfx::ShareableBitmap>) override;
+    virtual void view_favicon_change(u64, Optional<Gfx::ShareableBitmap>, Optional<URL::URL>, Vector<URL::URL>) override;
     virtual void view_theme_color_change(u64, Gfx::Color) override;
     virtual void view_scrolled_to_top_change(u64, bool) override;
     virtual void view_input_method_state_change(u64) override;

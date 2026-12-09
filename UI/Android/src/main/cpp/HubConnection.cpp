@@ -381,7 +381,9 @@ void HubConnection::view_loading_state_change(u64, bool)
     // view_load_start() and view_load_finish() say the same, with more detail.
 }
 
-void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon)
+// NB: The icon's URL and the redirects that led to the page are for a bookmark store that falls back to a site's
+//     favicon, as Qt's does. Android's bookmarks keep the icon a page shows.
+void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL>, Vector<URL::URL>)
 {
     FOR_VIEW(view_id, did_change_favicon(favicon));
 }

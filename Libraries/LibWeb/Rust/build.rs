@@ -3044,6 +3044,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     dom_config.includes = vec![
         "AK/Utf16FlyString.h".to_string(),
         "AK/Utf16String.h".to_string(),
+        "LibCompositing/RustFFI.h".to_string(),
         "LibGC/CAPI.h".to_string(),
         "LibGC/Member.h".to_string(),
         "LibGC/Ptr.h".to_string(),
@@ -3167,6 +3168,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // NB: The document host and the begun read of a document's layout, which text directives search.
         ("DocumentHost", "Web::Layout::RustFFI::DocumentHost"),
         ("BegunRead", "Web::Layout::RustFFI::BegunRead"),
+        // NB: The row of an image, onto which the areas of its image map are published.
+        ("NodeSlotId", "Compositing::RustFFI::NodeSlotId"),
         ("CppNodeFlags", "Web::DOM::CppNodeFlags"),
         ("QualifiedNameField", "Web::DOM::QualifiedName"),
         ("QualifiedNameImpl", "Web::DOM::QualifiedName::Impl"),
@@ -3308,6 +3311,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/text_area.rs"),
             manifest_dir.join("src/html/text_control.rs"),
             manifest_dir.join("src/html/title.rs"),
+            manifest_dir.join("src/mathml/mod.rs"),
             manifest_dir.join("src/selection/caret_navigation.rs"),
             manifest_dir.join("src/editing/algorithms.rs"),
         ],
@@ -4163,6 +4167,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .export
         .include
         .extend(["FfiCompositorAnimationRequest", "FfiCompositorAnimationHost"].map(String::from));
+    // Resnap selection reads the focused node and the targeted element, which C++ hands over as the cells it
+    // allocates.
+    layout_config.export.exclude.push("NodeCell".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("NodeCell".to_string(), "Web::DOM::Node".to_string());
     // The line content of a text geometry source is opaque to C++, which holds it by pointer.
     layout_config
         .after_includes

@@ -86,7 +86,8 @@ public:
     URL::URL const& displayed_url() const { return m_state.displayed_url; }
     Utf16String const& title() const { return m_state.title; }
     Optional<String> const& favicon_hash() const { return m_favicon_hash; }
-    void did_change_favicon(Optional<Gfx::Bitmap const&>);
+    bool favicon_is_root() const { return m_favicon_is_root; }
+    void did_change_favicon(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url = {}, ReadonlySpan<URL::URL> redirect_sources = {});
     void did_visit_page(URL::URL const&, Optional<String> const& title, WebView::HistoryVisitTransition);
     void did_change_visited_page_title(URL::URL const&, String const& title);
     void did_finish_loading(URL::URL const&);
@@ -368,6 +369,7 @@ private:
     Optional<u64> m_display_id;
     Optional<SessionTabId> m_session_tab_id;
     Optional<String> m_favicon_hash;
+    bool m_favicon_is_root { false };
 
     // The external URLs that the user asked for, one at a time, so that their prompts do not overlap.
     struct PendingExternalURL {
@@ -418,7 +420,7 @@ public:
     decltype(Hub::View::on_top_level_navigation_commit) on_top_level_navigation_commit;
     decltype(Hub::View::on_browser_history_traversal_complete) on_browser_history_traversal_complete;
     decltype(Hub::View::on_request_dictionary_lookup) on_request_dictionary_lookup;
-    decltype(Hub::View::on_favicon_change) on_favicon_change;
+    Function<void(Optional<Gfx::Bitmap const&>)> on_favicon_change;
     decltype(Hub::View::on_cursor_change) on_cursor_change;
     decltype(Hub::View::on_input_method_state_change) on_input_method_state_change;
     decltype(Hub::View::on_enter_tooltip_area) on_enter_tooltip_area;

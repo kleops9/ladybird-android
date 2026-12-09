@@ -216,7 +216,10 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
         // NB: Dynamic MSAA lets Skia render complex antialiased paths on the GPU instead of
         //     rasterizing coverage masks on the CPU and uploading them as textures.
         auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDynamicMSAA_Flag, text_antialiasing == TextAntialiasing::LCD);
-        auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, &properties);
+        // NB: Skia's default origin for a render target is OpenGL's, at the bottom left. Reading such a surface back
+        //     into a bitmap, whose rows go down, flips it through a temporary buffer that Skia allocates and clears
+        //     for every read, which costs more than the read itself.
+        auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, kTopLeft_GrSurfaceOrigin, &properties);
         if (surface) {
             auto impl = make<Impl>(context, surface, nullptr);
             impl->pixel_range = pixel_range;

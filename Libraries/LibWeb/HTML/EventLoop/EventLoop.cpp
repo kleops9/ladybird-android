@@ -28,10 +28,8 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/ListOfAvailableImages.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -855,7 +853,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
         return HeldTasks::All;
     // The focus fixup of every doc whose focused area is not its viewport reads that area as the update leaves it, and
     // the Event Timing entries pending for a doc are reported as the update reaches them.
-    if (any_of(docs.span().slice(0, docs.size() - 1), [](auto const& document) { return focus_fixup_rule_may_apply(*document) || EventTiming::has_pending_event_timing_entries(*document); }))
+    if (any_of(docs.span().slice(0, docs.size() - 1), [](auto const& document) { return DOM::RustFFI::rust_html_focus_fixup_rule_may_apply(document->focused_area().ptr()) || EventTiming::has_pending_event_timing_entries(*document); }))
         return HeldTasks::All;
     // The lanes of a doc the update took in present nothing until it seals their plan, which its tasks would hold up.
     auto lanes_wait = [&](DOM::Document const& document) {
@@ -865,7 +863,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
     if (any_of(docs.span().slice(0, docs.size() - 1), [&](auto const& document) { return lanes_wait(*document); }))
         return HeldTasks::All;
     auto& document = *docs.last();
-    if (document.has_resize_observers() || focus_fixup_rule_may_apply(document) || EventTiming::has_pending_event_timing_entries(document))
+    if (document.has_resize_observers() || DOM::RustFFI::rust_html_focus_fixup_rule_may_apply(document.focused_area().ptr()) || EventTiming::has_pending_event_timing_entries(document))
         return HeldTasks::OfLastDocument;
     if (lanes_wait(document))
         return HeldTasks::OfLastDocument;
@@ -1435,11 +1433,14 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         //         tasks of a doc whose focused area is not its viewport, so that script found the viewport focused, which
         //         needs no fixup: the next rendering update fixes up what the script focused.
         if (update_in_flight && update_in_flight->ran_script_of_beside(*document)) {
-            if (focus_fixup_rule_applies(*document))
+            if (DOM::RustFFI::rust_html_focus_fixup_rule_applies(document.ptr()))
                 document->page().client().request_frame();
             continue;
         }
-        run_focus_fixup_rule(*document);
+        if (!DOM::RustFFI::rust_html_focus_fixup_rule_applies(document.ptr()))
+            continue;
+        TemporaryExecutionContext execution_context { document->relevant_settings_object() };
+        DOM::RustFFI::rust_html_run_focus_fixup_rule(document.ptr());
     }
 
     // 18. For each doc of docs, perform pending transition operations for doc. [CSSVIEWTRANSITIONS]
@@ -2031,7 +2032,7 @@ void EventLoop::add_stats(JsonObject& values) const
         // NB: Unless script still holds its objects, a destroyed document that survives a collection is leaked.
         if (document->has_been_destroyed())
             ++destroyed_documents;
-        available_images += document->list_of_available_images().size();
+        available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
         shared_image_requests += document->shared_resource_requests().size();
         style_sheets += document->style_scope().style_sheets().size();
         font_faces += document->fonts()->set_size();

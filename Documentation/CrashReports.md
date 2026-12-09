@@ -106,10 +106,20 @@ It snapshots native executable ranges and binary IDs before sandboxing. The
 POSIX signal handler writes fixed-size records to the descriptor, starting with
 the termination reason. It walks a bounded frame-pointer chain using Mach reads
 on macOS and a preopened `/proc/self/mem` descriptor on Linux. Unreadable memory
-ends the walk. Linux also has a bounded stack-scan fallback for code without
-frame pointers. The handler does not allocate, format strings, acquire
-application locks, or symbolize the stack. Signal termination is preserved so
-the operating system can still handle the crash normally.
+ends the walk. WebAssembly frames keep their caller's frame pointer and return
+address in another place than native frames do, so the WebAssembly engine tells
+the walk the caller of each of its frames. A WebAssembly call that JavaScript
+Promise Integration can suspend runs on a stack of its own, and calls imported
+functions back on the thread's stack; the walk follows both switches between
+the two stacks. Linux also has a bounded stack-scan
+fallback for code without frame pointers. The handler does not allocate, format
+strings, acquire application locks, or symbolize the stack. Signal termination
+is preserved so the operating system can still handle the crash normally.
+
+In builds with cpptrace, the stack of a failed assertion or a Rust panic is the
+backtrace that the process prints to its terminal. Where that backtrace stops at
+JIT code or at a switch of stacks, or takes the wrong caller for a WebAssembly
+frame, the frame-pointer walk continues it.
 
 After process exit, the browser reads a bounded number of records and formats
 the report. It never copies arbitrary child-process text into the report. Clean
@@ -151,9 +161,11 @@ without symbol names.
 
 ## Limitations and symbolication
 
-Only the crashing thread is captured. Stacks can be partial due to corruption,
-missing frame pointers, JIT code, or modules loaded after handler
-initialization. An alternate signal stack protects main-thread stack overflow;
+Only the crashing thread is captured. Stacks can be partial due to corruption
+or missing frame pointers. The frame-pointer walk lists frames in JIT code, or
+in modules loaded since the list of modules was last taken, as `unavailable`,
+and the stack-scan fallback on Linux leaves them out. An alternate
+signal stack protects main-thread stack overflow;
 stack overflow on other threads may only produce a minimal report. Early startup
 crashes and other exits that bypass the handler also produce minimal
 reports for helpers. Helper reports require the browser to survive long enough

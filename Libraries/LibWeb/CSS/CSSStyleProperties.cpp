@@ -18,6 +18,7 @@
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
@@ -483,9 +484,19 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
                 if (!declaration.has_value())
                     return {};
 
+                // INTEROP: The resolved value of text-decoration-color is a used color, but the text-decoration shorthand
+                //          leaves out a computed currentcolor, the initial value, like other engines do.
+                auto value = declaration->value;
+                if (is_computed() && property.id() == PropertyID::TextDecoration && longhand_property_id == PropertyID::TextDecorationColor) {
+                    if (auto style = owner_node()->computed_style()) {
+                        if (auto computed_value = style->computed_style_value(PropertyID::TextDecorationColor); computed_value && computed_value->to_keyword() == Keyword::Currentcolor)
+                            value = computed_value.release_nonnull();
+                    }
+                }
+
                 // 3. Append the declaration to list.
-                longhand_values.append(declaration->value->rust_style_value_data());
-                list.append(declaration->value);
+                longhand_values.append(value->rust_style_value_data());
+                list.append(value);
 
                 if (last_important_flag.has_value() && declaration->important != *last_important_flag)
                     return {};
@@ -1269,6 +1280,11 @@ void CSSStyleProperties::invalidate_owners()
             sheet->invalidate_owners();
             if (rule->type() == CSSRule::Type::FontFace)
                 sheet->synchronize_fonts_after_rule_change();
+
+            // NB: The position options of boxes are made from the @position-try rules a scope publishes as it builds
+            //     its rule cache, and a change to a rule's declarations leaves no other style work that would build it.
+            if (rule->type() == CSSRule::Type::PositionTry)
+                sheet->for_each_owning_style_scope([](StyleScope& style_scope) { style_scope.build_rule_cache_if_needed(); });
         }
     }
 }

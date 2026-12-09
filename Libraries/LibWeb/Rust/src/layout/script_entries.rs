@@ -553,8 +553,7 @@ pub(crate) fn paintable_unbroken_border_box_size(host: &DocumentHost, slot: Node
 }
 
 /// Whether the forced break `forced_break` ends an empty line of `block`.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_script_forced_break_ends_empty_line(
+pub(crate) fn layout_script_forced_break_ends_empty_line(
     host: &DocumentHost,
     block: NodeSlotId,
     forced_break: NodeSlotId,
@@ -784,6 +783,19 @@ pub enum FfiAnchorSizedProperty {
     MinHeight,
     MaxWidth,
     MaxHeight,
+}
+
+/// Whether the committed layout of the absolutely positioned box `slot` uses one of its position-try-fallbacks
+/// entries rather than its base styles.
+pub fn layout_script_uses_position_try_fallback(host: &DocumentHost, slot: NodeSlotId) -> bool {
+    read_rows(host, |arena| {
+        arena.paintable_row_is_populated(slot)
+            && arena.with_committed_fragment_link(slot, |link| {
+                link.and_then(|link| link.placement.abspos_layout_inputs())
+                    .and_then(|inputs| inputs.position_option)
+                    .is_some_and(|choice| choice.option != 0)
+            })
+    })
 }
 
 /// Writes the size `property` of the absolutely positioned box `slot` resolved to in the committed layout to `out`,

@@ -279,6 +279,8 @@ void HTMLLinkElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
         else if (!namespace_.has_value() && name == AttributeNames::type && old_value != value
             && !(is_supported_style_sheet_type_attribute(old_value) && is_supported_style_sheet_type_attribute(value)))
             attribute = TypeOfOtherStyleSheet;
+        else if (!namespace_.has_value() && name == AttributeNames::media && old_value != value && m_preload_not_obtained_due_to_media)
+            attribute = MediaOfResourceNotObtained;
         if (DOM::RustFFI::rust_html_link_attribute_change_fetches(attribute, m_relationship, old_relationship))
             fetch_and_process_linked_resource();
     }
@@ -444,6 +446,7 @@ RefPtr<Fetch::Infrastructure::Request> HTMLLinkElement::create_link_request(HTML
 void HTMLLinkElement::fetch_and_process_linked_resource()
 {
     auto fetch_generation = ++m_current_fetch_generation;
+    m_preload_not_obtained_due_to_media = false;
 
     // NB: Replacing a pending stylesheet must preserve its render-blocking entry even after the body was inserted.
     cancel_pending_stylesheet_processing(UnblockRendering::No);
@@ -480,8 +483,11 @@ void HTMLLinkElement::default_fetch_and_process_linked_resource(u64 fetch_genera
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element:attr-link-href-4
     // If both the href and imagesrcset attributes are absent, then the element does not define a link.
     // FIXME: Support imagesrcset attribute
-    if (!has_attribute(AttributeNames::href) || href().is_empty())
+    if (!has_attribute(AttributeNames::href) || href().is_empty()) {
+        // AD-HOC: The style sheet of an earlier fetch no longer applies.
+        remove_associated_css_style_sheet();
         return;
+    }
 
     // 1. Let options be the result of creating link options from el.
     auto options = create_link_options();
@@ -491,6 +497,8 @@ void HTMLLinkElement::default_fetch_and_process_linked_resource(u64 fetch_genera
 
     // 3. If request is null, then return.
     if (request == nullptr) {
+        // AD-HOC: The style sheet of an earlier fetch no longer applies.
+        remove_associated_css_style_sheet();
         return;
     }
 
@@ -591,9 +599,24 @@ void HTMLLinkElement::fetch_and_process_linked_preconnect_resource()
     preconnect(create_link_options());
 }
 
+static bool media_attribute_matches_environment(DOM::Document const& document, Utf16View media)
+{
+    return CSS::RustMediaList::parse(media).evaluate(document);
+}
+
 // https://html.spec.whatwg.org/multipage/links.html#link-type-preload:fetch-and-process-the-linked-resource-2
 void HTMLLinkElement::fetch_and_process_linked_preload_resource()
 {
+    // https://html.spec.whatwg.org/multipage/semantics.html#processing-the-media-attribute
+    // However, if the link is an external resource link, then the media attribute is prescriptive. The user agent must
+    // apply the external resource when the media attribute's value matches the environment and the other relevant
+    // conditions apply, and must not apply it otherwise.
+    // NB: A change to the media attribute then fetches the resource that was not obtained.
+    if (!media_attribute_matches_environment(document(), attribute(AttributeNames::media).value_or({}))) {
+        m_preload_not_obtained_due_to_media = true;
+        return;
+    }
+
     // 1. Update the source set for el.
     // 2. Let options be the result of creating link options from el.
     auto options = create_link_options();
@@ -628,11 +651,6 @@ void HTMLLinkElement::fetch_and_process_linked_preload_resource()
                 link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::load));
         }
     }));
-}
-
-static bool media_attribute_matches_environment(DOM::Document const& document, Utf16View media)
-{
-    return CSS::RustMediaList::parse(media).evaluate(document);
 }
 
 static Optional<Fetch::Infrastructure::Request::Destination> module_preload_destination_from_as_attribute(Optional<Utf16String> const& as_attribute)
@@ -808,10 +826,7 @@ bool HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps(Fetch::Infras
     // type for the given link relationship, then the UA should not fetch and process the linked resource
     if (!is_supported_style_sheet_type_attribute(get_attribute_ns({}, AttributeNames::type))) {
         // AD-HOC: The style sheet of an earlier fetch no longer applies.
-        if (m_loaded_style_sheet) {
-            document_or_shadow_root_style_scope().remove_a_css_style_sheet(*m_loaded_style_sheet);
-            m_loaded_style_sheet = nullptr;
-        }
+        remove_associated_css_style_sheet();
         return false;
     }
 
@@ -1322,7 +1337,7 @@ static NonnullRefPtr<Core::Promise<NonnullRefPtr<Gfx::Bitmap const>>> decode_fav
     auto is_svg_icon = (mime_type.has_value() && mime_type.value().essence() == "image/svg+xml"sv) || favicon_url.basename().ends_with(".svg"sv);
 
     if (is_svg_icon) {
-        SVG::SVGDecodedImageData::decode(document->page(), favicon_url, favicon_data)
+        SVG::decode_svg_image(document->page(), favicon_url, favicon_data)
             ->when_resolved([promise](auto& image_data) {
                 // FIXME: Calculate size based on device pixel ratio
                 auto decoded_frame = image_data->default_frame({ 32, 32 });
@@ -1415,10 +1430,7 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
     //     default_fetch_and_process_linked_resource().
 
     // 3. If el has an associated CSS style sheet, remove the CSS style sheet.
-    if (m_loaded_style_sheet) {
-        document_or_shadow_root_style_scope().remove_a_css_style_sheet(*m_loaded_style_sheet);
-        m_loaded_style_sheet = nullptr;
-    }
+    remove_associated_css_style_sheet();
 
     // 4. If success is true, then:
     if (success) {
@@ -1521,6 +1533,14 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
     }
 
     finish_processing_stylesheet_resource(fetch_generation);
+}
+
+void HTMLLinkElement::remove_associated_css_style_sheet()
+{
+    if (!m_loaded_style_sheet)
+        return;
+    document_or_shadow_root_style_scope().remove_a_css_style_sheet(*m_loaded_style_sheet);
+    m_loaded_style_sheet = nullptr;
 }
 
 void HTMLLinkElement::associate_style_sheet(CSS::StyleSheetState& sheet, CSS::StyleScope::OriginClean origin_clean)

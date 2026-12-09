@@ -43,7 +43,6 @@
 #include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/External.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -1067,7 +1066,7 @@ void Window::focus()
     // 4. Run the focusing steps with current.
     // FIXME: We should pass in the browsing context itself instead of the active document, however the focusing steps don't currently accept browsing contexts.
     //        Passing in a browsing context always makes it resolve to its active document for focus, so this is fine for now.
-    run_focusing_steps(current->active_document());
+    DOM::RustFFI::rust_html_run_focusing_steps(current->active_document().ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
 
     // FIXME: 5. If current is a top-level traversable, user agents are encouraged to trigger some sort of notification to
     //           indicate to the user that the page is attempting to gain focus.
@@ -1495,6 +1494,25 @@ GC::Ptr<CSS::VisualViewport> Window::visual_viewport()
 
     // Otherwise, it must return null.
     return nullptr;
+}
+
+// The viewport of a nested navigable has the size of the box of its container, which the layout of the container
+// document decides. This brings that layout up to date, outermost document first, for a read of the viewport's size.
+void Window::update_layout_that_sizes_viewport()
+{
+    GC::RootVector<GC::Ref<NavigableContainer>> containers;
+    for (auto navigable = associated_document().navigable(); navigable;) {
+        auto container = navigable->container();
+        if (!container)
+            break;
+        containers.append(*container);
+        navigable = container->document().navigable();
+    }
+    for (auto const& container : containers.in_reverse()) {
+        // NB: A layout update that is running sizes the viewport itself before it is over.
+        if (!container->document().is_running_update_layout())
+            container->document().update_layout_if_needed_for_node(container, DOM::UpdateLayoutReason::WindowInnerSize);
+    }
 }
 
 // https://w3c.github.io/csswg-drafts/cssom-view/#dom-window-innerwidth

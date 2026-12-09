@@ -131,7 +131,6 @@
 #include <LibWeb/FileSystem/Locks.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BeforeUnloadEvent.h>
-#include <LibWeb/HTML/BitmapDecodedImageData.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
@@ -142,7 +141,6 @@
 #include <LibWeb/HTML/DragEvent.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLAllCollection.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
@@ -178,7 +176,6 @@
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/HashChangeEvent.h>
 #include <LibWeb/HTML/History.h>
-#include <LibWeb/HTML/ListOfAvailableImages.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/MessageEvent.h>
@@ -202,7 +199,6 @@
 #include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/StorageEvent.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
-#include <LibWeb/HTML/TextDirective.h>
 #include <LibWeb/HTML/VisibilityStateEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
@@ -234,6 +230,7 @@
 #include <LibWeb/Painting/SvgPaintResources.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/Platform/Timer.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SMILTimeContainer.h>
 #include <LibWeb/SVG/SVGAnimateMotionElement.h>
@@ -1071,6 +1068,10 @@ void Document::finalize()
         m_layout_node_arena->set_document({}, nullptr);
     }
     CSS::ComputedValuesFFI::rust_custom_property_registry_destroy(m_rust_custom_property_registry);
+    if (auto* state = exchange(m_html_parser_end_state, nullptr))
+        HTML::Parser::rust_html_the_end_release(state);
+    if (auto* images = exchange(m_list_of_available_images, nullptr))
+        DOM::RustFFI::rust_html_available_images_destroy(images);
     Base::finalize();
     HTML::main_thread_event_loop().unregister_document({}, *this);
 }
@@ -1079,7 +1080,7 @@ void Document::initialize_document()
 {
     m_selection = Selection::Selection::create(*this);
 
-    m_list_of_available_images = HTML::ListOfAvailableImages::create();
+    m_list_of_available_images = DOM::RustFFI::rust_html_available_images_create();
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#populate-with-html/head/body
@@ -1143,7 +1144,8 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_appropriate_template_contents_owner_document);
     visitor.visit(m_pending_parsing_blocking_script);
     visitor.visit(m_history);
-    visitor.visit(m_html_parser_end_state);
+    if (m_html_parser_end_state)
+        HTML::Parser::rust_html_the_end_visit_edges(*m_html_parser_end_state, &visitor);
     visitor.visit(m_navigation_timing_entry);
     visitor.visit(m_style_computer);
     visitor.visit(m_font_computer);
@@ -1188,7 +1190,11 @@ void Document::visit_edges(Cell::Visitor& visitor)
 
     visitor.visit(m_smil_time_containers_to_begin);
     visitor.visit(m_animate_motion_elements_to_update);
-    visitor.visit(m_list_of_available_images);
+    if (m_list_of_available_images) {
+        DOM::RustFFI::rust_html_available_images_visit(m_list_of_available_images, &visitor, [](void* visitor, void* image_data) {
+            static_cast<Cell::Visitor*>(visitor)->visit(static_cast<HTML::DecodedImageData*>(image_data));
+        });
+    }
     for (auto& it : m_map_of_preloaded_resources)
         visitor.visit(it.value);
 
@@ -1451,6 +1457,67 @@ void Document::recompute_search_text_paint_states(Layout::BegunRead const& read)
     paint_state().recompute_search_text_states(read, *this, m_find_in_page_active_match, m_find_in_page_highlighted_matches);
 }
 
+static Optional<Bindings::ScrollLogicalPosition> scroll_position_for_snap_alignment(CSS::StyleValue const& value)
+{
+    switch (value.to_keyword()) {
+    case CSS::Keyword::Start:
+        return Bindings::ScrollLogicalPosition::Start;
+    case CSS::Keyword::Center:
+        return Bindings::ScrollLogicalPosition::Center;
+    case CSS::Keyword::End:
+        return Bindings::ScrollLogicalPosition::End;
+    default:
+        return {};
+    }
+}
+
+struct ScrollSnapAlignment {
+    Optional<Bindings::ScrollLogicalPosition> block;
+    Optional<Bindings::ScrollLogicalPosition> inline_;
+};
+
+// https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align
+// The alignments the element's scroll-snap-align gives it in the block and inline axes, where it gives one.
+static ScrollSnapAlignment scroll_snap_alignment_of(Element const& element)
+{
+    auto style = element.computed_style();
+    if (!style)
+        return {};
+    auto value = style->computed_style_value(CSS::PropertyID::ScrollSnapAlign);
+    if (!value)
+        return {};
+    if (value->is_value_list() && value->as_value_list().size() > 0) {
+        auto values = value->as_value_list().values();
+        return { scroll_position_for_snap_alignment(values.first()), scroll_position_for_snap_alignment(values.last()) };
+    }
+    auto position = scroll_position_for_snap_alignment(*value);
+    return { position, position };
+}
+
+// The options an element that a fragment indicates is scrolled into view with: block "start" and inline "nearest",
+// unless its scroll-snap-align says otherwise.
+static HTML::ScrollIntoViewOptions scroll_options_for_element_fragment(Document& document, Element const& element)
+{
+    HTML::ScrollIntoViewOptions scroll_options;
+    scroll_options.block = Bindings::ScrollLogicalPosition::Start;
+    scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
+
+    // https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-area
+    // The UA should use the element's scroll snap area to determine which area to bring into view, even when snapping
+    // is off or not applied on this element.
+    // INTEROP: The spec does not say how to align that area. The element's scroll-snap-align decides it where it gives
+    //          an alignment, as Gecko does.
+    // NB: Layout is brought up to date first, as a container query can give the element another alignment once it
+    //     knows its container's new size.
+    document.update_layout(UpdateLayoutReason::ElementScrollIntoView);
+    auto snap_alignment = scroll_snap_alignment_of(element);
+    if (snap_alignment.block.has_value())
+        scroll_options.block = *snap_alignment.block;
+    if (snap_alignment.inline_.has_value())
+        scroll_options.inline_ = *snap_alignment.inline_;
+    return scroll_options;
+}
+
 static bool realign_find_in_page_match_to_its_text(Range& match, Utf16String const& text)
 {
     if (match.collapsed())
@@ -1663,8 +1730,14 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
         return this;
 
     // 8. If document's node navigable is non-null and document's node navigable's ongoing navigation is a navigation ID, then stop loading document's node navigable.
-    if (auto navigable = this->navigable(); navigable && navigable->ongoing_navigation().has<Utf16String>())
-        navigable->stop_loading();
+    // AD-HOC: Inform the navigation API about aborting navigation in document's node navigable first, even when its
+    //         ongoing navigation is not a navigation ID, so a same-document navigate event is aborted too.
+    //         See https://github.com/whatwg/html/pull/13321
+    if (auto navigable = this->navigable()) {
+        navigable->inform_the_navigation_api_about_aborting_navigation();
+        if (navigable->ongoing_navigation().has<Utf16String>())
+            navigable->stop_loading();
+    }
 
     // 9. For each shadow-including inclusive descendant node of document, erase all event listeners and handlers given node.
     for_each_shadow_including_inclusive_descendant([](Node& node) {
@@ -1739,10 +1812,8 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     set_page_showing(false);
 
     // INTEROP: Cancel completion of the parser that document.open() is about to replace.
-    if (m_html_parser_end_state) {
-        m_html_parser_end_state->cancel();
-        m_html_parser_end_state = nullptr;
-    }
+    if (auto* state = exchange(m_html_parser_end_state, nullptr))
+        HTML::Parser::rust_html_the_end_cancel(state);
     HTML::discard_speculative_preloads(*this);
 
     // INTEROP: The HTML Standard leaves discarding pending scripts unspecified. Blink and WebKit discard their
@@ -1809,13 +1880,9 @@ WebIDL::ExceptionOr<void> Document::close()
     // 4. Insert an explicit "EOF" character at the end of the parser's input stream.
     parser->insert_eof();
 
-    auto finish_script_created_parser = [parser] {
-        HTML::HTMLParser::the_end(parser->document(), parser);
-    };
-
     // 5. If there is a pending parsing-blocking script, then return.
     if (has_pending_parsing_blocking_script()) {
-        parser->set_post_parse_action(move(finish_script_created_parser));
+        parser->run_the_end_when_parsing_stops();
         return {};
     }
 
@@ -1832,11 +1899,11 @@ WebIDL::ExceptionOr<void> Document::close()
     // NB: An SVG script that the parser is executing keeps the parser paused, so run() did not tokenize anything. The
     //     outermost invocation of the parser reaches the explicit "EOF" character once that script is done.
     if (has_pending_parsing_blocking_script() || parser->is_paused()) {
-        parser->set_post_parse_action(move(finish_script_created_parser));
+        parser->run_the_end_when_parsing_stops();
         return {};
     }
 
-    finish_script_created_parser();
+    HTML::HTMLParser::the_end(parser->document(), parser);
 
     return {};
 }
@@ -1982,7 +2049,7 @@ void Document::tear_down_layout_tree()
     set_needs_full_layout_tree_update();
 }
 
-void Document::tear_down_layout_tree_for_svg_image_document(Badge<SVG::SVGDecodedImageData>)
+void Document::tear_down_layout_tree_for_svg_image_document()
 {
     tear_down_layout_tree();
 }
@@ -2441,15 +2508,7 @@ void Document::after_layout_commit(Layout::BegunRead const& read, LayoutTreeChan
     // Read before anything below writes the render state, while the main thread knows it from the round.
     bool const collects_boxes_with_auto_content_visibility = layout_tree_changed == LayoutTreeChanged::Yes
         && Layout::RustFFI::render_state_may_have_auto_content_visibility(layout_node_arena().host(), &read);
-    // A committed layout may be stale relative to style changes made while its frame was in flight. This callback
-    // reconciles caches against that committed tree, so use the node from the read rather than asking whether it is
-    // the latest tree for the document.
-    // OPTIMIZATION: The node is read before the write below, as a read behind a write waits for the render state to
-    //               take the write in.
-    auto* viewport = unsafe_layout_node(read);
     Layout::RustFFI::render_state_invalidate_searchable_text(layout_node_arena().host());
-    if (viewport)
-        viewport->invalidate_searchable_text_cache();
 
     set_needs_to_record_display_list();
 
@@ -2514,6 +2573,8 @@ enum class GeometryReadConcern : u32 {
     StylesDecidedBySizeContainers = 1 << 16,
     // A document up the container chain has a concern of its own that stops a read in a document it embeds.
     EmbeddingDocument = 1 << 17,
+    // The viewport snaps, so a layout update may scroll it to where a snap area moved.
+    ViewportSnaps = 1 << 18,
 };
 AK_ENUM_BITWISE_OPERATORS(GeometryReadConcern);
 
@@ -2569,6 +2630,10 @@ static bool concern_stops_read(GeometryReadConcern concern, GeometryReadPath pat
         return path == GeometryReadPath::DeferPendingStyle;
     case GeometryReadConcern::ScrollStateQueryContainers:
     case GeometryReadConcern::StylesDecidedBySizeContainers:
+        return path == GeometryReadPath::LeavePendingLayout;
+    case GeometryReadConcern::ViewportSnaps:
+        // NB: Each layout update re-snaps the viewport after its commit, and script can see where that leaves the
+        //     scroll offset, whatever it reads. Layout proves nothing about the snap areas.
         return path == GeometryReadPath::LeavePendingLayout;
     }
     VERIFY_NOT_REACHED();
@@ -2670,6 +2735,12 @@ GeometryReadConcern Document::geometry_read_concerns(Layout::BegunRead const& re
         concerns |= GeometryReadConcern::ScrollStateQueryContainers;
     if (CSS::StyleEngineFFI::style_engine_may_have_styles_decided_by_size_containers(style_engine.host(), &read))
         concerns |= GeometryReadConcern::StylesDecidedBySizeContainers;
+    // NB: The viewport takes its snap type from the style of the document element.
+    if (m_may_have_scroll_snap_areas && document_element) {
+        auto const* misc_interaction_values = document_element->style_group<CSS::ComputedValues::MiscInteractionValues>();
+        if (misc_interaction_values && misc_interaction_values->scroll_snap_strictness_value() != CSS::ScrollSnapStrictness::None)
+            concerns |= GeometryReadConcern::ViewportSnaps;
+    }
     return concerns;
 }
 
@@ -2723,11 +2794,14 @@ LayoutForGeometryRead Document::prepare_geometry_read(Element const& element, La
 
     // NB: The pending style may move layout or not. The style update tells which.
     update_style();
+    process_pending_list_item_renumbers();
     concerns = geometry_read_concerns(read);
     // NB: A style update that leaves no layout work can still change what a layout update does after it, such as a
     //     transform that changes the scrollable overflow and so the range of the scroll offset. Only pending layout
     //     work that layout proves things about may stay pending.
-    if (concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout) || has_flag(concerns, GeometryReadConcern::StyleTransaction) || !has_flag(concerns, GeometryReadConcern::LayoutWork))
+    if (concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout)
+        || has_flag(concerns, GeometryReadConcern::StyleTransaction)
+        || !has_flag(concerns, GeometryReadConcern::LayoutWork))
         return LayoutForGeometryRead::NeedsUpdateAfterStyleUpdate;
     return LayoutForGeometryRead::Pending;
 }
@@ -2755,6 +2829,39 @@ static bool collect_elements_box_is_laid_out_in(Element const& element, Vector<u
     return true;
 }
 
+// Whether a pending layout tree build may mark a list whose item counters are stale, in a way that reaches the boxes of
+// the elements `inherited_from` names, innermost first. A build that shows a counter value in such a list has the list
+// built again (see reconcile_stale_list_item_counters_after_tree_build()). No mark tells that ahead of the build, so the
+// proof that layout makes for a read cannot see it.
+bool Document::pending_tree_build_may_reconcile_stale_list_above(ReadonlySpan<u32> inherited_from) const
+{
+    if (m_list_owners_with_stale_item_counters.is_empty() || !m_layout_node_arena
+        || !Layout::RustFFI::render_state_layout_tree_update_marks_need_build(m_layout_node_arena->host()))
+        return false;
+    // NB: A read that the committed layout answers leaves the build pending, so the next read checks the lists again.
+    //     A document with more such lists than this lays out.
+    static constexpr size_t most_stale_lists_a_read_checks = 16;
+    if (m_list_owners_with_stale_item_counters.size() > most_stale_lists_a_read_checks)
+        return true;
+    auto generates_no_box = [](Element const& element) {
+        auto const& installed = element.installed_style();
+        return installed && installed.groups()
+            && CSS::display_from_ffi_display(CSS::style_record_group<CSS::ComputedValues::BoxValues>(installed.groups()).display).is_contents();
+    };
+    for (auto const& list_owner : m_list_owners_with_stale_item_counters) {
+        // The build makes the box of the list again.
+        if (inherited_from.contains_slow(list_owner->style_node_id().value()))
+            return true;
+        // The build plans the child list of the nearest box above the list again.
+        auto const* box_above = list_owner->flat_tree_parent_element();
+        while (box_above && generates_no_box(*box_above))
+            box_above = box_above->flat_tree_parent_element();
+        if (box_above && inherited_from.slice(1).contains_slow(box_above->style_node_id().value()))
+            return true;
+    }
+    return false;
+}
+
 // The box that the committed layout left for the element, where layout work is pending that a read of its geometry may
 // leave to the next rendering update. Otherwise null, with layout brought up to date for the read as
 // update_layout_if_needed_for_node() does for `reason`. Fills the two chains as collect_elements_box_is_laid_out_in()
@@ -2769,7 +2876,8 @@ Layout::NodeWithStyle const* Document::committed_box_of_element(Element const& e
         update_layout(reason, ThrottledAnimationSamplingScope::Element);
         return nullptr;
     }
-    if (layout == LayoutForGeometryRead::Pending && collect_elements_box_is_laid_out_in(element, inherited_from, laid_out_in)) {
+    if (layout == LayoutForGeometryRead::Pending && collect_elements_box_is_laid_out_in(element, inherited_from, laid_out_in)
+        && !pending_tree_build_may_reconcile_stale_list_above(inherited_from)) {
         // NB: The layout is not up to date, so this is the box as the committed layout left it. The proof that the
         //     caller asks for checks that it is still the box of the element.
         auto const* layout_node = element.unsafe_layout_node(read);
@@ -4634,7 +4742,7 @@ void Document::flush_autofocus_candidates()
             m_autofocus_processed_flag = true;
 
             // 3. Run the focusing steps for target.
-            HTML::run_focusing_steps(target.ptr());
+            RustFFI::rust_html_run_focusing_steps(target.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
         }
     }
 }
@@ -4690,6 +4798,64 @@ void Document::clear_pending_text_directives()
         update_text_fragment_indication_visibility(false);
 }
 
+// https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
+GC::RootVector<GC::Ref<Range>> Document::invoke_text_directives(String const& fragment_directive)
+{
+    GC::RootVector<GC::Ref<Range>> ranges;
+    update_layout(UpdateLayoutReason::DocumentFindMatchingText);
+    Layout::ForcedReadScope read { *this };
+    auto const& language = pragma_set_default_language().has_value() ? pragma_set_default_language() : http_content_language();
+    RustFFI::rust_html_invoke_text_directives(
+        this, layout_node_arena().host(), read,
+        fragment_directive.bytes().data(), fragment_directive.bytes().size(),
+        language.has_value() ? language->raw_identity() : 0, &ranges,
+        [](void* context, Node const* start_node, u32 start_offset, Node const* end_node, u32 end_offset) {
+            static_cast<GC::RootVector<GC::Ref<Range>>*>(context)->append(Range::create(const_cast<Node&>(*start_node), start_offset, const_cast<Node&>(*end_node), end_offset));
+        });
+    return ranges;
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
+void Document::run_focusing_steps(Node& new_focus_target, HTML::FocusTrigger focus_trigger)
+{
+    RustFFI::rust_html_run_focusing_steps(&new_focus_target, nullptr, static_cast<RustFFI::FocusTrigger>(focus_trigger), RustFFI::ScrollIntoViewOnFocus::Yes, RustFFI::RequestedFocusVisibility::Unspecified);
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#unfocusing-steps
+void Document::run_unfocusing_steps(Node& old_focus_target)
+{
+    RustFFI::rust_html_run_unfocusing_steps(&old_focus_target);
+}
+
+bool Document::selection_is_eligible_for_text_fragment_generation(Range const& range) const
+{
+    return RustFFI::rust_html_selection_is_eligible_for_text_fragment_generation(this, &range);
+}
+
+// https://wicg.github.io/scroll-to-text-fragment/#generating-text-fragment-directives
+Optional<URL::URL> Document::generate_text_fragment_url(Range const& range, URL::URL const& current_url)
+{
+    if (!selection_is_eligible_for_text_fragment_generation(range))
+        return {};
+
+    update_layout(UpdateLayoutReason::DocumentFindMatchingText);
+    Layout::ForcedReadScope read { *this };
+    auto const& language = pragma_set_default_language().has_value() ? pragma_set_default_language() : http_content_language();
+    auto const& fragment = current_url.fragment();
+    auto result = current_url;
+    auto generated = RustFFI::rust_html_generate_text_fragment(
+        this, layout_node_arena().host(), read, &range,
+        language.has_value() ? language->raw_identity() : 0,
+        fragment.has_value() ? fragment->bytes().data() : nullptr, fragment.has_value() ? fragment->bytes().size() : 0,
+        fragment.has_value(), &result,
+        [](void* context, u8 const* bytes, size_t length) {
+            static_cast<URL::URL*>(context)->set_fragment(StringView { bytes, length });
+        });
+    if (!generated)
+        return {};
+    return result;
+}
+
 // https://wicg.github.io/scroll-to-text-fragment/#indicating-the-text-match
 void Document::dismiss_text_fragment_indication()
 {
@@ -4712,7 +4878,7 @@ Document::IndicatedPart Document::determine_the_indicated_part()
     if (text_directives.has_value() && !text_directives->is_empty()) {
         // 1. Let ranges be a list that is the result of running the invoke text directives steps
         //    with text directives and the document.
-        auto ranges = HTML::invoke_text_directives(*text_directives, *this);
+        auto ranges = invoke_text_directives(*text_directives);
         invalidate_text_fragment_range_paint(m_text_fragment_ranges);
         m_text_fragment_ranges.clear();
         m_text_fragment_ranges.extend(ranges);
@@ -4803,10 +4969,14 @@ Element* Document::find_a_potential_indicated_element(Utf16View fragment) const
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
 void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
 {
+    scroll_to_the_fragment(determine_the_indicated_part(), allow_text_directive_scroll);
+}
+
+void Document::scroll_to_the_fragment(IndicatedPart const& indicated_part, bool allow_text_directive_scroll)
+{
     // To scroll to the fragment given a Document document:
 
     // 1. If document's indicated part is null, then set document's target element to null.
-    auto indicated_part = determine_the_indicated_part();
     if (indicated_part.has<Element*>() && indicated_part.get<Element*>() == nullptr) {
         set_target_element(nullptr);
     }
@@ -5001,9 +5171,7 @@ void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
                 block_position,
                 Bindings::ScrollLogicalPosition::Nearest);
         } else {
-            HTML::ScrollIntoViewOptions scroll_options;
-            scroll_options.block = block_position;
-            scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
+            auto scroll_options = scroll_options_for_element_fragment(*this, *target);
             target->scroll_into_view(scroll_options, nullptr);
             if (auto navigable = this->navigable(); navigable && !is_completely_loaded()) {
                 m_element_fragment_scrolled_to_while_loading = *target;
@@ -5016,7 +5184,7 @@ void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
         // NB: Text-fragment focus and the sequential focus navigation starting point are handled
         //     without focusing a matching link in the dedicated text-fragment focus pass.
         if (!is_text_directive)
-            HTML::run_focusing_steps(target, this);
+            RustFFI::rust_html_run_focusing_steps(target.ptr(), this, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
 
         // 12. Move the sequential focus navigation starting point to target.
         move_sequential_focus_navigation_starting_point_to(target);
@@ -5105,10 +5273,7 @@ void Document::scroll_to_the_element_fragment_again_if_nothing_scrolled_since()
     if (!element || element.ptr() != target_element() || !scroll_offset.has_value() || !navigable
         || navigable->viewport_scroll_offset() != *scroll_offset)
         return;
-    HTML::ScrollIntoViewOptions scroll_options;
-    scroll_options.block = Bindings::ScrollLogicalPosition::Start;
-    scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
-    element->scroll_into_view(scroll_options, nullptr);
+    element->scroll_into_view(scroll_options_for_element_fragment(*this, *element), nullptr);
 }
 
 void Document::schedule_text_fragment_search_after_parser_progress(Badge<HTML::HTMLParser>)
@@ -5948,15 +6113,16 @@ void Document::decrement_number_of_pending_style_sheet_requests(Badge<DocumentLo
     page().client().request_frame_for(*this);
 }
 
-void Document::set_html_parser_end_state(GC::Ptr<HTML::HTMLParserEndState> state)
+void Document::set_html_parser_end_state(HTML::Parser::EndState const* state)
 {
-    m_html_parser_end_state = state;
+    if (auto* old_state = exchange(m_html_parser_end_state, state))
+        HTML::Parser::rust_html_the_end_release(old_state);
 }
 
 void Document::schedule_html_parser_end_check()
 {
     if (m_html_parser_end_state)
-        m_html_parser_end_state->schedule_progress_check();
+        HTML::Parser::rust_html_the_end_schedule_progress_check(*this, *m_html_parser_end_state);
     if (m_parser)
         m_parser->schedule_resume_check();
 
@@ -6461,10 +6627,8 @@ void Document::destroy()
 
     // AD-HOC: Destroying the document abandons "the end", whose remaining steps run in tasks that step 5 just
     //         removed. Cancel its state, so that its timeout doesn't report it as stuck.
-    if (m_html_parser_end_state) {
-        m_html_parser_end_state->cancel();
-        m_html_parser_end_state = nullptr;
-    }
+    if (auto* state = exchange(m_html_parser_end_state, nullptr))
+        HTML::Parser::rust_html_the_end_cancel(state);
 
     // AD-HOC: Mark this document as destroyed so we can remove tasks from the queue that will never be able to run.
     m_has_been_destroyed = true;
@@ -7565,11 +7729,6 @@ void Document::set_initial_visibility_state(HTML::VisibilityState visibility_sta
     }
 }
 
-HTML::ListOfAvailableImages& Document::list_of_available_images()
-{
-    return *m_list_of_available_images;
-}
-
 CSSPixelRect Document::viewport_rect() const
 {
     if (auto const navigable = this->navigable())
@@ -7908,9 +8067,11 @@ void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHi
             // 2. Set document's pending text directives to the result of parsing fragment directive.
             invalidate_text_fragment_range_paint(m_text_fragment_ranges);
             m_text_fragment_ranges.clear();
-            m_pending_text_directives = fragment_directive.has_value()
-                ? Optional<Vector<HTML::TextDirective>> { HTML::parse_the_fragment_directive(*fragment_directive) }
-                : Optional<Vector<HTML::TextDirective>> { Vector<HTML::TextDirective> {} };
+            // NB: The text directives are parsed again when they are invoked, so keep the fragment directive where it
+            //     holds any.
+            auto holds_text_directives = fragment_directive.has_value()
+                && RustFFI::rust_html_fragment_directive_has_text_directives(fragment_directive->bytes().data(), fragment_directive->bytes().size());
+            m_pending_text_directives = holds_text_directives ? *fragment_directive : String {};
         }
 
         // 3. Set document's latest entry to entry.
@@ -8215,7 +8376,7 @@ void Document::prune_image_resource_caches()
         size = new_size;
     }
 
-    m_list_of_available_images->prune_to_limits(decoded_image_resource_cache_limit, decoded_image_resource_cache_count_limit);
+    DOM::RustFFI::rust_html_available_images_prune(m_list_of_available_images, decoded_image_resource_cache_limit, decoded_image_resource_cache_count_limit);
 }
 
 // https://www.w3.org/TR/web-animations-1/#dom-document-timeline
@@ -9347,7 +9508,7 @@ WebIDL::ExceptionOr<void> Document::set_design_mode(Utf16View design_mode)
         }
         // 3. Run the focusing steps for this's document element, if non-null.
         if (auto* document_element = this->document_element(); document_element)
-            HTML::run_focusing_steps(document_element);
+            RustFFI::rust_html_run_focusing_steps(document_element, nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
     }
     // 3. If value is "off", then set this's design mode enabled to false.
     else if (design_mode.equals_ignoring_ascii_case(u"off"sv)) {
@@ -9419,9 +9580,15 @@ GC::Ptr<CaretPosition> Document::caret_position_from_point(double x, double y, C
         shadow_root = as_if<ShadowRoot>(start_node->root());
     }
 
-    return CaretPosition::create(start_node, start_offset, caret_position->debug_rect.map([](auto const& rect) {
-        return rect.template to_type<float>();
-    }));
+    // https://drafts.csswg.org/cssom-view/#dom-caretposition-getclientrect
+    // NB: The client rect is that of a collapsed range at the caret position, which is worked out here as layout is
+    //     up to date. It is only given where a caret would have been painted.
+    Optional<Gfx::FloatRect> client_rect;
+    if (caret_position->debug_rect.has_value()) {
+        auto caret_range = Range::create(start_node, start_offset, start_node, start_offset);
+        client_rect = caret_range->bounding_client_rect().to_type<float>();
+    }
+    return CaretPosition::create(start_node, start_offset, client_rect);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement
@@ -10619,11 +10786,7 @@ void Document::decode_images_at_sizes_drawn()
 {
     if (!m_layout_node_arena)
         return;
-    Vector<HTML::BitmapDecodedImageData::ImageDrawScale> scales;
-    Layout::RustFFI::render_state_visit_image_draw_scales_of_landed_recording(m_layout_node_arena->host(), &scales, [](void* sink, u64 image_id, float device_pixels_per_image_pixel) {
-        static_cast<Vector<HTML::BitmapDecodedImageData::ImageDrawScale>*>(sink)->append({ .image_id = image_id, .device_pixels_per_image_pixel = device_pixels_per_image_pixel });
-    });
-    HTML::BitmapDecodedImageData::decode_images_at_sizes_drawn(scales, scale_the_device_pixels_of_document_are_shown_at(*this));
+    Layout::RustFFI::render_state_decode_images_at_sizes_drawn(m_layout_node_arena->host(), scale_the_device_pixels_of_document_are_shown_at(*this));
 }
 
 bool Document::hit_test_items_on_screen_are_as_adopted() const

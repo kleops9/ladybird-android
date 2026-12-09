@@ -73,6 +73,7 @@ pub(crate) use crate::fast_hash;
 mod engine_handle;
 mod flush;
 mod font_resolution;
+pub(crate) use font_resolution::resolve_font_taking_reference;
 pub(crate) mod hover_lane;
 pub mod identities;
 pub mod index;
@@ -328,6 +329,9 @@ pub struct RetainedState {
     /// The elements a style() container query asked as containers with a value counting their place among their
     /// siblings. A fork shares them, as too many only walk more. An element's identity used again stays here too.
     containers_counted_by_style_queries: Arc<Mutex<HashSet<StyleNodeID>>>,
+    /// The elements a style() container query asked as containers with a value reading their attributes. A fork
+    /// shares them, as too many only restyle more. An element's identity used again stays here too.
+    containers_whose_attributes_style_queries_read: Arc<Mutex<HashSet<StyleNodeID>>>,
     /// What the engine keeps of the document it owns, which a fork goes on keeping.
     live_style: Option<Box<pipeline::Live>>,
     /// Whether this is the state the host writes, on which alone the engine starts.

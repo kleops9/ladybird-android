@@ -230,17 +230,18 @@ static Optional<PaintTiming::LargestContentfulPaintCandidate> compute_a_new_larg
         if (text_values.color_value().alpha() == 0 || CSS::style_record_group<CSS::ComputedValues::EffectsValues>(style).opacity <= 0) {
             // 1. If textNode's text-shadow value is none, textNode's stroke-color value is transparent and textNode's
             //    stroke-image value is none, continue.
-            // FIXME: Check stroke-color and stroke-image once we support text strokes.
-            if (text_values.text_shadow_span().is_empty())
+            // NB: The stroke of text is -webkit-text-stroke, which has no image, and paints nothing without a width.
+            auto stroke_color = CSS::resolve_style_color(text_values.webkit_text_stroke_color, text_values.color_value());
+            auto stroke_is_transparent = text_values.webkit_text_stroke_width <= 0 || stroke_color.alpha() == 0;
+            if (text_values.text_shadow_span().is_empty() && stroke_is_transparent)
                 continue;
         }
 
         // 3. Let intersectionRect be the union of the border boxes of all Text nodes in textNode's set of owned text
         //    nodes, intersected with the visual viewport.
         CSSPixelRect text_rect;
-        for (auto const& text : owned_text_nodes) {
-            auto text_row = Layout::RustFFI::layout_row_bound_to_style_node(host, &begun_read, text->style_node_id().value());
-            if (text_row.index == Compositing::RustFFI::NodeSlotId_INVALID.index)
+        for (auto text_row : owned_text_nodes) {
+            if (!Layout::RustFFI::render_state_node_is_live(host, &begun_read, text_row))
                 continue;
             auto rect = PaintTiming::client_rect_of_text_row(host, text_row, viewport_mapping);
             if (rect.is_empty())

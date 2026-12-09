@@ -72,10 +72,9 @@
 #include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/Geometry/DOMPointReadOnly.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/HTML/AnimatedBitmapDecodedImageData.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
-#include <LibWeb/HTML/BitmapDecodedImageData.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -97,7 +96,6 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/HTML/TextDirectiveGenerator.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -145,6 +143,8 @@
 #include <LibWebCommon/WebView/Debugger.h>
 
 namespace Web::Internals {
+
+extern "C" bool web_rust_decoded_image_data_animated_facts_for_testing(HTML::DecodedImageData const*, DOM::RustFFI::AnimatedImageFactsForTesting*);
 
 static u16 s_echo_server_port { 0 };
 static u16 s_https_echo_server_port { 0 };
@@ -462,12 +462,12 @@ static void collect_garbage_from_the_outermost_event_loop_turn(MoveCells move_ce
 
 WebIDL::UnsignedLongLong Internals::discard_decoded_image_frames()
 {
-    return HTML::BitmapDecodedImageData::discard_all_discardable_frames();
+    return DOM::RustFFI::rust_bitmap_images_discard_all_discardable_frames();
 }
 
 void Internals::set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds)
 {
-    HTML::BitmapDecodedImageData::set_delay_before_decoding_smaller_for_testing(AK::Duration::from_milliseconds(milliseconds));
+    DOM::RustFFI::rust_bitmap_images_set_delay_before_decoding_smaller_for_testing(true, milliseconds);
 }
 
 String Internals::decoded_image_frame_size(DOM::Element& element)
@@ -504,7 +504,7 @@ bool Internals::has_pending_image_loads() const
             return true;
     }
     // An image that its draws have decoded again at another size is shown at that size once the decode lands.
-    return HTML::BitmapDecodedImageData::has_decodes_at_other_sizes_in_flight();
+    return DOM::RustFFI::rust_bitmap_images_have_decodes_at_other_sizes_in_flight();
 }
 
 void Internals::set_font_display_time(CSS::FontFace& font_face, u32 milliseconds)
@@ -1253,7 +1253,7 @@ Optional<Utf16String> Internals::generate_text_fragment_url(DOM::Range& range, U
     auto url = DOMURL::parse(current_url.utf16_view());
     if (!url.has_value())
         return {};
-    auto generated_url = HTML::generate_text_fragment_url(window().associated_document(), range, *url);
+    auto generated_url = window().associated_document().generate_text_fragment_url(range, *url);
     if (!generated_url.has_value())
         return {};
     return Utf16String::from_utf8(generated_url->serialize());
@@ -3380,6 +3380,9 @@ JsonObject Internals::compare_layout_tree_with_full_rebuild()
     auto snapshot_layout_tree = [&]() {
         Layout::ForcedReadScope read { document };
         document.update_layout(DOM::UpdateLayoutReason::Debugging);
+        // NB: The dump goes into the documents that this one hosts, and reads their layout trees too.
+        if (auto navigable = document.navigable())
+            navigable->update_layout_of_hosted_inclusive_descendant_documents(DOM::UpdateLayoutReason::Debugging);
         VERIFY(document.layout_node(read));
 
         StringBuilder builder;
@@ -3979,22 +3982,23 @@ WebIDL::ExceptionOr<JsonObject> Internals::image_animation_state_for_url(Utf16St
     if (!image_data)
         return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("URL's shared resource request doesn't have any associated image data: '{}'", url_utf8) };
 
-    auto const* animated_bitmap_data = as_if<HTML::AnimatedBitmapDecodedImageData>(*image_data);
-
-    if (!animated_bitmap_data)
+    DOM::RustFFI::AnimatedImageFactsForTesting facts {};
+    if (!web_rust_decoded_image_data_animated_facts_for_testing(image_data.ptr(), &facts))
         return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("URL's associated image is not an animated bitmap: '{}'", url_utf8) };
 
     JsonObject object;
 
-    auto state = animated_bitmap_data->state_for_testing();
+    Compositor::AnimatedImageState state;
+    if (auto const* compositor_host = static_cast<WeakPtr<Compositor::CompositorHost> const*>(facts.compositor_host); compositor_host && *compositor_host)
+        state = (*compositor_host)->animated_image_state_for_testing(facts.frame_id);
     object.set("isAnimating"sv, state.is_animating);
-    object.set("sessionID"sv, static_cast<double>(animated_bitmap_data->m_session_id));
+    object.set("sessionID"sv, static_cast<double>(facts.session_id));
     object.set("frameIndex"sv, state.frame_index);
     object.set("shownFrameIndex"sv, state.shown_frame_index);
-    object.set("frameCount"sv, animated_bitmap_data->m_frame_count);
+    object.set("frameCount"sv, facts.frame_count);
     object.set("loopsCompleted"sv, state.loops_completed);
-    object.set("loopCount"sv, animated_bitmap_data->m_loop_count);
-    object.set("clientCount"sv, image_data->m_clients.size());
+    object.set("loopCount"sv, facts.loop_count);
+    object.set("clientCount"sv, facts.client_count);
 
     return object;
 }

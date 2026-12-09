@@ -41,6 +41,7 @@ use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
 use super::strings::BorrowedString;
 use crate::html::close_watcher::CloseWatcherManagerField;
+use crate::html::image::ImageCore;
 use crate::html::media_data::MediaBufferedAhead;
 use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
@@ -474,8 +475,6 @@ pub struct ElementStepHooks {
     pub set_has_form_or_fieldset_element: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`click_labeled_control`].
     pub click_labeled_control: unsafe extern "C" fn(label: RawNodeRef, event: RawEventRef, control: RawNodeRef) -> bool,
-    /// See [`run_focusing_steps`].
-    pub run_focusing_steps: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`create_dom_token_list`].
     pub create_dom_token_list:
         unsafe extern "C" fn(element: RawNodeRef, attribute: TokenListAttribute) -> NonNull<c_void>,
@@ -628,12 +627,22 @@ pub struct ElementStepHooks {
     pub window_step: unsafe extern "C" fn(window: RawEventTargetRef, step: WindowStep) -> bool,
     /// See [`fire_cancel_event`].
     pub fire_cancel_event: unsafe extern "C" fn(dialog: RawNodeRef, cancelable: bool) -> bool,
-    /// See [`is_editable_or_editing_host`].
-    pub is_editable_or_editing_host: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`update_layout_for_caret_navigation`].
+    pub update_layout_for_caret_navigation: unsafe extern "C" fn(node: RawNodeRef),
+    /// See [`node_for_style_node`].
+    pub node_for_style_node: unsafe extern "C" fn(document: RawNodeRef, style_node: u32) -> RawNullableNodeRef,
+    /// See [`unstyled_element_is_block_node`].
+    pub unstyled_element_is_block_node: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`unstyled_element_preserves_newlines`].
+    pub unstyled_element_preserves_newlines: unsafe extern "C" fn(element: RawNodeRef) -> bool,
     /// See [`fire_an_untrusted_synthetic_click_event`].
     pub fire_an_untrusted_synthetic_click_event: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`focus_step`].
     pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
+    /// See [`focus_action`].
+    pub focus_action: unsafe extern "C" fn(node: RawNodeRef, action: FocusAction, other: RawNullableNodeRef, value: u8),
+    /// See [`record_focus_within_state`].
+    pub record_focus_within_state: unsafe extern "C" fn(elements: *const RawNodeRef, count: usize, matches: bool),
     /// See [`fullscreen_step`].
     pub fullscreen_step: unsafe extern "C" fn(node: RawNodeRef, step: FullscreenStep, flag: bool) -> bool,
     /// See [`fullscreen_node`].
@@ -686,14 +695,18 @@ pub struct ElementStepHooks {
     pub image_request_step: unsafe extern "C" fn(
         img: RawNodeRef,
         step: ImageRequestStep,
-        request: *mut c_void,
+        cell: *mut c_void,
         string: usize,
         number: f64,
         document: RawNullableNodeRef,
     ) -> usize,
     /// See [`queue_image_continuation`].
-    pub queue_image_continuation:
-        unsafe extern "C" fn(img: RawNodeRef, continuation: ImageContinuation, state: &ImageContinuationState),
+    pub queue_image_continuation: unsafe extern "C" fn(
+        img: RawNodeRef,
+        core: &ImageCore,
+        continuation: ImageContinuation,
+        state: &ImageContinuationState,
+    ) -> u64,
     /// See [`rendered_text_box`].
     pub rendered_text_box:
         unsafe extern "C" fn(read: *const c_void, node: RawNodeRef, rendered_box: &mut RenderedTextBox),
@@ -721,6 +734,9 @@ pub struct ElementStepHooks {
     ),
     /// See [`directionality_step`].
     pub directionality_step: unsafe extern "C" fn(node: RawNodeRef, step: DirectionalityStep) -> u8,
+    /// See [`cached_text_segmenter`].
+    pub cached_text_segmenter:
+        unsafe extern "C" fn(text: RawNodeRef, granularity: TextSegmenterGranularity) -> NonNull<c_void>,
 }
 
 /// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
@@ -973,16 +989,6 @@ pub(crate) fn click_labeled_control(
 ) -> bool {
     // SAFETY: The callback is called on the main thread with a live label, event and control.
     unsafe { (hooks(main_thread).element_steps.click_labeled_control)(label, event, control) }
-}
-
-/// Runs the focusing steps for `element`.
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
-///
-/// Can run script, allocate and change the tree.
-#[inline]
-pub(crate) fn run_focusing_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.run_focusing_steps)(element) };
 }
 
 /// Has the style engine restyle `element`, whose validity may have changed, and the elements whose style depends on it.
@@ -1495,12 +1501,6 @@ pub(crate) fn fire_command_event(
 pub enum PopoverStep {
     /// Sets the implicit anchor element of the element to the node, or to null.
     SetImplicitAnchorElement,
-    /// Answers the focused area of the element, a document, or null.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    FocusedArea,
-    /// Runs the focusing steps for the element, without scrolling the viewport.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
-    RunFocusingStepsWithoutScrolling,
     /// Tells the style engine that the popover visibility state of the element is now showing.
     VisibilityStateChangedToShowing,
     /// Tells the style engine that the popover visibility state of the element is now hidden.
@@ -1595,14 +1595,49 @@ pub(crate) fn fire_cancel_event(main_thread: &mut MainThread<'_>, dialog: NodeRe
     unsafe { (hooks(main_thread).element_steps.fire_cancel_event)(dialog, cancelable) }
 }
 
-/// Whether `element` is editable or an editing host.
-/// https://html.spec.whatwg.org/multipage/interaction.html#editing-host
+/// Updates the layout of the document of `node`, where `node` is connected, as caret navigation reads it, and catches up
+/// with the animations whose style a throttled update skipped that `node` and its subtree show.
+///
+/// Allocates and updates the layout. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn update_layout_for_caret_navigation(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.update_layout_for_caret_navigation)(node) }
+}
+
+/// The node of `document` that the style engine identifies as `style_node`, if any: the node a row of the document's
+/// layout stands for.
 ///
 /// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn is_editable_or_editing_host(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn node_for_style_node(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    style_node: u32,
+) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.node_for_style_node)(document, style_node) }.into()
+}
+
+/// Whether `element`, which has no computed style installed, is a block node, as the resolved value of its 'display'
+/// that the editing algorithms resolve on demand says.
+/// https://w3c.github.io/editing/docs/execCommand/#block-node
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn unstyled_element_is_block_node(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.is_editable_or_editing_host)(element) }
+    unsafe { (hooks(main_thread).element_steps.unstyled_element_is_block_node)(element) }
+}
+
+/// Whether `element`, which has no computed style installed, preserves newlines, as the resolved value of its
+/// 'white-space-collapse' that the editing algorithms resolve on demand says.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn unstyled_element_preserves_newlines(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.unstyled_element_preserves_newlines)(element) }
 }
 
 /// Fires a synthetic pointer event named click at `element`, with the not trusted flag set.
@@ -1640,6 +1675,88 @@ pub enum FocusStep {
     /// same origin, and sets its autofocus processed flag.
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
     ClearAutofocusCandidatesOfTopDocument,
+    /// Gives the focused area of the node, a document, or null where its viewport is focused.
+    FocusedArea,
+    /// Answers whether the node, a navigable container, has a content navigable, and gives that navigable's active
+    /// document, or null, where the navigable is in this process, and the container where another process hosts it.
+    ContentNavigableActiveDocument,
+    /// Answers whether the node, a document, has a browsing context and a node navigable, whose top-level traversable
+    /// the focus algorithms compare against, and gives the currently focused area of that top-level traversable.
+    CurrentlyFocusedAreaOfTopLevelTraversable,
+    /// Answers whether the node navigable of the node, a document, has a parent, and gives that navigable's container
+    /// where it is in this process.
+    ParentNavigableContainer,
+    /// Answers whether the node, a document, has a node navigable without a parent.
+    IsTopLevelDocument,
+    /// Answers whether the page of the node has system focus.
+    PageHasSystemFocus,
+    /// Answers whether the node navigable of the node, a document, has system focus.
+    NavigableHasSystemFocus,
+    /// Answers whether the node, a document, is the active document of the focused navigable of its page.
+    IsActiveDocumentOfFocusedNavigable,
+    /// Makes the navigable of the node, a focused area, the focused navigable of its page: the content navigable of a
+    /// navigable container another process hosts, and the node navigable of the node otherwise.
+    SetFocusedNavigable,
+    /// Answers whether the focused area of the node, a document, is a navigable container that was focused itself
+    /// rather than through focus in its contents.
+    FocusedContainerHasExplicitFocus,
+    /// Answers whether the node, an element, indicates focus.
+    ShouldIndicateFocus,
+    /// Answers whether a listener for blur or focusout events can run as they are dispatched at the node, an element:
+    /// whether there is one on its flat tree inclusive ancestors, its node document, or its relevant global object.
+    AHandlerMayReadStyleDuringBlur,
+    /// Answers whether the node navigable of the node, a document, has a local root other than its top-level
+    /// traversable, and gives the currently focused area that the focused navigable of the page shows below that
+    /// local root.
+    FocusedAreaBelowLocalRoot,
+}
+
+/// A step that C++ takes for the focus algorithms in Rust that changes state or fires events, see [`focus_action`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusAction {
+    /// For the node, an input element, runs step 2.1 of the focus update steps: where the change event applies, the
+    /// element has no input activation behavior, and the user changed its value without committing the change, sets
+    /// its user validity to true and fires an event named change at it, with the bubbles attribute initialized to
+    /// true.
+    CommitUncommittedChanges,
+    /// Fires a focus event named focus at the node, an element, or where the value is 1, at the relevant global object
+    /// of the node, a document, with the other node as the related target.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+    FireFocusEvent,
+    /// Fires a focus event named blur, as FireFocusEvent fires one named focus.
+    FireBlurEvent,
+    /// AD-HOC: Fires a focus event named focusin that bubbles, as FireFocusEvent fires one named focus.
+    ///         See: https://github.com/whatwg/html/issues/3514
+    FireFocusinEvent,
+    /// AD-HOC: Fires a focus event named focusout that bubbles, as FireFocusEvent fires one named focus.
+    ///         See: https://github.com/whatwg/html/issues/3514
+    FireFocusoutEvent,
+    /// Designates the other node as the focused area of the node, a document, or its viewport where the other node is
+    /// null. The focus pseudo-classes are invalidated where the value is 1.
+    SetFocusedArea,
+    /// Records that the focused area of the node, a document, a navigable container, was focused itself.
+    SetFocusedContainerHasExplicitFocus,
+    /// Sets the focus changed during ongoing navigation flag of the navigation API of the relevant global object of
+    /// the node to the value, 0 or 1.
+    SetFocusChangedDuringOngoingNavigation,
+    /// Has the focused element of the node, a document, indicate focus where the value is 1 and not where it is 0, as
+    /// focus()'s focusVisible option asks.
+    RequestFocusVisibilityForFocusedElement,
+    /// Records, in the node document of the node, a new focus target, the FocusTrigger of the focus in the low four
+    /// bits of the value, and the RequestedFocusVisibility for the node in the high four bits.
+    RecordFocusTrigger,
+    /// Scrolls the node, an element, into view: centered where needed if the value is 1, and to the nearest edge
+    /// otherwise.
+    ScrollIntoView,
+    /// Asks the process that hosts the content navigable of the node, a navigable container, to run the focusing
+    /// steps for it. The value is the FocusTrigger of the focus.
+    RequestFocusingStepsForRemoteNavigable,
+    /// Has the style engine hear that the node, an element, matches :focus where the value has bit 0 set, and not
+    /// otherwise, along with the elements whose :focus its focus holds on, and :focus-visible where bit 1 is set too.
+    PublishFocusState,
+    /// Has the style engine hear that :focus and :focus-visible moved from the node, an element, to the other node.
+    InvalidateFocusPseudoClasses,
 }
 
 /// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
@@ -1651,6 +1768,33 @@ pub(crate) fn focus_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: 
     // SAFETY: The callback is called on the main thread with a live node.
     let answer = unsafe { (hooks(main_thread).element_steps.focus_step)(node, step, &mut result) };
     (answer, result.into())
+}
+
+/// Takes `action` for `node`, given `other` and `value`, as the action describes them.
+///
+/// Can run script, allocate and change the tree where the action fires an event, commits changes or scrolls.
+#[inline]
+pub(crate) fn focus_action(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    action: FocusAction,
+    other: Option<NodeRef>,
+    value: u8,
+) {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).element_steps.focus_action)(node, action, other.into(), value) };
+}
+
+/// Has the style engine hear that each of `elements` matches :focus-within where `matches` is true, and not otherwise.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn record_focus_within_state(main_thread: &mut MainThread<'_>, elements: &[NodeRef], matches: bool) {
+    if elements.is_empty() {
+        return;
+    }
+    // SAFETY: The callback is called on the main thread with live elements, which it only reads.
+    unsafe { (hooks(main_thread).element_steps.record_focus_within_state)(elements.as_ptr(), elements.len(), matches) };
 }
 
 /// A step that C++ takes for the fullscreen algorithms in Rust, see [`fullscreen_step`].
@@ -2408,56 +2552,26 @@ pub(crate) fn image_step(
     unsafe { (hooks(main_thread).element_steps.image_step)(node, step, string, other.into()) }
 }
 
-/// An ImageRequest of an img element, which C++ keeps alive for as long as Rust holds it: as the img element's current
-/// or pending request, or in the state of a continuation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageRequestHandle(NonNull<c_void>);
-
-impl ImageRequestHandle {
-    #[inline(always)]
-    pub(crate) fn from_raw(raw: *mut c_void) -> Option<Self> {
-        NonNull::new(raw).map(Self)
-    }
-
-    #[inline(always)]
-    pub(crate) fn as_raw(self) -> *mut c_void {
-        self.0.as_ptr()
-    }
-}
-
-#[inline(always)]
-fn raw_image_request(request: Option<ImageRequestHandle>) -> *mut c_void {
-    request.map_or(core::ptr::null_mut(), ImageRequestHandle::as_raw)
-}
-
 /// A step that C++ takes for "update the image data" of an img element and the algorithms around it, see
-/// [`image_request_step`]. A step that names no request acts on the img element itself.
+/// [`image_request_step`]. The cell that a step names is a C++ HTML::SharedResourceRequest or HTML::DecodedImageData
+/// that the img element keeps alive.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageRequestStep {
     /// Whether the node document of the img element is fully active, as 1 or 0.
     IsFullyActive,
-    /// The current request.
-    CurrentRequest,
-    /// The pending request, or 0 where it is null.
-    PendingRequest,
-    /// The state of the request, an IMAGE_REQUEST_STATE_*.
-    RequestState,
-    /// Sets the state of the request to the number, an IMAGE_REQUEST_STATE_*.
-    SetRequestState,
-    /// The current URL of the request, as a string whose reference passes to the caller.
-    RequestCurrentUrl,
-    /// Sets the current URL of the request to the string, for the node document and the crossorigin attribute state of
-    /// the img element.
-    SetRequestCurrentUrl,
-    /// Whether the current pixel density of the current request is the number, as 1 or 0.
-    CurrentPixelDensityIs,
-    /// Sets the current pixel density of the request to the number.
-    SetRequestCurrentPixelDensity,
-    /// Whether the request was aborted, as 1 or 0.
-    RequestWasAborted,
-    /// Whether the request is available or fetching, as 1 or 0.
-    RequestIsAvailableOrFetching,
+    /// The shared resource request for the URL that the string parses to, for the node document and the crossorigin
+    /// attribute state of the img element, or 0 where the string does not parse.
+    SharedResourceRequestForUrl,
+    /// Removes the callbacks with the id of the number from the shared resource request.
+    RemoveCallbacks,
+    /// Whether the shared resource request is fetching, as 1 or 0.
+    SharedResourceRequestIsFetching,
+    /// The image data of the shared resource request, or 0.
+    SharedResourceRequestImageData,
+    /// Takes the resource from a navigation response that the img element was given, which its next request presents
+    /// instead of fetching the image, or answers 0.
+    TakeResourceFromNavigationResponse,
     /// The result of encoding-parsing-and-serializing a URL given the string, relative to the node document, as a
     /// string whose reference passes to the caller, or 0 for failure.
     EncodingParseAndSerializeUrl,
@@ -2467,22 +2581,19 @@ pub enum ImageRequestStep {
     ClearLoadEventDelayer,
     /// Delays the load event of the node document for the img element.
     DelayLoadEvent,
-    /// Where the list of available images has an entry for the key of the string, sets its ignore higher-layer caching
-    /// flag, aborts the image request for the current and the pending request, sets the pending request to null, sets
-    /// the current request to a new completely available one with its image data and the number as its current pixel
-    /// density, prepares it for presentation and tells the rendering of the image data, and returns 1. Returns 0 where
-    /// the list has no entry for the key.
-    UseAvailableImage,
-    /// UseAvailableImage, which also stops delaying the load event of the node document for the img element.
-    UseAvailableImageForSelectedSource,
-    /// Aborts the image request for the current request and the pending request.
-    AbortCurrentAndPendingRequests,
-    /// Stops waiting for the fetches of the aborted current and pending request, and stops delaying the load event.
-    StopDelayingTheLoadEventForAbortedRequests,
-    /// Aborts the image request for the pending request.
-    AbortPendingRequest,
-    /// Sets the pending request to null.
-    ClearPendingRequest,
+    /// The list of available images of the document, which it owns.
+    AvailableImagesOfDocument,
+    /// The origin of the document, as a string whose reference passes to the caller, which is the same for two origins
+    /// exactly where they are same origin.
+    OriginOfDocument,
+    /// Prunes the image caches of the document.
+    PruneImageResourceCaches,
+    /// Stops registering the img element with the decoded image data of its current request.
+    UnregisterWithDecodedImageData,
+    /// Registers the img element with the decoded image data of its current request.
+    RegisterWithDecodedImageData,
+    /// Tells style that the replaced content of the img element changed, as its current request did.
+    RecordReplacedContentInput,
     /// Tells the layout, the rendering and the alternative text of the img element that its image data changed.
     ImageDataChanged,
     /// https://html.spec.whatwg.org/multipage/rendering.html#restart-the-animation
@@ -2492,44 +2603,18 @@ pub enum ImageRequestStep {
     RunLazyLoadResumptionSteps,
     /// Rejects the decode() calls that wait for the lazy load resumption steps, as these were superseded.
     RejectDecodesWaitingForLazyLoad,
-    /// A new image request whose current URL is the string and whose current pixel density is the number, or which
-    /// presents the resource from a navigation response that the img element was given.
-    CreateImageRequest,
-    /// A new image request whose current URL is the string and whose current pixel density is the number.
-    CreateImageRequestForEnvironment,
-    /// Makes the request the current request.
-    SetCurrentRequest,
-    /// Makes the request the pending request.
-    SetPendingRequest,
     /// Removes the shadow tree that shows the alternative text of the img element.
     RemoveAltTextShadowTree,
-    /// Sets the image data of the request to that of its fetched resource.
-    SetImageDataFromFetch,
-    /// Aborts the image request for the current request, upgrades the pending request to the current request and
-    /// prepares the request for presentation.
-    UpgradeFetchedPendingRequest,
-    /// https://html.spec.whatwg.org/multipage/images.html#upgrade-the-pending-request-to-the-current-request
-    UpgradePendingRequest,
-    /// Registers the img element with the decoded image data of its current request.
-    RegisterWithDecodedImageData,
-    /// Adds the image of the fetched request to the list of available images of the document, using the key of the
-    /// string, the crossorigin attribute state in the number and the origin of the document, where the document still
-    /// has that fetch for its key, and prunes its image caches.
-    AddFetchedImageToListOfAvailableImages,
-    /// Adds the image data of the request to the list of available images of the node document, using the key of the
-    /// string, the crossorigin attribute state in the number and the origin of the document, with the ignore
-    /// higher-layer caching flag set, and prunes its image caches.
-    AddImageToListOfAvailableImages,
-    /// Sets the image data of the request to that of the entry for the key of the string and the crossorigin attribute
-    /// state in the number in the list of available images, and returns 1, or returns 0 where the list has none.
-    TakeImageDataFromListOfAvailableImages,
-    /// Tells paint timing that the request became completely available and fires an event named load at the img element.
+    /// Whether the shared resource request can be shared and is still the one the document has for its key, as 1 or 0.
+    SharedResourceRequestIsTheDocumentsForItsKey,
+    /// Tells paint timing that the request whose current URL is the string and whose image data is the cell became
+    /// completely available, and fires an event named load at the img element.
     FireLoadEvent,
     /// Fires an event named error at the img element.
     FireErrorEvent,
 }
 
-// The states of an image request, as C++'s ImageRequest::State has them.
+// The states of an image request.
 // https://html.spec.whatwg.org/multipage/images.html#img-req-state
 
 pub const IMAGE_REQUEST_STATE_UNAVAILABLE: u8 = 0;
@@ -2537,38 +2622,30 @@ pub const IMAGE_REQUEST_STATE_PARTIALLY_AVAILABLE: u8 = 1;
 pub const IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE: u8 = 2;
 pub const IMAGE_REQUEST_STATE_BROKEN: u8 = 3;
 
-/// Runs `step` for `img`, an img element, with `request`, `string`, the raw word of a live string or 0, `number` and
+/// Runs `step` for `img`, an img element, with `cell`, `string`, the raw word of a live string or 0, `number` and
 /// `document`.
 ///
 /// Firing events runs script, and so does running the lazy load resumption steps where they resume the fetch, as adding
-/// callbacks to a fetch that already failed fires an error event. Aborting requests and rejecting decode() calls queue
-/// tasks but run no script; the other steps run no script either.
+/// callbacks to a fetch that already failed fires an error event. Rejecting decode() calls queues tasks but runs no
+/// script; the other steps run no script either.
 #[inline]
 pub(crate) fn image_request_step(
     main_thread: &mut MainThread<'_>,
     img: NodeRef,
     step: ImageRequestStep,
-    request: Option<ImageRequestHandle>,
+    cell: *mut c_void,
     string: usize,
     number: f64,
     document: Option<NodeRef>,
 ) -> usize {
-    // SAFETY: The callback is called on the main thread with a live img element, a request C++ keeps alive, a live
+    // SAFETY: The callback is called on the main thread with a live img element, a cell that it keeps alive, a live
     //         string and a live document.
-    unsafe {
-        (hooks(main_thread).element_steps.image_request_step)(
-            img,
-            step,
-            raw_image_request(request),
-            string,
-            number,
-            document.into(),
-        )
-    }
+    unsafe { (hooks(main_thread).element_steps.image_request_step)(img, step, cell, string, number, document.into()) }
 }
 
-/// A point at which an algorithm of an img element continues later, see [`queue_image_continuation`]. C++ keeps its
-/// ImageContinuationState until it continues, and then runs rust_html_image_continue() with it.
+/// A point at which an algorithm of an img element continues later, see [`queue_image_continuation`]. The Rust
+/// bindings keep what its ImageContinuationState holds until it continues, and then run html::image::continue_image()
+/// with it.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageContinuation {
@@ -2597,6 +2674,8 @@ pub enum ImageContinuation {
     FetchFinished,
     FetchSucceeded,
     FetchFailed,
+    /// The fetch of the image was stopped, after which it no longer delays the load event for the img element.
+    FetchStopped,
     /// Fetches the image for "react to changes in the environment": creates the request for the selected source, adds
     /// callbacks for the fetch, which continue with EnvironmentFetchFinished, and fetches it.
     FetchTheImageForEnvironment,
@@ -2606,6 +2685,9 @@ pub enum ImageContinuation {
     EnvironmentFetchSucceeded,
     /// An element task, step 16 of "react to changes in the environment".
     EnvironmentImageTask,
+    /// An element task that sets the pending request to null if the request whose fetch for "react to changes in the
+    /// environment" failed is the pending request.
+    EnvironmentFetchFailedTask,
 }
 
 // The flags of an ImageContinuationState.
@@ -2619,12 +2701,18 @@ pub const IMAGE_CONTINUATION_DELAYS_LOAD_EVENT: u8 = 1 << 2;
 pub const IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET: u8 = 1 << 3;
 
 /// What an ImageContinuation continues with: the strings are raw words of live strings or 0 for the empty string, and
-/// C++ copies them as it queues the continuation.
+/// the Rust bindings copy them as they queue the continuation.
 #[repr(C)]
 pub struct ImageContinuationState {
-    pub image_request: *mut c_void,
+    /// The serial of the image request that a fetch is for, or 0.
+    pub image_request: u32,
+    /// The C++ HTML::SharedResourceRequest that fetches the image of that request, or null.
+    // NB: An opaque pointer, as the Rust bindings keep the shared resource request alive through the continuation that
+    //     holds the state.
+    pub shared_resource_request: *mut c_void,
     /// The document that a fetch belongs to, as the start of its cell, or null.
-    // NB: An opaque pointer, as C++ keeps the document alive through the continuation that holds the state.
+    // NB: An opaque pointer, as the Rust bindings keep the document alive through the continuation that holds the
+    //     state.
     pub document: *mut c_void,
     /// The URL string, the result of encoding-parsing-and-serializing the selected source.
     pub url: usize,
@@ -2637,15 +2725,10 @@ pub struct ImageContinuationState {
 }
 
 impl ImageContinuationState {
-    #[inline(always)]
-    pub(crate) fn image_request(&self) -> Option<ImageRequestHandle> {
-        ImageRequestHandle::from_raw(self.image_request)
-    }
-
     /// The document that a fetch belongs to, or none.
     #[inline(always)]
     pub(crate) fn document(&self) -> Option<NodeRef> {
-        // SAFETY: C++ keeps the document of the state alive for as long as the state is.
+        // SAFETY: The Rust bindings keep the document of the state alive for as long as the state is.
         NonNull::new(self.document.cast::<NodeCell>()).map(|cell| unsafe { NodeRef::from_cell_unchecked(cell) })
     }
 
@@ -2663,7 +2746,8 @@ impl ImageContinuationState {
     }
 }
 
-/// Queues `continuation` for `img`, an img element, with `state`.
+/// Queues `continuation` for `img`, an img element whose core is `core`, with `state`. Answers, for a continuation that adds removable
+/// callbacks for the fetch of the image, the id that removes them from the shared resource request, and 0 otherwise.
 ///
 /// Adding the callbacks of a fetch that already failed runs FetchFailed right away, which fires an error event and so
 /// runs script. Queuing any other continuation runs no script.
@@ -2671,11 +2755,12 @@ impl ImageContinuationState {
 pub(crate) fn queue_image_continuation(
     main_thread: &mut MainThread<'_>,
     img: NodeRef,
+    core: &ImageCore,
     continuation: ImageContinuation,
     state: &ImageContinuationState,
-) {
-    // SAFETY: The callback is called on the main thread with a live img element and live strings.
-    unsafe { (hooks(main_thread).element_steps.queue_image_continuation)(img, continuation, state) }
+) -> u64 {
+    // SAFETY: The callback is called on the main thread with a live img element, its core and live strings.
+    unsafe { (hooks(main_thread).element_steps.queue_image_continuation)(img, core, continuation, state) }
 }
 
 /// The toggle task tracker of an element that a toggle event task is queued for, see [`queue_toggle_event_task`].
@@ -4075,6 +4160,8 @@ pub const RENDERED_TEXT_BOX_ATOMIC_INLINE: u16 = 1 << 5;
 pub const RENDERED_TEXT_BOX_TABLE_CELL: u16 = 1 << 6;
 pub const RENDERED_TEXT_BOX_TABLE_ROW: u16 = 1 << 7;
 pub const RENDERED_TEXT_BOX_BLOCK_LEVEL_OR_TABLE_CAPTION: u16 = 1 << 8;
+pub const RENDERED_TEXT_BOX_NOT_LAST_TABLE_CELL: u16 = 1 << 9;
+pub const RENDERED_TEXT_BOX_NOT_LAST_TABLE_ROW: u16 = 1 << 10;
 
 /// What the rendered text collection steps read from the layout node of a node, which C++ fills in.
 /// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
@@ -4084,7 +4171,9 @@ pub struct RenderedTextBox {
     /// The RENDERED_TEXT_BOX_* flags. HAS_STYLE says whether the layout node or one of its ancestors has style, and only
     /// then are the others set, from the layout node with style that is the node's or its parent: VISIBLE for a
     /// 'visibility' of 'visible', CONTENT_VISIBILITY_HIDDEN for a 'content-visibility' of 'hidden', and the 'display'
-    /// flags. TEXT says the layout node is a text node.
+    /// flags. TEXT says the layout node is a text node. NOT_LAST_TABLE_CELL and NOT_LAST_TABLE_ROW say that a later
+    /// 'table-cell' box of the enclosing 'table-row' box, or a later 'table-row' box of the nearest ancestor 'table'
+    /// box, follows the box.
     pub flags: u16,
     /// The 'white-space-collapse' of a text node, as css_enums::white_space_collapse has it.
     pub white_space_collapse: u8,
@@ -4367,4 +4456,27 @@ pub enum DirectionalityStep {
 pub(crate) fn directionality_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: DirectionalityStep) -> u8 {
     // SAFETY: The callback is called on the main thread with a live node.
     unsafe { (hooks(main_thread).element_steps.directionality_step)(node, step) }
+}
+
+/// The units into which a text node's cached segmenter splits its data.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSegmenterGranularity {
+    Grapheme,
+    Word,
+}
+
+/// The Unicode::Segmenter of `granularity` that the CharacterData node `text` keeps of its data, which it makes the
+/// first time it is asked for, see DOM::CharacterData::grapheme_segmenter(). The node segments its new data with it
+/// whenever its data changes, and keeps it until it dies.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn cached_text_segmenter(
+    main_thread: &mut MainThread<'_>,
+    text: NodeRef,
+    granularity: TextSegmenterGranularity,
+) -> NonNull<c_void> {
+    // SAFETY: The callback is called on the main thread with a live CharacterData node.
+    unsafe { (hooks(main_thread).element_steps.cached_text_segmenter)(text, granularity) }
 }

@@ -408,11 +408,17 @@ pub unsafe extern "C" fn painting_dump(
     let tree_of_layer_plans = crate::painting::visual_context::VisualContextTree::with_visual_viewport_at_identity(
         &published_visual_context_tree,
     );
+    // Only the compositor knows which scrollers are in use, so the plan here is made as if every scroller that a wheel
+    // can scroll were.
     let planned_layers = plan_layer_stack(&LayerStackInputs {
         list: &display_list,
         tree: &tree_of_layer_plans,
         scroll_offsets,
         viewport_rect: device_viewport_rect,
+        scrollers_in_use: &tree_of_layer_plans
+            .compositor_scroll_table()
+            .scrollers_a_wheel_can_scroll(),
+        still_canvases: &[],
     });
     let presentation_of_media = planned_layers.stack.window_server_presentation_of_media(
         &display_list,

@@ -12,17 +12,16 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ForeignCellMember, Gc, MarkedVec, Member, Object,
+    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ForeignCellMember, Gc, Member, Object,
     PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm, call, construct,
 };
 
-use crate::bindings::conversions::ToJs;
+use crate::bindings::conversions::{ToJs, to_promise};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::report_an_exception_to_global_object;
-use crate::bindings::promise::{WebIdlPromise, create_rejected_promise, create_resolved_promise};
-use crate::bindings::wrapper::wrap_rust_interface_object;
+use crate::bindings::promise::{WebIdlPromise, create_rejected_promise};
 use crate::bindings::{CallContext, Exception};
 use crate::html::environments::{
     clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
@@ -242,15 +241,16 @@ impl CallbackType {
     }
 
     /// The steps of invoking the callback function that are the same for every return type,
-    /// https://webidl.spec.whatwg.org/#invoke-a-callback-function: the realm of the callback, and the completion, or
-    /// undefined if the callback is not callable.
+    /// https://webidl.spec.whatwg.org/#invoke-a-callback-function: the realm of the callback, and the completion, whose
+    /// value is converted to the return type with `convert`.
     // https://whatpr.org/webidl/1437.html#invoke-a-callback-function
-    fn invoke(
+    fn invoke<T>(
         &self,
         vm: &Vm,
         this_argument: Option<Value>,
         arguments: &[Value],
-    ) -> (Gc<Realm>, ThrowCompletionOr<Value>) {
+        convert: impl FnOnce(&Vm, Value) -> ThrowCompletionOr<T>,
+    ) -> (Gc<Realm>, ThrowCompletionOr<T>) {
         // 1. Let completion be an uninitialized variable.
 
         // 2. If thisArg was not given, let thisArg be undefined.
@@ -267,7 +267,7 @@ impl CallbackType {
             // 1. Note: This is only possible when the callback function came from an attribute marked with [LegacyTreatNonObjectAsNull].
 
             // 2. Return the result of converting undefined to the callback function’s return type.
-            return (realm, Ok(Value::UNDEFINED));
+            return (realm, convert(vm, Value::UNDEFINED));
         }
 
         // 6. Let relevant settings be realm’s settings object.
@@ -293,7 +293,8 @@ impl CallbackType {
         // 12. If callResult is an abrupt completion, set completion to callResult and jump to the step labeled return.
         // 13. Set completion to the result of converting callResult.[[Value]] to an IDL value of the same type as callable’s
         //     return type. If this throws an exception, set completion to the completion value representing the thrown exception.
-        // FIXME: This does no conversion.
+        let completion = call_result.and_then(|value| convert(vm, value));
+
         // 14. Return: at this point completion will be set to an IDL value or an abrupt completion.
         //     1. Clean up after running a callback with stored settings.
         //     2. Clean up after running script with relevant settings.
@@ -301,7 +302,7 @@ impl CallbackType {
         //               settings object is used instead.
         self.clean_up_after_running(vm, &relevant_settings);
 
-        (realm, call_result)
+        (realm, completion)
     }
 
     /// Invokes the callback function, whose return type is not a promise type, with the exception behavior,
@@ -313,7 +314,8 @@ impl CallbackType {
         arguments: &[Value],
         exception_behavior: ExceptionBehavior,
     ) -> ThrowCompletionOr<Value> {
-        let (relevant_realm, completion) = self.invoke(vm, this_argument, arguments);
+        // FIXME: This does no conversion.
+        let (relevant_realm, completion) = self.invoke(vm, this_argument, arguments, |_, value| Ok(value));
 
         //     3. If completion is an IDL value, return completion.
         let Err(error) = completion else {
@@ -659,12 +661,11 @@ impl PromiseCallbackFunction {
     /// Invokes the callback function with the this value and the arguments, https://webidl.spec.whatwg.org/#invoke-a-callback-function:
     /// the promise that it returns, or one rejected with what it throws.
     pub(crate) fn invoke(&self, vm: &Vm, this_value: Option<Value>, arguments: &[Value]) -> WebIdlPromise {
-        let (relevant_realm, completion) = self.0.invoke(vm, this_value, arguments);
+        let (relevant_realm, completion) = self.0.invoke(vm, this_value, arguments, to_promise);
 
         match completion {
             //     3. If completion is an IDL value, return completion.
-            // NB: The value is converted to the promise that the caller receives.
-            Ok(value) => create_resolved_promise(vm, relevant_realm, value),
+            Ok(promise) => promise,
 
             //     4. Assert: completion is an abrupt completion.
             // NB: The steps for the exception behavior do not apply to a callback function whose return type is a
@@ -687,36 +688,6 @@ pub extern "C" fn web_webidl_invoke_promise_callback_without_arguments(
     let vm = Vm::of_this_thread();
     let callback = PromiseCallbackFunction::from_lent(callback);
     callback.invoke(vm, None, &[]).as_ptr().cast()
-}
-
-/// Invokes the callback function with « the wrapper of an object of an interface implemented in Rust, whose
-/// Web::Bindings::InterfaceName is `interface_name`, in the wrapper world of the associated realm of the callback, or
-/// null if there is no object » and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webidl_invoke_callback_with_rust_interface_object_and_report(
-    callback: &LentCppCell<cpp_class::CallbackType>,
-    interface_name: u16,
-    cell: Option<NonNull<c_void>>,
-) {
-    let vm = Vm::of_this_thread();
-    let callback = CallbackFunction::from_lent(callback);
-    let argument = match cell {
-        Some(cell) => {
-            // NB: The argument is converted in the associated realm of the callback, as invoking a callback function
-            //     converts its arguments there, which is the realm of the world of the callback.
-            let realm = callback.associated_realm();
-            // SAFETY: The realm is live, and C++ lends the live cell of an object of the interface.
-            let wrapper = unsafe { wrap_rust_interface_object(realm.as_ptr().cast(), interface_name, cell.as_ptr()) };
-            let wrapper =
-                NonNull::new(wrapper.cast::<Object>()).expect("the bindings return the wrapper of the object");
-            // SAFETY: The bindings return a live wrapper.
-            Value::from_object(unsafe { Gc::from_non_null(wrapper) })
-        }
-        None => Value::NULL,
-    };
-    let arguments = MarkedVec::new(vm);
-    arguments.push(argument);
-    callback.invoke_and_report(vm, &arguments.to_vec());
 }
 
 /// The Window that is the global object of the associated realm of the WebIDL::CallbackType, or null if it is not a

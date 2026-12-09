@@ -57,8 +57,8 @@ public:
 
     void set_parser_document(Badge<HTMLParser>, GC::Ref<DOM::Document> document) { m_parser_document = document; }
     void set_was_enabled_when_created_by_parser(Badge<HTMLParser>, bool was_enabled_when_created_by_parser) { m_was_enabled_when_created_by_parser = was_enabled_when_created_by_parser; }
-    void set_parser_document(Badge<XMLDocumentBuilder>, GC::Ref<DOM::Document> document) { m_parser_document = document; }
-    void set_was_enabled_when_created_by_parser(Badge<XMLDocumentBuilder>, bool was_enabled_when_created_by_parser) { m_was_enabled_when_created_by_parser = was_enabled_when_created_by_parser; }
+    void set_parser_document(Badge<XMLParser>, GC::Ref<DOM::Document> document) { m_parser_document = document; }
+    void set_was_enabled_when_created_by_parser(Badge<XMLParser>, bool was_enabled_when_created_by_parser) { m_was_enabled_when_created_by_parser = was_enabled_when_created_by_parser; }
 
     Utf16String media() const;
 
@@ -187,6 +187,7 @@ private:
     void process_linked_resource(bool success, Fetch::Infrastructure::ResponseView const&, CSS::StyleScope::OriginClean, Core::ImmutableBytes const*);
     void process_icon_resource(bool success, Fetch::Infrastructure::ResponseView const&, ByteBuffer);
     void process_stylesheet_resource(bool success, Fetch::Infrastructure::ResponseView const&, CSS::StyleScope::OriginClean, ReadonlyBytes);
+    void remove_associated_css_style_sheet();
     void associate_style_sheet(CSS::StyleSheetState&, CSS::StyleScope::OriginClean);
     void associate_empty_style_sheet(Fetch::Infrastructure::ResponseView const&, CSS::StyleScope::OriginClean);
     void finish_processing_stylesheet_resource(u64 fetch_generation);
@@ -225,6 +226,7 @@ private:
     unsigned m_relationship { 0 };
     bool m_has_manifest_keyword { false };
     u64 m_current_fetch_generation { 0 };
+    bool m_preload_not_obtained_due_to_media { false };
     bool m_stylesheet_processing_pending { false };
     Optional<u64> m_fetch_generation_waiting_for_critical_subresources;
     u64 m_loaded_style_sheet_fetch_generation { 0 };

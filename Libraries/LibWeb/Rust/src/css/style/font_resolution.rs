@@ -547,6 +547,22 @@ impl PublishedFontFaces {
     }
 }
 
+/// The resolution of the request against the `@font-face` table, through the memo, which hands over a reference to the
+/// cascade it names.
+///
+/// # Safety
+/// `snapshot` and `memo` must be a live `Web::CSS::FontFaceSnapshot` and `FontCascadeMemo`, and the request must name
+/// live values. Where the memo has no resolution for the request, the resolver reads the `@font-face` state of the
+/// snapshot, which the lock of the memo does not guard, so the caller must be on the thread that owns them, or on the
+/// path of a style pass whose threads take turns resolving fonts.
+pub(crate) unsafe fn resolve_font_taking_reference(
+    snapshot: *const c_void,
+    memo: *const c_void,
+    request: FfiFontResolutionRequest,
+) -> FfiResolvedFont {
+    unsafe { web_css_resolve_font_for_fork(memo, snapshot, request) }
+}
+
 /// The host's synchronous font resolver and the table it resolves against. This is host state, which
 /// one thread at a time may call.
 #[derive(Clone)]

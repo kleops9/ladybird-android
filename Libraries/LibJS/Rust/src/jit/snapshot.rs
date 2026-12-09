@@ -350,7 +350,11 @@ fn entry_accessor_function(entry: &PropertyLookupCacheEntryData) -> Option<Gc<Fu
             )
         }
     };
-    if setter { accessor.setter() } else { accessor.getter() }
+    if setter {
+        accessor.setter_if_made()
+    } else {
+        accessor.getter_if_made()
+    }
 }
 
 /// Whether the property of an entry held an accessor: the accessor the interpreter last called the getter of for a
@@ -1422,6 +1426,7 @@ impl SnapshotBuilder<'_> {
         ExecutableSnapshot {
             frames_read_private_environment_from_function,
             frames_read_variable_environment_from_function,
+            rest_parameter_is_only_forwarded: executable.rest_parameter_is_only_forwarded(),
             bytecode: self.snapshot.add(bytecode),
             bytecode_address: bytecode.as_ptr() as u64,
             layout: FrameLayout {

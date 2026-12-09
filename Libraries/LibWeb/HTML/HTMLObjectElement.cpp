@@ -28,7 +28,6 @@
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
-#include <LibWeb/HTML/ImageRequest.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
@@ -141,6 +140,10 @@ CSS::ElementBoxKind HTMLObjectElement::box_kind() const
         return CSS::ElementBoxKind::NavigableContainerViewport;
     case Representation::Image:
         return image_data() ? CSS::ElementBoxKind::Image : CSS::ElementBoxKind::NoBox;
+    case Representation::Unknown:
+        // AD-HOC: Until it is known what the element represents, it takes the box of an empty content navigable, as
+        //         it does in other engines, rather than none.
+        return CSS::ElementBoxKind::NavigableContainerViewport;
     default:
         return CSS::ElementBoxKind::NoBox;
     }

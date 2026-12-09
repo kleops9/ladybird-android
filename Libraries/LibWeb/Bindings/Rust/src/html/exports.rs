@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The C ABI through which LibWeb's C++ creates and reads the ImageData, ImageBitmap and MessagePort objects that it
-//! handles, which Libraries/LibWeb/HTML/ImageData.cpp, Libraries/LibWeb/HTML/ImageBitmap.cpp and
-//! Libraries/LibWeb/HTML/MessagePort.cpp declare. A cell is the cell of an object of the interface that the name of
+//! The C ABI through which LibWeb's C++ creates and reads the ImageBitmap and MessagePort objects that it handles,
+//! which Libraries/LibWeb/HTML/ImageBitmap.cpp and Libraries/LibWeb/HTML/MessagePort.cpp declare. A cell is the cell of an object of the interface that the name of
 //! the function says. Libraries/LibWeb/HTML/BroadcastChannel.cpp hands the BroadcastChannel objects the messages that
 //! other processes post, and Libraries/LibWeb/HTML/Window.cpp runs the window post message steps.
 //! Libraries/LibWeb/HTML/TextTrackCue.cpp reads and updates the TextTrackCue objects that its text tracks hold.
@@ -23,7 +22,6 @@ use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel
 use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
 use super::image_bitmap_rendering_context::ImageBitmapRenderingContext;
-use super::image_data::ImageData;
 use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
 use super::storage::{Storage, StorageType};
@@ -34,11 +32,10 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::interface::{InterfaceCell, allocate, cell_from_abi, cell_into_abi, wrap};
+use crate::bindings::interface::{InterfaceCell, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
-use crate::canvas_2d::canvas::Canvas;
 use crate::dom::event::EventInit;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::html::port_channel::give_up_on_parked_end;
@@ -49,35 +46,6 @@ use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::storage_api::storage_area_mirror::StorageEndpointType;
 use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
 use crate::storage_api::storage_key::StorageKey;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_width(image_data: &InterfaceCell) -> u32 {
-    image_data.object::<ImageData>().size().0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_height(image_data: &InterfaceCell) -> u32 {
-    image_data.object::<ImageData>().size().1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_is_detached(image_data: &InterfaceCell) -> bool {
-    image_data.object::<ImageData>().is_detached()
-}
-
-/// The colorSpace of the ImageData, as the underlying value of a Web::Bindings::PredefinedColorSpace.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_color_space(image_data: &InterfaceCell) -> u8 {
-    image_data.object::<ImageData>().predefined_color_space() as u8
-}
-
-/// The first byte of the pixels of the ImageData, or null if its buffer is detached or its data has no room for them.
-/// The pixels are valid until script runs.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_pixels(image_data: &InterfaceCell) -> *mut u8 {
-    let image_data = image_data.object::<ImageData>();
-    image_data.pixels().map_or(core::ptr::null_mut(), NonNull::as_ptr)
-}
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
 /// bitmap data, or null for none.
@@ -501,29 +469,6 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
         };
         queue_posted_message(vm, posted_message);
     }
-}
-
-/// Creates the ImageBitmapRenderingContext of the HTMLCanvasElement whose cell is `canvas` and whose
-/// Web::HTML::CanvasHost is `canvas_host`, and returns its cell.
-///
-/// # Safety
-///
-/// `canvas` must be the live cell of the canvas, and `canvas_host` the same object as a Web::HTML::CanvasHost.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_image_bitmap_rendering_context_create(
-    canvas: *mut c_void,
-    canvas_host: *mut c_void,
-    alpha: bool,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let canvas = Canvas {
-        cell: NonNull::new(canvas).expect("C++ passes the canvas"),
-        host: NonNull::new(canvas_host).expect("C++ passes the canvas"),
-        is_offscreen: false,
-    };
-    cell_into_abi(allocate(vm, |defer_gc| {
-        ImageBitmapRenderingContext::new(defer_gc, canvas, alpha)
-    }))
 }
 
 /// The Gfx::DecodedImageFrame of the output bitmap of the context, which stays valid until the output bitmap changes,

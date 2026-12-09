@@ -4029,7 +4029,7 @@ static bool press_may_start_selection(DOM::Node const& hit_node)
     return true;
 }
 
-void EventHandler::move_caret_for_context_menu_press(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position, DOM::Node& hit_node, GC::Ptr<DOM::Node> editing_host)
+void EventHandler::move_caret_for_press(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position, DOM::Node& hit_node, GC::Ptr<DOM::Node> editing_host, PressInSelection press_in_selection)
 {
     if (!press_may_start_selection(hit_node))
         return;
@@ -4039,7 +4039,10 @@ void EventHandler::move_caret_for_context_menu_press(Layout::BegunRead const& re
         return;
 
     auto caret_position = caret_position_for_mouse_selection(read, document, visual_viewport_position, hit_node, editing_host);
-    if (!caret_position.has_value() || selection_contains_position(document, *caret_position))
+    if (!caret_position.has_value())
+        return;
+    // NB: A context menu acts on the selection that it was opened on.
+    if (press_in_selection == PressInSelection::KeepsSelection && selection_contains_position(document, *caret_position))
         return;
 
     auto user_select = user_select_used_value_for_caret_position(read, *caret_position);
@@ -4051,6 +4054,36 @@ void EventHandler::move_caret_for_context_menu_press(Layout::BegunRead const& re
 
     if (initiate_character_selection(document, *caret_position, user_select, false))
         stop_updating_selection();
+}
+
+// Whether a press on the node lands in a text control or in an editing host.
+static bool press_is_in_editable_text(Layout::BegunRead const& read, DOM::Node& hit_node)
+{
+    if (associated_descendant_editing_host(read, hit_node))
+        return true;
+    for (GC::Ptr<DOM::Node> node = hit_node; node; node = node->flat_tree_parent()) {
+        if (is<HTML::HTMLTextAreaElement>(*node))
+            return true;
+        if (auto const* input_element = as_if<HTML::HTMLInputElement>(*node))
+            return input_element->has_selectable_text();
+    }
+    return false;
+}
+
+// A tap in a text control or in an editing host puts the caret where it lands, as a click does, also inside the
+// selection. A tap on the rest of a page selects nothing, as in other browsers on touch screens.
+void EventHandler::move_caret_for_tap(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position)
+{
+    document.update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseUp);
+    if (!has_committed_root_box())
+        return;
+    auto hit = document.hit_test(read, visual_viewport_position);
+    if (!hit.has_value() || !hit->dom_node())
+        return;
+    auto& hit_node = *hit->dom_node();
+    if (!press_is_in_editable_text(read, hit_node))
+        return;
+    move_caret_for_press(read, document, visual_viewport_position, hit_node, associated_descendant_editing_host(read, hit_node), PressInSelection::MovesCaret);
 }
 
 // https://w3c.github.io/selection-api/#selectstart-event
@@ -6024,6 +6057,10 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
                     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
                     if (auto focus_target = focus_candidate_for_position(read, visual_viewport_position))
                         DOM::RustFFI::rust_html_run_focusing_steps(focus_target.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Click, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
+                    // NB: Focusing may have run script that navigated away from the document.
+                    if (m_navigable->active_document() != document)
+                        return EventResult::Handled;
+                    move_caret_for_tap(read, *document, visual_viewport_position);
                 }
                 if (m_navigable->active_document() != document)
                     return EventResult::Handled;

@@ -3092,7 +3092,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             items.addView(zoomRow)
         }
         if (isWebApp || customTab != null) {
-            popup.showAsDropDown(binding.menuButton, 0, -binding.menuButton.height + dp(4), Gravity.END)
+            showMenuPopup(popup, content)
             return
         }
         val desktopRow = add(R.drawable.ic_desktop, R.string.desktop_site) {
@@ -3108,7 +3108,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         })
         add(R.drawable.ic_settings, R.string.settings) { showSettings() }
 
-        popup.showAsDropDown(binding.menuButton, 0, -binding.menuButton.height + dp(4), Gravity.END)
+        showMenuPopup(popup, content)
+    }
+
+    /**
+     * Shows the menu over its button. On a short screen, or with a large font or display size, the menu is taller than
+     * the room below the button: it's then given that room's height, and its items scroll under the icon row.
+     */
+    private fun showMenuPopup(popup: PopupWindow, content: View) {
+        val anchor = binding.menuButton
+        val frame = android.graphics.Rect()
+        anchor.getWindowVisibleDisplayFrame(frame)
+        val location = IntArray(2)
+        anchor.getLocationOnScreen(location)
+        val top = location[1] + dp(4)
+        val room = frame.bottom - top - dp(8)
+        content.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        if (content.measuredHeight > room)
+            popup.height = room
+        popup.showAsDropDown(anchor, 0, -anchor.height + dp(4), Gravity.END)
     }
 
     private fun menuRow(icon: Int, label: String, action: () -> Unit): View {

@@ -7,6 +7,10 @@ made.
 
 ## Unreleased
 
+### Fixed
+- The menu now scrolls when it's taller than the room below its button, as on a phone with a large font or display
+  size. Before, its last items were cut off and couldn't be reached.
+
 ## 0.2.8 (2026-12-09)
 
 ### Changed

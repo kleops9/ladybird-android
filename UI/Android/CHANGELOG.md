@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.2.10 (2026-12-09)
+
 ### Changed
 - On phones that paint pages on the GPU, frames go to the screen as the GPU painted them, without being copied, and
   scrolling keeps up with the display: nine frames in ten come at its full refresh rate, where it was half of that

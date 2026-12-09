@@ -1,0 +1,8 @@
+- On phones that paint pages on the GPU, frames go to the screen as the GPU painted them, without being copied, and
+  scrolling keeps up with the display: nine frames in ten come at its full refresh rate, where it was half of that
+  before.
+
+- Phones with a Mali GPU, such as Samsung's Galaxy A and Exynos models, now paint pages on the GPU. A message that the
+  GPU's driver prints when it starts kept Ladybird from recognizing the GPU, so pages were painted on the CPU.
+- Scrolling takes less than half the work it took to put each frame together, so it keeps the phone cooler and leaves
+  more of it for the page.

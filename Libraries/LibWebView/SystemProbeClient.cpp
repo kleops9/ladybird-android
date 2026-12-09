@@ -105,7 +105,14 @@ void SystemProbeClient::read_available_output()
 
 void SystemProbeClient::finish_with_report()
 {
-    auto facts = PlatformFeatures::SystemFacts::from_json(StringView { m_report.bytes() });
+    // NB: GPU drivers may print to standard output as the probe loads them, ahead of its report: Mali's driver on
+    //     Android says which environment variables it read. The report is the line that opens a JSON object.
+    auto report = StringView { m_report.bytes() };
+    if (!report.starts_with('{')) {
+        if (auto start = report.find("\n{"sv); start.has_value())
+            report = report.substring_view(*start + 1);
+    }
+    auto facts = PlatformFeatures::SystemFacts::from_json(report);
     if (facts.is_error()) {
         // A probe that died before reporting closed its output just the same.
         fail(m_report.is_empty() ? "It exited without a report"sv : "Its report could not be understood"sv);

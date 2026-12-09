@@ -39,6 +39,14 @@ class D3DSharedTexture;
 #    include <LibGfx/MetalContext.h>
 #endif
 
+#ifdef AK_OS_ANDROID
+namespace Gfx {
+
+class AndroidHardwareBufferHandle;
+
+}
+#endif
+
 class SkCanvas;
 class SkSurface;
 
@@ -75,6 +83,11 @@ public:
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
     static NonnullRefPtr<PaintingSurface> create_from_vkimage(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing = TextAntialiasing::Grayscale);
+#endif
+
+#if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
+    // Over a hardware buffer that the system's compositor shows. The surface keeps a reference to the buffer.
+    static ErrorOr<NonnullRefPtr<PaintingSurface>> create_from_android_hardware_buffer(NonnullRefPtr<SkiaBackendContext>, AndroidHardwareBufferHandle const&, TextAntialiasing = TextAntialiasing::Grayscale);
 #endif
 
 #ifdef USE_DIRECTX

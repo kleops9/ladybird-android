@@ -91,16 +91,7 @@ ErrorOr<VkPhysicalDevice> pick_physical_device(VkInstance instance, Optional<Gpu
     VERIFY_NOT_REACHED();
 }
 
-#ifdef USE_VULKAN_DMABUF_IMAGES
-// NB: The last one is optional, and is only enabled on devices that have it.
-static constexpr Array<char const*, 5> s_enabled_device_extensions = {
-    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
-    VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
-    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
-};
-
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(AK_OS_ANDROID)
 static bool device_has_extension(VkPhysicalDevice physical_device, char const* extension_name)
 {
     uint32_t extension_count = 0;
@@ -110,6 +101,17 @@ static bool device_has_extension(VkPhysicalDevice physical_device, char const* e
     vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &extension_count, extensions.data());
     return any_of(extensions, [&](auto const& extension) { return strcmp(extension.extensionName, extension_name) == 0; });
 }
+#endif
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+// NB: The last one is optional, and is only enabled on devices that have it.
+static constexpr Array<char const*, 5> s_enabled_device_extensions = {
+    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+    VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+};
 
 static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice physical_device)
 {
@@ -133,6 +135,23 @@ Optional<DrmRenderNode> render_node_of(VkPhysicalDevice physical_device)
     if (!drm_properties.hasRender)
         return {};
     return DrmRenderNode { static_cast<u32>(drm_properties.renderMajor), static_cast<u32>(drm_properties.renderMinor) };
+}
+#elif defined(AK_OS_ANDROID)
+// NB: Painting into the hardware buffers that the system's compositor shows takes the first. The second hands them over
+//     to the compositor, and the driver may do without it, as Skia does. Each is only enabled on devices that have it.
+static constexpr Array<char const*, 2> s_enabled_device_extensions = {
+    "VK_ANDROID_external_memory_android_hardware_buffer",
+    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+};
+
+static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice physical_device)
+{
+    ReadonlySpan<char const*> enabled_extensions = s_enabled_device_extensions;
+    if (!device_has_extension(physical_device, enabled_extensions[0]))
+        return {};
+    if (!device_has_extension(physical_device, enabled_extensions[1]))
+        return enabled_extensions.trim(1);
+    return enabled_extensions;
 }
 #else
 static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice)

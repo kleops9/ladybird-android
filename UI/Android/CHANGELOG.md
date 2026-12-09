@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.3.0 (2026-12-09)
+
 This release brings the changes of the 0.2.9 and 0.2.10 prereleases.
 
 ### Changed

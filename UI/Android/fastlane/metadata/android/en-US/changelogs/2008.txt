@@ -1,0 +1,6 @@
+- Updated to Ladybird's code of December 9, 2026.
+
+- A tap in a text field now puts the cursor where it was tapped, so typed text can be corrected in place. Pressing and
+  holding text in a text field selects the word under the finger and shows Cut, Copy, Paste and Select all next to it.
+- The app now starts every time. Before, it now and then said that it couldn't start its browser process, most often
+  when opened after the phone had slept for a long time, and started the next time it was opened.

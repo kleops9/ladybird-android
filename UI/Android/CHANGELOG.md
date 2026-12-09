@@ -7,6 +7,12 @@ made.
 
 ## Unreleased
 
+### Fixed
+- Phones with a Mali GPU, such as Samsung's Galaxy A and Exynos models, now paint pages on the GPU. A message that the
+  GPU's driver prints when it starts kept Ladybird from recognizing the GPU, so pages were painted on the CPU.
+- Scrolling takes less than half the work it took to put each frame together, so it keeps the phone cooler and leaves
+  more of it for the page.
+
 ## 0.2.9 (2026-12-09)
 
 ### Changed

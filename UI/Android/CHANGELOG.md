@@ -7,6 +7,13 @@ made.
 
 ## Unreleased
 
+### Changed
+- The Ladybird engine as of 10 December 2026, which plays video with FFmpeg 9.1.
+
+### Fixed
+- Picture-in-picture squeezed the video out of shape on phones that paint pages on the GPU, such as Samsung's Galaxy A
+  models. It now fills its small window.
+
 ## 0.3.0 (2026-12-09)
 
 This release brings the changes of the 0.2.9 and 0.2.10 prereleases.

@@ -39,30 +39,30 @@ The [changelog](UI/Android/CHANGELOG.md) lists what each release brings and what
 ## How it compares
 
 These numbers are a reference point to measure later releases against, not a verdict. They come from a Samsung Galaxy
-A15 (SM-A156B, 90 Hz screen) on 2026-12-08:
-- Ladybird 0.2.7, Chrome 158 and Firefox 161.
-- No ad blocking, and Cloudflare's 1.1.1.1 for DNS in all three.
-- Every browser started with no tabs open and ran three times, in turns. The numbers are the averages.
+A15 (SM-A156B, 90 Hz screen):
+- Ladybird: a test build of the next release, with upstream Ladybird as of 2026-12-10, measured on 2026-12-10.
+- Chrome 158 and Firefox 161, measured on 2026-12-08.
+- No ad blocking, and Cloudflare's 1.1.1.1 for DNS in every browser.
+- Every browser started with no tabs open and ran three times. The numbers are the averages.
 
 Browsing the same five pages for about three minutes each time (Wikipedia, BBC News, GitHub, The Verge, CNN):
 
 | | Ladybird | Chrome | Firefox |
 |---|---|---|---|
-| Memory (PSS of all its processes) | 1477 MB | 1219 MB | 1223 MB |
-| CPU time | 235 s | 271 s | 279 s |
-| Battery, as Android estimates it | 13.0 mAh | 14.1 mAh | 14.0 mAh |
+| Memory (PSS of all its processes) | 1199 MB | 1219 MB | 1223 MB |
+| CPU time | 272 s | 271 s | 279 s |
+| Battery, as Android estimates it | 12.3 mAh | 14.1 mAh | 14.0 mAh |
 
 Frames per second on a test page, out of the screen's 90:
 
 | | Ladybird | Chrome | Firefox |
 |---|---|---|---|
 | 600 elements moved by JavaScript | 14 | 88 | 24 |
-| 1500 circles drawn on a canvas | 14 | 80 | 40 |
-| Scrolling a long article | 41 | 90 | 90 |
+| 1500 circles drawn on a canvas | 12 | 80 | 40 |
+| Scrolling a long article | 85 | 90 | 90 |
 
-Ladybird uses the least CPU and battery here, partly because it draws far fewer frames. It's slow at animation and
-scrolling, and it uses the most memory: its memory changes with the number of processes it runs, between 29 and 32
-here.
+Ladybird scrolls at nearly the screen's rate and uses the least battery here, with about as much memory and CPU time
+as Chrome. Its memory changes with the number of processes it runs, between 29 and 34 here. Animation is still slow.
 
 ## What's here
 

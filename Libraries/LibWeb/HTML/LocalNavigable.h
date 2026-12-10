@@ -207,7 +207,7 @@ public:
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
     bool take_text_directive_user_activation();
-    void run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown, bool abort_active_document, GC::Ref<GC::Function<void(bool)>> completion_steps);
+    void run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown, GC::Ref<GC::Function<void(bool)>> completion_steps);
     void continue_navigation_at_population(NavigationPopulation);
 
     // Steps 5 on of attempt to populate the history entry's document, for the navigation params the UI process created
@@ -272,7 +272,11 @@ public:
     // Answers whether a scroll of the user's is still moving, which updates the hover once it stops.
     bool leave_hover_update_to_end_of_user_scroll();
     void clamp_viewport_scroll_offset();
+
+    // What the Android port added, in LocalNavigableAndroid.cpp.
     void report_whether_scrolled_to_top(bool even_if_unchanged);
+    // The navigation hands its URL off to external software, so it doesn't abort the active document.
+    void will_hand_off_navigation_to_external_software(Utf16String const& navigation_id);
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     [[nodiscard]] bool has_a_rendering_opportunity() const;
@@ -646,7 +650,9 @@ private:
     Optional<CSSPixelSize> m_viewport_size_held_for_rendering_update_in_flight;
     Optional<CSSPixelRect> m_viewport_intersection;
     CSSPixelPoint m_viewport_scroll_offset;
+    // The Android port's.
     bool m_reported_scrolled_to_top { true };
+    HashTable<Utf16String> m_navigations_handed_off_to_external_software;
     struct PendingPersistedStateRestoration {
         GC::Weak<DOM::Document> document;
         CrossProcessId document_state_id;

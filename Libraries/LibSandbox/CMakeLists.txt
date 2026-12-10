@@ -19,13 +19,16 @@ elseif (WIN32)
     )
 endif()
 
-if (ANDROID)
-    list(APPEND SOURCES ExecutableMemory.cpp)
-endif()
 
 ladybird_lib(LibSandbox sandbox)
 
 target_link_libraries(LibSandbox PRIVATE LibCore)
+
+if (ANDROID)
+    target_sources(LibSandbox PRIVATE ExecutableMemory.cpp SandboxAndroid.cpp)
+    # Graphics buffers, which helpers read once before their sandbox.
+    target_link_libraries(LibSandbox PRIVATE nativewindow)
+endif()
 
 if (WIN32)
     # What a new process is passed is only reachable through what ntdll exports.

@@ -4,9 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/LexicalPath.h>
 #include <AK/String.h>
-#include <LibCore/System.h>
 #include <Compositor/Sandbox.h>
 #include <Compositor/SandboxPolicy.h>
 #include <LibSandbox/Sandbox.h>
@@ -46,14 +44,10 @@ ErrorOr<void> apply_sandbox(StringView, StringView, [[maybe_unused]] StringView 
     // The driver and the system's graphics allocator and display service are reached through device files and Binder.
     TRY(Sandbox::install_no_new_privileges());
     TRY(Sandbox::configure_runtime());
-    auto executable_path = TRY(Core::System::current_executable_path());
-    Vector<Sandbox::PathRule> paths;
     Sandbox::open_android_binder();
-    TRY(Sandbox::add_android_device_paths(paths));
-    TRY(Sandbox::add_path_if_exists(paths, LexicalPath::dirname(executable_path), Sandbox::PathRule::Access::ReadAndExecute));
-    TRY(Sandbox::add_loaded_library_directories(paths));
+    Vector<Sandbox::PathRule> paths;
     TRY(Sandbox::add_path_if_exists(paths, resource_root, Sandbox::PathRule::Access::ReadOnly));
-    TRY(Sandbox::restrict_filesystem(paths.span()));
+    TRY(Sandbox::restrict_filesystem_to_android_system(move(paths)));
 #endif
 
     Sandbox::SeccompPolicy policy;

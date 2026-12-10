@@ -132,6 +132,12 @@ set(SOURCES
     WorkerAgentManager.cpp
 )
 
+# The Android port's own sources, which every platform builds.
+list(APPEND SOURCES
+    ViewImplementationAndroid.cpp
+    WebContentPageAndroid.cpp
+)
+
 if (APPLE)
     list(APPEND SOURCES
         BluetoothAdvertScannerMacOS.mm

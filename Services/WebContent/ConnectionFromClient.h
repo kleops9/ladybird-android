@@ -87,7 +87,6 @@ public:
 
     Queue<Web::QueuedInputEvent>& input_event_queue() { return m_input_event_queue; }
     void update_input_method_state(Web::PageId page_id);
-    void update_autofill_form(Web::PageId page_id);
 
     void pump_and_dispatch_gamepad_events();
 
@@ -96,6 +95,12 @@ private:
 
     Optional<PageClient&> page(Web::PageId index, SourceLocation = SourceLocation::current());
     Optional<PageClient const&> page(Web::PageId index, SourceLocation = SourceLocation::current()) const;
+
+    // What the Android port added, in ConnectionFromClientAndroid.cpp.
+    void update_autofill_form(Web::PageId page_id);
+    virtual void get_page_content(Web::PageId page_id, u64 request_id) override;
+    virtual void autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) override;
+    virtual void will_hand_off_navigation_to_external_software(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
 
     virtual void set_font_service(IPC::TransportHandle, IPC::File catalog, u64 catalog_size, u64 generation) override;
     virtual void release_memory() override;
@@ -138,7 +143,7 @@ private:
     virtual void adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id) override;
     virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
-    virtual void run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown, bool abort_active_document) override;
+    virtual void run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown) override;
     virtual void navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
@@ -187,7 +192,6 @@ private:
     virtual void pinch_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::PinchEvent) override;
     virtual void debug_request(Web::PageId page_id, ByteString, ByteString) override;
     virtual void get_source(Web::PageId page_id) override;
-    virtual void get_page_content(Web::PageId page_id, u64 request_id) override;
     virtual void inspect_dom_tree(Web::PageId page_id) override;
     virtual void inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, u64 request_id) override;
     // Web::StorageAPI::StorageAreaMirrorClient: the mirrors' link to the browser process, which owns the storage.
@@ -366,7 +370,6 @@ private:
     virtual void set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) override;
     virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
-    virtual void autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) override;
 
     virtual void system_time_zone_changed() override;
     virtual void set_system_font_family(String family) override;

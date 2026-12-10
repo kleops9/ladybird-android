@@ -63,6 +63,7 @@ target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMai
 target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMedia LibCompositing compositor_core ${ANGLE_TARGETS} skia)
 if (ANDROID)
     # The Choreographer times frames to the display.
+    target_sources(compositorservice PRIVATE VSyncSchedulerAndroid.cpp)
     target_link_libraries(compositorservice PRIVATE android)
 endif()
 

@@ -173,7 +173,6 @@ public:
     bool hosts_a_document_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
     void for_each_navigable_with_a_hosted_active_document(Function<IterationDecision(CanonicalNavigable const&)> const&) const;
     RefPtr<CanonicalDocument> hosted_document_with_id(Web::HTML::CrossProcessId) const;
-    Optional<AutofillFormOfSite> autofill_form_of_site(Web::HTML::AutofillForm) const;
     bool hosts_a_document_with_top_level_origin(URL::Origin const&) const;
     bool document_may_use(Web::HTML::CrossProcessId, Web::Permissions::PermissionName) const;
     // Whether a hosted document of a file: page may use the permission, which it was granted for as long as it lives.
@@ -245,6 +244,16 @@ public:
 
 private:
     void update_system_sleep_inhibitor();
+
+    // What the Android port added, in WebContentPageAndroid.cpp.
+    Optional<AutofillFormOfSite> autofill_form_of_site(Web::HTML::AutofillForm) const;
+    virtual void did_update_autofill_form(Optional<Web::HTML::AutofillForm> form) override;
+    virtual void did_submit_autofill_form(Web::HTML::AutofillForm form) override;
+    virtual void did_change_scrolled_to_top(bool scrolled_to_top) override;
+    virtual void did_get_page_content(u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html) override;
+    virtual void did_update_input_type(Utf16String input_type) override;
+    // The input type that the next did_update_input_method_state() is of.
+    Utf16String m_input_type;
 
     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult);
     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
@@ -369,11 +378,8 @@ private:
     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
-    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Utf16String input_type) override;
-    virtual void did_update_autofill_form(Optional<Web::HTML::AutofillForm> form) override;
-    virtual void did_submit_autofill_form(Web::HTML::AutofillForm form) override;
+    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
     virtual void did_change_theme_color(Gfx::Color color) override;
-    virtual void did_change_scrolled_to_top(bool scrolled_to_top) override;
     virtual void did_change_background_color(Gfx::Color color) override;
     virtual void did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item, String, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
     virtual void did_change_media_session_state(Optional<Web::MediaSession::MediaSessionState>) override;
@@ -445,7 +451,6 @@ private:
     virtual void did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
     virtual void did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation) override;
     virtual void did_get_highlighted_source(String html) override;
-    virtual void did_get_page_content(u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html) override;
     virtual void did_get_debugger_environments(u64 request_id, Optional<String> error, Vector<DebuggerEnvironment> environments) override;
     virtual void did_evaluate_javascript_in_debugger_frame(u64 request_id, Optional<String> error, DebuggerEvaluationResult result) override;
     virtual void did_get_debugger_object_properties(u64 request_id, Optional<String> error, DebuggerObjectProperties properties) override;

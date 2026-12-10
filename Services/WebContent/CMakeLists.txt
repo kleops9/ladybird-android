@@ -20,6 +20,12 @@ set(SOURCES
     Worker/WorkerThread.cpp
 )
 
+# The Android port's own sources, which every platform builds.
+list(APPEND SOURCES
+    ConnectionFromClientAndroid.cpp
+    PageClientAndroid.cpp
+)
+
 add_library(webcontentservice STATIC ${SOURCES})
 set_target_properties(webcontentservice PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
 

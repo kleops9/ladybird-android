@@ -41,13 +41,8 @@ ErrorOr<void> apply_sandbox(StringView)
     // decode through MediaCodec, in the system's codec service, which they reach over Binder.
     TRY(Sandbox::install_no_new_privileges());
     TRY(Sandbox::configure_runtime());
-    auto executable_path = TRY(Core::System::current_executable_path());
-    Vector<Sandbox::PathRule> paths;
     Sandbox::prepare_android_media_codecs();
-    TRY(Sandbox::add_android_device_paths(paths));
-    TRY(Sandbox::add_path_if_exists(paths, LexicalPath::dirname(executable_path), Sandbox::PathRule::Access::ReadAndExecute));
-    TRY(Sandbox::add_loaded_library_directories(paths));
-    TRY(Sandbox::restrict_filesystem(paths.span()));
+    TRY(Sandbox::restrict_filesystem_to_android_system());
 #endif
 
     Sandbox::SeccompPolicy policy;

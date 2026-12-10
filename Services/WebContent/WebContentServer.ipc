@@ -123,7 +123,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id) =|
     navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::NavigationType csp_navigation_type, Utf16String navigation_id) =|
-    run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown, bool abort_active_document) =|
+    run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
     navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
@@ -182,7 +182,6 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     debug_request(Web::PageId page_id, ByteString request, ByteString argument) =|
     get_source(Web::PageId page_id) =|
-    get_page_content(Web::PageId page_id, u64 request_id) =|
     inspect_dom_tree(Web::PageId page_id) =|
     inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, u64 request_id) =|
     storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) =|
@@ -267,7 +266,6 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
     commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     unmark_text_from_input_method(Web::PageId page_id) =|
-    autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) =|
 
     find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     find_in_page_next_match(Web::PageId page_id) =|
@@ -396,4 +394,11 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_picture_in_picture_window_controls_in_use(Web::PageId page_id, bool in_use) =|
 
     media_session_action(Web::PageId page_id, Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) =|
+
+    // What the Android port added.
+    get_page_content(Web::PageId page_id, u64 request_id) =|
+    autofill(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) =|
+    // Comes before run_navigation_unload_check() for a navigation that hands its URL off to external software, which
+    // doesn't abort the active document then.
+    will_hand_off_navigation_to_external_software(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
 }

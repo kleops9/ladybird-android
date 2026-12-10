@@ -22,7 +22,7 @@ namespace Ladybird {
 static HubConnection* s_the;
 
 HubConnection::HubConnection(NonnullOwnPtr<IPC::Transport> transport)
-    : IPC::ConnectionToServer<HubClientEndpoint, HubServerEndpoint>(*this, move(transport))
+    : IPC::ConnectionToServer<HubClientEndpoint, HubServerEndpoint, HubClientDefaults>(*this, move(transport))
 {
     s_the = this;
 }

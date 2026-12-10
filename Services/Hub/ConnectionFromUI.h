@@ -56,6 +56,20 @@ private:
     virtual void download_updated(WebView::FileDownloader::Download const&) override;
     virtual void download_removed(u64 id, WebView::IsPrivate) override;
 
+    // ^HubServerEndpoint: the messages that the Android port added, in ConnectionFromUIAndroid.cpp.
+    virtual Messages::HubServer::SitePermissionDecisionsResponse site_permission_decisions() override;
+    virtual void set_site_permission_decision(ByteString origin, ByteString permission, ByteString decision) override;
+    virtual void clear_browsing_data(i64 since_milliseconds, bool history, bool cached_files, bool site_data) override;
+    virtual void media_pause_all(bool resume_later) override;
+    virtual void set_upgrades_to_https(bool upgrades) override;
+    virtual void view_allow_host_without_https(u64 view_id, String host) override;
+    virtual void media_resume_paused() override;
+    virtual void platform_authenticator_set_state(bool can_verify_user, Optional<ByteString> credentials_json) override;
+    virtual void platform_authenticator_user_verified(u64 verification_id, bool is_verified) override;
+    virtual void view_request_page_content(u64 view_id, u64 request_id) override;
+    virtual void view_autofill(u64 view_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) override;
+    virtual void view_take_full_screenshot(u64 view_id, u64 request_id) override;
+
     // ^HubServerEndpoint
     virtual Messages::HubServer::InitializeResponse initialize() override;
     virtual Messages::HubServer::CreateViewResponse create_view(Hub::NewViewRequest request) override;
@@ -88,9 +102,6 @@ private:
     virtual void ui_info_changed(Hub::UIInfo info) override;
     virtual Messages::HubServer::ProcessSnapshotsResponse process_snapshots() override;
     virtual Messages::HubServer::TerminateProcessResponse terminate_process(u64 child_id) override;
-    virtual Messages::HubServer::SitePermissionDecisionsResponse site_permission_decisions() override;
-    virtual void set_site_permission_decision(ByteString origin, ByteString permission, ByteString decision) override;
-    virtual void clear_browsing_data(i64 since_milliseconds, bool history, bool cached_files, bool site_data) override;
     virtual Messages::HubServer::ViewNeedsBeforeunloadCheckResponse view_needs_beforeunload_check(u64 view_id) override;
     virtual Messages::HubServer::ViewSessionHistoryTraversalItemsResponse view_session_history_traversal_items(u64 view_id, i32 direction) override;
     virtual Messages::HubServer::ViewSessionHistorySnapshotResponse view_session_history_snapshot(u64 view_id) override;
@@ -135,10 +146,6 @@ private:
     virtual void notification_clicked(u64 id) override;
     virtual void notification_closed(u64 id, bool by_user) override;
     virtual void media_session_action(Web::Bindings::MediaSessionAction, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) override;
-    virtual void media_pause_all(bool resume_later) override;
-    virtual void set_upgrades_to_https(bool upgrades) override;
-    virtual void view_allow_host_without_https(u64 view_id, String host) override;
-    virtual void media_resume_paused() override;
     virtual void geolocation_position(u64 id, Core::GeolocationCoordinates coordinates) override;
     virtual void geolocation_error(u64 id, Core::GeolocationError error) override;
     virtual void geolocation_authorization_changed(Core::GeolocationAuthorization authorization) override;
@@ -153,8 +160,6 @@ private:
     virtual void translator_target_languages_ready(u64 request_id, Vector<WebView::Translator::TargetLanguage> target_languages) override;
     virtual void translator_translation_finished(u64 request_id, Optional<Vector<Web::TranslationRun>> runs) override;
     virtual void translator_languages_changed() override;
-    virtual void platform_authenticator_set_state(bool can_verify_user, Optional<ByteString> credentials_json) override;
-    virtual void platform_authenticator_user_verified(u64 verification_id, bool is_verified) override;
     virtual void spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) override;
     virtual void spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) override;
     virtual void spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) override;
@@ -213,7 +218,6 @@ private:
     virtual void view_paste(u64 view_id, Web::Clipboard::PasteMode) override;
     virtual void view_select_all(u64 view_id) override;
     virtual void view_get_source(u64 view_id) override;
-    virtual void view_request_page_content(u64 view_id, u64 request_id) override;
     virtual void view_traverse_the_history_by_delta(u64 view_id, i32 delta) override;
     virtual void view_translate_to(u64 view_id, String target_language) override;
     virtual void view_show_original(u64 view_id) override;
@@ -252,13 +256,11 @@ private:
     virtual void view_prompt_closed(u64 view_id, Optional<Utf16String> response) override;
     virtual void view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
     virtual void view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) override;
-    virtual void view_autofill(u64 view_id, Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values) override;
     virtual void view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id) override;
     virtual void view_set_marked_text_from_input_method(u64 view_id, Utf16String text) override;
     virtual void view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void view_toggle_page_mute_state(u64 view_id) override;
     virtual void view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) override;
-    virtual void view_take_full_screenshot(u64 view_id, u64 request_id) override;
     virtual void view_request_close(u64 view_id) override;
     virtual void view_exit_fullscreen(u64 view_id) override;
     virtual void view_deny_fullscreen_window(u64 view_id) override;

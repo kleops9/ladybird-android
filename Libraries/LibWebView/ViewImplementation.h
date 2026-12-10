@@ -508,8 +508,6 @@ public:
 
     void get_source();
     bool can_view_source() const;
-    // Asks for the page's address, manifest, title and HTML as it is now, which on_received_page_content answers.
-    void request_page_content(u64 request_id);
     void did_start_showing_page_source();
 
     bool can_report_website_issue() const;
@@ -633,9 +631,6 @@ public:
     InputMethodState const& input_method_state() const { return m_input_method_state; }
     void set_input_method_state(Badge<WebContentPage>, InputMethodState);
 
-    // Fills fields of a document, which nothing happens to if it is no longer there.
-    void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
-
     Web::HTML::MuteState page_mute_state() const { return m_mute_state; }
     void toggle_page_mute_state();
     void set_page_mute_state(Web::HTML::MuteState);
@@ -750,8 +745,6 @@ public:
     Function<void(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url)> on_favicon_change;
     Function<void(Gfx::Cursor const&)> on_cursor_change;
     Function<void()> on_input_method_state_change;
-    Function<void(Optional<AutofillFormOfSite> const&)> on_autofill_form_change;
-    Function<void(AutofillFormOfSite const&)> on_autofill_form_submit;
     Function<void(ByteString const&)> on_enter_tooltip_area;
     Function<void()> on_leave_tooltip_area;
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;
@@ -848,8 +841,6 @@ public:
     Function<void(JsonValue)> on_reference_test_metadata;
     Function<void(size_t current_match_index, Optional<size_t> const& total_match_count)> on_find_in_page;
     Function<void(Gfx::Color)> on_theme_color_change;
-    Function<void(u64 request_id, Optional<URL::URL> const& url, Optional<URL::URL> const& manifest_url, String const& title, String const& html)> on_received_page_content;
-    Function<void(bool)> on_scrolled_to_top_change;
     Function<void(Gfx::Color)> on_page_background_color_change;
     Function<void(Web::ScreenWakeLockState)> on_screen_wake_lock_state_changed;
     enum class WebContentCrashReason {
@@ -881,9 +872,6 @@ public:
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
-    // The frame that comes next in the backing store is shown once the fence signals. Views that show frames once the
-    // GPU is done painting them have no use for it.
-    virtual void did_receive_frame_acquire_fence(Badge<WebContentPage>, u64 /* page_id */, i32 /* bitmap_id */, IPC::File) { }
 
     // Whether the UI can discard the view, and how it is asked to.
     virtual bool supports_discarding() const { return false; }
@@ -915,6 +903,19 @@ public:
     PageTranslation& page_translation() { return *m_page_translation; }
 
     WebContentPage& page() const;
+
+    // What the Android port added, in ViewImplementationAndroid.cpp.
+    // Asks for the page's address, manifest, title and HTML as it is now, which on_received_page_content answers.
+    void request_page_content(u64 request_id);
+    // Fills fields of a document, which nothing happens to if it is no longer there.
+    void autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue>);
+    // The frame that comes next in the backing store is shown once the fence signals. Views that show frames once the
+    // GPU is done painting them have no use for it.
+    virtual void did_receive_frame_acquire_fence(Badge<WebContentPage>, u64 /* page_id */, i32 /* bitmap_id */, IPC::File) { }
+    Function<void(Optional<AutofillFormOfSite> const&)> on_autofill_form_change;
+    Function<void(AutofillFormOfSite const&)> on_autofill_form_submit;
+    Function<void(u64 request_id, Optional<URL::URL> const& url, Optional<URL::URL> const& manifest_url, String const& title, String const& html)> on_received_page_content;
+    Function<void(bool)> on_scrolled_to_top_change;
 
     virtual Web::DevicePixelSize viewport_size() const = 0;
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const = 0;

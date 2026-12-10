@@ -15,8 +15,6 @@
 #    include <AK/Vector.h>
 #    include <LibSandbox/FileBroker.h>
 #    include <dirent.h>
-#    include <dlfcn.h>
-#    include <pthread.h>
 #    include <errno.h>
 #    include <fcntl.h>
 #    include <link.h>
@@ -1016,99 +1014,6 @@ ErrorOr<void> restrict_filesystem(ReadonlySpan<PathRule> paths)
     return start_file_broker(paths);
 #    endif
 }
-
-#    if defined(AK_OS_ANDROID)
-ErrorOr<void> add_android_system_paths(Vector<PathRule>& paths)
-{
-    // Bionic maps the system's properties as it's asked for them, counts the processors, and reads time zones.
-    for (auto path : { "/dev/__properties__"sv, "/sys/devices/system/cpu"sv, "/apex/com.android.tzdata/etc"sv, "/system/usr/share/zoneinfo"sv, "/dev/null"sv, "/dev/urandom"sv, "/proc/self"sv }) {
-        // Not every version of Android lets apps look at each of them.
-        (void)add_path_if_exists(paths, path, PathRule::Access::ReadOnly);
-    }
-    return {};
-}
-
-void open_android_binder()
-{
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, [] {
-        auto* library = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
-        if (!library) {
-            warnln("Could not load libbinder_ndk.so: {}", dlerror());
-            return;
-        }
-        // The NDK doesn't declare these, as apps needn't call them. Apps get Binder's threads from the system, which
-        // doesn't start the helpers, and the system's services answer some calls on them, such as MediaCodec's.
-        auto set_max_thread_count = reinterpret_cast<bool (*)(u32)>(dlsym(library, "ABinderProcess_setThreadPoolMaxThreadCount"));
-        auto start_thread_pool = reinterpret_cast<void (*)()>(dlsym(library, "ABinderProcess_startThreadPool"));
-        if (!start_thread_pool) {
-            warnln("libbinder_ndk.so can't start Binder's threads");
-            return;
-        }
-        if (set_max_thread_count)
-            set_max_thread_count(1);
-        start_thread_pool();
-    });
-}
-
-void prepare_android_media_codecs()
-{
-    open_android_binder();
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, [] {
-        auto* library = dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
-        if (!library) {
-            warnln("Could not load libmediandk.so: {}", dlerror());
-            return;
-        }
-        auto create_decoder = reinterpret_cast<void* (*)(char const*)>(dlsym(library, "AMediaCodec_createDecoderByType"));
-        auto delete_codec = reinterpret_cast<int (*)(void*)>(dlsym(library, "AMediaCodec_delete"));
-        if (!create_decoder || !delete_codec)
-            return;
-        // The first codec lists all of the system's codecs and connects to each service that has some. Every device
-        // can decode H.264.
-        if (auto* codec = create_decoder("video/avc"))
-            delete_codec(codec);
-        else
-            warnln("Could not create a decoder to find the system's codecs");
-    });
-}
-
-ErrorOr<void> add_android_device_paths(Vector<PathRule>& paths)
-{
-    TRY(add_android_system_paths(paths));
-
-    // The system's partitions: its libraries and the drivers' libraries, which load as they're needed, the fonts, and the
-    // drivers' settings. The user's things are all in /data, of which only the fonts that the system updates are here.
-    for (auto path : { "/system"sv, "/system_ext"sv, "/product"sv, "/vendor"sv, "/odm"sv, "/apex"sv, "/linkerconfig"sv, "/data/fonts"sv })
-        (void)add_path_if_exists(paths, path, PathRule::Access::ReadAndExecute);
-
-    // What drivers read of the hardware, and the boot's ID, after which Android names its shared memory device.
-    for (auto path : { "/sys"sv, "/proc/meminfo"sv, "/proc/cpuinfo"sv, "/proc/stat"sv, "/proc/sys/kernel/random/boot_id"sv })
-        (void)add_path_if_exists(paths, path, PathRule::Access::ReadOnly);
-
-    // Binder, shared memory and graphics buffers, and the GPUs of the phones that Android runs on: Adreno, Mali and
-    // PowerVR, those with DRM drivers, and the emulator's.
-    for (auto path : { "/dev/binder"sv, "/dev/hwbinder"sv, "/dev/vndbinder"sv, "/dev/ion"sv, "/dev/dma_heap"sv, "/dev/sw_sync"sv,
-             "/dev/kgsl-3d0"sv, "/dev/mali0"sv, "/dev/mali"sv, "/dev/pvr_sync"sv, "/dev/dri"sv,
-             "/dev/goldfish_pipe"sv, "/dev/goldfish_pipe_dprctd"sv, "/dev/goldfish_address_space"sv, "/dev/goldfish_sync"sv, "/dev/qemu_pipe"sv })
-        (void)add_path_if_exists(paths, path, PathRule::Access::ReadWrite);
-    // Android names its shared memory device after the boot, as /dev/ashmem<ID>, and apps may not list /dev.
-    (void)add_path_if_exists(paths, "/dev/ashmem"sv, PathRule::Access::ReadWrite);
-    if (int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); fd >= 0) {
-        char buffer[64];
-        auto count = read(fd, buffer, sizeof(buffer));
-        close(fd);
-        if (count > 0) {
-            auto id = StringView { buffer, static_cast<size_t>(count) }.trim_whitespace();
-            // NB: SELinux lets apps open the device, but not look at it, so it can't be checked for.
-            if (!id.is_empty())
-                TRY(paths.try_append({ ByteString::formatted("/dev/ashmem{}", id), PathRule::Access::ReadWrite, false }));
-        }
-    }
-    return {};
-}
-#    endif
 #endif
 
 }

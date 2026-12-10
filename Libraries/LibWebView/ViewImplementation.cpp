@@ -2564,11 +2564,6 @@ void ViewImplementation::find_in_page_end()
     page().async_find_in_page_end();
 }
 
-void ViewImplementation::request_page_content(u64 request_id)
-{
-    page().async_get_page_content(request_id);
-}
-
 void ViewImplementation::get_source()
 {
     if (!can_view_source())
@@ -3863,20 +3858,6 @@ void ViewImplementation::set_input_method_state(Badge<WebContentPage>, InputMeth
 
     if (on_input_method_state_change)
         on_input_method_state_change();
-}
-
-void ViewImplementation::autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)
-{
-    RefPtr<WebContentPage> host;
-    traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        auto document = navigable.document_with_id(document_id);
-        if (!document || &navigable.active_document() != document.ptr())
-            return IterationDecision::Continue;
-        host = document->host();
-        return IterationDecision::Break;
-    });
-    if (host && host->is_open())
-        host->async_autofill(document_id, move(values));
 }
 
 void ViewImplementation::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const

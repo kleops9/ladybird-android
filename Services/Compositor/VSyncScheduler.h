@@ -30,4 +30,10 @@ protected:
 
 OwnPtr<VSyncScheduler> create_vsync_scheduler(Optional<u64> display_id, Function<void(MonotonicTime)>&&);
 
+#if defined(AK_OS_ANDROID)
+// Times frames by Android's Choreographer. If there's none, the callback stays with the caller. See
+// VSyncSchedulerAndroid.cpp.
+OwnPtr<VSyncScheduler> create_choreographer_vsync_scheduler(Function<void(MonotonicTime)>& tick_callback);
+#endif
+
 }

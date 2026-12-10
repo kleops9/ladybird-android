@@ -194,12 +194,6 @@ void View::did_request_discard()
         ui->async_view_discard(view_id());
 }
 
-void View::did_receive_frame_acquire_fence(Badge<WebView::WebContentPage>, u64 page_id, i32 bitmap_id, IPC::File fence)
-{
-    if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_frame_acquire_fence(view_id(), page_id, bitmap_id, move(fence));
-}
-
 void View::forward_callbacks_to_ui(bool is_tab)
 {
     on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url) {
@@ -701,30 +695,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
-    on_theme_color_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_theme_color_change(view_id(), arguments...);
-    };
-
-    on_received_page_content = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_page_content(view_id(), arguments...);
-    };
-
-    on_autofill_form_change = [this](auto const& form) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_autofill_form_change(view_id(), form);
-    };
-
-    on_autofill_form_submit = [this](auto const& form) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_autofill_form_submit(view_id(), form);
-    };
-
-    on_scrolled_to_top_change = [this](bool scrolled_to_top) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_scrolled_to_top_change(view_id(), scrolled_to_top);
-    };
+    forward_android_callbacks_to_ui();
 
     on_page_background_color_change = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {

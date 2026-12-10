@@ -1107,17 +1107,6 @@ Optional<UniqueNodeID> LocalNavigable::active_document_id() const
     return m_active_document->unique_id();
 }
 
-void LocalNavigable::report_whether_scrolled_to_top(bool even_if_unchanged)
-{
-    if (!is_top_level_traversable())
-        return;
-    bool scrolled_to_top = m_viewport_scroll_offset.y() < 1;
-    if (!even_if_unchanged && scrolled_to_top == m_reported_scrolled_to_top)
-        return;
-    m_reported_scrolled_to_top = scrolled_to_top;
-    page().client().page_did_change_scrolled_to_top(scrolled_to_top);
-}
-
 void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
 {
     bool document_changes = m_active_document != document;
@@ -2191,7 +2180,7 @@ bool LocalNavigable::take_text_directive_user_activation()
     return text_directive_user_activation;
 }
 
-void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown unload_prompt_shown, bool abort_active_document, GC::Ref<GC::Function<void(bool)>> completion_steps)
+void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown unload_prompt_shown, GC::Ref<GC::Function<void(bool)>> completion_steps)
 {
     if (has_been_destroyed() || !active_window() || !has_navigation_parked_for_population(navigation_id)) {
         completion_steps->function()(false);
@@ -2202,7 +2191,7 @@ void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_i
     // NB: This page checks the documents it hosts, last: the UI process, which requested the check, ran it in the
     //     pages hosting the others first, and whether one of them showed the prompt comes with the request.
     check_if_unloading_is_canceled(page(), hosted_inclusive_descendant_navigables(), as_if<LocalTraversableNavigable>(this), {}, {}, {}, unload_prompt_shown,
-        GC::create_function(heap(), GC::captures(*this, navigation_id, completion_steps, abort_active_document), [](auto& self, auto& navigation_id, auto& completion_steps, auto& abort_active_document, CheckIfUnloadingIsCanceledResult unload_prompt_canceled, UnloadPromptShown) {
+        GC::create_function(heap(), GC::captures(*this, navigation_id, completion_steps), [](auto& self, auto& navigation_id, auto& completion_steps, CheckIfUnloadingIsCanceledResult unload_prompt_canceled, UnloadPromptShown) {
             if (self.has_been_destroyed() || !self.active_window()) {
                 completion_steps->function()(false);
                 return;
@@ -2247,12 +2236,14 @@ void LocalNavigable::run_navigation_unload_check(Utf16String const& navigation_i
             //          tries to open its app while it loads (e.g. Instagram navigating to instagram://) would lose its
             //          scripts and preloads, and never finish loading. Chromium and Gecko hand such a URL off without
             //          stopping the document's loading.
-            if (abort_active_document) {
-                queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*self.active_window()), GC::create_function(self.heap(), GC::captures(self), [](auto& self) {
-                    if (auto document = self.active_document())
-                        document->abort_a_document_and_its_descendants();
-                }));
+            if (self.m_navigations_handed_off_to_external_software.remove(navigation_id)) {
+                completion_steps->function()(true);
+                return;
             }
+            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*self.active_window()), GC::create_function(self.heap(), GC::captures(self), [](auto& self) {
+                if (auto document = self.active_document())
+                    document->abort_a_document_and_its_descendants();
+            }));
 
             completion_steps->function()(true);
         }));

@@ -273,7 +273,6 @@ set(SOURCES
     HighResolutionTime/TimeOrigin.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
-    HTML/Autofill.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
     HTML/BeforeUnloadEvent.cpp
@@ -657,6 +656,11 @@ set(SOURCES
     XML/XMLParser.cpp
 )
 
+# The Android port's own sources.
+list(APPEND SOURCES
+    HTML/Autofill.cpp
+    HTML/LocalNavigableAndroid.cpp
+)
 
 generate_css_implementation()
 

@@ -145,7 +145,6 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_accept_dialog(Web::PageId page_id) =|
     did_request_dismiss_dialog(Web::PageId page_id) =|
     did_get_highlighted_source(Web::PageId page_id, String html) =|
-    did_get_page_content(Web::PageId page_id, u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html) =|
 
     did_inspect_dom_tree(Web::PageId page_id, String dom_tree) =|
     did_inspect_storage(Web::PageId page_id, u64 request_id, String storage_items) =|
@@ -298,11 +297,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_show_validation_message(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) =|
     did_request_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
     did_finish_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_result) =|
-    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Utf16String input_type) =|
-    did_update_autofill_form(Web::PageId page_id, Optional<Web::HTML::AutofillForm> form) =|
-    did_submit_autofill_form(Web::PageId page_id, Web::HTML::AutofillForm form) =|
+    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
     did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|
-    did_change_scrolled_to_top(Web::PageId page_id, bool scrolled_to_top) =|
     did_change_background_color(Web::PageId page_id, Gfx::Color color) =|
 
     did_insert_clipboard_item(Web::PageId page_id, Web::Clipboard::SystemClipboardItem item, String presentation_style, Optional<Web::HTML::CrossProcessId> writing_document_id) =|
@@ -374,4 +370,13 @@ endpoint WebContentClient routed by Web::PageId page_id
     [NotRouted] start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) => (Web::HTML::WorkerAgentId agent_id, Optional<IPC::TransportHandle> thread_transport, bool is_hosted_in_caller_process)
     [NotRouted] close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) =|
     [NotRouted] register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) =|
+
+    // What the Android port added.
+    did_get_page_content(Web::PageId page_id, u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html) =|
+    did_update_autofill_form(Web::PageId page_id, Optional<Web::HTML::AutofillForm> form) =|
+    did_submit_autofill_form(Web::PageId page_id, Web::HTML::AutofillForm form) =|
+    did_change_scrolled_to_top(Web::PageId page_id, bool scrolled_to_top) =|
+    // The type attribute's state of the focused input element, or empty. Comes before did_update_input_method_state(),
+    // which it belongs to.
+    did_update_input_type(Web::PageId page_id, Utf16String input_type) =|
 }

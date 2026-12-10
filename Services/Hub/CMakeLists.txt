@@ -6,6 +6,16 @@ set(SOURCES)
 compile_ipc(HubClient.ipc HubClientEndpoint.h)
 compile_ipc(HubServer.ipc HubServerEndpoint.h)
 
+# What the Android port added: a HubClient that does nothing for each message, for the UIs to override what they handle.
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/HubClientDefaults.h"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate_hub_client_defaults.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/HubClientEndpoint.h" "${CMAKE_CURRENT_BINARY_DIR}/HubClientDefaults.h"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate_hub_client_defaults.py" "${CMAKE_CURRENT_BINARY_DIR}/HubClientEndpoint.h"
+    VERBATIM
+)
+list(APPEND SOURCES "${CMAKE_CURRENT_BINARY_DIR}/HubClientDefaults.h")
+
 # The messages between the Hub and the UI, which both of them need.
 add_library(hubipc STATIC ${SOURCES})
 target_include_directories(hubipc PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
@@ -17,6 +27,13 @@ set(SOURCES
     ConnectionFromUI.cpp
     Proxies.cpp
     View.cpp
+)
+
+# The Android port's own sources, which every platform builds.
+list(APPEND SOURCES
+    ConnectionFromUIAndroid.cpp
+    PlatformAuthenticatorInUI.cpp
+    ViewAndroid.cpp
 )
 
 add_library(hubservice STATIC ${SOURCES})

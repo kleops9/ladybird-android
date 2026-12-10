@@ -8,7 +8,7 @@
 
 #include <Hub/HubClientEndpoint.h>
 #include <Hub/HubServerEndpoint.h>
-#include <HubClientDefaults.h>
+#include <Hub/HubClientDefaults.h>
 #include <LibIPC/ConnectionToServer.h>
 
 namespace Ladybird {

@@ -696,12 +696,6 @@ void WebContentPage::did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect 
     release_presented_bitmap(bitmap_id);
 }
 
-void WebContentPage::did_receive_frame_acquire_fence(i32 bitmap_id, IPC::File fence)
-{
-    if (displays_tab())
-        view().did_receive_frame_acquire_fence({}, m_id.value(), bitmap_id, move(fence));
-}
-
 void WebContentPage::did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio)
 {
     if (displays_tab())
@@ -2710,7 +2704,7 @@ void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_
     }
 }
 
-void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Utf16String input_type)
+void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
 {
 
     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
@@ -2720,52 +2714,7 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
         return;
     if (caret_rect.has_value())
         caret_rect->translate_by(traversable.focused_navigable_host_offset());
-    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect, move(input_type) });
-}
-
-// NB: The origin is the browser process's own word on the document, so a compromised WebContent process can't have a
-//     password manager fill the passwords of another site. Documents of opaque origins have no site to fill for.
-Optional<AutofillFormOfSite> WebContentPage::autofill_form_of_site(Web::HTML::AutofillForm form) const
-{
-    auto document = hosted_document_with_id(form.document_id);
-    if (!document || document->origin().is_opaque())
-        return {};
-    auto const& scheme = document->origin().scheme();
-    if (!scheme.has_value() || !first_is_one_of(*scheme, "http"sv, "https"sv))
-        return {};
-
-    if (form.fields.size() > Web::HTML::maximum_autofill_fields)
-        return {};
-    auto offset = view().traversable().focused_navigable_host_offset();
-    for (auto& field : form.fields) {
-        for (auto const* text : { &field.type, &field.name, &field.html_id, &field.autocomplete, &field.placeholder, &field.value }) {
-            if (text->length_in_code_units() > Web::HTML::maximum_autofill_text_length)
-                return {};
-        }
-        field.rect.translate_by(offset);
-    }
-    return AutofillFormOfSite { move(form), *scheme, document->origin().host().serialize() };
-}
-
-void WebContentPage::did_update_autofill_form(Optional<Web::HTML::AutofillForm> form)
-{
-    // Only the page hosting the tab's focused navigable has the field with the focus.
-    if (view().traversable().focused_navigable_host() != *this)
-        return;
-    if (!view().on_autofill_form_change)
-        return;
-    Optional<AutofillFormOfSite> form_of_site;
-    if (form.has_value())
-        form_of_site = autofill_form_of_site(form.release_value());
-    view().on_autofill_form_change(form_of_site);
-}
-
-void WebContentPage::did_submit_autofill_form(Web::HTML::AutofillForm form)
-{
-    if (!view().on_autofill_form_submit)
-        return;
-    if (auto form_of_site = autofill_form_of_site(move(form)); form_of_site.has_value())
-        view().on_autofill_form_submit(*form_of_site);
+    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect, move(m_input_type) });
 }
 
 void WebContentPage::did_change_theme_color(Gfx::Color color)
@@ -2774,12 +2723,6 @@ void WebContentPage::did_change_theme_color(Gfx::Color color)
         if (view().on_theme_color_change)
             view().on_theme_color_change(color);
     }
-}
-
-void WebContentPage::did_change_scrolled_to_top(bool scrolled_to_top)
-{
-    if (displays_tab() && view().on_scrolled_to_top_change)
-        view().on_scrolled_to_top_change(scrolled_to_top);
 }
 
 void WebContentPage::did_change_background_color(Gfx::Color color)
@@ -3445,9 +3388,9 @@ void WebContentPage::begin_navigation_unload_check(CanonicalNavigable& target_na
                 return;
             }
             // INTEROP: See LocalNavigable::run_navigation_unload_check().
-            auto navigation = weak_navigable ? weak_navigable->navigation_with_id(navigation_id) : nullptr;
-            auto abort_active_document = !navigation || Web::Fetch::Infrastructure::is_fetch_scheme(navigation->url.scheme());
-            page->async_run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown, abort_active_document);
+            if (auto navigation = weak_navigable ? weak_navigable->navigation_with_id(navigation_id) : nullptr; navigation && !Web::Fetch::Infrastructure::is_fetch_scheme(navigation->url.scheme()))
+                page->async_will_hand_off_navigation_to_external_software(navigable_id, navigation_id);
+            page->async_run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown);
         });
 }
 
@@ -4186,13 +4129,6 @@ void WebContentPage::did_request_media_context_menu(Web::HTML::CrossProcessId lo
     }
     if (auto target = view_position(local_root_id, content_position); target.has_value())
         target->view.did_request_media_context_menu({}, *this, target->position, move(menu), move(verified_navigation));
-}
-
-void WebContentPage::did_get_page_content(u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html)
-{
-    // NB: Whoever asked waits for an answer, so the page answers even if another one is showing by now.
-    if (view().on_received_page_content)
-        view().on_received_page_content(request_id, url, manifest_url, title, html);
 }
 
 void WebContentPage::did_get_highlighted_source(String html)

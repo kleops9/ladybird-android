@@ -688,6 +688,17 @@ impl CompositorCore {
             self.raster.release_store_later(context_id, delivery.bitmap_id);
         } else if presents_to_client && let Some(presentation) = presentation {
             log_presented_frame();
+            // NB: Whoever shows the frame hears of the fence to wait on for it first.
+            if let Some(fence) = self.raster.take_acquire_fence(token) {
+                self.host.post_to_presentation(
+                    presentation,
+                    compositor_presentation_client::messages::DidProduceFrameAcquireFence {
+                        context_id,
+                        bitmap_id: delivery.bitmap_id,
+                        fence,
+                    },
+                );
+            }
             self.host.post_to_presentation(
                 presentation,
                 compositor_presentation_client::messages::DidPresentFrame {
@@ -696,7 +707,6 @@ impl CompositorCore {
                     damage_rect: delivery.damage_rect,
                     bitmap_id: delivery.bitmap_id,
                     device_pixel_ratio: delivery.device_pixel_ratio,
-                    acquire_fence: self.raster.take_acquire_fence(token),
                 },
             );
         }

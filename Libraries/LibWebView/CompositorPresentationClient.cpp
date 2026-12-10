@@ -47,16 +47,13 @@ void CompositorPresentationClient::did_allocate_backing_stores(Web::CompositorCo
         async_presented_bitmap_ready_to_paint(context_id, bitmap_ids[0]);
 }
 
-void CompositorPresentationClient::did_present_frame(Web::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio, Optional<IPC::File> acquire_fence)
+void CompositorPresentationClient::did_present_frame(Web::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio)
 {
     auto web_content_client = WebContentClient::client_for_compositor_context_id(context_id);
     if (web_content_client.has_value()) {
         auto page_id = web_content_client->page_id_for_compositor_context_id(context_id);
         VERIFY(page_id.has_value());
         if (auto* page = web_content_client->page(*page_id)) {
-            // NB: Whoever shows the frame hears of the fence to wait on for it first.
-            if (acquire_fence.has_value())
-                page->did_receive_frame_acquire_fence(bitmap_id, acquire_fence.release_value());
             page->did_present_bitmap(content_rect, damage_rect, bitmap_id, device_pixel_ratio);
             return;
         }
@@ -74,6 +71,12 @@ static WebContentPage* page_for_compositor_context_id(Web::CompositorContextId c
     if (!page_id.has_value())
         return nullptr;
     return web_content_client->page(*page_id);
+}
+
+void CompositorPresentationClient::did_produce_frame_acquire_fence(Web::CompositorContextId context_id, i32 bitmap_id, IPC::File fence)
+{
+    if (auto* page = page_for_compositor_context_id(context_id))
+        page->did_receive_frame_acquire_fence(bitmap_id, move(fence));
 }
 
 void CompositorPresentationClient::did_present_frame_in_remote_layer(Web::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio)

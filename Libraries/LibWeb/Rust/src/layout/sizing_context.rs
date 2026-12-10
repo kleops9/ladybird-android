@@ -1862,12 +1862,19 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
     ) -> Option<TransferredInlineSizeLimits> {
         let node = sized.node;
         let facts = self.facts(node);
-        if !self.should_treat_inline_size_as_auto(sized, available_space) {
+        // NB: An intrinsic size keyword asks for the box's intrinsic size, which these limits apply to.
+        if !self.should_treat_inline_size_as_auto(sized, available_space)
+            && !self.style(node).width().is_intrinsic_sizing_constraint()
+        {
             return None;
         }
         let ratio = facts.preferred_aspect_ratio()?;
         let style = self.style(node);
-        let containing_block_inline_size = available_space.inline_size.to_px_or_zero();
+        // NB: Percentage padding resolves against the containing block's inline size, which the available space only is
+        //     where it is definite. Under an intrinsic sizing constraint it is zero.
+        let containing_block_inline_size = constraints
+            .percentage_basis_inline_size
+            .unwrap_or_else(|| available_space.inline_size.to_px_or_zero());
         // NB: The block axis padding may not be resolved into the used values yet, so it is resolved from the style.
         let definite_block_size = |size: &ComputedSize| -> Option<CssPixels> {
             if !size.is_length_percentage()
@@ -2101,9 +2108,12 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             SizingAxis::Inline => (style.width(), style.min_width()),
             SizingAxis::Block => (style.height(), style.min_height()),
         };
-        // INTEROP: Other engines only apply this minimum when the preferred size is auto, not when it is a percentage
-        //          that is treated as auto.
-        if !preferred_size.is_auto() || !self.has_automatic_minimum_size_from_aspect_ratio(node, min_size) {
+        // INTEROP: Other engines only apply this minimum when the preferred size is auto or an intrinsic size keyword,
+        //          not when it is a percentage that is treated as auto. For a flex or grid item, they disagree on
+        //          the keywords, so only auto applies.
+        let preferred_size_is_automatic = preferred_size.is_auto()
+            || (preferred_size.is_intrinsic_sizing_constraint() && !self.facts(node).is_flex_or_grid_item());
+        if !preferred_size_is_automatic || !self.has_automatic_minimum_size_from_aspect_ratio(node, min_size) {
             return None;
         }
         let minimum = content_size.unwrap_or_else(|| {
@@ -2244,9 +2254,19 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         constraints: ContainingBlockConstraints,
     ) -> bool {
         let node = sized.node;
-        self.style(node).height().is_auto()
-            && self.has_automatic_minimum_size_from_aspect_ratio(node, self.style(node).min_height())
-            && !self.should_treat_block_size_as_auto(sized, available_space, constraints)
+        let height = self.style(node).height();
+        if !self.has_automatic_minimum_size_from_aspect_ratio(node, self.style(node).min_height()) {
+            return false;
+        }
+        if height.is_auto() {
+            return !self.should_treat_block_size_as_auto(sized, available_space, constraints);
+        }
+        // NB: An intrinsic size keyword for the block size of a box with a definite inline size resolves through its
+        //     aspect ratio, as should_treat_block_size_as_auto() has it. The automatic minimum of a flex or grid item is
+        //     the one its container gives it instead.
+        height.is_intrinsic_sizing_constraint()
+            && sized.metrics().has_definite_inline_size()
+            && !self.facts(node).is_flex_or_grid_item()
     }
 
     /// Grows a block size that was transferred through the preferred aspect ratio to the automatic minimum size, once the
@@ -3185,6 +3205,27 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         Some(answer.size)
     }
 
+    // https://drafts.csswg.org/css2/#inline-replaced-width
+    /// The inline size of a replaced box with automatic sizes, transferred through its aspect ratio from a definite block
+    /// size that its parent assigned it, such as the stretched cross size of a flex item: its used height.
+    fn inline_size_transferred_from_assigned_block_size(
+        &self,
+        sized: SizedBox<'_>,
+        block_size: Option<CssPixels>,
+    ) -> Option<CssPixels> {
+        let block_size = block_size?;
+        let node = sized.node;
+        let style = self.style(node);
+        if !self.facts(node).is_replaced_box()
+            || !self.facts(node).has_preferred_aspect_ratio()
+            || !style.width().is_auto()
+            || !style.height().is_auto()
+        {
+            return None;
+        }
+        Some(self.content_inline_size_from_aspect_ratio(sized, block_size))
+    }
+
     fn definite_block_size_of_replaced_box_in_held_metrics(&self, sized: SizedBox<'_>) -> Option<CssPixels> {
         let node = sized.node;
         if !self.facts(node).is_replaced_box() {
@@ -3393,6 +3434,9 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         if let Some(transferred) = self.calculate_transferred_inline_size_for_replaced_element(sized, constraints) {
             return answered_from_style(transferred);
         }
+        if let Some(transferred) = self.inline_size_transferred_from_assigned_block_size(sized, block_size) {
+            return answered_from_style(transferred);
+        }
         let auto_size = self.auto_content_size(node);
         if let Some(width) = auto_size.width {
             return answered_from_style(width);
@@ -3439,6 +3483,9 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         let answered_from_style = |size| Some(self.content_inline_size_answered_from_style(node, block_size, size));
         let mut auto_size = self.auto_content_size(node);
         if let Some(transferred) = self.calculate_transferred_inline_size_for_replaced_element(sized, constraints) {
+            return answered_from_style(transferred);
+        }
+        if let Some(transferred) = self.inline_size_transferred_from_assigned_block_size(sized, block_size) {
             return answered_from_style(transferred);
         }
         if auto_size.width.is_none()

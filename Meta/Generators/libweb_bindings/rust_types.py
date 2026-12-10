@@ -592,12 +592,33 @@ def is_branded_type(idl_type: IDLType) -> bool:
     return idl_type.name in ("any", "object") or is_promise_type(idl_type)
 
 
+def is_stored_collection_type(idl_type: IDLType) -> bool:
+    """Whether the type is a sequence or a frozen array of the type any or object, or a record of promises, whose
+    elements the bindings of a member that brands its script values pass as StoredValue or StoredPromise, see
+    stored_script_values(): a value of any world, which loads for the world of a call."""
+    if not isinstance(idl_type, IDLParameterizedType) or idl_type.nullable:
+        return False
+    if idl_type.name == "record":
+        return is_promise_type(idl_type.parameters[1])
+    return (
+        idl_type.name in ("sequence", "FrozenArray")
+        and not isinstance(idl_type.parameters[0], (IDLParameterizedType, IDLUnionType))
+        and idl_type.parameters[0].name in ("any", "object")
+    )
+
+
 def holds_branded_type(idl_type: IDLType) -> bool:
     """Whether a value of the type holds a script value of a branded type deeper than the bindings brand it so far: in a
     sequence, a record or a union."""
     # NB: The type of the value of a promise is not one of the values that the implementation takes or returns.
     if is_promise_type(idl_type):
         return False
+    if isinstance(idl_type, IDLUnionType):
+        # NB: The member object of a union holds the object as a StoredValue, see write_union_from_js().
+        return any(
+            (is_branded_type(member_type) and member_type.name != "object") or holds_branded_type(member_type)
+            for member_type in idl_type.flattened_member_types()
+        )
     return any(is_branded_type(child) or holds_branded_type(child) for child in idl_type.child_types())
 
 
@@ -608,8 +629,9 @@ def holds_raw_script_value(
     brand it so far: see holds_branded_type(), or in a member of a dictionary on the list of
     RAW_SCRIPT_VALUE_DEFINITIONS_PATH, also through a sequence, a record, a union or a nullable type, and through the
     members and the inherited dictionaries of any dictionary. A dictionary that is not on the list holds its own members
-    of a branded type as StoredValue, see stored_script_values()."""
-    if holds_branded_type(idl_type):
+    of a branded type as StoredValue, see stored_script_values(), and so does a sequence of them, see
+    is_stored_collection_type()."""
+    if holds_branded_type(idl_type) and not is_stored_collection_type(idl_type):
         return True
     if context is None or is_promise_type(idl_type):
         return False

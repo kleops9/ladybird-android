@@ -42,7 +42,6 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
@@ -268,14 +267,6 @@ bool HTMLInputElement::indeterminate() const
 {
     // The indeterminate getter steps are to return this's indeterminateness.
     return has_text_control_flag(DOM::RustFFI::INPUT_INDETERMINATE);
-}
-
-// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
-void HTMLInputElement::set_indeterminate(bool value)
-{
-    // The indeterminate setter steps are to set this's indeterminateness to the given value.
-    // NB: libweb_rust sets it, see Rust/src/html/radio_button_group.rs.
-    DOM::RustFFI::rust_html_input_set_indeterminateness(this, value);
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-list
@@ -812,10 +803,9 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
 
             if (!value.is_empty())
                 ensure_text_node();
-            if (m_text_node) {
+            // NB: The decorations that go with the value are updated with the shadow tree below.
+            if (m_text_node)
                 m_text_node->set_data(value);
-                update_text_input_decorations();
-            }
 
             // NB: The relevant value is read from the text node — so, this has to come after the text node is updated.
             relevant_value_was_changed();
@@ -836,10 +826,9 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
     case DOM::RustFFI::InputStep::ShowResetValue:
         if (!m_text_control_core.value.is_empty())
             ensure_text_node();
-        if (m_text_node) {
+        // NB: The decorations that go with the value are updated with the shadow tree below.
+        if (m_text_node)
             m_text_node->set_data(m_text_control_core.value);
-            update_text_input_decorations();
-        }
 
         // NB: The relevant value is read from the text node — so, this has to come after the text node is updated.
         if (flag)
@@ -854,8 +843,8 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
         user_interaction_did_change_input_value();
         return false;
     case DOM::RustFFI::InputStep::ForgetUndoHistory:
-        if (auto history = document().editing_history_if_exists())
-            history->forget_steps_for(*this);
+        if (document().has_editing_history())
+            DOM::RustFFI::rust_editing_history_forget_steps_for(this);
         return false;
     case DOM::RustFFI::InputStep::UpdateTextInputDecorations:
         update_text_input_decorations();
@@ -900,8 +889,8 @@ void HTMLInputElement::clear_search_value()
 void HTMLInputElement::autofill(Utf16View value)
 {
     // INTEROP: Browsers forget the undo history of a text control that they fill.
-    if (auto history = document().editing_history_if_exists())
-        history->forget_steps_for(*this);
+    if (document().has_editing_history())
+        DOM::RustFFI::rust_editing_history_forget_steps_for(this);
 
     auto old_value = relevant_value();
     MUST(set_value(value));
@@ -1026,7 +1015,7 @@ void HTMLInputElement::update_text_input_decorations()
     auto* text_input_parts = m_text_input_parts.ptr();
     if (!text_input_parts || !text_input_parts->placeholder_element)
         return;
-    if (this->placeholder_value().has_value())
+    if (shows_placeholder())
         set_own_inline_style(*text_input_parts->placeholder_element, placeholder_style_when_visible());
     else
         set_own_inline_style(*text_input_parts->placeholder_element, hidden_text_input_decoration_style());
@@ -1116,15 +1105,13 @@ Utf16String HTMLInputElement::placeholder() const
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#attr-input-placeholder
-Optional<Utf16String> HTMLInputElement::placeholder_value() const
+bool HTMLInputElement::shows_placeholder() const
 {
     if (!relevant_value().is_empty())
-        return {};
+        return false;
     if (!has_type_fact(DOM::RustFFI::INPUT_FACT_PLACEHOLDER_APPLIES))
-        return {};
-    if (!has_attribute(HTML::AttributeNames::placeholder))
-        return {};
-    return placeholder();
+        return false;
+    return has_attribute(HTML::AttributeNames::placeholder);
 }
 
 void HTMLInputElement::create_shadow_tree_if_needed()
@@ -2406,11 +2393,6 @@ Utf16FlyString HTMLInputElement::type() const
     VERIFY_NOT_REACHED();
 }
 
-void HTMLInputElement::set_type(Utf16View type)
-{
-    set_attribute_value(HTML::AttributeNames::type, type);
-}
-
 // https://drafts.csswg.org/css-color/#parse-a-css-color-value
 static RefPtr<CSS::StyleValue const> parse_a_css_color_value(Utf16View input)
 {
@@ -2783,14 +2765,6 @@ WebIDL::UnsignedLong HTMLInputElement::height() const
     return 0;
 }
 
-void HTMLInputElement::set_height(WebIDL::UnsignedLong value)
-{
-    if (value > 2147483647)
-        value = 0;
-
-    set_attribute_value(HTML::AttributeNames::height, Utf16String::number(value));
-}
-
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-width
 WebIDL::UnsignedLong HTMLInputElement::width() const
 {
@@ -2819,14 +2793,6 @@ WebIDL::UnsignedLong HTMLInputElement::width() const
         return CSS::run_default_sizing_algorithm({}, {}, { data->intrinsic_width(), data->intrinsic_height(), data->intrinsic_aspect_ratio() }, { 300, 150 }).width().to_int();
 
     return 0;
-}
-
-void HTMLInputElement::set_width(WebIDL::UnsignedLong value)
-{
-    if (value > 2147483647)
-        value = 0;
-
-    set_attribute_value(HTML::AttributeNames::width, Utf16String::number(value));
 }
 
 // AD-HOC: Fires the cancelable beforeinput event with the value that the user steps the element's value to, and answers
@@ -3031,50 +2997,17 @@ bool HTMLInputElement::is_mutable() const
 //     Libraries/LibWeb/Bindings/Rust/src/html/html_input_element.rs.
 namespace Web::HTML {
 
-enum class InputElementBoolean : u8 {
-    Checked,
-    Indeterminate,
-};
-
 enum class InputElementDimension : u8 {
     Height,
     Width,
 };
 
 extern "C" {
-bool web_html_input_element_boolean(HTMLInputElement*, InputElementBoolean);
-void web_html_input_element_set_boolean(HTMLInputElement*, InputElementBoolean, bool value);
 u32 web_html_input_element_dimension(HTMLInputElement*, InputElementDimension);
-void web_html_input_element_set_dimension(HTMLInputElement*, InputElementDimension, u32 value);
 FlatPtr web_html_input_element_type(HTMLInputElement*);
-void web_html_input_element_set_type(HTMLInputElement*, FlatPtr value);
 Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement*);
 void web_html_input_element_set_files(HTMLInputElement*, Bindings::RustInterfaceCell* files);
 bool web_html_input_element_show_picker(DOM::RustFFI::HookException*, HTMLInputElement*);
-}
-
-bool web_html_input_element_boolean(HTMLInputElement* element, InputElementBoolean which)
-{
-    switch (which) {
-    case InputElementBoolean::Checked:
-        return element->checked();
-    case InputElementBoolean::Indeterminate:
-        return element->indeterminate();
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void web_html_input_element_set_boolean(HTMLInputElement* element, InputElementBoolean which, bool value)
-{
-    switch (which) {
-    case InputElementBoolean::Checked:
-        element->set_checked(value);
-        return;
-    case InputElementBoolean::Indeterminate:
-        element->set_indeterminate(value);
-        return;
-    }
-    VERIFY_NOT_REACHED();
 }
 
 u32 web_html_input_element_dimension(HTMLInputElement* element, InputElementDimension which)
@@ -3088,28 +3021,9 @@ u32 web_html_input_element_dimension(HTMLInputElement* element, InputElementDime
     VERIFY_NOT_REACHED();
 }
 
-void web_html_input_element_set_dimension(HTMLInputElement* element, InputElementDimension which, u32 value)
-{
-    switch (which) {
-    case InputElementDimension::Height:
-        element->set_height(value);
-        return;
-    case InputElementDimension::Width:
-        element->set_width(value);
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 FlatPtr web_html_input_element_type(HTMLInputElement* element)
 {
     return element->type().into_raw();
-}
-
-void web_html_input_element_set_type(HTMLInputElement* element, FlatPtr value)
-{
-    auto string = Utf16String::from_raw(value);
-    element->set_type(string);
 }
 
 Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement* element)

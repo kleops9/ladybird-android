@@ -207,6 +207,7 @@ enum class InvalidateLayoutTreeReason {
     X(ElementClientHeight, true)                    \
     X(ElementClientWidth, true)                     \
     X(ElementGetClientRects, true)                  \
+    X(ElementIsFocusableScrollContainer, false)     \
     X(ElementIsPotentiallyScrollable, false)        \
     X(ElementScroll, false)                         \
     X(ElementScrollHeight, false)                   \
@@ -404,6 +405,8 @@ public:
     WebIDL::ExceptionOr<void> populate_with_html_head_and_body();
 
     GC::Ptr<Selection::Selection> get_selection() const;
+    // NB: The selection associated with the document, whatever its browsing context.
+    GC::Ptr<Selection::Selection> selection_object() const { return m_document_core.selection; }
     void set_needs_highlight_style_update(CSS::PseudoElement);
     [[nodiscard]] bool needs_highlight_style_update() const;
     void update_highlight_style_observability();
@@ -416,17 +419,11 @@ public:
     void remove_find_in_page_highlighted_matches_whose_text_changed();
     void note_find_in_page_dim_changed();
 
-    Editing::SpellingMarkers& spelling_markers();
-    Editing::SpellCheckController& spell_check_controller();
-    Editing::SpellCheckController* spell_check_controller_if_exists() { return m_spell_check_controller.ptr(); }
-
     Translation::DocumentTranslator& document_translator();
     Translation::DocumentTranslator* document_translator_if_exists() { return m_document_translator.ptr(); }
     void forget_document_translator();
-    Editing::WritingSuggestionController& writing_suggestion_controller();
-    Editing::WritingSuggestionController* writing_suggestion_controller_if_exists() { return m_writing_suggestion_controller.ptr(); }
-    Editing::WritingSuggestionController const* writing_suggestion_controller_if_exists() const { return m_writing_suggestion_controller.ptr(); }
-    bool has_spelling_markers() const;
+    bool has_spelling_markers() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_SPELLING_MARKERS; }
+    bool editing_follows_caret() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET; }
     void recompute_search_text_paint_states(Layout::BegunRead const&);
     void note_spelling_markers_changed();
     void recompute_spelling_error_paint_states(Layout::BegunRead const&);
@@ -1287,24 +1284,18 @@ public:
     GC::Ptr<NavigationTiming::PerformanceNavigationTiming> navigation_timing_entry() const { return m_navigation_timing_entry; }
     void set_navigation_timing_entry(GC::Ref<NavigationTiming::PerformanceNavigationTiming> entry) { m_navigation_timing_entry = entry; }
 
-    // https://w3c.github.io/editing/docs/execCommand/
-    enum class DispatchInputEvent {
-        No,
-        Yes,
-    };
-    WebIDL::ExceptionOr<bool> exec_command(Utf16FlyString const& command, bool show_ui, TrustedTypes::TrustedHTMLOrString const& value);
-
     // Whether the user changed the value of a text control or the content of an editing host in this document, which
     // they would lose if the document were unloaded without asking them.
     bool had_user_edits() const { return m_had_user_edits; }
-    bool is_inside_script_edit_on_its_own() const { return m_inside_script_edit_on_its_own; }
+    bool is_inside_script_edit_on_its_own() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN; }
+    void set_inside_script_edit_on_its_own(bool value)
+    {
+        if (value)
+            m_document_core.editing_flags |= RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
+        else
+            m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
+    }
     void did_make_user_edit();
-    WebIDL::ExceptionOr<bool> exec_command_internal(Utf16FlyString const& command, bool show_ui, Utf16View value, DispatchInputEvent, Optional<Utf16FlyString> const& user_input_type = {}, GC::Ptr<StaticRange> deletion_range = nullptr, GC::Ptr<DocumentFragment> pasted_fragment = nullptr);
-    WebIDL::ExceptionOr<bool> query_command_enabled(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<bool> query_command_indeterm(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<bool> query_command_state(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<bool> query_command_supported(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<Utf16String> query_command_value(Utf16FlyString const& command);
 
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool has_scheduled_selectionchange_event() const { return m_has_scheduled_selectionchange_event; }
@@ -1781,39 +1772,10 @@ public:
 
     // The history of user editing actions in this document, created lazily by the first
     // recorded editing command.
-    GC::Ptr<Editing::EditingHistory> editing_history_if_exists() const { return m_editing_history; }
-    GC::Ref<Editing::EditingHistory> editing_history();
-
-    // https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
-    Utf16FlyString const& default_single_line_container_name() const { return m_default_single_line_container_name; }
-    void set_default_single_line_container_name(Utf16FlyString const& name) { m_default_single_line_container_name = name; }
-
-    // https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
-    bool css_styling_flag() const { return m_css_styling_flag; }
-    void set_css_styling_flag(bool flag) { m_css_styling_flag = flag; }
-
+    bool has_editing_history() const { return m_document_core.flags & RustFFI::DOCUMENT_HAS_EDITING_HISTORY; }
     // https://w3c.github.io/editing/docs/execCommand/#state-override
-    Optional<bool> command_state_override(Utf16FlyString const& command) const { return m_command_state_override.get(command); }
-    OrderedHashMap<Utf16FlyString, bool> const& command_state_overrides() const { return m_command_state_override; }
-    void set_command_state_override(Utf16FlyString const& command, bool state)
-    {
-        m_command_state_override.remove(command);
-        m_command_state_override.set(command, state);
-    }
-    void clear_command_state_override(Utf16FlyString const& command) { m_command_state_override.remove(command); }
-    void reset_command_state_overrides() { m_command_state_override.clear(); }
-
-    // https://w3c.github.io/editing/docs/execCommand/#value-override
-    Optional<Utf16View> command_value_override(Utf16FlyString const& command) const
-    {
-        auto value = m_command_value_override.get(command);
-        if (!value.has_value())
-            return {};
-        return value->utf16_view();
-    }
-    void set_command_value_override(Utf16FlyString const& command, Utf16View value);
-    void clear_command_value_override(Utf16FlyString const& command);
-    void reset_command_value_overrides() { m_command_value_override.clear(); }
+    bool has_command_overrides() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES; }
+    bool is_running_editing_command_action() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_RUNNING_COMMAND_ACTION; }
 
     GC::Ptr<DOM::Document> container_document() const;
 
@@ -1832,6 +1794,10 @@ public:
 
     void add_render_blocking_element(GC::Ref<Element>);
     void remove_render_blocking_element(GC::Ref<Element>);
+
+    // AD-HOC: Whether a rendering update has rendered this document.
+    [[nodiscard]] bool has_been_rendered() const { return m_has_been_rendered; }
+    void set_has_been_rendered() { m_has_been_rendered = true; }
 
     // NB: libweb_rust keeps the fullscreen state of documents and elements, see Rust/src/dom/fullscreen.rs.
     // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
@@ -1923,8 +1889,6 @@ protected:
     }
 
 private:
-    bool script_edits_for_the_user() const;
-
     void set_the_frozen_base_url(HTML::HTMLBaseElement const&, URL::URL const& old_base_url);
 
     void cancel_active_refresh();
@@ -2386,7 +2350,6 @@ private:
     GC::Ptr<NavigationTiming::PerformanceNavigationTiming> m_navigation_timing_entry;
 
     // https://w3c.github.io/selection-api/#dfn-selection
-    GC::Ptr<Selection::Selection> m_selection;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#fip-active-match
     GC::Ptr<Range> m_find_in_page_active_match;
@@ -2401,10 +2364,7 @@ private:
     u64 m_custom_highlight_states_row_generation { 0 };
     Utf16String m_find_in_page_active_match_text;
     Vector<GC::Ref<Range>> m_find_in_page_highlighted_matches;
-    OwnPtr<Editing::SpellingMarkers> m_spelling_markers;
-    OwnPtr<Editing::SpellCheckController> m_spell_check_controller;
     OwnPtr<Translation::DocumentTranslator> m_document_translator;
-    OwnPtr<Editing::WritingSuggestionController> m_writing_suggestion_controller;
     Vector<Utf16String> m_find_in_page_highlighted_match_texts;
     u64 m_find_in_page_highlighted_matches_dom_tree_version { 0 };
     u64 m_find_in_page_highlighted_matches_character_data_version { 0 };
@@ -2629,25 +2589,7 @@ private:
     GC::Ref<EditingHostManager> m_editing_host_manager;
     bool m_is_input_method_composing { false };
 
-    GC::Ptr<Editing::EditingHistory> m_editing_history;
-
-    bool m_inside_exec_command { false };
-    bool m_inside_script_edit_on_its_own { false };
     bool m_had_user_edits { false };
-    bool m_inside_clipboard_exec_command { false };
-    bool m_running_editing_command_action { false };
-
-    // https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
-    Utf16FlyString m_default_single_line_container_name { HTML::TagNames::div };
-
-    // https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
-    bool m_css_styling_flag { false };
-
-    // https://w3c.github.io/editing/docs/execCommand/#state-override
-    OrderedHashMap<Utf16FlyString, bool> m_command_state_override;
-
-    // https://w3c.github.io/editing/docs/execCommand/#value-override
-    HashMap<Utf16FlyString, Utf16String> m_command_value_override;
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
     // A Document object has an associated session storage holder, which is null or a Storage object. It is initially null.
@@ -2659,6 +2601,7 @@ private:
 
     // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
     HashTable<GC::Ref<Element>> m_render_blocking_elements;
+    bool m_has_been_rendered { false };
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition
     GC::Ptr<ViewTransition::ViewTransition> m_active_view_transition;

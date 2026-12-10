@@ -411,7 +411,7 @@ impl NodeRef {
     /// The core of the node's node document, read for as long as the reference is borrowed, during which nothing may
     /// call into C++.
     #[inline(always)]
-    pub(super) fn document_core(&self) -> &DocumentCore {
+    pub(crate) fn document_core(&self) -> &DocumentCore {
         // SAFETY: A live node keeps its node document alive.
         let document = unsafe { Self::decode(self.core().document()) };
         // SAFETY: Every document starts with a DocumentPrefix, which Document.cpp asserts, and the document lives for as
@@ -536,6 +536,36 @@ impl NodeRef {
         }
         // SAFETY: Every shadow root starts with a ShadowRootPrefix, which ShadowRoot.cpp asserts.
         Some(&unsafe { prefix_of::<ShadowRootPrefix, _>(self.pinned_cell()) }.core)
+    }
+
+    /// Whether the node is a shadow root that is user-agent internal, which DOM::ShadowRoot keeps right after the
+    /// ShadowRootPrefix it starts with.
+    #[inline(always)]
+    pub(crate) fn is_user_agent_internal_shadow_root(&self) -> bool {
+        if !self.is_shadow_root() {
+            return false;
+        }
+        // SAFETY: Every shadow root starts with a ShadowRootPrefix, right after which DOM::ShadowRoot keeps the bool
+        //         m_user_agent_internal, which ShadowRoot.cpp asserts.
+        unsafe {
+            self.pinned_cell()
+                .cast::<u8>()
+                .add(size_of::<ShadowRootPrefix>())
+                .cast::<bool>()
+                .read()
+        }
+    }
+
+    /// Whether the node is a Text node that holds spelling markers.
+    #[inline(always)]
+    pub(crate) fn has_spelling_markers(self) -> bool {
+        self.core().has_spelling_markers()
+    }
+
+    /// Notes whether the node is a Text node that holds spelling markers.
+    #[inline(always)]
+    pub(crate) fn set_has_spelling_markers(self, value: bool) {
+        self.core().set_has_spelling_markers(value);
     }
 
     /// The host of a DocumentFragment node, which DOM::DocumentFragment keeps in its core, or none for any other node.

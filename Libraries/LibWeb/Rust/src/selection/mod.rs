@@ -7,3 +7,5 @@
 //! Selection, and the caret movements that change it.
 
 pub mod caret_navigation;
+pub mod core;
+pub mod modifier;

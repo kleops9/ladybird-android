@@ -14,7 +14,11 @@
 
 use crate::dom::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
 use crate::dom::element_core::ELEMENT_IS_INERT;
-use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
+use crate::dom::element_core::{
+    INPUT_TYPE_STATE_BUTTON, INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_COLOR, INPUT_TYPE_STATE_FILE_UPLOAD,
+    INPUT_TYPE_STATE_IMAGE_BUTTON, INPUT_TYPE_STATE_RADIO_BUTTON, INPUT_TYPE_STATE_RESET_BUTTON,
+    INPUT_TYPE_STATE_SUBMIT_BUTTON,
+};
 use crate::dom::hooks;
 use crate::dom::hooks::FocusAction;
 use crate::dom::hooks::FocusStep;
@@ -30,6 +34,8 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::top_layer;
 use crate::html::dialog;
+use crate::html::form_controls::is_disabled_form_control;
+use crate::html::hyperlink;
 use crate::html::input_state::type_state;
 use crate::html::microsyntaxes::parse_integer_units;
 use crate::html::popover;
@@ -37,6 +43,7 @@ use crate::html::presentational_hints::attribute;
 use crate::html::radio_button_group::checked_element_in_group;
 use crate::html::radio_button_group::push_radio_button_group_members;
 use crate::html::radio_button_group::push_radio_button_group_members_in_any_order;
+use crate::html::summary;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -82,7 +89,6 @@ pub enum SequentialFocusDirection {
 /// https://html.spec.whatwg.org/multipage/interaction.html#selection-mechanism
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum SelectionMechanism {
     Dom,
     Sequential,
@@ -163,6 +169,49 @@ pub(crate) fn is_focusable_area(main_thread: &mut MainThread<'_>, node: NodeRef)
     }
 
     hooks::focus_step(main_thread, node, FocusStep::IsFocusable).0
+        || hooks::focus_step(main_thread, node, FocusStep::IsFocusableScrollContainer).0
+}
+
+/// Whether the element is focusable only as a scrollable region, with no tabindex value, and holds a suitable
+/// sequentially focusable area, which keeps it out of sequential focus navigation.
+///
+/// NB: Platform conventions decide if a focusable area whose tabindex value is null is sequentially focusable. A
+///     scrollable region is, but only where nothing in it is, so the keyboard can reach and scroll it without a stop
+///     ahead of its content.
+fn is_scroll_container_skipped_by_sequential_navigation(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    if tabindex_value(main_thread, element).is_some()
+        || hooks::focus_step(main_thread, element, FocusStep::IsFocusable).0
+    {
+        return false;
+    }
+    holds_sequential_stop(main_thread, element, element)
+}
+
+/// Whether `root` or anything in it, other than `scroller`, is a suitable sequentially focusable area or a scrollable
+/// region. The nodes assigned to a slot count as the slot's contents, since that's where they're navigated, unless
+/// `root` holds them anyway.
+///
+/// NB: A scrollable region inside counts without its own check: It's a stop itself unless something in it is one.
+fn holds_sequential_stop(main_thread: &mut MainThread<'_>, root: NodeRef, scroller: NodeRef) -> bool {
+    shadow_including_inclusive_descendants_until(root, &mut |descendant| {
+        if !descendant.is_element() {
+            return false;
+        }
+        if descendant != scroller
+            && is_suitable_sequentially_focusable_area_or_scroll_container(main_thread, descendant)
+        {
+            return true;
+        }
+        descendant.class_id().is_a(NodeClassId::HTMLSlotElement)
+            && (0..slots::assigned_node_count(descendant)).any(|index| {
+                let slottable = slots::assigned_node(descendant, index);
+                slottable.is_element()
+                    && !slottable
+                        .parent()
+                        .is_some_and(|host| is_shadow_including_inclusive_descendant_of(host, root))
+                    && holds_sequential_stop(main_thread, slottable, scroller)
+            })
+    })
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#autofocus-delegate
@@ -611,6 +660,7 @@ fn is_sequentially_focusable(main_thread: &mut MainThread<'_>, node: NodeRef) ->
         return false;
     }
     tabindex_value(main_thread, node).unwrap_or(0) >= 0
+        && !is_scroll_container_skipped_by_sequential_navigation(main_thread, node)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#tabindex-ordered-focus-navigation-scope
@@ -712,6 +762,16 @@ fn sequential_focus_navigation_order(main_thread: &mut MainThread<'_>, document:
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#suitable-sequentially-focusable-area
 fn is_suitable_sequentially_focusable_area(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    is_suitable_sequentially_focusable_area_or_scroll_container(main_thread, element)
+        && !is_scroll_container_skipped_by_sequential_navigation(main_thread, element)
+}
+
+/// Whether `element` is a suitable sequentially focusable area, or a scrollable region that sequential focus
+/// navigation passes over for what it holds.
+fn is_suitable_sequentially_focusable_area_or_scroll_container(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> bool {
     // A suitable sequentially focusable area is a focusable area whose DOM anchor is not inert and is sequentially
     // focusable.
     if is_inert(element) || !is_sequential_focus_navigation_focusable_area(main_thread, element) {
@@ -1425,7 +1485,10 @@ pub(crate) fn run_focus_update_steps(
                     designate_document_viewport_as_focused_area(main_thread, entry);
                 } else if focused_area(main_thread, document) != Some(entry) {
                     transition.restore_focus_state_for_focusability_check(main_thread);
-                    if hooks::focus_step(main_thread, entry, FocusStep::IsFocusable).0 {
+                    if hooks::focus_step(main_thread, entry, FocusStep::IsFocusable).0
+                        || (entry.is_element()
+                            && hooks::focus_step(main_thread, entry, FocusStep::IsFocusableScrollContainer).0)
+                    {
                         set_focus_changed_during_ongoing_navigation(main_thread, entry, true);
 
                         // 2. Designate entry as the focused area of the document.
@@ -1922,81 +1985,257 @@ pub unsafe extern "C" fn rust_html_is_focusable_area(node: &NodeCell) -> bool {
     is_focusable_area(&mut main_thread, node)
 }
 
-/// Whether the DOM anchor of `node` is inert, as the focusing steps need it.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_is_inert_for_focus(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    is_inert_for_focus(node)
+/// The node a press at `node` focuses: the first of its shadow-including inclusive ancestors that is focusable, or that
+/// is a shadow host whose focusing steps would find a focusable area.
+fn focus_candidate_inclusive_ancestor(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<NodeRef> {
+    // NB: A shadow host whose shadow root delegates focus is no focusable area, but the focusing steps find one for it,
+    //     its focus delegate, or leave the focus where it is while the host contains it. A host for which they find
+    //     neither is passed over like any other element.
+    //     https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
+    let delegates_focus = |main_thread: &mut MainThread<'_>, element: NodeRef| {
+        if !element.shadow_root().is_some_and(slots::delegates_focus) {
+            return false;
+        }
+        if focused_area(main_thread, element.document())
+            .is_some_and(|focused_area| is_shadow_including_inclusive_descendant_of(focused_area, element))
+        {
+            return true;
+        }
+        get_the_focusable_area(main_thread, element, FocusTrigger::Click).is_some()
+    };
+    let mut candidate = Some(node);
+    while let Some(node) = candidate {
+        if node.is_element()
+            && (hooks::focus_step(main_thread, node, FocusStep::IsFocusable).0 || delegates_focus(main_thread, node))
+        {
+            return Some(node);
+        }
+        candidate = node
+            .parent()
+            .or_else(|| node.is_shadow_root().then(|| node.host()).flatten());
+    }
+    None
 }
 
-/// The result of getting the focusable area for `focus_target` given `focus_trigger`, or null.
-/// https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
+/// See focus_candidate_inclusive_ancestor().
 ///
 /// # Safety
 ///
 /// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_get_the_focusable_area(
-    focus_target: &NodeCell,
-    focus_trigger: FocusTrigger,
+pub unsafe extern "C" fn rust_html_focus_candidate_inclusive_ancestor(node: &NodeCell) -> *const NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    focus_candidate_inclusive_ancestor(&mut main_thread, node)
+        .map_or(core::ptr::null(), |candidate| core::ptr::from_ref(candidate.cell()))
+}
+
+/// The element that a press of Space, or of Enter where `key_is_space` is false, activates as its key events are
+/// dispatched at `target`, or none.
+fn keyboard_activation_target(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    key_is_space: bool,
+) -> Option<NodeRef> {
+    // INTEROP: Like WebKit and Gecko, only activate controls that remain focused after their key event handlers run.
+    if !target.is_element()
+        || focused_area(main_thread, target.document()) != Some(target)
+        || !target.is_connected()
+        || !hooks::focus_step(main_thread, target, FocusStep::IsFocusable).0
+    {
+        return None;
+    }
+    // NB: Inertness as focus sees it, where an area of an image map follows its image, which is_focusable() checks.
+    if is_inert_for_focus(target) {
+        return None;
+    }
+
+    let class_id = target.class_id();
+    if class_id.is_a(NodeClassId::HTMLButtonElement) {
+        return (!is_disabled_form_control(main_thread, target)).then_some(target);
+    }
+
+    if class_id.is_a(NodeClassId::HTMLInputElement) {
+        if is_disabled_form_control(main_thread, target) {
+            return None;
+        }
+        return match type_state(target) {
+            INPUT_TYPE_STATE_BUTTON
+            | INPUT_TYPE_STATE_SUBMIT_BUTTON
+            | INPUT_TYPE_STATE_RESET_BUTTON
+            | INPUT_TYPE_STATE_IMAGE_BUTTON
+            | INPUT_TYPE_STATE_FILE_UPLOAD
+            | INPUT_TYPE_STATE_COLOR => Some(target),
+            INPUT_TYPE_STATE_CHECKBOX | INPUT_TYPE_STATE_RADIO_BUTTON => key_is_space.then_some(target),
+            _ => None,
+        };
+    }
+
+    if class_id.is_a(NodeClassId::HTMLSummaryElement) {
+        return summary::is_summary_for_its_parent_details(target).then_some(target);
+    }
+
+    if !key_is_space && hyperlink::creates_a_hyperlink(main_thread, target) {
+        return Some(target);
+    }
+
+    None
+}
+
+/// See keyboard_activation_target().
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_keyboard_activation_target(
+    target: &NodeCell,
+    key_is_space: bool,
 ) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
-    let focus_target = unsafe { NodeRef::from_cell(focus_target, &main_thread) };
-    get_the_focusable_area(&mut main_thread, focus_target, focus_trigger).map_or(core::ptr::null(), |focusable_area| {
-        core::ptr::from_ref(focusable_area.cell())
+    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
+    keyboard_activation_target(&mut main_thread, target, key_is_space)
+        .map_or(core::ptr::null(), |element| core::ptr::from_ref(element.cell()))
+}
+
+/// Moves the focus sequentially, as the user requests the next control, or the previous one where `direction` is
+/// Backward, from the currently focused area of `document`, the active document of a top-level traversable. Answers
+/// whether a control was focused.
+/// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation
+pub(crate) fn navigate_focus_sequentially(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    direction: SequentialFocusDirection,
+) -> bool {
+    with_rooted_nodes(main_thread, |main_thread, pins| {
+        let focus_candidate = |main_thread: &mut MainThread<'_>, candidate: NodeRef| {
+            run_focusing_steps(
+                main_thread,
+                Some(candidate),
+                None,
+                FocusTrigger::Key,
+                ScrollIntoViewOnFocus::Yes,
+                RequestedFocusVisibility::Unspecified,
+            );
+            if direction != SequentialFocusDirection::Backward {
+                return;
+            }
+            if candidate.class_id().is_a(NodeClassId::HTMLInputElement)
+                && focused_area(main_thread, document) == Some(candidate)
+            {
+                hooks::focus_action(main_thread, candidate, FocusAction::ActivateLastDateTimeField, None, 0);
+            }
+        };
+
+        // 1. Let starting point be the currently focused area of a top-level traversable, if the user requested to
+        //    move focus sequentially from there, or else the top-level traversable itself, if the user instead
+        //    requested to move focus from outside the top-level traversable.
+        // NB: Without a focused element, we start from the navigable, which makes us start at the beginning (or end)
+        //     of the sequential focus navigation order. A navigable starting point is given to the search as its
+        //     active document.
+        let mut starting_point = document;
+        let mut starting_point_is_navigable = true;
+        if let Some(focused_area) = focused_area(main_thread, document)
+            && !focused_area.class_id().is_a(NodeClassId::Document)
+        {
+            starting_point = focused_area;
+            starting_point_is_navigable = false;
+        }
+
+        // 2. If there is a sequential focus navigation starting point defined and it is inside starting point, then
+        //    let starting point be the sequential focus navigation starting point instead.
+        if let (_, Some(sequential_starting_point)) =
+            hooks::focus_step(main_thread, document, FocusStep::SequentialFocusNavigationStartingPoint)
+            && sequential_starting_point.document() == document
+            && (starting_point_is_navigable
+                || is_shadow_including_inclusive_descendant_of(sequential_starting_point, starting_point))
+        {
+            starting_point = sequential_starting_point;
+            starting_point_is_navigable = false;
+        }
+        pins.push(starting_point);
+
+        // 3. Let direction be "forward" if the user requested the next control, and "backward" if the user requested
+        //    the previous control.
+
+        // 4. Loop: Let selection mechanism be "sequential" if starting point is a navigable or if starting point is in
+        //    its Document's sequential focus navigation order.
+        //    Otherwise, starting point is not in its Document's sequential focus navigation order; let selection
+        //    mechanism be "DOM".
+        let selection_mechanism =
+            if starting_point_is_navigable || is_in_sequential_focus_navigation_order(main_thread, starting_point) {
+                SelectionMechanism::Sequential
+            } else {
+                SelectionMechanism::Dom
+            };
+
+        // 5. Let candidate be the result of running the sequential navigation search algorithm with starting point,
+        //    direction, and selection mechanism.
+        let candidate = sequential_navigation_search(
+            main_thread,
+            starting_point,
+            starting_point_is_navigable,
+            direction,
+            selection_mechanism,
+        );
+
+        // 6. If candidate is not null, then run the focusing steps for candidate and return.
+        if let Some(candidate) = candidate {
+            pins.push(candidate);
+            focus_candidate(main_thread, candidate);
+            return true;
+        }
+
+        // 7. Otherwise, unset the sequential focus navigation starting point.
+        hooks::focus_action(
+            main_thread,
+            document,
+            FocusAction::UnsetSequentialFocusNavigationStartingPoint,
+            None,
+            0,
+        );
+
+        // 8. If starting point is a top-level traversable, or a focusable area in the top-level traversable, the user
+        //    agent should transfer focus to its own controls appropriately (if any), honouring direction, and then
+        //    return.
+        // FIXME: 9. Otherwise, starting point is a focusable area in a child navigable. Set starting point to that
+        //           child navigable's parent and return to the step labeled loop.
+        // NB: We do not move focus to the browser's own controls, and keep focus inside a child navigable. In both
+        //     cases, we restart these steps with the navigable itself as the starting point, which the spec allows a
+        //     user agent without sequentially focusable controls to do.
+        if starting_point_is_navigable {
+            return false;
+        }
+        let Some(candidate) =
+            sequential_navigation_search(main_thread, document, true, direction, SelectionMechanism::Sequential)
+        else {
+            return false;
+        };
+        pins.push(candidate);
+        focus_candidate(main_thread, candidate);
+        true
     })
 }
 
-/// The result of running the sequential navigation search algorithm with `starting_point`, or the navigable whose
-/// active document it is where `starting_point_is_navigable` says so, `direction` and `selection_mechanism`, or null.
-/// https://html.spec.whatwg.org/multipage/interaction.html#sequential-navigation-search-algorithm
+/// See navigate_focus_sequentially().
 ///
 /// # Safety
 ///
-/// The node must be live, and the call must be made on the main thread.
+/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_sequential_navigation_search(
-    starting_point: &NodeCell,
-    starting_point_is_navigable: bool,
+pub unsafe extern "C" fn rust_html_navigate_focus_sequentially(
+    document: &NodeCell,
     direction: SequentialFocusDirection,
-    selection_mechanism: SelectionMechanism,
-) -> *const NodeCell {
+) -> bool {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let starting_point = unsafe { NodeRef::from_cell(starting_point, &main_thread) };
-    sequential_navigation_search(
-        &mut main_thread,
-        starting_point,
-        starting_point_is_navigable,
-        direction,
-        selection_mechanism,
-    )
-    .map_or(core::ptr::null(), |candidate| core::ptr::from_ref(candidate.cell()))
-}
-
-/// Whether `node` is in its node document's sequential focus navigation order.
-/// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_is_in_sequential_focus_navigation_order(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    is_in_sequential_focus_navigation_order(&mut main_thread, node)
+    // SAFETY: The document is live.
+    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    navigate_focus_sequentially(&mut main_thread, document, direction)
 }
 
 /// The member of the radio button group of `input` that the arrow keys move the focus to, or null, for C++.

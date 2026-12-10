@@ -45,6 +45,8 @@ use crate::css::display::FfiDisplay;
 use crate::css::property_metadata::property_id;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
+use crate::editing::command_table::EditingCommand;
+use crate::editing::history::HistoryAction;
 use crate::html::close_watcher::CloseWatcherManagerField;
 use crate::html::image::ImageCore;
 use crate::html::media_data::MediaBufferedAhead;
@@ -330,8 +332,6 @@ pub struct DomHooks {
     pub schedule_list_item_renumbering: unsafe extern "C" fn(nodes: ak::Span<'_, NodeRef>),
     /// See [`schedule_list_item_renumbering_for_list_owner`].
     pub schedule_list_item_renumbering_for_list_owner: unsafe extern "C" fn(element: RawNodeRef),
-    /// See [`list_box_options_changed`].
-    pub list_box_options_changed: unsafe extern "C" fn(select: RawNodeRef),
     /// See [`begin_removing_all_children`].
     pub begin_removing_all_children: unsafe extern "C" fn(parent: RawNodeRef) -> ChildrenRemoval,
     /// See [`end_removing_all_children`].
@@ -443,16 +443,17 @@ pub struct DomHooks {
     /// Runs what replacing `count` code units from `offset` of the data of a CharacterData node with data
     /// `data_length` code units long does beyond the data and the live ranges, which `steps` names (see
     /// CHARACTER_DATA_*). `old_data` is the raw word of the data before. Can run script.
-    pub character_data_replaced: unsafe extern "C" fn(
-        node: RawNodeRef,
-        old_data: usize,
-        offset: usize,
-        count: usize,
-        data_length: usize,
-        steps: u8,
+    pub character_data_replaced: unsafe extern "C" fn(node: RawNodeRef, old_data: usize, steps: u8),
+    /// See [`selection_range_changed`].
+    pub selection_range_changed: unsafe extern "C" fn(
+        document: RawNodeRef,
+        old_range: Option<NonNull<RangeCell>>,
+        new_range: Option<NonNull<RangeCell>>,
     ),
-    /// The range of the document's selection, or null. Runs no script.
-    pub selection_range: unsafe extern "C" fn(document: RawNodeRef) -> Option<NonNull<RangeCell>>,
+    /// See [`selection_moved_by_user`].
+    pub selection_moved_by_user: unsafe extern "C" fn(document: RawNodeRef, reset_cursor_blink_cycle: bool),
+    /// See [`window_inner_height`].
+    pub window_inner_height: unsafe extern "C" fn(document: RawNodeRef) -> i32,
     /// See [`style_engine_staged_first_input`].
     pub style_engine_staged_first_input: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`custom_element_definition_disables_shadow`].
@@ -471,16 +472,69 @@ pub struct DomHooks {
     pub editing: EditingHooks,
 }
 
-/// The callbacks through which the editing algorithms change the tree, through the steps of Editing::EditCommand,
-/// which record each change in the editing history of the document, so that undoing the command reverts it.
+/// The callbacks through which the editing history, see editing/history.rs, reaches the selection of the document, the
+/// events and the user interface that C++ keeps.
 #[repr(C)]
 pub struct EditingHooks {
-    /// See [`editing_insert_data`].
-    pub insert_data: unsafe extern "C" fn(node: RawNodeRef, offset: usize, data: *const u16, length: usize),
-    /// See [`editing_delete_data`].
-    pub delete_data: unsafe extern "C" fn(node: RawNodeRef, offset: usize, count: usize),
-    /// See [`editing_remove_node`].
-    pub remove_node: unsafe extern "C" fn(node: RawNodeRef),
+    /// See [`dispatch_history_input_event`].
+    pub dispatch_history_input_event:
+        unsafe extern "C" fn(editing_host: RawNodeRef, action: HistoryAction, before_input: bool) -> bool,
+    /// See [`editing_history_state_changed`].
+    pub editing_history_state_changed: unsafe extern "C" fn(document: RawNodeRef, can_undo: bool, can_redo: bool),
+    /// See [`text_area_record_user_edit`].
+    pub text_area_record_user_edit: unsafe extern "C" fn(text_area: RawNodeRef, previous_value: usize),
+    /// See [`create_element_named`].
+    pub create_element_named:
+        unsafe extern "C" fn(document: RawNodeRef, local_name: usize, creation: ElementCreation) -> RawNodeRef,
+    /// See [`set_inline_style_property`].
+    pub set_inline_style_property: unsafe extern "C" fn(element: RawNodeRef, property: u16, value: usize),
+    /// See [`parse_a_css_color`].
+    pub parse_a_css_color:
+        unsafe extern "C" fn(value: usize, context: RawNullableNodeRef, rgba: &mut u32, flags: &mut u8) -> bool,
+    /// See [`author_style_sheet_sets_white_space`].
+    pub author_style_sheet_sets_white_space: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`create_contextual_fragment`].
+    pub create_contextual_fragment: unsafe extern "C" fn(range: NonNull<RangeCell>, html: usize) -> RawNullableNodeRef,
+    /// See [`inline_style_without_redundant_declarations`].
+    pub inline_style_without_redundant_declarations:
+        unsafe extern "C" fn(element: RawNodeRef, serialized_style: &mut usize) -> InlineStyleRedundancyKind,
+    /// See [`materialized_legacy_font_color`].
+    pub materialized_legacy_font_color: unsafe extern "C" fn(font: RawNodeRef, color: &mut usize) -> bool,
+    /// See [`script_edits_for_the_user`].
+    pub script_edits_for_the_user: unsafe extern "C" fn(document: RawNodeRef) -> bool,
+    /// See [`did_make_user_edit`].
+    pub did_make_user_edit: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`perform_clipboard_action`].
+    pub perform_clipboard_action: unsafe extern "C" fn(document: RawNodeRef, cut: bool) -> bool,
+    /// See [`edit_text_control`].
+    pub edit_text_control: unsafe extern "C" fn(control: RawNodeRef, command: EditingCommand, value: usize),
+    /// See [`finish_editing_command`].
+    pub finish_editing_command: unsafe extern "C" fn(
+        document: RawNodeRef,
+        editing_host: RawNullableNodeRef,
+        tasks: u8,
+        input_type: usize,
+        data: usize,
+    ),
+    /// See [`request_spell_check`].
+    pub request_spell_check: unsafe extern "C" fn(document: RawNodeRef, request_id: u64, text: usize),
+    /// See [`is_accepted_spelling_word`].
+    pub is_accepted_spelling_word: unsafe extern "C" fn(document: RawNodeRef, word: usize) -> bool,
+    /// See [`spelling_markers_changed`].
+    pub spelling_markers_changed: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`request_writing_suggestion`].
+    pub request_writing_suggestion:
+        unsafe extern "C" fn(document: RawNodeRef, request_id: u64, text: usize, caret_offset: u32),
+    /// See [`writing_suggestion_changed`].
+    pub writing_suggestion_changed: unsafe extern "C" fn(
+        document: RawNodeRef,
+        old_text: RawNullableNodeRef,
+        new_text: RawNullableNodeRef,
+        offset: usize,
+        remainder: usize,
+    ),
+    /// See [`can_draw_writing_suggestion_at`].
+    pub can_draw_writing_suggestion_at: unsafe extern "C" fn(text: RawNodeRef) -> bool,
 }
 
 /// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
@@ -514,6 +568,9 @@ pub struct ElementStepHooks {
     pub run_reset_algorithm: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`create_html_element`].
     pub create_html_element: unsafe extern "C" fn(document: RawNodeRef, name: CreatedElementName) -> RawNodeRef,
+    /// See [`create_user_agent_shadow_root`].
+    pub create_user_agent_shadow_root:
+        unsafe extern "C" fn(host: RawNodeRef, manual_slot_assignment: bool) -> RawNodeRef,
     /// See [`svg_title_element_set_text`].
     pub svg_title_element_set_text: unsafe extern "C" fn(element: RawNodeRef, value: usize),
     /// See [`obtain_theme_color`].
@@ -694,7 +751,19 @@ pub struct ElementStepHooks {
     /// See [`option_step`].
     pub option_step: unsafe extern "C" fn(option: RawNodeRef, step: OptionStep),
     /// See [`select_step`].
-    pub select_step: unsafe extern "C" fn(select: RawNodeRef, step: SelectStep),
+    pub select_step:
+        unsafe extern "C" fn(select: RawNodeRef, step: SelectStep, other: RawNullableNodeRef, flag: bool) -> bool,
+    /// See [`request_select_dropdown`].
+    pub request_select_dropdown: unsafe extern "C" fn(select: RawNodeRef, items: ak::Span<'_, SelectPickerItem>),
+    /// See [`select_type_ahead`].
+    pub select_type_ahead: unsafe extern "C" fn(
+        select: RawNodeRef,
+        code_point: u32,
+        count: usize,
+        current: i64,
+        label_at: TypeAheadLabelAt,
+        context: *const c_void,
+    ) -> i64,
     /// See [`data_list_step`].
     pub data_list_step: unsafe extern "C" fn(data_list: RawNodeRef, step: DataListStep, root: RawNodeRef),
     /// See [`source_step`].
@@ -790,12 +859,15 @@ pub struct PresentationalHintHooks {
 
 // What the character_data_replaced hook runs, a bit each in its steps byte.
 
-/// Tell the document's editing history of the mutation.
-pub const CHARACTER_DATA_NOTIFY_EDITING_HISTORY: u8 = 1 << 0;
 /// Run the children changed steps for the node's parent.
 pub const CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS: u8 = 1 << 1;
-/// The data is not what it was, so its spelling markers, its style, its layout and its version move.
+/// The data is not what it was, so its style, its layout and its version move.
 pub const CHARACTER_DATA_DATA_CHANGED: u8 = 1 << 2;
+/// The spelling markers of the document changed with the data, see editing/spelling.rs.
+pub const CHARACTER_DATA_SPELLING_MARKERS_CHANGED: u8 = 1 << 3;
+/// The writing suggestion of the document showed in the node, so queue the check whether the caret is still at it, see
+/// editing/writing_suggestions.rs.
+pub const CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK: u8 = 1 << 4;
 
 // The steps of handling attribute changes that the attribute_changed hook runs, a bit each in its steps byte, and what
 // the values it is given are.
@@ -804,8 +876,6 @@ pub const CHARACTER_DATA_DATA_CHANGED: u8 = 1 << 2;
 pub const ATTRIBUTE_CHANGE_OLD_VALUE_IS_NULL: u8 = 1 << 0;
 /// The new value is null.
 pub const ATTRIBUTE_CHANGE_NEW_VALUE_IS_NULL: u8 = 1 << 1;
-/// Tell the document's editing history of the mutation.
-pub const ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY: u8 = 1 << 2;
 /// Enqueue a custom element callback reaction with callback name "attributeChangedCallback".
 pub const ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION: u8 = 1 << 3;
 /// Run the attribute change steps, but for what attributes.rs does after the hook returns.
@@ -815,8 +885,7 @@ pub const ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE: u8 = 1 << 5;
 /// The old and the new value are the same, or both null.
 pub const ATTRIBUTE_CHANGE_VALUE_IS_UNCHANGED: u8 = 1 << 6;
 /// The bits that name steps to run, rather than what the values are.
-pub(super) const ATTRIBUTE_CHANGE_STEPS: u8 = ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY
-    | ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION
+pub(super) const ATTRIBUTE_CHANGE_STEPS: u8 = ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION
     | ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS
     | ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
 
@@ -839,18 +908,15 @@ fn insertion_hooks<I: Inserter>(main_thread: &mut MainThread<'_>) -> &'static In
     }
 }
 
-/// Whether `document` has an editing history to tell of a mutation, or its style engine may have deferred a style change
-/// event to consume before one.
+/// Tells the editing history of `document`, if it has one, of a mutation, and answers whether its style engine may have
+/// deferred a style change event to consume before one.
 #[inline(always)]
-fn document_has_editing_history_or_deferred_style_change_event(document: NodeRef) -> bool {
-    document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
-        || document.document_core().may_have_deferred_style_change_event()
-}
-
-/// Whether `document` has an editing history.
-#[inline(always)]
-pub(crate) fn document_has_editing_history(document: NodeRef) -> bool {
-    document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
+fn notify_editing_history_and_check_deferred_style_change_event(document: NodeRef) -> bool {
+    // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
+    if document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0 {
+        crate::editing::history::notify_dom_mutation(document);
+    }
+    document.document_core().may_have_deferred_style_change_event()
 }
 
 #[inline]
@@ -891,7 +957,7 @@ pub(crate) fn begin_insertion(main_thread: &mut MainThread<'_>, parent: NodeRef,
     let node_document = node
         .map(|node| node.document())
         .filter(|&document| document != parent_document);
-    if !document_has_editing_history_or_deferred_style_change_event(parent_document)
+    if !notify_editing_history_and_check_deferred_style_change_event(parent_document)
         && !node_document.is_some_and(|document| document.document_core().may_have_deferred_style_change_event())
     {
         return;
@@ -931,15 +997,6 @@ pub(crate) fn schedule_list_item_renumbering(main_thread: &mut MainThread<'_>, n
 pub(crate) fn schedule_list_item_renumbering_for_list_owner(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).schedule_list_item_renumbering_for_list_owner)(element) }
-}
-
-/// Tells `select`, a select element, that the rows of its list box may show its options differently.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn list_box_options_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live select element.
-    unsafe { (hooks(main_thread).list_box_options_changed)(select) }
 }
 
 /// Makes `document` publish the areas of the image maps of its images again before its next layout.
@@ -1156,8 +1213,6 @@ pub enum TextControlStep {
     /// select event at the target where the flag says so, ends typing coalescence in the editing history, schedules a
     /// selectionchange event, and repaints the target.
     SelectionWasChanged,
-    /// Ends typing coalescence in the editing history of the node document of the target.
-    EndTypingCoalescence,
     /// Restyles the target, whose directionality may have changed with its relevant value.
     InvalidateStyleAfterDirectionalityChange,
     /// Focuses the target without scrolling it into view.
@@ -1692,6 +1747,9 @@ pub struct ResolvedDisplay {
     pub is_flow_inside: bool,
     pub is_flow_root_inside: bool,
     pub is_table_inside: bool,
+    pub is_block_outside: bool,
+    pub is_flex_inside: bool,
+    pub is_grid_inside: bool,
 }
 
 /// The resolved value of the 'display' of `element`, as the editing algorithms read it.
@@ -1712,6 +1770,9 @@ pub(crate) fn resolved_display(main_thread: &mut MainThread<'_>, element: NodeRe
         is_flow_inside: display.is_flow_inside(),
         is_flow_root_inside: display.is_flow_root_inside(),
         is_table_inside: display.is_table_inside(),
+        is_block_outside: display.is_block_outside(),
+        is_flex_inside: display.is_flex_inside(),
+        is_grid_inside: display.is_grid_inside(),
     }
 }
 
@@ -1743,6 +1804,10 @@ pub enum FocusStep {
     /// Answers whether the node, an element, is focusable, as DOM::Node::is_focusable() works it out from its kind,
     /// its attributes and its rendering.
     IsFocusable,
+    /// Answers whether the node, an element, is a focusable area as a scrollable region: whether it's rendered and
+    /// its box is one the user can scroll.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    IsFocusableScrollContainer,
     /// Answers whether the viewport of the node, a document, is a focusable area: whether the document has a browsing
     /// context and is not inert.
     HasFocusableViewport,
@@ -1795,6 +1860,9 @@ pub enum FocusStep {
     /// traversable, and gives the currently focused area that the focused navigable of the page shows below that
     /// local root.
     FocusedAreaBelowLocalRoot,
+    /// Gives the sequential focus navigation starting point of the node, a document, or null where it has none.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
+    SequentialFocusNavigationStartingPoint,
 }
 
 /// A step that C++ takes for the focus algorithms in Rust that changes state or fires events, see [`focus_action`].
@@ -1843,6 +1911,11 @@ pub enum FocusAction {
     PublishFocusState,
     /// Has the style engine hear that :focus and :focus-visible moved from the node, an element, to the other node.
     InvalidateFocusPseudoClasses,
+    /// Unsets the sequential focus navigation starting point of the node, a document.
+    UnsetSequentialFocusNavigationStartingPoint,
+    /// Activates the last field of the node, an input element showing date and time fields, so that moving the focus
+    /// backward into the element lands on its last field.
+    ActivateLastDateTimeField,
 }
 
 /// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
@@ -2522,45 +2595,150 @@ pub enum OptionStep {
     /// Tells the style engine, the selectedOptions collections, and the accessibility tree that the selectedness of
     /// the option is now true.
     SelectednessChangedToTrue,
-    /// Has the rendering of the select elements of the option show its label, which may have changed.
-    LabelChanged,
-    /// Moves the rows of the option in the rendering of its old select element to that of its new cached nearest
-    /// ancestor select element.
-    SelectChanged,
 }
 
 /// Runs `step` for `option`, an option element.
 ///
-/// Allocates where the step updates a shadow tree. Runs no script.
+/// Runs no script, and leaves the tree as it is.
 #[inline]
 pub(crate) fn option_step(main_thread: &mut MainThread<'_>, option: NodeRef, step: OptionStep) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.option_step)(option, step) }
 }
 
-/// A step that C++ takes for a select element, whose rendering C++ updates, see
-/// [`select_step`].
+/// A step that C++ takes for a select element, whose rendering Rust keeps, see [`select_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectStep {
-    /// Clones the selected option of the element into its button, and restyles it, as whether it satisfies its
-    /// constraints may have changed.
-    /// https://html.spec.whatwg.org/multipage/form-elements.html#clone-selected-option-into-select-button
-    SelectionChanged,
-    /// Has the shadow tree of the element show the list box or the drop-down box that it now renders as, or the
-    /// number of rows its list box now shows.
-    SizeAttributeChanged,
-    /// Has the shadow tree of the element show the list box or the drop-down box that it now renders as.
-    MultipleAttributeChanged,
+    /// Fires an event named input at the element, with the bubbles and composed attributes initialized to true, and
+    /// then an event named change at the element, with the bubbles attribute initialized to true.
+    FireInputAndChangeEvents,
+    /// Queues an element task on the DOM manipulation task source given the element, which builds the rows of its
+    /// list box again, see rust_html_select_update_list_box().
+    QueueListBoxUpdate,
+    /// Has the other node, the list box of the element, hand each mousedown event at it to
+    /// rust_html_select_list_box_mousedown().
+    ListenForListBoxMousedown,
+    /// Tells the style engine whether the drop-down box of the element is open now, which the flag says.
+    OpenStateChanged,
+    /// Scrolls the other node, an option of the element, into view, to the nearest edges, instantly.
+    ScrollOptionIntoView,
+    /// Forgets the keys typed into the type-ahead search of the element.
+    ForgetTypeAhead,
+    /// Removes the shadow root of the other node, an option, which may be the element itself where the option has no
+    /// select element.
+    RemoveShadowRootOfOption,
+    /// Answers whether the relevant global object of the element has transient activation.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
+    HasTransientActivation,
+    /// Consumes user activation given the relevant global object of the element.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
+    ConsumeUserActivation,
+    /// Answers whether the origin of the relevant settings object of the element is same origin with its top-level
+    /// origin.
+    IsSameOriginWithTopLevelOrigin,
+    /// Answers whether the element meets the rendering requirements of a focusable area, which treats an element
+    /// outside a display: none subtree as being rendered, without forcing layout.
+    MeetsFocusableAreaRenderingRequirements,
 }
 
-/// Runs `step` for `select`, a select element.
+/// Runs `step` for `select`, a select element, with `other` and `flag` as `step` says.
+///
+/// Can run script, allocate and change the tree, where `step` fires events.
+#[inline]
+pub(crate) fn select_step(
+    main_thread: &mut MainThread<'_>,
+    select: NodeRef,
+    step: SelectStep,
+    other: Option<NodeRef>,
+    flag: bool,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).element_steps.select_step)(select, step, other.into(), flag) }
+}
+
+/// What an item of the drop-down box of a select element is, see [`SelectPickerItem`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectPickerItemKind {
+    /// An option, whose id is one past its index in the picker options of its select element.
+    Option,
+    /// The start of a group of options, which the items up to the matching end belong to.
+    GroupStart,
+    /// The end of a group of options.
+    GroupEnd,
+    /// A separator.
+    Separator,
+}
+
+/// An item of the drop-down box of a select element, which C++ shows, see [`request_select_dropdown`].
+#[repr(C)]
+pub struct SelectPickerItem {
+    pub kind: SelectPickerItemKind,
+    pub selected: bool,
+    pub disabled: bool,
+    pub id: u32,
+    /// The label of an option or a group, stripped and with its whitespace collapsed for an option, as a raw
+    /// AK::Utf16String that C++ adopts.
+    pub label: usize,
+    /// The value of an option, as a raw AK::Utf16String that C++ adopts.
+    pub value: usize,
+}
+
+/// Has the page show the drop-down box of `select`, a select element, with `items`, below the element.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn request_select_dropdown(main_thread: &mut MainThread<'_>, select: NodeRef, items: &[SelectPickerItem]) {
+    // SAFETY: The callback is called on the main thread with a live element and items that live for the call.
+    unsafe { (hooks(main_thread).element_steps.request_select_dropdown)(select, ak::Span::new(items)) }
+}
+
+/// What the type-ahead search of a select element calls for the label of the option at an index, given the context
+/// that [`select_type_ahead`] passes along, as the raw word of a string that passes to the caller.
+pub type TypeAheadLabelAt = unsafe extern "C" fn(context: *const c_void, index: usize) -> usize;
+
+/// Runs the type-ahead search of `select`, a select element, for the typed `code_point`, over `count` options, from the
+/// option at `current`, if any, and answers the index of the option it finds, if any. The search calls `label_at` with
+/// `context` for the label of each option it looks at, an empty label for one that cannot be chosen. The search is
+/// shared with the drop-down box that the page shows.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+///
+/// # Safety
+///
+/// `label_at` must be sound to call with `context` and any index below `count` for the duration of the call.
+#[inline]
+pub(crate) unsafe fn select_type_ahead(
+    main_thread: &mut MainThread<'_>,
+    select: NodeRef,
+    code_point: u32,
+    count: usize,
+    current: Option<usize>,
+    label_at: TypeAheadLabelAt,
+    context: *const c_void,
+) -> Option<usize> {
+    let current = current.map_or(-1, |index| i64::try_from(index).unwrap_or(i64::MAX));
+    // SAFETY: The callback is called on the main thread with a live element, and `label_at` is sound to call with
+    //         `context`, as the caller guarantees.
+    let found = unsafe {
+        (hooks(main_thread).element_steps.select_type_ahead)(select, code_point, count, current, label_at, context)
+    };
+    usize::try_from(found).ok()
+}
+
+/// Makes a closed shadow root, which is user agent internal, the shadow root of `host`, an element without one, with
+/// manual slot assignment where `manual_slot_assignment` says so, and returns it.
 ///
 /// Allocates. Runs no script.
 #[inline]
-pub(crate) fn select_step(main_thread: &mut MainThread<'_>, select: NodeRef, step: SelectStep) {
+pub(crate) fn create_user_agent_shadow_root(
+    main_thread: &mut MainThread<'_>,
+    host: NodeRef,
+    manual_slot_assignment: bool,
+) -> NodeRef {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.select_step)(select, step) }
+    unsafe { (hooks(main_thread).element_steps.create_user_agent_shadow_root)(host, manual_slot_assignment) }
 }
 
 /// A step that C++ takes for a datalist element, whose options the input elements that use it as their suggestions
@@ -3286,8 +3464,8 @@ pub(crate) fn event_handler_content_attribute_changed(
 
 /// The names of the elements that Rust creates through [`create_html_element`]: those that the methods of tables, table
 /// sections and rows create, the option elements that an HTMLOptionsCollection appends, the br elements of a rendered
-/// text fragment, and the title elements, in the HTML namespace or the SVG one, that the title setter of a document
-/// creates.
+/// text fragment, the title elements, in the HTML namespace or the SVG one, that the title setter of a document creates,
+/// and the br and li elements that editing algorithms create.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreatedElementName {
@@ -3302,6 +3480,13 @@ pub enum CreatedElementName {
     Title,
     /// A title element in the SVG namespace.
     SvgTitle,
+    Div,
+    Slot,
+    /// An svg element in the SVG namespace.
+    Svg,
+    /// A path element in the SVG namespace.
+    SvgPath,
+    Li,
 }
 
 /// The result of creating an element given the node document `document`, the local name `name` and the HTML namespace,
@@ -3556,10 +3741,12 @@ pub(crate) fn end_insertion<I: Inserter>(
 /// Allocates. Runs no script, and leaves the tree as it is.
 #[inline]
 pub(crate) fn begin_removing_all_children(main_thread: &mut MainThread<'_>, parent: NodeRef) -> ChildrenRemoval {
-    // OPTIMIZATION: The callback tells the editing history, which only a document with one has, consumes the deferred
-    //               style change event, which only a document whose style engine may have deferred one has, and finds
-    //               whether a child holds the focused area of the document, which is connected.
-    if !parent.is_connected() && !document_has_editing_history_or_deferred_style_change_event(parent.document()) {
+    // OPTIMIZATION: The callback consumes the deferred style change event, which only a document whose style engine
+    //               may have deferred one has, and finds whether a child holds the focused area of the document, which
+    //               is connected.
+    let may_have_deferred_style_change_event =
+        notify_editing_history_and_check_deferred_style_change_event(parent.document());
+    if !parent.is_connected() && !may_have_deferred_style_change_event {
         return ChildrenRemoval {
             a_child_holds_a_propagating_state_source: false,
             list_owner_renumber_scheduled: false,
@@ -3602,19 +3789,18 @@ pub(crate) fn prepare_removal(
     children_removal: Option<&mut ChildrenRemoval>,
 ) -> RemovalFacts {
     // OPTIMIZATION: What the callback does, and when it does it:
-    //               - For a node removed on its own, it tells the editing history, which only a document with one
-    //                 has, and consumes the deferred style change event, which only a document whose style engine may
-    //                 have deferred one has.
+    //               - For a node removed on its own, it consumes the deferred style change event, which only a
+    //                 document whose style engine may have deferred one has.
     //               - It tells the page of the removal of a connected node, and reports the removal of a node the style
     //                 engine tracks, which is connected, to layout and the style engine.
     //               - It finds whether the subtree holds the focused area of the document, which is connected.
     //               - It schedules the renumbering of the list of an element's list owner, which an element without
     //                 one has none of, see element_has_list_owner().
     //               Where it does none of that, the facts it answers are all false.
-    if !node.is_connected()
-        && (children_removal.is_some() || !document_has_editing_history_or_deferred_style_change_event(node.document()))
-        && !element_has_list_owner(node)
-    {
+    // NB: The removal of all children told the editing history for each of them, see begin_removing_all_children().
+    let may_have_deferred_style_change_event =
+        children_removal.is_none() && notify_editing_history_and_check_deferred_style_change_event(node.document());
+    if !node.is_connected() && !may_have_deferred_style_change_event && !element_has_list_owner(node) {
         return RemovalFacts {
             was_connected: false,
             was_tracked_by_style_engine: false,
@@ -3841,6 +4027,48 @@ pub(crate) fn create_range(
 ) -> NonNull<RangeCell> {
     // SAFETY: The callback is called on the main thread with live nodes.
     unsafe { (hooks(main_thread).create_range)(start_node, start_offset, end_node, end_offset) }
+}
+
+/// Tells the rest of the engine that the range of the selection of `document` changed from `old_range` to `new_range`,
+/// either of which may be none: the old range is no longer the selection's, and the new one is. This invalidates the
+/// painted selection, schedules a selectionchange event, unsets the state and value overrides where a boundary point
+/// changed, ends typing coalescence in the editing history, and focuses an editing host that the new range starts in.
+///
+/// Allocates, and can run script, as focusing an editing host fires events.
+#[inline]
+pub(crate) fn selection_range_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    old_range: Option<NonNull<RangeCell>>,
+    new_range: Option<NonNull<RangeCell>>,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and live ranges, which the caller keeps
+    //         alive.
+    unsafe { (hooks(main_thread).selection_range_changed)(document, old_range, new_range) }
+}
+
+/// Tells the rest of the engine that the user moved or extended the selection of `document`: it restarts the blinking
+/// of the cursor where `reset_cursor_blink_cycle` holds, repaints the cursor, and scrolls the focus of the selection
+/// into view.
+///
+/// Brings layout up to date. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn selection_moved_by_user(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    reset_cursor_blink_cycle: bool,
+) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).selection_moved_by_user)(document, reset_cursor_blink_cycle) }
+}
+
+/// The innerHeight of the window of `document`, or zero where it has none.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn window_inner_height(main_thread: &mut MainThread<'_>, document: NodeRef) -> i32 {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).window_inner_height)(document) }
 }
 
 /// Whether the filter that C++ keeps for `collection` matches `node`.
@@ -4141,24 +4369,9 @@ pub(crate) fn trusted_types_compliant_attribute_value(
 /// Runs the C++ steps of replacing the data of a CharacterData node, see DomHooks::character_data_replaced. The
 /// callback can run script.
 #[inline]
-pub(crate) fn character_data_replaced(
-    main_thread: &mut MainThread<'_>,
-    node: NodeRef,
-    old_data: usize,
-    offset: usize,
-    count: usize,
-    data_length: usize,
-    steps: u8,
-) {
+pub(crate) fn character_data_replaced(main_thread: &mut MainThread<'_>, node: NodeRef, old_data: usize, steps: u8) {
     // SAFETY: The callback is called on the main thread with a live node, whose old data the caller holds.
-    unsafe { (hooks(main_thread).character_data_replaced)(node, old_data, offset, count, data_length, steps) }
-}
-
-/// The range of the document's selection, which the selection keeps alive while nothing changes it.
-#[inline]
-pub(crate) fn selection_range(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<NonNull<RangeCell>> {
-    // SAFETY: The callback is called on the main thread with a live document.
-    unsafe { (hooks(main_thread).selection_range)(document) }
+    unsafe { (hooks(main_thread).character_data_replaced)(node, old_data, steps) }
 }
 
 /// Has the style engine that tracks the tree of `document` request a frame, as the input the DOM algorithms just staged
@@ -4693,33 +4906,398 @@ pub(crate) fn directionality_step(main_thread: &mut MainThread<'_>, node: NodeRe
     unsafe { (hooks(main_thread).element_steps.directionality_step)(node, step) }
 }
 
-/// Inserts `data` at `offset` into the data of the CharacterData node `node`, as insertData() does, and records the
-/// change in the editing history. The offset must be at most the length of the node.
+/// Fires an input event with the inputType of `action` at `editing_host`, or a cancelable beforeinput event where
+/// `before_input` is set, and answers whether the event was not canceled.
 ///
-/// Allocates. Runs no script.
+/// Runs script.
 #[inline]
-pub(crate) fn editing_insert_data(main_thread: &mut MainThread<'_>, node: NodeRef, offset: usize, data: &[u16]) {
-    // SAFETY: The callback is called on the main thread with a live node, and C++ copies the data during the call.
-    unsafe { (hooks(main_thread).editing.insert_data)(node, offset, data.as_ptr(), data.len()) }
+pub(crate) fn dispatch_history_input_event(
+    main_thread: &mut MainThread<'_>,
+    editing_host: NodeRef,
+    action: HistoryAction,
+    before_input: bool,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.dispatch_history_input_event)(editing_host, action, before_input) }
 }
 
-/// Deletes `count` code units at `offset` from the data of the CharacterData node `node`, as deleteData() does, and
-/// records the change in the editing history. The offset must be at most the length of the node.
+/// Whether a script that calls execCommand() on `document` now edits for the user: it runs while the user presses a
+/// key or pastes, or the window of `document` has transient activation, as from the click handler of a toolbar button.
 ///
-/// Allocates. Runs no script.
+/// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn editing_delete_data(main_thread: &mut MainThread<'_>, node: NodeRef, offset: usize, count: usize) {
-    // SAFETY: The callback is called on the main thread with a live node.
-    unsafe { (hooks(main_thread).editing.delete_data)(node, offset, count) }
+pub(crate) fn script_edits_for_the_user(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).editing.script_edits_for_the_user)(document) }
 }
 
-/// Removes `node`, which must have a parent, from its parent, and records the change in the editing history.
+/// Notes that the user changed the content of an editing host in `document`, which they would lose if the document
+/// were unloaded without asking them, unless a script edits on its own.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn did_make_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).editing.did_make_user_edit)(document) }
+}
+
+/// Performs the copy action, or the cut action where `cut` holds, of the event handler of the navigable of `document`,
+/// as a script triggers it, and answers what the action returns, or false where `document` is not the active document
+/// of a navigable. While the action runs, `document` is inside a script edit on its own unless the script edits for
+/// the user, as [`script_edits_for_the_user`] decides first.
+///
+/// Can run script, and change the tree.
+#[inline]
+pub(crate) fn perform_clipboard_action(main_thread: &mut MainThread<'_>, document: NodeRef, cut: bool) -> bool {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).editing.perform_clipboard_action)(document, cut) }
+}
+
+/// Applies `command`, one that makes sense for plain text, with `value`, to the text control `control`.
+///
+/// Can run script, and change the tree.
+#[inline]
+pub(crate) fn edit_text_control(
+    main_thread: &mut MainThread<'_>,
+    control: NodeRef,
+    command: EditingCommand,
+    value: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live element, and reads the value during the call.
+    unsafe { (hooks(main_thread).editing.edit_text_control)(control, command, value.raw_identity()) }
+}
+
+/// The input event that [`finish_editing_command`] fires: its inputType attribute, and its data attribute, if not null.
+pub(crate) struct CommandInputEvent<'a> {
+    pub input_type: &'a ak::Utf16FlyString,
+    pub data: Option<&'a ak::Utf16String>,
+}
+
+/// Finishes an editing command that ran in `document`: Queues the global tasks `tasks` (see EDITING_TASK_*) that the
+/// spellchecker and the writing suggestions of the document want for the user's edit, fires `input_event`, if any, at
+/// `editing_host`, and then scrolls the focus of the selection of `document` into view.
+///
+/// The input event is a trusted event named "input" that bubbles, using InputEvent, whose isComposing attribute says
+/// whether an input method is composing in the document. It fires while replacing the data of a node in the document
+/// with the same data keeps the offsets of its selection.
+///
+/// Runs script where it fires the input event.
+#[inline]
+pub(crate) fn finish_editing_command(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    editing_host: Option<NodeRef>,
+    tasks: u8,
+    input_event: Option<CommandInputEvent<'_>>,
+) {
+    let (input_type, data) = input_event.map_or((0, 0), |event| {
+        (
+            event.input_type.raw_identity(),
+            event.data.map_or(0, ak::Utf16String::raw_identity),
+        )
+    });
+    // SAFETY: The callback is called on the main thread with live nodes, and reads the strings during the call.
+    unsafe {
+        (hooks(main_thread).editing.finish_editing_command)(document, editing_host.into(), tasks, input_type, data);
+    }
+}
+
+/// Asks the user interface of the page of `document` to check the spelling of `text`, and to hand the misspellings it
+/// finds to rust_editing_did_check_spelling() with `request_id`, unless the document is gone by then.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn request_spell_check(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    request_id: u64,
+    text: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document, and copies the string during the call.
+    unsafe { (hooks(main_thread).editing.request_spell_check)(document, request_id, text.raw_identity()) }
+}
+
+/// Whether the user told the spellchecker of the page of `document` to ignore or learn `word`.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn is_accepted_spelling_word(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    word: &ak::Utf16String,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live document, and reads the string during the call.
+    unsafe { (hooks(main_thread).editing.is_accepted_spelling_word)(document, word.raw_identity()) }
+}
+
+/// Tells `document` that the spelling markers of its text changed, so that it updates the style of its ::spelling-error
+/// highlights and repaints them.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn spelling_markers_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).editing.spelling_markers_changed)(document) }
+}
+
+/// Asks the user interface of the page of `document` to predict how `text` continues at `caret_offset`, and to hand the
+/// answer to rust_editing_did_receive_writing_suggestion() with `request_id`, unless the document is gone by then.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn request_writing_suggestion(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    request_id: u64,
+    text: &ak::Utf16String,
+    caret_offset: u32,
+) {
+    // SAFETY: The callback is called on the main thread with a live document, and copies the string during the call.
+    unsafe {
+        (hooks(main_thread).editing.request_writing_suggestion)(
+            document,
+            request_id,
+            text.raw_identity(),
+            caret_offset,
+        );
+    }
+}
+
+/// Tells `document` that the writing suggestion that shows left `old_text`, if any, and shows `remainder` at `offset` in
+/// `new_text`, if any: Layout of both nodes' parents is updated, and the suggestion is published to the render state.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn writing_suggestion_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    old_text: Option<NodeRef>,
+    new_text: Option<NodeRef>,
+    offset: usize,
+    remainder: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with live nodes, and reads the string during the call.
+    unsafe {
+        (hooks(main_thread).editing.writing_suggestion_changed)(
+            document,
+            old_text.into(),
+            new_text.into(),
+            offset,
+            remainder.raw_identity(),
+        );
+    }
+}
+
+/// Whether layout draws a writing suggestion in `text`. Text without a box, or that a ::first-letter may split, gets
+/// none, so a suggestion there would be one the user can't see.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn can_draw_writing_suggestion_at(main_thread: &mut MainThread<'_>, text: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.can_draw_writing_suggestion_at)(text) }
+}
+
+/// Tells the user interface of the page of `document` whether undo and redo are available.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn editing_history_state_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    can_undo: bool,
+    can_redo: bool,
+) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).editing.editing_history_state_changed)(document, can_undo, can_redo) }
+}
+
+/// How [`create_element_named`] creates an element.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementCreation {
+    /// As createElement() on the document does.
+    /// https://dom.spec.whatwg.org/#dom-document-createelement
+    CreateElementMethod,
+    /// As creating an element given the document, the local name and the HTML namespace does.
+    /// https://dom.spec.whatwg.org/#concept-create-element
+    HtmlNamespace,
+}
+
+/// The result of creating an element named `local_name` in `document`, as `creation` says. The editing algorithms
+/// only create elements whose names are those of HTML elements, which no custom element definition has.
+///
+/// Allocates from the heap. Runs no script, throws nothing, and leaves the tree as it is.
+#[inline]
+pub(crate) fn create_element_named(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    local_name: &ak::Utf16FlyString,
+    creation: ElementCreation,
+) -> NodeRef {
+    // SAFETY: The callback is called on the main thread with a live document, and reads the name during the call.
+    unsafe { (hooks(main_thread).editing.create_element_named)(document, local_name.raw_identity(), creation) }
+}
+
+/// Sets the property numbered `property` of the inline style of `element` to `value`, as setProperty() does, or
+/// removes it, as removeProperty() does, where `value` is none and `element` has an inline style.
 ///
 /// Allocates. Runs no script.
 #[inline]
-pub(crate) fn editing_remove_node(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live node.
-    unsafe { (hooks(main_thread).editing.remove_node)(node) }
+pub(crate) fn set_inline_style_property(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    property: u16,
+    value: Option<&ak::Utf16String>,
+) {
+    let value = value.map_or(0, ak::Utf16String::raw_identity);
+    // SAFETY: The callback is called on the main thread with a live element, and reads the value during the call.
+    unsafe { (hooks(main_thread).editing.set_inline_style_property)(element, property, value) }
+}
+
+/// Set by the parse_a_css_color hook where the value is currentColor.
+pub const CSS_COLOR_IS_CURRENT_COLOR: u8 = 1 << 0;
+/// Set by the parse_a_css_color hook where the color the value resolves to depends on where it applies: on the
+/// element's currentcolor or its color scheme.
+pub const CSS_COLOR_DEPENDS_ON_CONTEXT: u8 = 1 << 1;
+
+/// What parse_a_css_color() answers about a value.
+#[derive(Clone, Copy)]
+pub(crate) struct ParsedCssColor {
+    /// The sRGB color the value resolves to, packed as 0xAARRGGBB, or none where it is not a valid CSS color.
+    pub rgba: Option<u32>,
+    /// Whether the value is currentColor.
+    pub is_current_color: bool,
+    /// Whether the color the value resolves to depends on context: a system color, currentColor, light-dark(), or a
+    /// color-mix() over one.
+    pub depends_on_context: bool,
+}
+
+/// https://drafts.csswg.org/css-color/#parse-a-css-color-value
+///
+/// Parses `value` with the CSS parser and resolves it to an sRGB color at `context`, if given: a system color or
+/// currentColor resolves to its value there.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn parse_a_css_color(
+    main_thread: &mut MainThread<'_>,
+    value: &ak::Utf16String,
+    context: Option<NodeRef>,
+) -> ParsedCssColor {
+    let mut rgba = 0;
+    let mut flags = 0;
+    // SAFETY: The callback is called on the main thread with a live context node, if any, and reads the value during
+    //         the call.
+    let is_color = unsafe {
+        (hooks(main_thread).editing.parse_a_css_color)(value.raw_identity(), context.into(), &mut rgba, &mut flags)
+    };
+    ParsedCssColor {
+        rgba: is_color.then_some(rgba),
+        is_current_color: flags & CSS_COLOR_IS_CURRENT_COLOR != 0,
+        depends_on_context: flags & CSS_COLOR_DEPENDS_ON_CONTEXT != 0,
+    }
+}
+
+/// Whether a style rule in one of the author style sheets of the document of `element` sets its white-space style.
+/// This looks at the rules that match `element`, and not at the cascade, so it also finds rules that are overridden.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn author_style_sheet_sets_white_space(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).editing.author_style_sheet_sets_white_space)(element) }
+}
+
+/// The result of calling createContextualFragment(`html`) on `range`, which C++ parses the HTML for, or none where it
+/// throws. The parsing is staging content, which the editing history does not record.
+///
+/// Allocates, and can run script, as custom element reactions run once the fragment is made.
+#[inline]
+pub(crate) fn create_contextual_fragment(
+    main_thread: &mut MainThread<'_>,
+    range: NonNull<RangeCell>,
+    html: &ak::Utf16String,
+) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live range, and reads the string during the call.
+    unsafe { (hooks(main_thread).editing.create_contextual_fragment)(range, html.raw_identity()) }.into()
+}
+
+/// Which declarations of the inline style of an element repeat what the element computes without them, as
+/// [`inline_style_without_redundant_declarations`] answers.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineStyleRedundancyKind {
+    /// None of them, or the element has no inline style or computed style to compare.
+    NoneRedundant,
+    /// Some of them: the serialization of the rest is the out-param.
+    SomeRedundant,
+    /// All of them.
+    AllRedundant,
+}
+
+/// What is left of the inline style of an element once the declarations that repeat what the element computes without
+/// them are removed.
+pub(crate) enum InlineStyleRedundancy {
+    /// The style to set, where it changes.
+    Retained(Option<ak::Utf16String>),
+    /// Nothing: every declaration is redundant.
+    AllRedundant,
+}
+
+/// Compares what `element` computes with and without its inline style, as the selection replacement does to remove
+/// the declarations of pasted content that merely repeat its cascade context.
+///
+/// Brings the style and the layout of `element` up to date. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn inline_style_without_redundant_declarations(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> InlineStyleRedundancy {
+    let mut serialized_style = 0;
+    // SAFETY: The callback is called on the main thread with a live element, and passes the reference of the string it
+    //         writes to the caller.
+    match unsafe {
+        (hooks(main_thread).editing.inline_style_without_redundant_declarations)(element, &mut serialized_style)
+    } {
+        InlineStyleRedundancyKind::NoneRedundant => InlineStyleRedundancy::Retained(None),
+        // SAFETY: The callback wrote a string whose reference passes to the caller.
+        InlineStyleRedundancyKind::SomeRedundant => {
+            InlineStyleRedundancy::Retained(Some(unsafe { ak::Utf16String::from_raw_owned(serialized_style) }))
+        }
+        InlineStyleRedundancyKind::AllRedundant => InlineStyleRedundancy::AllRedundant,
+    }
+}
+
+/// The color with which the color attribute of the font element `font` is materialized as inline style when editing
+/// moves its run, if it has one that does.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn materialized_legacy_font_color(
+    main_thread: &mut MainThread<'_>,
+    font: NodeRef,
+) -> Option<ak::Utf16String> {
+    let mut color = 0;
+    // SAFETY: The callback is called on the main thread with a live element, and passes the reference of the string it
+    //         writes to the caller.
+    let materializes = unsafe { (hooks(main_thread).editing.materialized_legacy_font_color)(font, &mut color) };
+    // SAFETY: The callback wrote a string whose reference passes to the caller.
+    materializes.then(|| unsafe { ak::Utf16String::from_raw_owned(color) })
+}
+
+/// Tells the textarea element `text_area` that a user edit changed its value from `previous_value`, so that it has a
+/// pending change.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn text_area_record_user_edit(
+    main_thread: &mut MainThread<'_>,
+    text_area: NodeRef,
+    previous_value: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live node, and copies the string during the call.
+    unsafe { (hooks(main_thread).editing.text_area_record_user_edit)(text_area, previous_value.raw_identity()) }
 }
 
 /// The units into which a text node's cached segmenter splits its data.

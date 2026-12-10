@@ -22,6 +22,7 @@ use crate::bindings::interface::Ref;
 use crate::bindings::intrinsics::Intrinsics;
 
 use crate::bindings::services::web_bindings_wrapper_world;
+use crate::bindings::world_realms::WorldRealm;
 use crate::bindings::wrapper::WorldWrappers;
 use crate::event_timing::event_timing::WindowEventTimingStateRef;
 use crate::file_system::file_system_handle::HeldPaths;
@@ -42,6 +43,14 @@ pub(crate) struct WrapperWorld {
 }
 
 impl WrapperWorld {
+    /// The Web::Bindings::WrapperWorld, a world other than the main one, that LibWeb's C++ code passes.
+    pub(crate) fn other_than_main(world: NonNull<c_void>) -> Self {
+        Self {
+            world,
+            is_main_world: false,
+        }
+    }
+
     pub(crate) fn is_main_world(self) -> bool {
         self.is_main_world
     }
@@ -52,13 +61,36 @@ impl WrapperWorld {
     }
 }
 
+unsafe extern "C" {
+    /// The cell that these bindings keep for the Web::Bindings::WrapperWorld, or null if they keep none yet.
+    fn web_bindings_wrapper_world_bindings_data(wrapper_world: *mut c_void) -> *mut c_void;
+
+    /// Makes the cell the one that these bindings keep for the Web::Bindings::WrapperWorld, which keeps none yet.
+    fn web_bindings_set_wrapper_world_bindings_data(wrapper_world: *mut c_void, bindings_data: *mut c_void);
+}
+
+/// What the bindings keep for a wrapper world other than the main one, which the world and each realm of it keep alive.
+#[derive(Default, Trace)]
+pub(crate) struct WorldData {
+    /// The wrappers that the world remembers and preserves, whichever realm of the world they are in.
+    pub(crate) wrappers: WorldWrappers,
+}
+
+static WORLD_DATA_CLASS: EmbedderClass<WorldData> = EmbedderClass::new("WorldData");
+
+impl EmbedderValue for WorldData {
+    const CLASS: &'static EmbedderClass<Self> = &WORLD_DATA_CLASS;
+}
+
 #[derive(Default, Trace)]
 pub(crate) struct RealmData {
     #[gc(untraced)]
     wrapper_world: Cell<Option<WrapperWorld>>,
-    /// The wrappers that the wrapper world of the realm remembers and preserves, if it is no main world, which has one
-    /// realm.
-    pub(crate) world_wrappers: WorldWrappers,
+    /// The data of the wrapper world of the realm, if it is no main world and the bindings asked for it.
+    world_data: Cell<Option<Gc<EmbedderCell<WorldData>>>>,
+    /// The realms that the Window of this realm has in wrapper worlds other than the main one, if this is its principal
+    /// realm, see crate::bindings::world_realms.
+    pub(crate) world_realms: GcRefCell<Vec<WorldRealm>>,
     /// The objects that the bindings created in the realm on first use.
     pub(crate) intrinsics: Intrinsics,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
@@ -157,10 +189,43 @@ pub(crate) fn realm_data(vm: &Vm, realm: Gc<Realm>) -> Gc<EmbedderCell<RealmData
     data
 }
 
+/// The data of the wrapper world of the realm, a world other than the main one, which the first use in any realm of the
+/// world creates.
+pub(crate) fn world_data(vm: &Vm, realm: Gc<Realm>) -> Gc<EmbedderCell<WorldData>> {
+    let data = realm_data(vm, realm);
+    if let Some(world_data) = data.world_data.get() {
+        return world_data;
+    }
+    let wrapper_world = wrapper_world_of(vm, realm);
+    assert!(
+        !wrapper_world.is_main_world(),
+        "only a world other than the main one has data"
+    );
+    // SAFETY: The realm keeps its world alive, and the world keeps its live bindings data alive.
+    let existing = NonNull::new(unsafe { web_bindings_wrapper_world_bindings_data(wrapper_world.as_ptr()) });
+    let world_data = match existing {
+        // SAFETY: As above, and the only cell that the world keeps for these bindings is its WorldData.
+        Some(cell) => unsafe { Gc::<EmbedderCell<WorldData>>::from_non_null(cell.cast()) },
+        None => {
+            let world_data = WORLD_DATA_CLASS.allocate(vm, |_| WorldData::default());
+            // SAFETY: The world is live and keeps no bindings data yet, and the cell is new.
+            unsafe { web_bindings_set_wrapper_world_bindings_data(wrapper_world.as_ptr(), world_data.as_ptr().cast()) };
+            world_data
+        }
+    };
+    data.world_data.set(Some(world_data));
+    world_data
+}
+
 /// Whether script of the realm is of another wrapper world than the realm of a stored value.
 pub(crate) fn is_of_another_world(vm: &Vm, realm: Gc<Realm>, value_realm: Gc<Realm>) -> bool {
     if value_realm == realm {
         return false;
+    }
+    // NB: The empty realm holds the WindowProxy objects of the main world for Windows of other processes and nothing
+    //     else, see Vm::empty_realm(), and it has no data to ask for its world.
+    if value_realm == vm.empty_realm() {
+        return wrapper_world_if_set_up(vm, realm).is_some_and(|world| !world.is_main_world());
     }
     match (
         wrapper_world_if_set_up(vm, realm),
@@ -193,14 +258,52 @@ pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<Wrapp
     if let Some(wrapper_world) = data.wrapper_world.get() {
         return Some(wrapper_world);
     }
+    let wrapper_world = wrapper_world_of_host_defined(realm)?;
+    data.wrapper_world.set(Some(wrapper_world));
+    Some(wrapper_world)
+}
+
+/// wrapper_world_if_set_up(), without allocating the data of the realm.
+fn wrapper_world_if_set_up_without_allocating(realm: Gc<Realm>) -> Option<WrapperWorld> {
+    if let Some(wrapper_world) = realm
+        .embedder_data::<RealmData>()
+        .and_then(|data| data.wrapper_world.get())
+    {
+        return Some(wrapper_world);
+    }
+    wrapper_world_of_host_defined(realm)
+}
+
+fn wrapper_world_of_host_defined(realm: Gc<Realm>) -> Option<WrapperWorld> {
     let host_defined = realm.host_defined()?;
     let mut is_main_world = false;
     // SAFETY: The host defined data of a realm of LibWeb is a live Web::Bindings::HostDefined.
     let world = unsafe { web_bindings_wrapper_world(host_defined.as_ptr(), &raw mut is_main_world) };
-    let wrapper_world = WrapperWorld {
+    Some(WrapperWorld {
         world: NonNull::new(world).expect("host defined data has a wrapper world"),
         is_main_world,
-    };
-    data.wrapper_world.set(Some(wrapper_world));
-    Some(wrapper_world)
+    })
+}
+
+/// Whether script of the realm may see that code of the other realm runs: in the stacks of its errors, and as the
+/// caller of its functions. Script of one world never sees the frames of another world, in either direction, but the
+/// main worlds of the windows of an agent see each other's frames, as they see each other's objects.
+///
+/// INTEROP: Other browsers leave out the frames of code that script may not access when they capture a stack, and show
+///          no caller of such code.
+pub(crate) fn host_realm_may_see_frames_of_realm(_vm: &Vm, realm: Gc<Realm>, frame_realm: Gc<Realm>) -> bool {
+    // NB: This runs while the VM walks its frames, so it allocates nothing.
+    match (
+        wrapper_world_if_set_up_without_allocating(realm),
+        wrapper_world_if_set_up_without_allocating(frame_realm),
+    ) {
+        (Some(world), Some(frame_world)) => {
+            world == frame_world || (world.is_main_world() && frame_world.is_main_world())
+        }
+        // NB: Every realm that script can reach has a wrapper world; only realms that LibWeb has yet to set up or that it
+        //     made for its own steps have none. Such a realm sees and is seen by no realm of a world, so that it never
+        //     joins realms of two worlds.
+        (None, None) => true,
+        _ => false,
+    }
 }

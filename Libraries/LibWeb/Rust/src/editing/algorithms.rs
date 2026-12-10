@@ -21,22 +21,18 @@ use crate::css::style_compute::{absolute_size_font_mapping, font_family_is_monos
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::editability;
-use crate::dom::hooks::{self, DIRECTIONALITY_LTR, ResolvedDisplay};
+use crate::dom::hooks::{self, CreatedElementName, DIRECTIONALITY_LTR, ResolvedDisplay};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::{NodeRef, NullableNodeRef};
 use crate::dom::range::{
-    RangeCell, RelativeBoundaryPointPosition, position_of_boundary_point, range_boundary_points, range_common_ancestor,
-    range_contains_node,
+    RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point,
+    range_boundary_points, range_common_ancestor, range_contains_node, set_the_start_or_end,
 };
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::units_equal_ascii;
-use crate::editing::command_values::{
-    Command, effective_command_value, is_indentation_element, is_simple_indentation_element,
-    is_simple_modifiable_element, specified_command_value, standard_inline_indeterminate, standard_inline_value,
-    subscript_or_superscript_indeterminate,
-};
+use crate::editing::history;
 use crate::html::directionality::directionality;
 use crate::html::presentational_hints::parse_legacy_font_size;
 use crate::stage::MainThread;
@@ -51,15 +47,15 @@ pub(crate) fn is_br(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLBRElement)
 }
 
-fn is_img(node: NodeRef) -> bool {
+pub(crate) fn is_img(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLImageElement)
 }
 
-fn is_li(node: NodeRef) -> bool {
+pub(crate) fn is_li(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLLIElement)
 }
 
-fn is_html_element(node: NodeRef) -> bool {
+pub(crate) fn is_html_element(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLElement)
 }
 
@@ -106,7 +102,7 @@ fn is_inclusive_ancestor_of(ancestor: NodeRef, node: NodeRef) -> bool {
 }
 
 /// The local name of `node`, if it is an element.
-fn local_name(node: &NodeRef) -> Option<Utf16StringUnits<'_>> {
+pub(crate) fn local_name(node: &NodeRef) -> Option<Utf16StringUnits<'_>> {
     node.element_core()
         .map(|element| element.qualified_name().parts().local_name().units())
 }
@@ -1077,12 +1073,12 @@ pub(crate) fn is_allowed_child_of_node(
 pub(crate) type BoundaryPoint = (NodeRef, u32);
 
 /// The index of `node`, as a boundary point's offset.
-fn index_of(main_thread: &MainThread<'_>, node: NodeRef) -> u32 {
+pub(crate) fn index_of(main_thread: &MainThread<'_>, node: NodeRef) -> u32 {
     u32::try_from(node.read(main_thread).index()).expect("an index fits in an unsigned long")
 }
 
 /// The length of `node`, as a boundary point's offset.
-fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> u32 {
+pub(crate) fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> u32 {
     u32::try_from(node.read(main_thread).length()).expect("a length fits in an unsigned long")
 }
 
@@ -1588,7 +1584,7 @@ pub(crate) fn canonicalize_whitespace(
         for index in 0..emptied_text_nodes.len() {
             let text = emptied_text_nodes.get(index);
             if text.parent().is_some() && text.read(main_thread).length() == 0 {
-                hooks::editing_remove_node(main_thread, text);
+                history::remove_node(main_thread, text);
             }
         }
     });
@@ -1722,7 +1718,7 @@ fn canonicalize_whitespace_steps(
                 //    code unit of end node's data is a space (0x0020): call deleteData(end offset, 1)
                 //    on end node, then continue this loop from the beginning.
                 if fix_collapsed_space && collapse_spaces && offset_code_unit == 0x20 {
-                    hooks::editing_delete_data(main_thread, end_node, end_offset as usize, 1);
+                    history::delete_data(main_thread, end_node, end_offset as usize, 1);
                     if length_of(main_thread, end_node) == 0 {
                         emptied_text_nodes.push(end_node);
                     }
@@ -1795,7 +1791,7 @@ fn canonicalize_whitespace_steps(
                 length -= 1;
 
                 // 3. Call deleteData(end offset, 1) on end node.
-                hooks::editing_delete_data(main_thread, end_node, end_offset as usize, 1);
+                history::delete_data(main_thread, end_node, end_offset as usize, 1);
                 if length_of(main_thread, end_node) == 0 {
                     emptied_text_nodes.push(end_node);
                 }
@@ -1863,10 +1859,10 @@ fn canonicalize_whitespace_steps(
             // 2. If element is not the same as the start offsetth code unit of start node's data:
             if element != code_unit_of(main_thread, start_node, start_offset as usize) {
                 // 1. Call insertData(start offset, element) on start node.
-                hooks::editing_insert_data(main_thread, start_node, start_offset as usize, &[element]);
+                history::insert_data(main_thread, start_node, start_offset as usize, &[element]);
 
                 // 2. Call deleteData(start offset + 1, 1) on start node.
-                hooks::editing_delete_data(main_thread, start_node, start_offset as usize + 1, 1);
+                history::delete_data(main_thread, start_node, start_offset as usize + 1, 1);
             }
 
             // 3. Add one to start offset.
@@ -1955,7 +1951,7 @@ pub(crate) fn remove_collapsed_spaces_in_text_node(
         while run_start > 0 && collapsed_offsets[run_start - 1] + 1 == collapsed_offsets[run_start] {
             run_start -= 1;
         }
-        hooks::editing_delete_data(main_thread, text, collapsed_offsets[run_start], run_end - run_start);
+        history::delete_data(main_thread, text, collapsed_offsets[run_start], run_end - run_start);
         run_end = run_start;
     }
     collapsed_offsets
@@ -1992,6 +1988,21 @@ fn follows_collapsible_space(main_thread: &mut MainThread<'_>, text: NodeRef) ->
 }
 
 /// The offset that `offset` becomes once the code units at `removed_offsets` are removed.
+/// Removes the collapsed spaces around `offset` in `text`, see remove_collapsed_spaces_in_text_node(), and answers what
+/// `offset` becomes. Where `other_offset` is given, it becomes what it is once the spaces are removed too.
+pub(crate) fn remove_collapsed_spaces_in_text_node_at(
+    main_thread: &mut MainThread<'_>,
+    text: NodeRef,
+    offset: u32,
+    other_offset: Option<&mut u32>,
+) -> u32 {
+    let removed_offsets = remove_collapsed_spaces_in_text_node(main_thread, text, offset as usize);
+    if let Some(other_offset) = other_offset {
+        *other_offset = offset_after_removing(&removed_offsets, *other_offset);
+    }
+    offset_after_removing(&removed_offsets, offset)
+}
+
 fn offset_after_removing(removed_offsets: &[usize], offset: u32) -> u32 {
     let removed_before_offset = removed_offsets
         .iter()
@@ -2052,8 +2063,8 @@ pub(crate) fn rebalance_whitespace_in_text_node(main_thread: &mut MainThread<'_>
         if code_unit_of(main_thread, text, index) == replacement {
             continue;
         }
-        hooks::editing_insert_data(main_thread, text, index, &[replacement]);
-        hooks::editing_delete_data(main_thread, text, index + 1, 1);
+        history::insert_data(main_thread, text, index, &[replacement]);
+        history::delete_data(main_thread, text, index + 1, 1);
     }
 }
 
@@ -2153,7 +2164,7 @@ pub(crate) fn remove_extraneous_line_breaks_at_the_end_of_node(main_thread: &mut
         }
 
         // 2. Remove ref from its parent.
-        hooks::editing_remove_node(main_thread, reference);
+        history::remove_node(main_thread, reference);
     }
 }
 
@@ -2181,7 +2192,7 @@ pub(crate) fn remove_extraneous_line_breaks_before_node(main_thread: &mut MainTh
 
     // 5. If ref is an editable extraneous line break, remove it from its parent.
     if editability::is_editable(main_thread, reference) && is_extraneous_line_break(main_thread, reference) {
-        hooks::editing_remove_node(main_thread, reference);
+        history::remove_node(main_thread, reference);
     }
 }
 
@@ -2303,10 +2314,20 @@ fn next_node_effectively_contained(
 pub(crate) fn for_each_formattable_node_effectively_contained(
     main_thread: &mut MainThread<'_>,
     range: &RangeCell,
+    callback: impl FnMut(&mut MainThread<'_>, NodeRef) -> bool,
+) {
+    for_each_node_effectively_contained(main_thread, range, EffectivelyContainedFilter::Formattable, callback);
+}
+
+/// Runs `callback` on each node that is effectively contained in `range` and matches `filter`, in tree order, until it
+/// returns false.
+pub(crate) fn for_each_node_effectively_contained(
+    main_thread: &mut MainThread<'_>,
+    range: &RangeCell,
+    filter: EffectivelyContainedFilter,
     mut callback: impl FnMut(&mut MainThread<'_>, NodeRef) -> bool,
 ) {
     let root = effectively_contained_traversal_root(main_thread, range);
-    let filter = EffectivelyContainedFilter::Formattable;
     let mut node = next_node_effectively_contained(main_thread, range, root, None, filter);
     while let Some(current) = node {
         if !callback(main_thread, current) {
@@ -2397,6 +2418,20 @@ pub(crate) fn legacy_font_size(pixel_size: i32, medium_font_size: CssPixels) -> 
     7
 }
 
+/// The legacy font size for the pixel size of `font_size`, for the medium font size at `node`, or the default one where
+/// it is none, as the one-code unit string of its digit.
+/// https://w3c.github.io/editing/docs/execCommand/#legacy-font-size-for
+pub(crate) fn legacy_font_size_for(
+    main_thread: &mut MainThread<'_>,
+    font_size: &[u16],
+    node: Option<NodeRef>,
+) -> ak::Utf16String {
+    let medium_font_size = node.map_or(DEFAULT_USER_FONT_SIZE, |node| medium_font_size_at(main_thread, node));
+    let pixel_size = font_size_to_pixel_size(font_size, medium_font_size);
+    let size = legacy_font_size(pixel_size.to_int(), medium_font_size);
+    ak::Utf16String::from_ascii(&[b'0' + size])
+}
+
 /// Whether the white-space of `node` preserves line breaks.
 fn preserves_line_breaks(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
     resolved_keyword(main_thread, node, property_id::WHITE_SPACE_COLLAPSE).is_some_and(|white_space_collapse| {
@@ -2409,7 +2444,7 @@ fn preserves_line_breaks(main_thread: &mut MainThread<'_>, node: NodeRef) -> boo
 
 /// Whether nothing visible precedes `point` on its line, i.e. whether `point` is at the start of a block, or follows a
 /// br or a preserved newline.
-fn is_at_start_of_line(main_thread: &mut MainThread<'_>, point: BoundaryPoint) -> bool {
+pub(crate) fn is_at_start_of_line(main_thread: &mut MainThread<'_>, point: BoundaryPoint) -> bool {
     let ends_with_preserved_newline = |main_thread: &mut MainThread<'_>, node: NodeRef| {
         if !is_text(node) {
             return false;
@@ -2465,6 +2500,419 @@ fn is_at_start_of_line(main_thread: &mut MainThread<'_>, point: BoundaryPoint) -
     true
 }
 
+/// https://w3c.github.io/editing/docs/execCommand/#active-range
+pub(crate) fn active_range(_main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<NonNull<RangeCell>> {
+    // The active range is the range of the selection given by calling getSelection() on the context object. (Thus the
+    // active range may be null.)
+    crate::selection::core::selection_range_of(document)
+}
+
+/// Where a range that a move preserves came from: the active range, or the mutation-tracked range at an index of the
+/// registry of the node document of the moved node, which is looked up again after the move, as the move may allocate.
+#[derive(Clone, Copy)]
+enum PreservedRangeSource {
+    ActiveRange,
+    MutationTracked(usize),
+}
+
+/// A range that a move preserves, with its boundary points as they were before the move, whose nodes the caller roots.
+#[derive(Clone, Copy)]
+struct PreservedRange {
+    source: PreservedRangeSource,
+    start_offset: u32,
+    end_offset: u32,
+}
+
+/// https://w3c.github.io/editing/docs/execCommand/#preserving-ranges
+///
+/// `active_range` is the active range of the node document of `node`, which the caller looked up.
+pub(crate) fn move_node_preserving_ranges(
+    main_thread: &mut MainThread<'_>,
+    active_range: Option<NonNull<RangeCell>>,
+    node: NodeRef,
+    new_parent: NodeRef,
+    new_index: u32,
+) {
+    // To move a node to a new location, preserving ranges, remove the node from its original parent
+    // (if any), then insert it in the new location. In doing so, follow these rules instead of
+    // those defined by the insert and remove algorithms:
+
+    // NB: Preserve the active selection range and internal mutation-tracked ranges. Script-created ranges retain the
+    //     DOM remove-and-insert behavior exposed by other engines. Root the boundary containers, because removing the
+    //     subtree can trigger garbage collection before the ranges are restored.
+    let document = node.document();
+    with_rooted_nodes(main_thread, |main_thread, boundary_nodes| {
+        let mut preserved_ranges: Vec<PreservedRange> = Vec::new();
+        let mut preserve_range = |main_thread: &MainThread<'_>,
+                                  boundary_nodes: &mut RootedNodes<'_>,
+                                  range: NonNull<RangeCell>,
+                                  source: PreservedRangeSource| {
+            // SAFETY: The range is live: the selection holds the active range, and C++ roots each tracked range.
+            let range = unsafe { range.as_ref() };
+            let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(main_thread, range);
+            let (start_node, end_node) = (NodeRef::from(start_node), NodeRef::from(end_node));
+            if start_node.document() != document {
+                return;
+            }
+            boundary_nodes.push(start_node);
+            boundary_nodes.push(end_node);
+            preserved_ranges.push(PreservedRange {
+                source,
+                start_offset,
+                end_offset,
+            });
+        };
+        if let Some(range) = active_range {
+            preserve_range(main_thread, boundary_nodes, range, PreservedRangeSource::ActiveRange);
+        }
+        for index in 0..history::mutation_tracked_range_count(document) {
+            let range = history::mutation_tracked_range(document, index);
+            if Some(range) == active_range {
+                continue;
+            }
+            preserve_range(
+                main_thread,
+                boundary_nodes,
+                range,
+                PreservedRangeSource::MutationTracked(index),
+            );
+        }
+
+        // 1. Let node be the moved node, old parent and old index be the old parent (which may be null)
+        //    and index, and new parent and new index be the new parent and index.
+        let old_parent = node.parent();
+        let old_index = index_of(main_thread, node);
+        if old_parent.is_some() {
+            history::remove_node(main_thread, node);
+        }
+
+        let new_next_sibling = child_at_index(new_parent, new_index as usize);
+        history::insert_node_before(main_thread, node, new_parent, new_next_sibling);
+
+        for (index, preserved_range) in preserved_ranges.iter().enumerate() {
+            let adjust_boundary = |(mut boundary_node, mut boundary_offset): BoundaryPoint| -> BoundaryPoint {
+                // 2. If a boundary point's node is the same as or a descendant of node, leave it unchanged, so it
+                //    moves to the new location.
+
+                // 3. If a boundary point's node is new parent and its offset is greater than new index, add one to
+                //    its offset.
+                if boundary_node == new_parent && boundary_offset > new_index {
+                    boundary_offset += 1;
+                }
+
+                // 4. If a boundary point's node is old parent and its offset is old index or old index + 1, set its
+                //    node to new parent and preserve its position relative to the moved node.
+                if Some(boundary_node) == old_parent
+                    && (boundary_offset == old_index || boundary_offset == old_index + 1)
+                {
+                    boundary_node = new_parent;
+                    boundary_offset = new_index + (boundary_offset - old_index);
+                }
+
+                // 5. If a boundary point's node is old parent and its offset is greater than old index + 1, subtract
+                //    one from its offset.
+                if Some(boundary_node) == old_parent && boundary_offset > old_index + 1 {
+                    boundary_offset -= 1;
+                }
+                (boundary_node, boundary_offset)
+            };
+            let start = adjust_boundary((boundary_nodes.get(2 * index), preserved_range.start_offset));
+            let end = adjust_boundary((boundary_nodes.get(2 * index + 1), preserved_range.end_offset));
+
+            let range = match preserved_range.source {
+                PreservedRangeSource::ActiveRange => active_range.expect("the active range was preserved"),
+                PreservedRangeSource::MutationTracked(index) => history::mutation_tracked_range(document, index),
+            };
+            set_the_start_and_end(main_thread, range, start, end);
+        }
+    });
+}
+
+/// Sets the start of `range` to `start` and then its end to `end`, as setStart() and setEnd() do, neither of which may
+/// throw.
+fn set_the_start_and_end(
+    main_thread: &mut MainThread<'_>,
+    range: NonNull<RangeCell>,
+    start: BoundaryPoint,
+    end: BoundaryPoint,
+) {
+    // SAFETY: The range is live, see move_node_preserving_ranges().
+    let core = unsafe { range.as_ref() }.core();
+    for (point, start_or_end) in [(start, StartOrEnd::Start), (end, StartOrEnd::End)] {
+        let exception = set_the_start_or_end(main_thread, core, point.0.read(main_thread), point.1, start_or_end);
+        assert!(exception == RangeException::None, "a preserved boundary point is valid");
+    }
+    // NB: C++ told the owner document, the selection and the highlights of the range after setting each of the start
+    //     and the end. Telling them once after both leaves them as telling them twice did.
+    hooks::range_boundary_points_set(main_thread, range);
+}
+
+/// Moves the children of `node` into its parent before it, preserving ranges, then removes `node`.
+pub(crate) fn unwrap_node_preserving_ranges(
+    main_thread: &mut MainThread<'_>,
+    active_range: Option<NonNull<RangeCell>>,
+    node: NodeRef,
+) {
+    let parent = node.parent().expect("an unwrapped node has a parent");
+    while let Some(first_child) = node.first_child() {
+        let index = index_of(main_thread, node);
+        move_node_preserving_ranges(main_thread, active_range, first_child, parent, index);
+    }
+    history::remove_node(main_thread, node);
+}
+
+/// https://w3c.github.io/editing/docs/execCommand/#preserving-its-descendants
+pub(crate) fn remove_node_preserving_its_descendants(
+    main_thread: &mut MainThread<'_>,
+    active_range: Option<NonNull<RangeCell>>,
+    node: NodeRef,
+) {
+    // To remove a node node while preserving its descendants, split the parent of node's children if it has any.
+    if node.first_child().is_some() {
+        with_rooted_nodes(main_thread, |main_thread, children| {
+            let mut child = node.first_child();
+            while let Some(current) = child {
+                children.push(current);
+                child = current.next_sibling();
+            }
+            split_the_parent_of_nodes(main_thread, active_range, children.as_slice());
+        });
+        return;
+    }
+
+    // If it has no children, instead remove it from its parent.
+    history::remove_node(main_thread, node);
+}
+
+/// https://w3c.github.io/editing/docs/execCommand/#split-the-parent
+///
+/// The caller roots the nodes of `node_list`.
+pub(crate) fn split_the_parent_of_nodes(
+    main_thread: &mut MainThread<'_>,
+    active_range: Option<NonNull<RangeCell>>,
+    node_list: &[NodeRef],
+) {
+    // 1. Let original parent be the parent of the first member of node list.
+    let first_node = *node_list.first().expect("the node list is not empty");
+    let last_node = *node_list.last().expect("the node list is not empty");
+    let original_parent = first_node
+        .parent()
+        .expect("the first member of the node list has a parent");
+
+    // 2. If original parent is not editable or its parent is null, do nothing and abort these steps.
+    let Some(parent_of_original_parent) = original_parent.parent() else {
+        return;
+    };
+    if !editability::is_editable(main_thread, original_parent) {
+        return;
+    }
+
+    // 3. If the first child of original parent is in node list, remove extraneous line breaks before original parent.
+    let first_child = original_parent.first_child().expect("original parent has children");
+    let first_child_in_nodes_list = node_list.contains(&first_child);
+    if first_child_in_nodes_list {
+        remove_extraneous_line_breaks_before_node(main_thread, original_parent);
+    }
+
+    // 4. If the first child of original parent is in node list, and original parent follows a line break, set follows
+    //    line break to true. Otherwise, set follows line break to false.
+    let follows_line_break = first_child_in_nodes_list && follows_a_line_break(main_thread, original_parent);
+
+    // 5. If the last child of original parent is in node list, and original parent precedes a line break, set precedes
+    //    line break to true. Otherwise, set precedes line break to false.
+    let last_child = original_parent.last_child().expect("original parent has children");
+    let last_child_in_nodes_list = node_list.contains(&last_child);
+    let precedes_line_break = last_child_in_nodes_list && precedes_a_line_break(main_thread, original_parent);
+
+    // 6. If the first child of original parent is not in node list, but its last child is:
+    let mut original_parent_index = index_of(main_thread, original_parent);
+    let document = original_parent.document();
+    if !first_child_in_nodes_list && last_child_in_nodes_list {
+        // 1. For each node in node list, in reverse order, insert node into the parent of original parent immediately
+        //    after original parent, preserving ranges.
+        for &node in node_list.iter().rev() {
+            move_node_preserving_ranges(
+                main_thread,
+                active_range,
+                node,
+                parent_of_original_parent,
+                original_parent_index + 1,
+            );
+        }
+
+        // 2. If precedes line break is true, and the last member of node list does not precede a line break, call
+        //    createElement("br") on the context object and insert the result immediately after the last member of node
+        //    list.
+        if precedes_line_break && !precedes_a_line_break(main_thread, last_node) {
+            let br = hooks::create_html_element(main_thread, document, CreatedElementName::Br);
+            let parent = last_node
+                .parent()
+                .expect("the last member of the node list has a parent");
+            history::insert_node_before(main_thread, br, parent, None);
+        }
+
+        // 3. Remove extraneous line breaks at the end of original parent.
+        remove_extraneous_line_breaks_at_the_end_of_node(main_thread, original_parent);
+
+        // 4. Abort these steps.
+        return;
+    }
+
+    // 7. If the first child of original parent is not in node list:
+    if !first_child_in_nodes_list {
+        with_rooted_nodes(main_thread, |main_thread, rooted| {
+            // 1. Let cloned parent be the result of calling cloneNode(false) on original parent.
+            let cloned_parent = history::clone_node(main_thread, original_parent);
+            rooted.push(cloned_parent);
+
+            // 2. If original parent has an id attribute, unset it.
+            history::remove_attribute(main_thread, original_parent, &ak::Utf16FlyString::from_utf8("id"));
+
+            // 3. Insert cloned parent into the parent of original parent immediately before original parent.
+            let parent = original_parent.parent().expect("original parent has a parent");
+            history::insert_node_before(main_thread, cloned_parent, parent, Some(original_parent));
+            original_parent_index = index_of(main_thread, original_parent);
+
+            // 4. While the previousSibling of the first member of node list is not null, append the first child of
+            //    original parent as the last child of cloned parent, preserving ranges.
+            while first_node.previous_sibling().is_some() {
+                let child = original_parent.first_child().expect("original parent has children");
+                let index = u32::try_from(cloned_parent.read(main_thread).length()).expect("a length fits in 32 bits");
+                move_node_preserving_ranges(main_thread, active_range, child, cloned_parent, index);
+            }
+        });
+    }
+
+    // 8. For each node in node list, insert node into the parent of original parent immediately before original parent,
+    //    preserving ranges.
+    for &node in node_list {
+        move_node_preserving_ranges(
+            main_thread,
+            active_range,
+            node,
+            parent_of_original_parent,
+            original_parent_index,
+        );
+        original_parent_index += 1;
+    }
+
+    // 9. If follows line break is true, and the first member of node list does not follow a line break, call
+    //    createElement("br") on the context object and insert the result immediately before the first member of node
+    //    list.
+    if follows_line_break && !follows_a_line_break(main_thread, first_node) {
+        let br = hooks::create_html_element(main_thread, document, CreatedElementName::Br);
+        let parent = first_node
+            .parent()
+            .expect("the first member of the node list has a parent");
+        history::insert_node_before(main_thread, br, parent, Some(first_node));
+    }
+
+    // 10. If the last member of node list is an inline node other than a br, and the first child of original parent is
+    //     a br, and original parent is not an inline node, remove the first child of original parent from original
+    //     parent.
+    if let Some(original_parent_first_child) = original_parent.first_child()
+        && is_inline_node(main_thread, last_node)
+        && !is_br(last_node)
+        && is_br(original_parent_first_child)
+        && !is_inline_node(main_thread, original_parent)
+    {
+        history::remove_node(main_thread, original_parent_first_child);
+    }
+
+    // 11. If original parent has no children:
+    if original_parent.first_child().is_none() {
+        // 1. Remove original parent from its parent.
+        history::remove_node(main_thread, original_parent);
+
+        // 2. If precedes line break is true, and the last member of node list does not precede a line break, call
+        //    createElement("br") on the context object and insert the result immediately after the last member of node
+        //    list.
+        if precedes_line_break && !precedes_a_line_break(main_thread, last_node) {
+            let br = hooks::create_html_element(main_thread, document, CreatedElementName::Br);
+            let parent = last_node
+                .parent()
+                .expect("the last member of the node list has a parent");
+            history::insert_node_before(main_thread, br, parent, last_node.next_sibling());
+        }
+    }
+    // 12. Otherwise, remove extraneous line breaks before original parent.
+    else {
+        remove_extraneous_line_breaks_before_node(main_thread, original_parent);
+    }
+
+    // 13. If node list's last member's nextSibling is null, but its parent is not null, remove extraneous line breaks
+    //     at the end of node list's last member's parent.
+    if last_node.next_sibling().is_none()
+        && let Some(parent) = last_node.parent()
+    {
+        remove_extraneous_line_breaks_at_the_end_of_node(main_thread, parent);
+    }
+}
+
+pub(crate) fn is_list(node: NodeRef) -> bool {
+    let class_id = node.class_id();
+    class_id.is_a(NodeClassId::HTMLOListElement) || class_id.is_a(NodeClassId::HTMLUListElement)
+}
+
+/// https://w3c.github.io/editing/docs/execCommand/#normalize-sublists
+pub(crate) fn normalize_sublists_in_node(
+    main_thread: &mut MainThread<'_>,
+    active_range: Option<NonNull<RangeCell>>,
+    item: NodeRef,
+) {
+    // 1. If item is not an li or it is not editable or its parent is not editable, abort these
+    //    steps.
+    if !is_li(item) || !editability::is_editable(main_thread, item) {
+        return;
+    }
+    let parent = item.parent().expect("an editable node has a parent");
+    if !editability::is_editable(main_thread, parent) {
+        return;
+    }
+
+    with_rooted_nodes(main_thread, |main_thread, rooted| {
+        // 2. Let new item be null.
+        let mut new_item: Option<NodeRef> = None;
+
+        // 3. While item has an ol or ul child:
+        while core::iter::successors(item.first_child(), |child| child.next_sibling()).any(is_list) {
+            // 1. Let child be the last child of item.
+            let child = item.last_child().expect("item has an ol or ul child");
+
+            // 2. If child is an ol or ul, or new item is null and child is a Text node whose data
+            //    consists of zero of more space characters:
+            if is_list(child)
+                || (new_item.is_none() && is_text(child) && data_consists_of(main_thread, child, is_ascii_whitespace))
+            {
+                // 1. Set new item to null.
+                new_item = None;
+
+                // 2. Insert child into the parent of item immediately following item, preserving
+                //    ranges.
+                let parent = item.parent().expect("item has a parent");
+                let index = index_of(main_thread, item) + 1;
+                move_node_preserving_ranges(main_thread, active_range, child, parent, index);
+            }
+            // 3. Otherwise:
+            else {
+                // 1. If new item is null, let new item be the result of calling createElement("li") on
+                //    the ownerDocument of item, then insert new item into the parent of item
+                //    immediately after item.
+                let new_item = *new_item.get_or_insert_with(|| {
+                    let li = hooks::create_html_element(main_thread, item.document(), CreatedElementName::Li);
+                    rooted.push(li);
+                    let parent = item.parent().expect("item has a parent");
+                    history::insert_node_before(main_thread, li, parent, item.next_sibling());
+                    li
+                });
+
+                // 2. Insert child into new item as its first child, preserving ranges.
+                move_node_preserving_ranges(main_thread, active_range, child, new_item, 0);
+            }
+        }
+    });
+}
+
 // The exports below answer for the editing algorithms that are still in C++.
 
 /// Runs `steps` with the main thread token and `node`.
@@ -2480,297 +2928,6 @@ unsafe fn with_node<R>(node: &NodeCell, steps: impl FnOnce(&mut MainThread<'_>, 
     steps(&mut main_thread, node)
 }
 
-/// The local name that C++ passes as the raw word of a string.
-///
-/// # Safety
-///
-/// `raw` must be the raw word of a live string.
-unsafe fn name_of_raw(raw: usize) -> ak::Utf16FlyString {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { ak::Utf16FlyString::from_raw_borrowed(raw) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#block-node
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_block_node(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_block_node) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#inline-node
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_inline_node(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_inline_node) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#visible
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_visible_node(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_visible_node) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#invisible
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_invisible_node(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_invisible_node) }
-}
-
-/// Whether some child of `node` is visible.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_has_visible_children(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, has_visible_children) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#whitespace-node
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_whitespace_node(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_whitespace_node) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#collapsed-line-break
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_collapsed_line_break(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_collapsed_line_break) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#collapsed-block-prop
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_collapsed_block_prop(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_collapsed_block_prop) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#modifiable-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_modifiable_element(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, |main_thread, node| is_modifiable_element(main_thread, node)) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#removeformat-candidate
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_remove_format_candidate(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, |main_thread, node| is_remove_format_candidate(main_thread, node)) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#prohibited-paragraph-child
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_prohibited_paragraph_child(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, |_, node| is_prohibited_paragraph_child(node)) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#non-list-single-line-container
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_non_list_single_line_container(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, |_, node| is_non_list_single_line_container(node)) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#single-line-container
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_single_line_container(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, |_, node| is_single_line_container(node)) }
-}
-
-/// Whether `node` is atomic content, whose descendants take no part in editing.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_ignores_content(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, |_, node| editing_ignores_content(node)) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#block-node-of
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_block_node_of_node(node: &NodeCell) -> *mut NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(node, |main_thread, node| {
-            block_node_of_node(main_thread, node).map_or(core::ptr::null_mut(), |block| {
-                core::ptr::from_ref(block.cell()).cast_mut()
-            })
-        })
-    }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#in-the-same-editing-host
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_in_same_editing_host(node_a: &NodeCell, node_b: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(node_a, |main_thread, node_a| {
-            // SAFETY: The node is live.
-            let node_b = NodeRef::from_cell(node_b, main_thread);
-            is_in_same_editing_host(main_thread, node_a, node_b)
-        })
-    }
-}
-
-/// A question about a local name that C++ asks.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LocalNameQuestion {
-    /// https://w3c.github.io/editing/docs/execCommand/#formattable-block-name
-    IsFormattableBlockName,
-    /// A name that browsers also take as a formattable block name.
-    IsAdditionalFormattableBlockName,
-    /// https://w3c.github.io/editing/docs/execCommand/#prohibited-paragraph-child-name
-    IsProhibitedParagraphChildName,
-    /// Whether the name is that of a heading, h1 to h6.
-    IsHeading,
-}
-
-/// The answer to `question` about the local name that C++ passes as the raw word `raw_name` of a string.
-///
-/// # Safety
-///
-/// `raw_name` must be the raw word of a live string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_local_name_is(raw_name: usize, question: LocalNameQuestion) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let name = unsafe { name_of_raw(raw_name) };
-    let name = name.as_units();
-    match question {
-        LocalNameQuestion::IsFormattableBlockName => is_formattable_block_name(name),
-        LocalNameQuestion::IsAdditionalFormattableBlockName => is_additional_formattable_block_name(name),
-        LocalNameQuestion::IsProhibitedParagraphChildName => is_prohibited_paragraph_child_name(name),
-        LocalNameQuestion::IsHeading => is_heading(name),
-    }
-}
-
-/// Whether the child, a node or else the local name that C++ passes as the raw word `child_name` of a string, is an
-/// allowed child of the parent, a node or else the local name `parent_name`.
-/// https://w3c.github.io/editing/docs/execCommand/#allowed-child
-///
-/// # Safety
-///
-/// Each node must be null or live, each name must be the raw word of a live string where its node is null, and the
-/// call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_allowed_child_of_node(
-    child_node: *const NodeCell,
-    child_name: usize,
-    parent_node: *const NodeCell,
-    parent_name: usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let child_name = (child_node.is_null()).then(|| unsafe { name_of_raw(child_name) });
-    // SAFETY: Guaranteed by the caller.
-    let parent_name = (parent_node.is_null()).then(|| unsafe { name_of_raw(parent_name) });
-    fn as_node_or_name<'a>(
-        main_thread: &MainThread<'_>,
-        node: *const NodeCell,
-        name: Option<&'a ak::Utf16FlyString>,
-    ) -> NodeOrName<'a> {
-        match name {
-            Some(name) => NodeOrName::Name(name.as_units()),
-            // SAFETY: The node is live where it is not null.
-            None => NodeOrName::Node(unsafe { NodeRef::from_cell(&*node, main_thread) }),
-        }
-    }
-    let child = as_node_or_name(&main_thread, child_node, child_name.as_ref());
-    let parent = as_node_or_name(&main_thread, parent_node, parent_name.as_ref());
-    is_allowed_child_of_node(&main_thread, child, parent)
-}
-
-/// Whether the node follows a line break.
-/// https://w3c.github.io/editing/docs/execCommand/#follows-a-line-break
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_follows_a_line_break(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, follows_a_line_break) }
-}
-
-/// Whether the node precedes a line break.
-/// https://w3c.github.io/editing/docs/execCommand/#precedes-a-line-break
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_precedes_a_line_break(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, precedes_a_line_break) }
-}
-
 /// A boundary point as C++ receives it. It holds a GC::Ptr, so it crosses to C++ only by pointer.
 #[repr(C)]
 pub struct EditingBoundaryPoint {
@@ -2779,7 +2936,7 @@ pub struct EditingBoundaryPoint {
 }
 
 impl EditingBoundaryPoint {
-    fn of((node, offset): BoundaryPoint) -> Self {
+    pub(crate) fn of((node, offset): BoundaryPoint) -> Self {
         Self {
             node: Some(node).into(),
             offset,
@@ -2787,103 +2944,9 @@ impl EditingBoundaryPoint {
     }
 }
 
-/// Which equivalent point of a boundary point C++ asks for.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EquivalentPoint {
-    First,
-    Last,
-}
-
-/// The first or the last equivalent point of (node, offset).
-/// https://w3c.github.io/editing/docs/execCommand/#first-equivalent-point
-/// https://w3c.github.io/editing/docs/execCommand/#last-equivalent-point
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_equivalent_point(
-    node: &NodeCell,
-    offset: u32,
-    which: EquivalentPoint,
-    out: &mut EditingBoundaryPoint,
-) {
-    // SAFETY: Guaranteed by the caller.
-    *out = unsafe {
-        with_node(node, |main_thread, node| {
-            EditingBoundaryPoint::of(match which {
-                EquivalentPoint::First => first_equivalent_point(main_thread, (node, offset)),
-                EquivalentPoint::Last => last_equivalent_point(main_thread, (node, offset)),
-            })
-        })
-    };
-}
-
-/// Where an editing selection ends at the end of the node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_end_boundary_of_node(node: &NodeCell, out: &mut EditingBoundaryPoint) {
-    // SAFETY: Guaranteed by the caller.
-    *out = unsafe {
-        with_node(node, |main_thread, node| {
-            EditingBoundaryPoint::of(end_boundary_of_node(main_thread, node))
-        })
-    };
-}
-
 /// A new range of the boundary points `start` and `end`, which C++ allocates.
 fn create_range(main_thread: &mut MainThread<'_>, start: BoundaryPoint, end: BoundaryPoint) -> NonNull<RangeCell> {
     hooks::create_range(main_thread, start.0, start.1, end.0, end.1)
-}
-
-/// A new range, which block-extends the range.
-/// https://w3c.github.io/editing/docs/execCommand/#block-extend
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_block_extend_a_range(range: &RangeCell) -> NonNull<RangeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    let (start, end) = range_boundary_points(&main_thread, range);
-    let (start, end) = ((NodeRef::from(start.0), start.1), (NodeRef::from(end.0), end.1));
-    let (start, end) = block_extend_a_range(&mut main_thread, start, end);
-    create_range(&mut main_thread, start, end)
-}
-
-/// The start and the end of a paragraph, as C++ receives them, only by pointer.
-#[repr(C)]
-pub struct ParagraphBounds {
-    pub start: EditingBoundaryPoint,
-    pub end: EditingBoundaryPoint,
-}
-
-/// The paragraph around (text, offset).
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_paragraph_bounds_containing(
-    text: &NodeCell,
-    offset: u32,
-    out: &mut ParagraphBounds,
-) {
-    // SAFETY: Guaranteed by the caller.
-    *out = unsafe {
-        with_node(text, |main_thread, text| {
-            let (start, end) = paragraph_bounds_containing(main_thread, text, offset);
-            ParagraphBounds {
-                start: EditingBoundaryPoint::of(start),
-                end: EditingBoundaryPoint::of(end),
-            }
-        })
-    };
 }
 
 /// A new range of the paragraph around (text, offset).
@@ -2902,414 +2965,15 @@ pub unsafe extern "C" fn rust_editing_paragraph_range_containing(text: &NodeCell
     }
 }
 
-/// Canonicalizes the whitespace around (node, offset) as `mode` has it.
-/// https://w3c.github.io/editing/docs/execCommand/#canonicalize-whitespace
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_canonicalize_whitespace(
-    node: &NodeCell,
-    offset: u32,
-    mode: CanonicalizeWhitespaceMode,
-) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(node, |main_thread, node| {
-            canonicalize_whitespace(main_thread, (node, offset), mode);
-        });
-    }
-}
-
-/// Whether the spaces in the text node are preserved, so that they do not collapse.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_text_preserves_spaces(text: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(text, text_preserves_spaces) }
-}
-
-/// Removes the collapsed spaces of the whitespace sequence around `offset` in the text node, see
-/// remove_collapsed_spaces_in_text_node(), and answers what `offset` becomes. Where `other_offset` is not null, the
-/// offset it points to becomes what it is once the spaces are removed too.
-///
-/// # Safety
-///
-/// The node must be live, `other_offset` must be null or valid for reads and writes, and the call must be made on the
-/// main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_remove_collapsed_spaces_in_text_node(
-    text: &NodeCell,
-    offset: u32,
-    other_offset: *mut u32,
-) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let removed_offsets = unsafe {
-        with_node(text, |main_thread, text| {
-            remove_collapsed_spaces_in_text_node(main_thread, text, offset as usize)
-        })
-    };
-    // SAFETY: Guaranteed by the caller.
-    if let Some(other_offset) = unsafe { other_offset.as_mut() } {
-        *other_offset = offset_after_removing(&removed_offsets, *other_offset);
-    }
-    offset_after_removing(&removed_offsets, offset)
-}
-
-/// Rebalances the whitespace sequence around `offset` in the text node, see rebalance_whitespace_in_text_node().
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_rebalance_whitespace_in_text_node(text: &NodeCell, offset: usize) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(text, |main_thread, text| {
-            rebalance_whitespace_in_text_node(main_thread, text, offset);
-        });
-    }
-}
-
-/// The alignment value of the node, which may be null.
-/// https://w3c.github.io/editing/docs/execCommand/#alignment-value
-///
-/// # Safety
-///
-/// The node must be null or live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_alignment_value_of_node(node: *const NodeCell) -> JustifyAlignment {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live where it is not null.
-    let node = unsafe { node.as_ref() }.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
-    alignment_value_of_node(&mut main_thread, node)
-}
-
-/// Where the extraneous line breaks that C++ asks to remove are.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExtraneousLineBreaks {
-    AtTheEndOf,
-    Before,
-}
-
-/// Removes the extraneous line breaks at the end of the node, or before it.
-/// https://w3c.github.io/editing/docs/execCommand/#remove-extraneous-line-breaks-at-the-end-of
-/// https://w3c.github.io/editing/docs/execCommand/#remove-extraneous-line-breaks-before
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_remove_extraneous_line_breaks(node: &NodeCell, which: ExtraneousLineBreaks) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(node, |main_thread, node| match which {
-            ExtraneousLineBreaks::AtTheEndOf => remove_extraneous_line_breaks_at_the_end_of_node(main_thread, node),
-            ExtraneousLineBreaks::Before => remove_extraneous_line_breaks_before_node(main_thread, node),
-        });
-    }
-}
-
-/// The node whose inclusive descendants hold the nodes effectively contained in the range, for
-/// rust_editing_next_node_effectively_contained().
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_effectively_contained_traversal_root(range: &RangeCell) -> *mut NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    core::ptr::from_ref(effectively_contained_traversal_root(&main_thread, range).cell()).cast_mut()
-}
-
-/// The first node after `after` in tree order, or from `root` on where `after` is null, of the inclusive descendants of
-/// `root` that is effectively contained in the range and matches `filter`, or null. Where `root` is null, it is the
-/// node rust_editing_effectively_contained_traversal_root() answers.
-/// https://w3c.github.io/editing/docs/execCommand/#effectively-contained
-///
-/// # Safety
-///
-/// The range must be live, `root` must be null or live, `after` must be null or a live inclusive descendant of the
-/// root, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_next_node_effectively_contained(
-    range: &RangeCell,
-    root: *const NodeCell,
-    after: *const NodeCell,
-    filter: EffectivelyContainedFilter,
-) -> *mut NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live where it is not null.
-    let root = match unsafe { root.as_ref() } {
-        // SAFETY: The node is live.
-        Some(root) => unsafe { NodeRef::from_cell(root, &main_thread) },
-        None => effectively_contained_traversal_root(&main_thread, range),
-    };
-    // SAFETY: The node is live where it is not null.
-    let after = unsafe { after.as_ref() }.map(|after| unsafe { NodeRef::from_cell(after, &main_thread) });
-    next_node_effectively_contained(&mut main_thread, range, root, after, filter)
-        .map_or(core::ptr::null_mut(), |node| {
-            core::ptr::from_ref(node.cell()).cast_mut()
-        })
-}
-
-/// The legacy font size for the pixel size of `font_size`, a raw AK::Utf16String that C++ hands over, for the medium
-/// font size at `node`, or the default one where it is null, as the raw word of a new string, which C++ adopts.
-/// https://w3c.github.io/editing/docs/execCommand/#legacy-font-size-for
-///
-/// # Safety
-///
-/// `font_size` must be the raw word of a string whose reference passes to this call, the node must be null or live,
-/// and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_legacy_font_size(font_size: usize, node: *const NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let font_size = unsafe { ak::Utf16String::from_raw_owned(font_size) };
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let medium_font_size = unsafe { medium_font_size_at_node_or_default(&mut main_thread, node) };
-    let pixel_size = font_size_to_pixel_size(&font_size.to_utf16(), medium_font_size);
-    let size = legacy_font_size(pixel_size.to_int(), medium_font_size);
-    ak::Utf16String::from_ascii(&[b'0' + size]).into_raw()
-}
-
-/// The index of the size attribute of a font element whose font size is the pixel size of `quantity`, a raw
-/// AK::Utf16String that C++ hands over, for the medium font size at `node`, or -1 where there is none.
-///
-/// # Safety
-///
-/// `quantity` must be the raw word of a string whose reference passes to this call, the node must be live, and the
-/// call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_legacy_font_size_index_of(quantity: usize, node: &NodeCell) -> i8 {
-    // SAFETY: Guaranteed by the caller.
-    let quantity = unsafe { ak::Utf16String::from_raw_owned(quantity) };
-    // SAFETY: Guaranteed by the caller.
-    let medium_font_size = unsafe { with_node(node, medium_font_size_at) };
-    let pixel_size = font_size_to_pixel_size(&quantity.to_utf16(), medium_font_size).to_float();
+/// The index of the size attribute of a font element whose font size is the pixel size of `quantity`, for the medium
+/// font size at `node`, if there is one.
+pub(crate) fn legacy_font_size_index_of(
+    main_thread: &mut MainThread<'_>,
+    quantity: &[u16],
+    node: NodeRef,
+) -> Option<usize> {
+    let medium_font_size = medium_font_size_at(main_thread, node);
+    let pixel_size = font_size_to_pixel_size(quantity, medium_font_size).to_float();
     (1..=7u8)
         .position(|size| (pixel_size_of_legacy_font_size(size, medium_font_size).to_float() - pixel_size).abs() < 0.05)
-        .map_or(-1, |index| index as i8)
-}
-
-/// The medium font size at `node`, or the default one where it is null.
-///
-/// # Safety
-///
-/// The node must be null or live.
-unsafe fn medium_font_size_at_node_or_default(main_thread: &mut MainThread<'_>, node: *const NodeCell) -> CssPixels {
-    // SAFETY: The node is live where it is not null.
-    match unsafe { node.as_ref() } {
-        // SAFETY: The node is live.
-        Some(node) => medium_font_size_at(main_thread, unsafe { NodeRef::from_cell(node, main_thread) }),
-        None => DEFAULT_USER_FONT_SIZE,
-    }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#indentation-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_indentation_element(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_indentation_element) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#simple-indentation-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_simple_indentation_element(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_simple_indentation_element) }
-}
-
-/// https://w3c.github.io/editing/docs/execCommand/#simple-modifiable-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_simple_modifiable_element(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(node, is_simple_modifiable_element) }
-}
-
-/// Whether the style attribute of the element sets the property numbered `property`.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_style_attribute_sets(element: &NodeCell, property: u16) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(element, |main_thread, element| {
-            property_in_style_attribute(main_thread, element, property).is_some()
-        })
-    }
-}
-
-/// The command that C++ names by the raw word `raw_command` of a string.
-///
-/// # Safety
-///
-/// `raw_command` must be the raw word of a live string.
-unsafe fn command_of_raw(raw_command: usize) -> Option<Command> {
-    // SAFETY: Guaranteed by the caller.
-    Command::from_name(unsafe { name_of_raw(raw_command) }.as_units())
-}
-
-/// The specified command value of the element for the command that C++ names by the raw word `raw_command` of a
-/// string, as the raw word of a new string, which C++ adopts, or 0 where it is null.
-/// https://w3c.github.io/editing/docs/execCommand/#specified-command-value
-///
-/// # Safety
-///
-/// The element must be live, `raw_command` must be the raw word of a live string, and the call must be made on the
-/// main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_specified_command_value(element: &NodeCell, raw_command: usize) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let Some(command) = (unsafe { command_of_raw(raw_command) }) else {
-        return 0;
-    };
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(element, |main_thread, element| {
-            specified_command_value(main_thread, element, command)
-        })
-    }
-    .map_or(0, ak::Utf16String::into_raw)
-}
-
-/// The effective command value of the node for the command that C++ names by the raw word `raw_command` of a string,
-/// as the raw word of a new string, which C++ adopts, or 0 where it is null.
-/// https://w3c.github.io/editing/docs/execCommand/#effective-command-value
-///
-/// # Safety
-///
-/// The node must be live, `raw_command` must be the raw word of a live string, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_effective_command_value(node: &NodeCell, raw_command: usize) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let command = unsafe { command_of_raw(raw_command) }.expect("the command has an effective command value");
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(node, |main_thread, node| {
-            effective_command_value(main_thread, node, command)
-        })
-    }
-    .map_or(0, ak::Utf16String::into_raw)
-}
-
-/// Runs `steps` with the main thread token, the active range `range`, which may be null, and the command that C++
-/// names by the raw word `raw_command` of a string, which must be one of those that `Command` names.
-///
-/// # Safety
-///
-/// The range must be null or live, `raw_command` must be the raw word of a live string, and the call must be made on
-/// the main thread from an FFI entry point.
-unsafe fn with_active_range_and_command<R>(
-    range: *const RangeCell,
-    raw_command: usize,
-    steps: impl FnOnce(&mut MainThread<'_>, Option<&RangeCell>, Command) -> R,
-) -> R {
-    // SAFETY: Guaranteed by the caller.
-    let command = unsafe { command_of_raw(raw_command) }.expect("the command is an inline formatting command");
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The range is live where it is not null.
-    steps(&mut main_thread, unsafe { range.as_ref() }, command)
-}
-
-/// Whether the standard inline value command that C++ names by the raw word `raw_command` of a string is
-/// indeterminate for the active range `range`, which may be null.
-/// https://w3c.github.io/editing/docs/execCommand/#standard-inline-value-command
-///
-/// # Safety
-///
-/// The range must be null or live, `raw_command` must be the raw word of a live string, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_standard_inline_indeterminate(
-    range: *const RangeCell,
-    raw_command: usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_active_range_and_command(range, raw_command, standard_inline_indeterminate) }
-}
-
-/// The value of the standard inline value command that C++ names by the raw word `raw_command` of a string, for the
-/// active range `range`, which may be null, as the raw word of a new string, which C++ adopts.
-/// https://w3c.github.io/editing/docs/execCommand/#standard-inline-value-command
-///
-/// # Safety
-///
-/// The range must be null or live, `raw_command` must be the raw word of a live string, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_standard_inline_value(range: *const RangeCell, raw_command: usize) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_active_range_and_command(range, raw_command, standard_inline_value) }.into_raw()
-}
-
-/// Whether the subscript or the superscript command, which C++ names by the raw word `raw_command` of a string, is
-/// indeterminate for the active range `range`, which may be null.
-/// https://w3c.github.io/editing/docs/execCommand/#the-subscript-command
-/// https://w3c.github.io/editing/docs/execCommand/#the-superscript-command
-///
-/// # Safety
-///
-/// The range must be null or live, `raw_command` must be the raw word of a live string, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_subscript_or_superscript_indeterminate(
-    range: *const RangeCell,
-    raw_command: usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_active_range_and_command(range, raw_command, subscript_or_superscript_indeterminate) }
-}
-
-/// The value of the justify commands for `alignment`, as the raw word of a new string, which C++ adopts.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_justify_alignment_to_string(alignment: JustifyAlignment) -> usize {
-    let value: &[u8] = match alignment {
-        JustifyAlignment::Center => b"center",
-        JustifyAlignment::Justify => b"justify",
-        JustifyAlignment::Left => b"left",
-        JustifyAlignment::Right => b"right",
-    };
-    ak::Utf16String::from_ascii(value).into_raw()
-}
-
-/// Whether nothing visible precedes the boundary point on its line, i.e. whether it is at the start of a block, or
-/// follows a br or a preserved newline.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_is_at_start_of_line(node: &NodeCell, offset: u32) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(node, |main_thread, node| {
-            is_at_start_of_line(main_thread, (node, offset))
-        })
-    }
 }

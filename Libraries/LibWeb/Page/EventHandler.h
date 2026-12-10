@@ -23,7 +23,6 @@
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/HoverEventData.h>
 #include <LibWeb/DOM/NodeIdentity.h>
-#include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
@@ -37,13 +36,9 @@
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 
-namespace Web::DOM::RustFFI {
-
-enum class SequentialFocusDirection : u8;
-
-}
-
 namespace Web {
+
+struct ContextMenuMisspelling;
 
 struct AsyncScrollOperation {
     GC::Ptr<HTML::LocalNavigable> navigable;
@@ -213,8 +208,6 @@ private:
     [[nodiscard]] EventResult perform_cut_action();
     EventResult insert_pasted_content(Utf16View plain_text, Optional<Utf16View> html);
 
-    EventResult focus_sequentially(DOM::RustFFI::SequentialFocusDirection);
-
     struct MouseEventCoordinates {
         CSSPixelPoint page_offset;
         CSSPixelPoint visual_viewport_position;
@@ -330,8 +323,7 @@ private:
     }
     void move_caret_for_tap(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
     bool select_context_menu_text(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&, DOM::Element const* link = nullptr);
-    Optional<Editing::ContextMenuMisspelling> select_context_menu_misspelling(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&);
-    static GC::Ptr<DOM::Range> context_menu_url_token_range(DOM::Text&, size_t offset);
+    Optional<ContextMenuMisspelling> select_context_menu_misspelling(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&);
     bool select_word_at_position(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
 #if defined(AK_OS_MACOS)
     void start_selection_from_preserved_mousedown(Layout::BegunRead const& read, DOM::Document&);
@@ -447,7 +439,8 @@ private:
 
     OwnPtr<AutoScrollHandler> m_auto_scroll_handler;
     OwnPtr<MiddleButtonScrollHandler> m_middle_button_scroll_handler;
-    NonnullOwnPtr<DragAndDropEventHandler> m_drag_and_drop_event_handler;
+    // The drag-and-drop operation in progress, a cell of Bindings/Rust/src/html/drag_and_drop.rs.
+    GC::Ptr<GC::ForeignCell> m_drag_and_drop_operation;
 
     GC::Weak<DOM::Element> m_keyboard_activation_target;
     Optional<UIEvents::KeyCode> m_held_scroll_key;

@@ -81,8 +81,6 @@
 #include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/SpellCheckController.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Geometry/DOMRect.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -387,10 +385,6 @@ void RustAttributeHooks::attribute_changed(Node* node, QualifiedName::Impl* name
     Optional<Utf16String> new_value;
     if (!(steps & RustFFI::ATTRIBUTE_CHANGE_NEW_VALUE_IS_NULL))
         new_value = Utf16String::from_raw(new_raw_value);
-
-    // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
-    if (steps & RustFFI::ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY)
-        element.document().editing_history_if_exists()->notify_dom_mutation();
 
     // NB: libweb_rust queues the mutation record of step 1 before this, see Rust/src/dom/attributes.rs.
 
@@ -1085,8 +1079,8 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
 
     if (value_changed == AttributeValueChanged::Yes
         && local_name.is_one_of(HTML::AttributeNames::spellcheck, HTML::AttributeNames::readonly, HTML::AttributeNames::disabled, HTML::AttributeNames::type, HTML::AttributeNames::contenteditable)) {
-        if (auto* controller = document().spell_check_controller_if_exists())
-            controller->did_change_checking_state(*this);
+        if (document().has_spelling_markers())
+            RustFFI::rust_editing_did_change_checking_state(this);
     }
 
     if (value_changed == AttributeValueChanged::Yes) {
@@ -2116,9 +2110,21 @@ void Element::set_inline_style(GC::Ptr<CSS::CSSStyleProperties> style)
         style && !style->declaration_block().is_empty());
 }
 
+// Whether each change to the element's inline style has to show in its style attribute as it is made: a custom
+// element whose definition observes the attribute is told of each one, as whoever listens for DOM mutations is.
+bool Element::style_attribute_is_watched_as_it_changes() const
+{
+    if (document().page().listen_for_dom_mutations())
+        return true;
+    if (!is_custom())
+        return false;
+    auto definition = custom_element_definition();
+    return definition && definition->observes_attribute(HTML::AttributeNames::style);
+}
+
 void Element::prepare_for_inline_style_change()
 {
-    if (is_custom() || document().page().listen_for_dom_mutations()) {
+    if (style_attribute_is_watched_as_it_changes()) {
         synchronize_style_attribute();
         return;
     }
@@ -2129,7 +2135,7 @@ void Element::prepare_for_inline_style_change()
 
 bool Element::can_defer_inline_style_attribute_update() const
 {
-    return !is_custom() && !document().page().listen_for_dom_mutations();
+    return !style_attribute_is_watched_as_it_changes();
 }
 
 void Element::did_update_inline_style()
@@ -2147,8 +2153,8 @@ void Element::did_update_inline_style()
         }
     }
 
-    if (auto history = document().editing_history_if_exists())
-        history->notify_dom_mutation();
+    if (document().has_editing_history())
+        RustFFI::rust_editing_history_notify_dom_mutation(&document());
 
     if (!m_element_core.style_attribute_is_dirty)
         document().mark_style_attribute_dirty(*this);
@@ -2467,7 +2473,7 @@ void Element::children_changed(ChildrenChangedMetadata const& metadata)
     // NB: Option labels include descendant text, so mutations below a wrapper must update their cached labels too.
     for (auto* ancestor = parent(); ancestor; ancestor = ancestor->parent()) {
         if (auto* option = as_if<HTML::HTMLOptionElement>(ancestor))
-            HTML::HTMLSelectElement::update_option_selection_label(*option);
+            RustFFI::rust_html_option_label_may_have_changed(option);
     }
 }
 
@@ -2662,12 +2668,12 @@ bool Element::matches_placeholder_shown_pseudo_class() const
     // - input elements that have a placeholder attribute whose value is currently being presented to the user.
     if (is<HTML::HTMLInputElement>(*this) && has_attribute(HTML::AttributeNames::placeholder)) {
         auto const& input_element = static_cast<HTML::HTMLInputElement const&>(*this);
-        return input_element.placeholder_value().has_value();
+        return input_element.shows_placeholder();
     }
     // - textarea elements that have a placeholder attribute whose value is currently being presented to the user.
     if (is<HTML::HTMLTextAreaElement>(*this) && has_attribute(HTML::AttributeNames::placeholder)) {
         auto const& textarea_element = static_cast<HTML::HTMLTextAreaElement const&>(*this);
-        return textarea_element.placeholder_value().has_value();
+        return textarea_element.shows_placeholder();
     }
     return false;
 }
@@ -2842,7 +2848,7 @@ void Element::serialize_children_as_json(Layout::BegunRead const& read, JsonObje
 i32 Element::default_tab_index_value() const
 {
     // NB: See tab_index() for spec.
-    if (is_html_anchor_element() || is_html_area_element() || is_html_button_element() || is_mathml_anchor_element())
+    if (is_html_anchor_element() || is_html_area_element() || is_html_button_element() || is_mathml_anchor_element() || is<HTML::HTMLSelectElement>(*this))
         return 0;
     return -1;
 }
@@ -3827,7 +3833,7 @@ void Element::enqueue_an_element_on_the_appropriate_element_queue()
     auto& reactions_stack = relevant_agent.custom_element_reactions_stack;
 
     // 2. If reactionsStack is empty, then:
-    if (reactions_stack.element_queue_stack.is_empty()) {
+    if (reactions_stack.is_empty()) {
         // 1. Add element to reactionsStack's backup element queue.
         reactions_stack.backup_element_queue.append(*this);
 
@@ -3854,7 +3860,7 @@ void Element::enqueue_an_element_on_the_appropriate_element_queue()
     }
 
     // 3. Otherwise, add element to element's relevant agent's current element queue.
-    relevant_agent.current_element_queue().append(*this);
+    reactions_stack.add_to_current_element_queue(*this);
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-upgrade-reaction
@@ -3883,6 +3889,11 @@ void Element::enqueue_an_adopted_callback_reaction(Document& old_document, Docum
 
 void Element::enqueue_an_attribute_changed_callback_reaction(Utf16FlyString const& attribute_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, Optional<Utf16FlyString> const& namespace_uri)
 {
+    // OPTIMIZATION: A definition is told of the attributes it observes only, which are few of those that change, so
+    //               the arguments of the others are never put together.
+    if (!custom_element_definition()->observes_attribute(attribute_name))
+        return;
+
     enqueue_a_custom_element_callback_reaction(HTML::CustomElementReactionNames::attributeChangedCallback, CustomElementAttributeChangedCallbackReactionArguments {
                                                                                                                .attribute_name = attribute_name,
                                                                                                                .old_value = old_value,
@@ -4922,6 +4933,20 @@ Optional<Element::Directionality> Element::directionality_unless_from_parent() c
     return static_cast<Directionality>(directionality);
 }
 
+// Whether the value of a blocking attribute has "render" among its blocking tokens.
+static bool blocking_tokens_contain_render(Utf16View tokens)
+{
+    size_t start = 0;
+    for (size_t i = 0; i <= tokens.length_in_code_units(); ++i) {
+        if (i != tokens.length_in_code_units() && !Infra::is_ascii_whitespace(tokens.code_unit_at(i)))
+            continue;
+        if (i > start && tokens.substring_view(start, i - start).equals_ignoring_ascii_case(u"render"sv))
+            return true;
+        start = i + 1;
+    }
+    return false;
+}
+
 // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
 void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
@@ -4937,8 +4962,14 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
     // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-mechanism
     // Whenever a render-blocking element el becomes browsing-context disconnected, or el's blocking attribute's
     // value is changed so that el is no longer potentially render-blocking, then unblock rendering on el.
-    if (local_name == HTML::AttributeNames::blocking && document().is_render_blocking_element(*this) && !is_potentially_render_blocking())
+    // AD-HOC: An element that was not potentially render-blocking before the change is in the set for another reason,
+    //         which the change does not take away. See HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps().
+    if (local_name == HTML::AttributeNames::blocking
+        && document().is_render_blocking_element(*this)
+        && !is_potentially_render_blocking()
+        && old_value.has_value() && blocking_tokens_contain_render(old_value->utf16_view())) {
         unblock_rendering();
+    }
 
     auto value_or_empty = value.has_value() ? value->utf16_view() : u""sv;
 
@@ -5713,18 +5744,7 @@ bool Element::is_potentially_render_blocking()
     if (namespace_uri() != Namespace::HTML || !local_name().is_one_of(HTML::TagNames::link, HTML::TagNames::script, HTML::TagNames::style))
         return false;
     auto value = attribute(HTML::AttributeNames::blocking);
-    if (!value.has_value())
-        return false;
-    auto tokens = value->utf16_view();
-    size_t start = 0;
-    for (size_t i = 0; i <= tokens.length_in_code_units(); ++i) {
-        if (i != tokens.length_in_code_units() && !Infra::is_ascii_whitespace(tokens.code_unit_at(i)))
-            continue;
-        if (i > start && tokens.substring_view(start, i - start).equals_ignoring_ascii_case(u"render"sv))
-            return true;
-        start = i + 1;
-    }
-    return false;
+    return value.has_value() && blocking_tokens_contain_render(value->utf16_view());
 }
 
 }

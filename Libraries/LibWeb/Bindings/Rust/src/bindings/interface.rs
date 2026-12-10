@@ -39,10 +39,11 @@ use crate::bindings::intrinsics::{
     ensure_interface_object, ensure_interface_prototype_object, interface_prototype_in_table,
 };
 use crate::bindings::platform_object::preserve_identity_of_wrapper;
-use crate::bindings::realm_data::{realm_data, wrapper_world_of};
+use crate::bindings::realm_data::{world_data, wrapper_world_of};
 use crate::bindings::services::{
     web_bindings_settings_object_exposes_experimental_member, web_bindings_with_temporary_execution_context,
 };
+use crate::bindings::world_realms::{realm_of_world_for_window, window_of_realm};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::html::environments::run_in_realm_of_world;
 use crate::html::{cross_origin, exception_reporting};
@@ -115,9 +116,17 @@ pub(crate) trait Wrappable {
 /// object holds its wrapper weakly until script makes the wrapper observable, which the wrapper of an interface
 /// implemented in Rust has no hooks to tell.
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct Wrapped<T: Trace> {
     main_world_wrapper: Cell<Option<Gc<HostObject>>>,
     implementation: T,
+}
+
+impl<T: Trace> Wrapped<T> {
+    /// How many bytes into the cell of an object the implementation starts, for code outside the bindings that reaches
+    /// the state of an object from its cell.
+    pub(crate) const IMPLEMENTATION_OFFSET_IN_CELL: usize =
+        libjs_rust::api::EmbedderCell::<Self>::VALUE_OFFSET + core::mem::offset_of!(Self, implementation);
 }
 
 impl<T: Trace> Deref for Wrapped<T> {
@@ -432,11 +441,26 @@ pub(crate) fn wrap<T: Interface>(cx: &CallContext, object: Ref<T>) -> Gc<Object>
         return wrapper.upcast();
     }
 
-    if let Some(wrapper) = realm_data(vm, realm).world_wrappers.wrapper_for(cell_header_of(object)) {
+    if let Some(wrapper) = world_data(vm, realm).wrappers.wrapper_for(cell_header_of(object)) {
         return wrapper;
     }
-    let wrapper = create_wrapper(vm, realm, object);
-    register_wrapper_outside_main_world(vm, realm, object, wrapper);
+    // NB: The wrapper is in the realm that the relevant global object of the object, if that is a Window, has in the
+    //     world, so that it is the same whichever realm of the world asks for it first.
+    let wrapper_realm = object
+        .relevant_realm()
+        .and_then(window_of_realm)
+        // SAFETY: The relevant realm keeps its global object and the Window that it wraps alive.
+        .map_or(realm, |window| unsafe {
+            realm_of_world_for_window(vm, wrapper_world, window)
+        });
+    // NB: Creating the realm of the Window in the world sets up its web interfaces, which may have wrapped the object.
+    if wrapper_realm != realm
+        && let Some(wrapper) = world_data(vm, realm).wrappers.wrapper_for(cell_header_of(object))
+    {
+        return wrapper;
+    }
+    let wrapper = create_wrapper(vm, wrapper_realm, object);
+    register_wrapper_outside_main_world(vm, wrapper_realm, object, wrapper);
     wrapper.upcast()
 }
 
@@ -543,8 +567,8 @@ fn register_wrapper_outside_main_world<T: Interface>(
     object: Ref<T>,
     wrapper: Gc<HostObject>,
 ) {
-    realm_data(vm, realm)
-        .world_wrappers
+    world_data(vm, realm)
+        .wrappers
         .set_wrapper(vm, cell_header_of(object), wrapper.upcast());
 }
 

@@ -64,7 +64,6 @@ public:
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
     bool spellcheck() const;
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
-    bool writing_suggestions_are_false() const;
 
     using AutocorrectionState = DOM::RustFFI::AutocorrectionState;
     // https://html.spec.whatwg.org/multipage/interaction.html#used-autocorrection-state
@@ -146,10 +145,6 @@ public:
     PopoverVisibilityState popover_visibility_state() const { return (m_html_element_state & DOM::RustFFI::HTML_ELEMENT_STATE_POPOVER_SHOWING) ? PopoverVisibilityState::Showing : PopoverVisibilityState::Hidden; }
 
     bool is_inert() const { return has_element_core_flag(DOM::RustFFI::ELEMENT_IS_INERT); }
-
-    // https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
-    // NB: libweb_rust works this out, see Rust/src/html/html_element.rs.
-    bool draggable() const;
 
     // An autonomous custom element is called a form-associated custom element if the element is associated with a
     // custom element definition whose form-associated field is set to true.

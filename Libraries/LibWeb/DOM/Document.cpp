@@ -297,7 +297,7 @@ bool web_rust_document_resize_observers_is_empty(GC::ForeignCell*);
 bool web_rust_document_resize_observers_gather_active_observations_at_depth(GC::ForeignCell*, size_t depth, u64 rendering_update_serial);
 bool web_rust_document_resize_observers_has_active_observations(GC::ForeignCell*);
 bool web_rust_document_resize_observers_has_skipped_observations(GC::ForeignCell*);
-size_t web_rust_document_resize_observers_broadcast_active_observations(GC::ForeignCell*, Layout::BegunRead const*);
+size_t web_rust_document_resize_observers_broadcast_active_observations(GC::ForeignCell*);
 void web_rust_document_resize_observers_document_was_destroyed(GC::ForeignCell*);
 
 // Defined in Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
@@ -325,6 +325,7 @@ struct KeptAccessibilityNodeData {
     explicit KeptAccessibilityNodeData(WebView::AccessibilityNodeData const& data)
         : role(data.role)
         , name(data.name)
+        , display(data.display)
         , details(data.details)
         , text_style(data.text_style)
         , heading_level(data.heading_level)
@@ -350,6 +351,7 @@ struct KeptAccessibilityNodeData {
         data.id = static_cast<i64>(id.value());
         data.role = role;
         data.name = name;
+        data.display = display;
         data.details = details;
         data.text_style = text_style;
         data.heading_level = heading_level;
@@ -371,6 +373,7 @@ struct KeptAccessibilityNodeData {
 
     Utf16FlyString role;
     String name;
+    Utf16FlyString display;
     WebView::AccessibilityShared<WebView::AccessibilityNodeDetails> details;
     WebView::AccessibilityShared<WebView::AccessibilityTextStyle> text_style;
     i32 heading_level;
@@ -390,7 +393,7 @@ struct KeptAccessibilityNodeData {
     bool is_visited;
 };
 // A field added to AccessibilityNodeData has to be either kept above or computed again on every build.
-static_assert(sizeof(WebView::AccessibilityNodeData) == 136);
+static_assert(sizeof(WebView::AccessibilityNodeData) == 144);
 
 struct Document::AccessibilityRecordCache {
     AK_ALLOC_WITH_KMALLOC;
@@ -2412,6 +2415,7 @@ void Document::begin_style_stabilization_epoch()
     if (m_style_stabilization_epoch_depth++ != 0)
         return;
 
+    HTML::ForbidScript::begin(HTML::main_thread_event_loop());
     HTML::main_thread_event_loop().defer_microtask_checkpoints();
     Animations::RustFFI::animations_document_animations_begin_style_stabilization_epoch(m_animations);
     m_style_stabilization_pass_count = 0;
@@ -2498,6 +2502,7 @@ void Document::end_style_stabilization_epoch()
     for (auto committed = Animations::RustFFI::animations_document_animations_commit_provisional_events(m_animations); committed > 0; --committed)
         HTML::note_rendering_trace_event("animation events committed"sv);
     HTML::main_thread_event_loop().resume_microtask_checkpoints();
+    HTML::ForbidScript::end(HTML::main_thread_event_loop());
 }
 
 // Refreshes every structure derived from committed layout results, shared by the partial and
@@ -3500,17 +3505,6 @@ Layout::RustFFI::FfiPaintPreparationHostCallbacks Document::paint_preparation_ho
             else
                 document.set_needs_to_record_display_list(); },
     };
-}
-
-bool Document::can_compute_client_rects_without_accumulated_visual_contexts_update(Layout::Node const& layout_node) const
-{
-    if (!has_layout_root() || !Layout::RustFFI::document_host_visual_contexts_need_update(layout_node.document_host()))
-        return false;
-
-    auto navigable = this->navigable();
-    bool viewport_scroll_offset_is_zero = !navigable || navigable->viewport_scroll_offset().is_zero();
-    return Layout::RustFFI::layout_script_can_compute_client_rects_without_visual_context_update(
-        layout_node.document_host(), Layout::Node::slot_id(&layout_node), viewport_scroll_offset_is_zero);
 }
 
 void Document::set_normal_link_color(Optional<Color> color)
@@ -7757,8 +7751,14 @@ void Document::unregister_viewport_client(ViewportClient& client)
 
 void Document::inform_all_viewport_clients_about_the_current_viewport_rect()
 {
+    Vector<ViewportClient*, 8> clients;
+    clients.ensure_capacity(m_viewport_clients.size());
     for (auto* client : m_viewport_clients)
-        client->did_set_viewport_rect(viewport_rect());
+        clients.unchecked_append(client);
+    for (auto* client : clients) {
+        if (m_viewport_clients.contains(client))
+            client->did_set_viewport_rect(viewport_rect());
+    }
 }
 
 bool Document::has_intersection_observation_targets() const
@@ -8501,7 +8501,7 @@ static bool svg_box_uses_its_bounding_box(Layout::NodeWithStyle const& svg_box)
     if (!clip_path_value || !clip_path_value->is_keyword() || clip_path_value->to_keyword() != CSS::Keyword::None) {
         auto const* clip_box = resource_box(Layout::RustFFI::NodeKind::SVGClipBox);
         auto const* clip_path = clip_box ? as_if<SVG::SVGClipPathElement>(clip_box->dom_node()) : nullptr;
-        if (!clip_path || clip_path->clip_path_units() != SVG::ClipPathUnits::UserSpaceOnUse)
+        if (!clip_path || !Layout::RustFFI::rust_svg_resource_is_in_user_space(clip_path))
             return true;
     }
 
@@ -8513,7 +8513,7 @@ static bool svg_box_uses_its_bounding_box(Layout::NodeWithStyle const& svg_box)
     if (svg_box.style_group<CSS::ComputedValues::MaskValues>().mask_url_value().has_value()) {
         auto const* mask_box = resource_box(Layout::RustFFI::NodeKind::SVGMaskBox);
         auto const* mask = mask_box ? as_if<SVG::SVGMaskElement>(mask_box->dom_node()) : nullptr;
-        if (!mask || mask->mask_units() != SVG::MaskUnits::UserSpaceOnUse || mask->mask_content_units() != SVG::MaskContentUnits::UserSpaceOnUse)
+        if (!mask || !Layout::RustFFI::rust_svg_resource_is_in_user_space(mask))
             return true;
     }
 
@@ -9654,10 +9654,10 @@ void Document::gather_active_resize_observations_at_depth(size_t depth, u64 rend
         m_resize_observers = nullptr;
 }
 
-size_t Document::broadcast_active_resize_observations(Layout::BegunRead const& read)
+size_t Document::broadcast_active_resize_observations()
 {
     VERIFY(m_resize_observers);
-    return web_rust_document_resize_observers_broadcast_active_observations(m_resize_observers.ptr(), &read);
+    return web_rust_document_resize_observers_broadcast_active_observations(m_resize_observers.ptr());
 }
 
 bool Document::has_active_resize_observations()

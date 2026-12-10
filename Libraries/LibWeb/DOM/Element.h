@@ -250,6 +250,9 @@ public:
 
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
+    // The same, as they were last written: a style attribute whose declarations script changed since is as it was
+    // before, or not there yet. The document knows every connected element that holds such a style attribute.
+    ReadonlySpan<Attribute> attribute_list_as_last_written() const { return m_element_core.data.span(); }
     void const* attribute_list_memory() const { return m_element_core.data.memory(); }
 
     // A filter over the local names of the attributes and the classes of this element and its descendants: a name whose
@@ -315,8 +318,6 @@ public:
 
     int client_top() const;
     int client_left() const;
-    int client_width() const;
-    int client_height() const;
     [[nodiscard]] double current_css_zoom() const;
 
     void for_each_attribute(Function<void(Attr const&)>) const;
@@ -671,10 +672,6 @@ public:
     bool is_void_element() const;
     bool serializes_as_void() const;
 
-    [[nodiscard]] CSSPixelRect get_bounding_client_rect() const;
-
-    [[nodiscard]] Vector<CSSPixelRect> get_client_rects() const;
-
     [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean() const;
     // The same, with the compositor's animations sampled at the time, as the screen shows them then.
     [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean(Layout::BegunRead const& read, MonotonicTime visual_animation_sample_time) const;
@@ -704,13 +701,8 @@ public:
     bool is_potentially_scrollable(TreatOverflowClipOnBodyParentAsOverflowHidden) const;
     bool is_viewport_propagation_source() const;
 
-    double scroll_top() const;
-    double scroll_left() const;
-    void set_scroll_top(double y);
-    void set_scroll_left(double x);
-
-    int scroll_width();
-    int scroll_height();
+    static void rust_prepare_geometry_read(Node*, RustFFI::GeometryRead, RustFFI::GeometryReadFacts*);
+    static bool rust_scroll_step(Node*, RustFFI::ScrollStep, RustFFI::ScrollStepArguments const*, void* promise);
 
     bool is_actually_disabled() const;
     bool is_disabled_form_control() const;
@@ -784,13 +776,6 @@ public:
     void set_custom_element_definition(GC::Ptr<HTML::CustomElementDefinition>);
     void clear_custom_element_reaction_queue();
     void setup_custom_element_from_constructor(HTML::CustomElementDefinition& custom_element_definition, Optional<Utf16FlyString> const& is_value);
-
-    using ScrollToOptions = HTML::ScrollToOptions;
-
-    void scroll(ScrollToOptions, GC::Ptr<WebIDL::Promise>, Optional<CSSPixelPoint> relative_displacement = {});
-    void scroll(double x, double y, GC::Ptr<WebIDL::Promise>);
-    void scroll_by(ScrollToOptions, GC::Ptr<WebIDL::Promise>);
-    void scroll_by(double x, double y, GC::Ptr<WebIDL::Promise>);
 
     // https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
     struct CheckVisibilityOptions {

@@ -55,7 +55,6 @@
 #include <LibWeb/MathML/TagNames.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGElement.h>
-#include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGImageElement.h>
 #include <LibWeb/SVG/SVGMaskElement.h>
 #include <LibWeb/SVG/SVGPatternElement.h>
@@ -568,6 +567,7 @@ public:
         , m_hovered_element(hovered_element_of(document.hovered_node()))
         , m_ltr_atom(style_engine.intern_atom("ltr"_utf16_fly_string))
         , m_rtl_atom(style_engine.intern_atom("rtl"_utf16_fly_string))
+        , m_engine_reads_style_attribute(!style_engine.attribute_is_known_unread(style_engine.intern_attribute_name(HTML::AttributeNames::style, {})))
     {
     }
 
@@ -650,6 +650,8 @@ public:
     {
         return directionality == DOM::Element::Directionality::Rtl ? m_rtl_atom : m_ltr_atom;
     }
+    // Whether a selector or an attr() of the engine reads the style attribute of the elements.
+    bool engine_reads_style_attribute() const { return m_engine_reads_style_attribute; }
 
 private:
     static constexpr size_t rows_per_block = 256;
@@ -667,6 +669,7 @@ private:
     GC::Ptr<DOM::Element const> m_hovered_element;
     StyleAtomID m_ltr_atom;
     StyleAtomID m_rtl_atom;
+    bool m_engine_reads_style_attribute { true };
     TableByName<ElementKind, 64> m_kinds;
     GC::RootVector<AncestorRow, 32> m_elements_to_parent;
     GC::RootVector<GC::Ref<DOM::Element>> m_elements_asked_their_language;
@@ -1106,11 +1109,6 @@ void record_element_associated_with_animation(DOM::Element& element)
 // The box the element asks layout for.
 CSS::ElementBoxKind box_kind_for_layout(DOM::Element const& element)
 {
-    // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessing
-    // NB: An element whose conditional processing attributes evaluate to false, and its children, are skipped and thus
-    //     will not be rendered.
-    if (auto const* svg_graphics_element = as_if<SVG::SVGGraphicsElement>(element); svg_graphics_element && !svg_graphics_element->conditional_processing_attributes_evaluate_to_true())
-        return CSS::ElementBoxKind::NoBox;
     if (element.local_name() == HTML::TagNames::noscript && element.document().is_scripting_enabled())
         return CSS::ElementBoxKind::NoBox;
     return static_cast<CSS::ElementBoxKind>(DOM::RustFFI::rust_dom_element_box_kind(&element));
@@ -1150,11 +1148,15 @@ static void publish_element_selector_features(StyleEngine& style_engine, DOM::El
         });
     }
     auto custom_state_count = custom_states.size() - custom_states_before;
-    // NB: Reading the attribute list also writes a style attribute whose declarations changed since, so that the
-    //     engine reads the attribute as it is.
+    // OPTIMIZATION: A style attribute whose declarations script changed is written only where something of the engine
+    //               reads the attribute, so that the engine reads it as it is. Where nothing does, the engine leaves
+    //               the attribute out of the row, and the document writes it for the first style update that
+    //               something reads it at (see Document::synchronize_dirty_style_attributes()).
+    if (publication.engine_reads_style_attribute())
+        element.synchronize_all_attributes();
     bool has_own_language = false;
     bool has_own_directionality = has_flag(kind.open_facts, ElementOpenFacts::OwnDirectionality);
-    for (auto const& attribute : element.attribute_list()) {
+    for (auto const& attribute : element.attribute_list_as_last_written()) {
         has_own_language |= attribute.name.local_name() == HTML::AttributeNames::lang;
         has_own_directionality |= attribute.name.local_name() == HTML::AttributeNames::dir;
     }
@@ -1840,16 +1842,19 @@ void record_top_layer_changed(DOM::Document& document)
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(members.size());
     auto& style_engine = document.style_computer().style_engine();
+    GC::RootVector<GC::Ref<DOM::Element>> members_waiting_to_arrive;
     for (auto const& node : members) {
         auto& member = as<DOM::Element>(*node);
         if (member.style_node_id() != no_style_node) {
             identities.unchecked_append(member.style_node_id());
             continue;
         }
-        // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
         if (member.is_connected())
-            release_waiting_children_holding(member, style_engine);
+            members_waiting_to_arrive.append(member);
     }
+    // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
+    for (auto const& member : members_waiting_to_arrive)
+        release_waiting_children_holding(member, style_engine);
     StyleEngineFFI::style_engine_set_top_layer_elements(document.style_computer().style_engine().host(), identities.span());
 }
 
@@ -2570,10 +2575,13 @@ static void detach_shared_compiled_style_sheet(SharedCompiledStyleSheet& sheet, 
 
 bool stop_sharing_compiled_style_sheet(StyleSheetState& sheet)
 {
-    auto* shared_compiled_style_sheet = sheet.shared_compiled_style_sheet();
-    if (!shared_compiled_style_sheet)
+    if (!sheet.shared_compiled_style_sheet())
         return false;
     flush_deferred_style_change_events_for_sheet(sheet);
+    RefPtr shared_compiled_style_sheet = sheet.shared_compiled_style_sheet();
+    // The flush stopped sharing the sheet already.
+    if (!shared_compiled_style_sheet)
+        return true;
     sheet.mark_compiled_style_sheet_unshareable();
     GC::RootVector<GC::Ref<DOM::Node>> owners;
     for (auto const& owner : sheet.owning_documents_or_shadow_roots())

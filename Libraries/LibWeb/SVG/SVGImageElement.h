@@ -10,14 +10,12 @@
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/Layout/ImageProvider.h>
-#include <LibWeb/SVG/SVGAnimatedPreserveAspectRatio.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 
 namespace Web::SVG {
 
 class SVGImageElement final
     : public SVGGraphicsElement
-    , public SVGURIReferenceMixin<SupportsXLinkHref::Yes>
     , public Layout::ImageProvider {
     WEB_WRAPPABLE(SVGImageElement, SVGGraphicsElement);
 
@@ -29,20 +27,6 @@ public:
     // AD-HOC: The spec states that the x, y, width and height IDL attributes reflect the respective computed values and their
     //         corresponding presentation attributes but other browsers reflect the attribute values instead - see
     //         https://github.com/w3c/svgwg/issues/1153
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__x
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(x, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__y
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(y, Vertical, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__width
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(width, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__height
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::number(0));
-
-    GC::Ref<SVGAnimatedPreserveAspectRatio> preserve_aspect_ratio_for_bindings();
 
     // ^Layout::ImageProvider
     virtual GC::Ptr<HTML::DecodedImageData> decoded_image_data() const override;
@@ -76,7 +60,6 @@ private:
     };
     Optional<PendingEvent> m_pending_event;
     u64 m_current_event_task_id { 0 };
-    GC::Ptr<SVGAnimatedPreserveAspectRatio> m_preserve_aspect_ratio;
 };
 
 }

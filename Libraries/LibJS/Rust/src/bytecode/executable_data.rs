@@ -63,7 +63,7 @@ pub struct PendingSharedFunctionData {
 }
 
 // NB: Code has these bytes for every function it creates, until the code is linked for the last time.
-const _: () = assert!(size_of::<PendingSharedFunctionData>() == 64);
+const _: () = assert!(size_of::<PendingSharedFunctionData>() == 40);
 
 /// Metadata computed from scope analysis for a SharedFunctionInstanceData.
 #[derive(Clone)]
@@ -73,10 +73,8 @@ pub struct FunctionSfdMetadata {
     pub uses_this: bool,
     pub this_value_needs_environment_resolution: bool,
     pub function_environment_needed: bool,
-    /// Whether the code of the function can change the running lexical environment.
-    pub creates_environment: bool,
-    pub function_environment_bindings_count: usize,
-    pub var_environment_bindings_count: usize,
+    pub function_environment_bindings_count: u32,
+    pub var_environment_bindings_count: u32,
     pub might_need_arguments: bool,
     pub contains_eval: bool,
 }
@@ -121,8 +119,8 @@ pub struct PendingClassElement {
 
 pub struct PendingClassBlueprint {
     pub name: Option<Utf16String>,
-    pub source_text_offset: usize,
-    pub source_text_length: usize,
+    pub source_text_offset: u32,
+    pub source_text_length: u32,
     pub constructor_sfd_index: u32,
     pub has_super_class: bool,
     pub has_name: bool,

@@ -85,7 +85,6 @@
 #include <LibWeb/Editing/SpellCheckController.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/Geometry/DOMRectList.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
@@ -2221,66 +2220,6 @@ bool Element::serializes_as_void() const
         && (is_void_element() || local_name().is_one_of(HTML::TagNames::basefont, HTML::TagNames::bgsound, HTML::TagNames::frame, HTML::TagNames::keygen));
 }
 
-static void translate_client_rects(CSSPixelRect& rect, CSSPixelPoint delta)
-{
-    rect.translate_by(delta);
-}
-
-static void translate_client_rects(Vector<CSSPixelRect>& rects, CSSPixelPoint delta)
-{
-    for (auto& rect : rects)
-        rect.translate_by(delta);
-}
-
-template<typename QueryResult>
-static QueryResult query_client_rects_after_layout_update(Element const& element, auto&& query)
-{
-    auto& document = element.document();
-    if (!document.navigable())
-        return QueryResult {};
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document };
-    // NB: No box but the viewport transforms or scrolls a box whose committed rect holds, so its rects need no visual
-    //     context.
-    CSSPixelPoint viewport_scroll_offset_to_take_off;
-    if (auto const* layout_node = const_cast<Document&>(document).box_whose_committed_rect_answers_read(element, read, viewport_scroll_offset_to_take_off)) {
-        auto result = query(*layout_node, Layout::RustFFI::FfiViewportMapping {});
-        if (!viewport_scroll_offset_to_take_off.is_zero())
-            translate_client_rects(result, -viewport_scroll_offset_to_take_off);
-        return result;
-    }
-
-    // 1. If the element on which it was invoked does not have an associated layout box return an empty DOMRectList
-    //    object and stop this algorithm.
-    // INTEROP: For a table, the spec lists the table box and its caption boxes separately. Chrome reports the table
-    //          wrapper box, which is their union.
-    auto const* layout_node = element.principal_layout_node(read);
-    if (!layout_node)
-        return QueryResult {};
-
-    if (document.can_compute_client_rects_without_accumulated_visual_contexts_update(*layout_node))
-        return query(*layout_node, Layout::RustFFI::FfiViewportMapping {});
-    return query(*layout_node, Painting::viewport_mapping(document));
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect
-CSSPixelRect Element::get_bounding_client_rect() const
-{
-    // 1. Let list be the result of invoking getClientRects() on element.
-    return query_client_rects_after_layout_update<CSSPixelRect>(*this, [](Layout::Node const& layout_node, auto const& viewport_mapping) {
-        return Painting::bounding_client_rect(layout_node, viewport_mapping);
-    });
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
-Vector<CSSPixelRect> Element::get_client_rects() const
-{
-    return query_client_rects_after_layout_update<Vector<CSSPixelRect>>(*this, [](Layout::Node const& layout_node, auto const& viewport_mapping) {
-        return Painting::client_rects(layout_node, viewport_mapping);
-    });
-}
-
 CSSPixelRect Element::bounding_client_rect_assuming_layout_clean() const
 {
     Layout::ForcedReadScope read { document() };
@@ -2351,64 +2290,6 @@ int Element::client_left() const
     if (border_left.line_style == CSS::LineStyle::None || border_left.line_style == CSS::LineStyle::Hidden)
         return 0;
     return CSS::unscaled(border_left.width, CSS::effective_zoom(*this)).to_int();
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
-int Element::client_width() const
-{
-    // NOTE: We do step 2 before step 1 here since step 2 can exit early without needing to perform layout.
-
-    // 2. If the element is the root element and the element’s node document is not in quirks mode,
-    //    or if the element is the HTML body element and the element’s node document is in quirks mode,
-    //    return the viewport width excluding the size of a rendered scroll bar (if any).
-    if ((is<HTML::HTMLHtmlElement>(*this) && !document().in_quirks_mode())
-        || (is<HTML::HTMLBodyElement>(*this) && document().in_quirks_mode())) {
-        return document().viewport_rect().width().to_int();
-    }
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    auto const* layout_node = const_cast<Document&>(document()).box_whose_committed_size_answers_read(*this, UpdateLayoutReason::ElementClientWidth, read);
-    if (!layout_node)
-        layout_node = this->layout_node(read);
-
-    // 1. If the element has no associated CSS layout box or if the CSS layout box is inline, return zero.
-    if (!layout_node || layout_node->is_fragmented_inline() || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // 3. Return the width of the padding edge excluding the width of any rendered scrollbar between the padding edge and the border edge,
-    // ignoring any transforms that apply to the element and its ancestors.
-    // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-    return round(CSS::unscaled(Painting::absolute_padding_box_rect(*layout_node).width(), CSS::effective_zoom(*layout_node))).to_int();
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-clientheight
-int Element::client_height() const
-{
-    // NOTE: We do step 2 before step 1 here since step 2 can exit early without needing to perform layout.
-
-    // 2. If the element is the root element and the element’s node document is not in quirks mode,
-    //    or if the element is the HTML body element and the element’s node document is in quirks mode,
-    //    return the viewport height excluding the size of a rendered scroll bar (if any).
-    if ((is<HTML::HTMLHtmlElement>(*this) && !document().in_quirks_mode())
-        || (is<HTML::HTMLBodyElement>(*this) && document().in_quirks_mode())) {
-        return document().viewport_rect().height().to_int();
-    }
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    auto const* layout_node = const_cast<Document&>(document()).box_whose_committed_size_answers_read(*this, UpdateLayoutReason::ElementClientHeight, read);
-    if (!layout_node)
-        layout_node = this->layout_node(read);
-
-    // 1. If the element has no associated CSS layout box or if the CSS layout box is inline, return zero.
-    if (!layout_node || layout_node->is_fragmented_inline() || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // 3. Return the height of the padding edge excluding the height of any rendered scrollbar between the padding edge and the border edge,
-    //    ignoring any transforms that apply to the element and its ancestors.
-    // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-    return round(CSS::unscaled(Painting::absolute_padding_box_rect(*layout_node).height(), CSS::effective_zoom(*layout_node))).to_int();
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
@@ -3031,311 +2912,144 @@ bool Element::is_potentially_scrollable(TreatOverflowClipOnBodyParentAsOverflowH
     return true;
 }
 
-// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
-double Element::scroll_top() const
+void Element::rust_prepare_geometry_read(Node* node, RustFFI::GeometryRead read, RustFFI::GeometryReadFacts* facts)
 {
-    // 1. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 2. If document is not the active document, return zero and terminate these steps.
-    if (!document.is_active())
-        return 0.0;
-
-    // 3. Let window be the value of document’s defaultView attribute.
-    // FIXME: The specification expects defaultView to be a Window object, but defaultView actually returns a WindowProxy object.
-    auto window = document.window();
-
-    // 4. If window is null, return zero and terminate these steps.
-    if (!window)
-        return 0.0;
-
-    // 5. If the element is the root element and document is in quirks mode, return zero and terminate these steps.
-    if (document.document_element() == this && document.in_quirks_mode())
-        return 0.0;
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document };
-    const_cast<Document&>(document).update_layout_if_needed_for_node(*this, UpdateLayoutReason::ElementScrollTop);
-
-    // 6. If the element is the root element return the value of scrollY on window.
-    if (document.document_element() == this)
-        return window->scroll_y();
-
-    // 7. If the element is the body element, document is in quirks mode, and the element is not potentially scrollable, return the value of scrollY on window.
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable())
-        return window->scroll_y();
-
-    // 8. If the element does not have any associated box, return zero and terminate these steps.
-    // NB: A box that is not a scroll container is never scrolled away from its default alignment, even if it keeps a
-    //     stored scroll offset from when it was one for restoration when it becomes one again.
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !layout_node->is_scroll_container())
-        return 0.0;
-
-    // 9. Return the y-coordinate of the scrolling area at the alignment point with the top of the padding edge of the element.
-    // FIXME: Is this correct?
-    return CSS::unscaled(Painting::scroll_offset(*layout_node).y(), CSS::effective_zoom(*layout_node)).to_double();
+    auto& document = node->document();
+    facts->committed_box = Compositing::RustFFI::INVALID_NODE_SLOT_INDEX;
+    // NB: Only the reads of a range are made for a node that may not be an element.
+    auto element = [&]() -> Element& { return as<Element>(*node); };
+    // NB: A read is begun only where a committed box is looked up, as beginning one makes the render state of a
+    //     document that may never be laid out.
+    auto answer_committed_box = [&](UpdateLayoutReason reason) {
+        Layout::ForcedReadScope begun_read { document };
+        if (auto const* layout_node = document.box_whose_committed_size_answers_read(element(), reason, begun_read))
+            facts->committed_box = Layout::Node::slot_id(layout_node).index;
+    };
+    switch (read) {
+    case RustFFI::GeometryRead::DocumentState:
+        break;
+    case RustFFI::GeometryRead::ScrollTop:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::ElementScrollTop);
+        break;
+    case RustFFI::GeometryRead::ScrollLeft:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::ElementScrollLeft);
+        break;
+    case RustFFI::GeometryRead::ScrollWidth:
+        document.update_layout(UpdateLayoutReason::ElementScrollWidth);
+        break;
+    case RustFFI::GeometryRead::ScrollHeight:
+        document.update_layout(UpdateLayoutReason::ElementScrollHeight);
+        break;
+    case RustFFI::GeometryRead::ClientWidth:
+        answer_committed_box(UpdateLayoutReason::ElementClientWidth);
+        break;
+    case RustFFI::GeometryRead::ClientHeight:
+        answer_committed_box(UpdateLayoutReason::ElementClientHeight);
+        break;
+    case RustFFI::GeometryRead::OffsetTop:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLElementOffsetTop);
+        break;
+    case RustFFI::GeometryRead::OffsetLeft:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLElementOffsetLeft);
+        break;
+    case RustFFI::GeometryRead::OffsetWidth:
+        answer_committed_box(UpdateLayoutReason::HTMLElementOffsetWidth);
+        break;
+    case RustFFI::GeometryRead::OffsetHeight:
+        answer_committed_box(UpdateLayoutReason::HTMLElementOffsetHeight);
+        break;
+    case RustFFI::GeometryRead::OffsetParent:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLElementOffsetParent);
+        break;
+    case RustFFI::GeometryRead::IsPotentiallyScrollable:
+        facts->is_potentially_scrollable = element().is_potentially_scrollable(TreatOverflowClipOnBodyParentAsOverflowHidden::No);
+        break;
+    case RustFFI::GeometryRead::ElementScroll:
+        document.update_layout(UpdateLayoutReason::ElementScroll);
+        break;
+    case RustFFI::GeometryRead::ElementSetScrollTop:
+        document.update_layout(UpdateLayoutReason::ElementSetScrollTop);
+        break;
+    case RustFFI::GeometryRead::ElementSetScrollLeft:
+        document.update_layout(UpdateLayoutReason::ElementSetScrollLeft);
+        break;
+    case RustFFI::GeometryRead::SVGGraphicsElementGetBBox:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGGraphicsElementGetBBox);
+        break;
+    case RustFFI::GeometryRead::SVGGraphicsElementGetScreenCTM:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGGraphicsElementGetScreenCTM);
+        break;
+    case RustFFI::GeometryRead::SVGGraphicsElementGetCTM:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGGraphicsElementGetCTM);
+        break;
+    case RustFFI::GeometryRead::RangeClientRects:
+        if (document.navigable())
+            document.update_layout(UpdateLayoutReason::RangeGetClientRects);
+        break;
+    case RustFFI::GeometryRead::ClientRects: {
+        if (!document.navigable())
+            break;
+        // NB: No box but the viewport transforms or scrolls a box whose committed rect holds, so its rects need no
+        //     visual context.
+        CSSPixelPoint viewport_scroll_offset_to_take_off;
+        Layout::ForcedReadScope begun_read { document };
+        if (auto const* layout_node = document.box_whose_committed_rect_answers_read(element(), begun_read, viewport_scroll_offset_to_take_off)) {
+            facts->committed_box = Layout::Node::slot_id(layout_node).index;
+            facts->committed_rect_scroll_offset_x = viewport_scroll_offset_to_take_off.x().raw_value();
+            facts->committed_rect_scroll_offset_y = viewport_scroll_offset_to_take_off.y().raw_value();
+        }
+        break;
+    }
+    }
+    facts->has_navigable = document.navigable() != nullptr;
+    facts->has_layout_root = document.has_layout_box();
+    facts->is_active = document.is_active();
+    facts->is_rendered = document.has_committed_viewport_box();
+    facts->device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
+    auto viewport = document.viewport_rect();
+    facts->viewport_x = viewport.x().raw_value();
+    facts->viewport_y = viewport.y().raw_value();
+    facts->viewport_width = viewport.width().raw_value();
+    facts->viewport_height = viewport.height().raw_value();
 }
 
-// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
-double Element::scroll_left() const
+bool Element::rust_scroll_step(Node* node, RustFFI::ScrollStep step, RustFFI::ScrollStepArguments const* arguments, void* promise_pointer)
 {
-    // 1. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 2. If document is not the active document, return zero and terminate these steps.
-    if (!document.is_active())
-        return 0.0;
-
-    // 3. Let window be the value of document’s defaultView attribute.
-    // FIXME: The specification expects defaultView to be a Window object, but defaultView actually returns a WindowProxy object.
-    auto window = document.window();
-
-    // 4. If window is null, return zero and terminate these steps.
-    if (!window)
-        return 0.0;
-
-    // 5. If the element is the root element and document is in quirks mode, return zero and terminate these steps.
-    if (document.document_element() == this && document.in_quirks_mode())
-        return 0.0;
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document };
-    const_cast<Document&>(document).update_layout_if_needed_for_node(*this, UpdateLayoutReason::ElementScrollLeft);
-
-    // 6. If the element is the root element return the value of scrollX on window.
-    if (document.document_element() == this)
-        return window->scroll_x();
-
-    // 7. If the element is the body element, document is in quirks mode, and the element is not potentially scrollable, return the value of scrollX on window.
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable())
-        return window->scroll_x();
-
-    // 8. If the element does not have any associated box, return zero and terminate these steps.
-    // NB: A box that is not a scroll container is never scrolled away from its default alignment, even if it keeps a
-    //     stored scroll offset from when it was one for restoration when it becomes one again.
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !layout_node->is_scroll_container())
-        return 0.0;
-
-    // 9. Return the x-coordinate of the scrolling area at the alignment point with the left of the padding edge of the element.
-    // FIXME: Is this correct?
-    return CSS::unscaled(Painting::scroll_offset(*layout_node).x(), CSS::effective_zoom(*layout_node)).to_double();
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
-void Element::set_scroll_left(double x)
-{
-    // 1. Let x be the given value.
-
-    // 2. Normalize non-finite values for x.
-    x = HTML::normalize_non_finite_values(x);
-
-    // 3. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 4. If document is not the active document, terminate these steps.
-    if (!document.is_active())
-        return;
-
-    // 5. Let window be the value of document’s defaultView attribute.
-    // FIXME: The specification expects defaultView to be a Window object, but defaultView actually returns a WindowProxy object.
-    auto window = document.window();
-
-    // 6. If window is null, terminate these steps.
-    if (!window)
-        return;
-
-    // 7. If the element is the root element and document is in quirks mode, terminate these steps.
-    if (document.document_element() == this && document.in_quirks_mode())
-        return;
-
-    // 8. If the element is the root element invoke scroll() on window with x as first argument and scrollY on window as second argument, and terminate these steps.
-    if (document.document_element() == this) {
-        window->scroll(x, window->scroll_y(), nullptr);
-        return;
+    auto& element = as<Element>(*node);
+    auto& document = element.document();
+    GC::Ptr<WebIDL::Promise> promise = static_cast<WebIDL::Promise*>(promise_pointer);
+    Optional<CSSPixelPoint> relative_displacement;
+    if (arguments->has_relative_displacement)
+        relative_displacement = CSSPixelPoint { CSSPixels::from_raw(arguments->relative_displacement_x), CSSPixels::from_raw(arguments->relative_displacement_y) };
+    switch (step) {
+    case RustFFI::ScrollStep::ResolvePromise:
+        WebIDL::resolve_promise(*promise);
+        return true;
+    case RustFFI::ScrollStep::ScrollWindow:
+        document.window()->scroll(arguments->x, arguments->y, promise, relative_displacement);
+        return true;
+    case RustFFI::ScrollStep::ScrollElement: {
+        auto navigable = document.navigable();
+        if (!navigable) {
+            if (promise)
+                WebIDL::resolve_promise(*promise);
+            return true;
+        }
+        CSSPixelPoint position { CSSPixels::from_raw(arguments->position_x), CSSPixels::from_raw(arguments->position_y) };
+        auto scroll_promise = navigable->perform_a_scroll_of_an_element(element, position, static_cast<Bindings::ScrollBehavior>(arguments->behavior), relative_displacement);
+        if (promise)
+            WebIDL::resolve_promise(*promise, *scroll_promise);
+        return true;
     }
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics or scrolling the page.
-    Layout::ForcedReadScope read { document };
-    const_cast<Document&>(document).update_layout(UpdateLayoutReason::ElementSetScrollLeft);
-
-    // 9. If the element is the body element, document is in quirks mode, and the element is not potentially scrollable, invoke scroll() on window with x as first argument and scrollY on window as second argument, and terminate these steps.
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable()) {
-        window->scroll(x, window->scroll_y(), nullptr);
-        return;
+    case RustFFI::ScrollStep::IsUnscrolledAndDoesNotSnap: {
+        if (!element.scroll_offset({}).is_zero())
+            return false;
+        document.update_style();
+        auto const* misc_interaction_values = element.style_group<CSS::ComputedValues::MiscInteractionValues>();
+        return !misc_interaction_values || misc_interaction_values->scroll_snap_strictness_value() == CSS::ScrollSnapStrictness::None;
     }
-
-    // 10. If the element does not have any associated box, the element has no associated scrolling box, or the element has no overflow, terminate these steps.
-    auto* layout_node = this->layout_node(read);
-    if (!layout_node)
-        return;
-
-    if (!layout_node->is_scroll_container())
-        return;
-
-    // FIXME: or the element has no overflow.
-
-    // 11. Scroll the element to x,scrollTop, with the scroll behavior being "auto".
-    auto scroll_offset = Painting::scroll_offset(*layout_node);
-    // NB: The value is unscaled, as scrollLeft answers it.
-    scroll_offset.set_x(CSSPixels::nearest_value_for(x * CSS::effective_zoom(*layout_node)));
-    if (auto navigable = document.navigable())
-        navigable->perform_a_scroll_of_an_element(*this, scroll_offset, Bindings::ScrollBehavior::Auto);
-}
-
-void Element::set_scroll_top(double y)
-{
-    // 1. Let y be the given value.
-
-    // 2. Normalize non-finite values for y.
-    y = HTML::normalize_non_finite_values(y);
-
-    // 3. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 4. If document is not the active document, terminate these steps.
-    if (!document.is_active())
-        return;
-
-    // 5. Let window be the value of document’s defaultView attribute.
-    // FIXME: The specification expects defaultView to be a Window object, but defaultView actually returns a WindowProxy object.
-    auto window = document.window();
-
-    // 6. If window is null, terminate these steps.
-    if (!window)
-        return;
-
-    // 7. If the element is the root element and document is in quirks mode, terminate these steps.
-    if (document.document_element() == this && document.in_quirks_mode())
-        return;
-
-    // 8. If the element is the root element invoke scroll() on window with scrollX on window as first argument and y as second argument, and terminate these steps.
-    if (document.document_element() == this) {
-        window->scroll(window->scroll_x(), y, nullptr);
-        return;
     }
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics or scrolling the page.
-    Layout::ForcedReadScope read { document };
-    const_cast<Document&>(document).update_layout(UpdateLayoutReason::ElementSetScrollTop);
-
-    // 9. If the element is the body element, document is in quirks mode, and the element is not potentially scrollable, invoke scroll() on window with scrollX as first argument and y as second argument, and terminate these steps.
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable()) {
-        window->scroll(window->scroll_x(), y, nullptr);
-        return;
-    }
-
-    // 10. If the element does not have any associated box, the element has no associated scrolling box, or the element has no overflow, terminate these steps.
-    auto* layout_node = this->layout_node(read);
-    if (!layout_node)
-        return;
-
-    if (!layout_node->is_scroll_container())
-        return;
-
-    // FIXME: or the element has no overflow.
-
-    // 11. Scroll the element to scrollLeft,y, with the scroll behavior being "auto".
-    auto scroll_offset = Painting::scroll_offset(*layout_node);
-    // NB: The value is unscaled, as scrollTop answers it.
-    scroll_offset.set_y(CSSPixels::nearest_value_for(y * CSS::effective_zoom(*layout_node)));
-    if (auto navigable = document.navigable())
-        navigable->perform_a_scroll_of_an_element(*this, scroll_offset, Bindings::ScrollBehavior::Auto);
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth
-int Element::scroll_width()
-{
-    // 1. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 2. If document is not the active document, return zero and terminate these steps.
-    if (!document.is_active())
-        return 0;
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document };
-    document.update_layout(UpdateLayoutReason::ElementScrollWidth);
-    auto const* viewport_layout_node = document.layout_node(read);
-    VERIFY(viewport_layout_node && Painting::has_committed_box(*viewport_layout_node));
-    auto viewport_scrollable_overflow_rect = Painting::scrollable_overflow_rect(*viewport_layout_node);
-    VERIFY(viewport_scrollable_overflow_rect.has_value());
-
-    // 3. Let viewport width be the width of the viewport excluding the width of the scroll bar, if any,
-    //    or zero if there is no viewport.
-    auto viewport_width = document.viewport_rect().width().to_int();
-    // INTEROP: The scrolling area width is rounded to the nearest integer rather than truncated, as browsers do.
-    auto viewport_scrolling_area_width = round(viewport_scrollable_overflow_rect->width()).to_int();
-
-    // 4. If the element is the root element and document is not in quirks mode
-    //    return max(viewport scrolling area width, viewport width).
-    if (document.document_element() == this && !document.in_quirks_mode())
-        return max(viewport_scrolling_area_width, viewport_width);
-
-    // 5. If the element is the body element, document is in quirks mode and the element is not potentially scrollable,
-    //    return max(viewport scrolling area width, viewport width).
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable())
-        return max(viewport_scrolling_area_width, viewport_width);
-
-    // 6. If the element does not have any associated box return zero and terminate these steps.
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // 7. Return the width of the element’s scrolling area.
-    // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-    if (auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node); scrollable_overflow_rect.has_value())
-        return round(CSS::unscaled(scrollable_overflow_rect->width(), CSS::effective_zoom(*layout_node))).to_int();
-
-    return 0;
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scrollheight
-int Element::scroll_height()
-{
-    // 1. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 2. If document is not the active document, return zero and terminate these steps.
-    if (!document.is_active())
-        return 0;
-
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document };
-    document.update_layout(UpdateLayoutReason::ElementScrollHeight);
-    auto const* viewport_layout_node = document.layout_node(read);
-    VERIFY(viewport_layout_node && Painting::has_committed_box(*viewport_layout_node));
-    auto viewport_scrollable_overflow_rect = Painting::scrollable_overflow_rect(*viewport_layout_node);
-    VERIFY(viewport_scrollable_overflow_rect.has_value());
-
-    // 3. Let viewport height be the height of the viewport excluding the height of the scroll bar, if any,
-    //    or zero if there is no viewport.
-    auto viewport_height = document.viewport_rect().height().to_int();
-    // INTEROP: The scrolling area height is rounded to the nearest integer rather than truncated, as browsers do.
-    auto viewport_scrolling_area_height = round(viewport_scrollable_overflow_rect->height()).to_int();
-
-    // 4. If the element is the root element and document is not in quirks mode
-    //    return max(viewport scrolling area height, viewport height).
-    if (document.document_element() == this && !document.in_quirks_mode())
-        return max(viewport_scrolling_area_height, viewport_height);
-
-    // 5. If the element is the body element, document is in quirks mode and the element is not potentially scrollable,
-    //    return max(viewport scrolling area height, viewport height).
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable())
-        return max(viewport_scrolling_area_height, viewport_height);
-
-    // 6. If the element does not have any associated box return zero and terminate these steps.
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    // 7. Return the height of the element’s scrolling area.
-    // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-    if (auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node); scrollable_overflow_rect.has_value()) {
-        return round(CSS::unscaled(scrollable_overflow_rect->height(), CSS::effective_zoom(*layout_node))).to_int();
-    }
-    return 0;
+    VERIFY_NOT_REACHED();
 }
 
 // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
@@ -3757,22 +3471,21 @@ void scroll_a_target_into_view(Layout::BegunRead const& read, ScrollIntoViewTarg
     auto get_target_bounding_border_box = [](ScrollIntoViewTarget current_target) {
         return current_target.visit(
             [](Element* element) {
-                return element->get_bounding_client_rect();
+                CSSPixelRect rect;
+                RustFFI::rust_dom_element_bounding_client_rect(element, &rect);
+                return rect;
             },
             [](Range* range) {
                 // AD-HOC: A range is scrolled to by its beginning, as text-fragment and find-in-page scrolling show a
                 //         match. Using the union of every client rect can put the beginning of a long passage outside
                 //         the viewport.
-                auto rects = range->client_rects();
-                if (rects.is_empty())
-                    return CSSPixelRect {};
-                auto const& rect = rects.first();
-                return CSSPixelRect {
-                    CSSPixels::nearest_value_for(rect.x()),
-                    CSSPixels::nearest_value_for(rect.y()),
-                    CSSPixels::nearest_value_for(rect.width()),
-                    CSSPixels::nearest_value_for(rect.height()),
-                };
+                Optional<CSSPixelRect> first_rect;
+                RustFFI::rust_dom_range_client_rects(range, &first_rect, [](void* first_rect, RustFFI::ClientRect rect) {
+                    auto& first = *static_cast<Optional<CSSPixelRect>*>(first_rect);
+                    if (!first.has_value())
+                        first = CSSPixelRect { CSSPixels::nearest_value_for(rect.x), CSSPixels::nearest_value_for(rect.y), CSSPixels::nearest_value_for(rect.width), CSSPixels::nearest_value_for(rect.height) };
+                });
+                return first_rect.value_or({});
             });
     };
     auto target_bounding_border_box = get_target_bounding_border_box(current_target);
@@ -4836,164 +4549,6 @@ bool Element::custom_property_data_is_animation_overlay(Optional<CSS::PseudoElem
         return as<ElementReferencePseudoElement>(*existing_pseudo_element).referenced_element()->custom_property_data_is_animation_overlay({});
 
     return false;
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scroll
-void Element::scroll(double x, double y, GC::Ptr<WebIDL::Promise> promise)
-{
-    // 1. If invoked with one argument, follow these substeps:
-    //    NOTE: Not relevant here.
-    // 2. If invoked with two arguments, follow these substeps:
-    //     1. Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
-    //     2. Let x and y be the arguments, respectively.
-    //     3. Normalize non-finite values for x and y.
-    //     4. Let the left dictionary member of options have the value x.
-    //     5. Let the top dictionary member of options have the value y.
-    HTML::ScrollToOptions options;
-    options.left = HTML::normalize_non_finite_values(x);
-    options.top = HTML::normalize_non_finite_values(y);
-    scroll(options, promise);
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scroll
-void Element::scroll(HTML::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
-{
-    // 1. If invoked with one argument, follow these substeps:
-    //     1. Let options be the argument.
-    //     2. Normalize non-finite values for left and top dictionary members of options, if present.
-    //     3. Let x be the value of the left dictionary member of options, if present, or the element’s current scroll position on the x axis otherwise.
-    //     4. Let y be the value of the top dictionary member of options, if present, or the element’s current scroll position on the y axis otherwise.
-    auto x = options.left.has_value() ? HTML::normalize_non_finite_values(options.left.value()) : scroll_left();
-    auto y = options.top.has_value() ? HTML::normalize_non_finite_values(options.top.value()) : scroll_top();
-
-    // 3. Let document be the element’s node document.
-    auto& document = this->document();
-
-    // 4. If document is not the active document, return a resolved Promise and abort the remaining steps.
-    if (!document.is_active()) {
-        if (promise)
-            WebIDL::resolve_promise(*promise);
-        return;
-    }
-
-    // 5. Let window be the value of document’s defaultView attribute.
-    // FIXME: The specification expects defaultView to be a Window object, but defaultView actually returns a WindowProxy object.
-    auto window = document.window();
-
-    // 6. If window is null, return a resolved Promise and abort the remaining steps.
-    if (!window) {
-        if (promise)
-            WebIDL::resolve_promise(*promise);
-        return;
-    }
-
-    // 7. If the element is the root element and document is in quirks mode, return a resolved Promise and abort the
-    //    remaining steps.
-    if (document.document_element() == this && document.in_quirks_mode()) {
-        if (promise)
-            WebIDL::resolve_promise(*promise);
-        return;
-    }
-
-    // OPTIMIZATION: Scrolling an unscrolled element to (0, 0) is a no-op as long
-    //               as the element is not eligible to be the Document.scrollingElement.
-    if (x == 0
-        && y == 0
-        && scroll_offset({}).is_zero()
-        && this != document.body()
-        && this != document.document_element()) {
-        document.update_style();
-        auto const* misc_interaction_values = style_group<CSS::ComputedValues::MiscInteractionValues>();
-        if (!misc_interaction_values || misc_interaction_values->scroll_snap_strictness_value() == CSS::ScrollSnapStrictness::None) {
-            if (promise)
-                WebIDL::resolve_promise(*promise);
-            return;
-        }
-    }
-
-    // NB: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document };
-    document.update_layout(UpdateLayoutReason::ElementScroll);
-
-    // 8. If the element is the root element, return the Promise returned by scroll() on window after the method is
-    //    invoked with scrollX on window as first argument and y as second argument, and abort the remaining steps.
-    if (document.document_element() == this) {
-        window->scroll(x, y, promise, relative_displacement);
-        return;
-    }
-
-    // 9. If the element is the body element, document is in quirks mode, and the element is not potentially
-    //    scrollable, return the Promise returned by scroll() on window after the method is invoked with options as the
-    //    only argument, and abort the remaining steps.
-    if (document.body() == this && document.in_quirks_mode() && !is_potentially_scrollable()) {
-        window->scroll(x, y, promise, relative_displacement);
-        return;
-    }
-
-    // 10. If the element does not have any associated box, the element has no associated scrolling box, or the element
-    //     has no overflow, return a resolved Promise and abort the remaining steps.
-    // FIXME: or the element has no overflow
-    auto* layout_node = this->layout_node(read);
-    if (!layout_node || !layout_node->is_scroll_container()) {
-        if (promise)
-            WebIDL::resolve_promise(*promise);
-        return;
-    }
-
-    // 11. Scroll the element to x,y, with the scroll behavior being the value of the behavior dictionary member of
-    //     options. Let scrollPromise be the Promise returned from this step.
-    // NB: The position is unscaled, as scrollLeft and scrollTop answer it.
-    auto const zoom = CSS::effective_zoom(*layout_node);
-    auto scroll_offset = CSSPixelPoint { CSSPixels::nearest_value_for(x * zoom), CSSPixels::nearest_value_for(y * zoom) };
-    if (relative_displacement.has_value() && zoom != 1)
-        relative_displacement = CSSPixelPoint { CSSPixels::nearest_value_for(relative_displacement->x().to_double() * zoom), CSSPixels::nearest_value_for(relative_displacement->y().to_double() * zoom) };
-    if (auto navigable = document.navigable()) {
-        auto scroll_promise = navigable->perform_a_scroll_of_an_element(*this, scroll_offset, options.behavior, relative_displacement);
-        if (promise)
-            WebIDL::resolve_promise(*promise, *scroll_promise);
-        (void)scroll_promise;
-    } else if (promise) {
-        WebIDL::resolve_promise(*promise);
-    }
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scrollby
-void Element::scroll_by(double x, double y, GC::Ptr<WebIDL::Promise> promise)
-{
-    // 2. If invoked with two arguments, follow these substeps:
-    //    1. Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
-    ScrollToOptions options;
-
-    //    2. Let x and y be the arguments, respectively.
-    //    3. Normalize non-finite values for x and y.
-    //    4. Let the left dictionary member of options have the value x.
-    //    5. Let the top dictionary member of options have the value y.
-    // NOTE: Element::scroll_by(ScrollToOptions) performs the normalization and following steps.
-    options.left = x;
-    options.top = y;
-    scroll_by(options, promise);
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-element-scrollby
-void Element::scroll_by(ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise)
-{
-    // 1. If invoked with one argument, follow these substeps:
-    //    1. Let options be the argument.
-    //    2. Normalize non-finite values for left and top dictionary members of options, if present.
-    auto left = HTML::normalize_non_finite_values(options.left);
-    auto top = HTML::normalize_non_finite_values(options.top);
-
-    // NB: Step 2 is implemented by the other overload of scroll_by().
-
-    // 3. Add the value of scrollLeft to the left dictionary member.
-    options.left = scroll_left() + left;
-
-    // 4. Add the value of scrollTop to the top dictionary member.
-    options.top = scroll_top() + top;
-
-    // 5. Return the Promise returned by scroll() after the method is invoked with options as the only argument.
-    CSSPixelPoint relative_displacement { CSSPixels::nearest_value_for(left), CSSPixels::nearest_value_for(top) };
-    scroll(options, promise, relative_displacement);
 }
 
 // https://drafts.csswg.org/cssom-view-1/#dom-element-checkvisibility

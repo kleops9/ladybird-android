@@ -41,7 +41,8 @@ static Optional<AutofillField> autofill_field_for(HTMLInputElement& input)
     auto navigable = input.document().navigable();
     if (!navigable)
         return {};
-    auto bounds = input.get_bounding_client_rect();
+    CSSPixelRect bounds;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&input, &bounds);
     if (bounds.is_empty())
         return {};
 

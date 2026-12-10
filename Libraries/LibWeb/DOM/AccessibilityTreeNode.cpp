@@ -161,6 +161,13 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
     }
 }
 
+static Gfx::IntRect bounding_client_rect_of(Element const& element)
+{
+    CSSPixelRect rect;
+    RustFFI::rust_dom_element_bounding_client_rect(&element, &rect);
+    return rect.to_type<int>();
+}
+
 // The viewport-relative box a node reports. A display:contents element has no layout node, so getBoundingClientRect()
 // gives it an empty rect while its children are laid out in its parent's box; the union of its child elements' boxes
 // stands in — the way Blink (AXNodeObject::GetRelativeBounds) and Gecko (LocalAccessible::BoundsInAppUnits) build it.
@@ -169,7 +176,7 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
 static Gfx::IntRect accessibility_bounds(Layout::BegunRead const& read, Element const& element)
 {
     if (element.layout_node(read))
-        return element.get_bounding_client_rect().to_type<int>();
+        return bounding_client_rect_of(element);
 
     Gfx::IntRect united;
     bool has_bare_text = false;
@@ -192,7 +199,7 @@ static Gfx::IntRect accessibility_bounds(Layout::BegunRead const& read, Element 
 
     for (auto ancestor = element.parent_element(); ancestor; ancestor = ancestor->parent_element()) {
         if (ancestor->layout_node(read))
-            return ancestor->get_bounding_client_rect().to_type<int>();
+            return bounding_client_rect_of(*ancestor);
     }
     return united;
 }
@@ -228,7 +235,7 @@ static Optional<TextRow> text_row(DOM::Text const& text_node, Document const& do
 
 static Optional<CSSPixelRect> text_bounding_client_rect(Document const& document, TextRow row)
 {
-    // The same test as Document::can_compute_client_rects_without_accumulated_visual_contexts_update(), for a row.
+    // The same test as getClientRects() of a range makes for a text node, see Rust/src/dom/cssom_view.rs, for a row.
     auto can_skip_visual_context_update = [&] {
         if (!document.has_layout_box() || !Layout::RustFFI::document_host_visual_contexts_need_update(row.host))
             return false;
@@ -712,6 +719,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 node_data.role = ARIA::role_name(*role);
             else if (is_frame_element(element))
                 node_data.role = "iframe"_utf16_fly_string;
+            if (auto style = element.computed_style())
+                node_data.display = Utf16FlyString::from_utf8(style->display().to_string());
 
             // While an assistive technology consumes the tree, it's rebuilt after every change to the page, so keep each
             // element's name and description from one build to the next until a change could alter them.

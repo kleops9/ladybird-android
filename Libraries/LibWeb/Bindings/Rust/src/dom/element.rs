@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Gc, MarkedVec, Object, Trace};
+use libweb_rust::dom::cssom_view::{ElementScroll, LayoutMetric, element_scroll};
 
 use super::document::CppDocument;
 use super::document_or_shadow_root::{NodeCollection, node_collection};
@@ -30,12 +31,13 @@ use crate::bindings::dom_node::{
     DomNode, dom_exception, hook_exception, validate_and_extract_exception, wrap_wrappable,
 };
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{Interface, Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Interface, Ref, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::services::{
     web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
     web_bindings_node_document, web_bindings_relevant_settings_object_of_node_document,
 };
+use crate::bindings::world::StoredPromise;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::css::css::{
     CheckVisibilityOptions, ScrollBehavior, ScrollIntoViewContainer, ScrollIntoViewOptions, ScrollLogicalPosition,
@@ -582,98 +584,96 @@ pub(crate) fn shadow_root(this: &DomNode, _: &mut CallContext) -> WebIdlResult<O
     Ok(unsafe { dom_bindings::open_shadow_root(this.cell()) }.map(node_of))
 }
 
-/// The metrics of an element that web_dom_element_metric() reads, which C++ finds from the layout.
+/// The metrics of an element that web_dom_element_metric() reads, which C++ finds from the style.
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub(crate) enum ElementMetric {
-    ScrollTop = 0,
-    ScrollLeft = 1,
-    ScrollWidth = 2,
-    ScrollHeight = 3,
-    ClientTop = 4,
-    ClientLeft = 5,
-    ClientWidth = 6,
-    ClientHeight = 7,
-    CurrentCSSZoom = 8,
-    OffsetTop = 9,
-    OffsetLeft = 10,
-    OffsetWidth = 11,
-    OffsetHeight = 12,
+enum ElementMetric {
+    ClientTop = 0,
+    ClientLeft = 1,
+    CurrentCSSZoom = 2,
 }
 
 unsafe extern "C" {
     fn web_dom_element_metric(element: *mut c_void, metric: ElementMetric) -> f64;
-    fn web_dom_element_set_scroll_position(element: *mut c_void, is_left: bool, value: f64);
 }
 
-/// The metric of the element, which is an HTML element for the metrics of HTMLElement.
+/// The metric of the element.
 #[inline(always)]
-pub(crate) fn element_metric(this: &DomNode, metric: ElementMetric) -> f64 {
+fn element_metric(this: &DomNode, metric: ElementMetric) -> f64 {
     // SAFETY: The node is a live element, and the bindings run on the main thread.
     unsafe { web_dom_element_metric(NonNull::from(this.cell()).cast().as_ptr(), metric) }
 }
 
-/// The metric of the element, a long.
+/// The metric of the element that its boxes give, which is an HTML element for the metrics of HTMLElement.
 #[inline(always)]
-pub(crate) fn element_long_metric(this: &DomNode, metric: ElementMetric) -> WebIdlResult<i32> {
-    // NB: C++ answers an int, which a double holds exactly.
-    Ok(element_metric(this, metric) as i32)
+pub(crate) fn layout_metric(this: &DomNode, metric: LayoutMetric) -> f64 {
+    // SAFETY: The node is a live element, and the bindings run on the main thread.
+    unsafe { libweb_rust::dom::cssom_view::element_layout_metric(this.cell(), metric) }
 }
 
-fn set_scroll_position(this: &DomNode, is_left: bool, value: f64) -> WebIdlResult<()> {
+/// The metric of the element that its boxes give, a long.
+#[inline(always)]
+pub(crate) fn long_layout_metric(this: &DomNode, metric: LayoutMetric) -> WebIdlResult<i32> {
+    // NB: The metrics that are longs are integers, which a double holds exactly.
+    Ok(layout_metric(this, metric) as i32)
+}
+
+fn set_scroll_position(this: &DomNode, metric: LayoutMetric, value: f64) -> WebIdlResult<()> {
     // SAFETY: The node is a live element, and the bindings run on the main thread.
-    unsafe { web_dom_element_set_scroll_position(NonNull::from(this.cell()).cast().as_ptr(), is_left, value) };
+    unsafe { libweb_rust::dom::cssom_view::element_set_scroll_position(this.cell(), metric, value) };
     Ok(())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
 pub(crate) fn scroll_top(this: &DomNode, _: &mut CallContext) -> WebIdlResult<f64> {
-    Ok(element_metric(this, ElementMetric::ScrollTop))
+    Ok(layout_metric(this, LayoutMetric::ScrollTop))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
 pub(crate) fn set_scroll_top(this: &DomNode, _: &mut CallContext, value: f64) -> WebIdlResult<()> {
-    set_scroll_position(this, false, value)
+    set_scroll_position(this, LayoutMetric::ScrollTop, value)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
 pub(crate) fn scroll_left(this: &DomNode, _: &mut CallContext) -> WebIdlResult<f64> {
-    Ok(element_metric(this, ElementMetric::ScrollLeft))
+    Ok(layout_metric(this, LayoutMetric::ScrollLeft))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
 pub(crate) fn set_scroll_left(this: &DomNode, _: &mut CallContext, value: f64) -> WebIdlResult<()> {
-    set_scroll_position(this, true, value)
+    set_scroll_position(this, LayoutMetric::ScrollLeft, value)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth
 pub(crate) fn scroll_width(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    element_long_metric(this, ElementMetric::ScrollWidth)
+    long_layout_metric(this, LayoutMetric::ScrollWidth)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollheight
 pub(crate) fn scroll_height(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    element_long_metric(this, ElementMetric::ScrollHeight)
+    long_layout_metric(this, LayoutMetric::ScrollHeight)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clienttop
 pub(crate) fn client_top(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    element_long_metric(this, ElementMetric::ClientTop)
+    // NB: C++ answers an int, which a double holds exactly.
+    Ok(element_metric(this, ElementMetric::ClientTop) as i32)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clientleft
 pub(crate) fn client_left(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    element_long_metric(this, ElementMetric::ClientLeft)
+    // NB: C++ answers an int, which a double holds exactly.
+    Ok(element_metric(this, ElementMetric::ClientLeft) as i32)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
 pub(crate) fn client_width(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    element_long_metric(this, ElementMetric::ClientWidth)
+    long_layout_metric(this, LayoutMetric::ClientWidth)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clientheight
 pub(crate) fn client_height(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
-    element_long_metric(this, ElementMetric::ClientHeight)
+    long_layout_metric(this, LayoutMetric::ClientHeight)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
@@ -704,8 +704,6 @@ enum ElementObject {
     ClassList = 0,
     Part = 1,
     ComputedStyleMap = 2,
-    BoundingClientRect = 3,
-    ClientRects = 4,
 }
 
 /// The steps with a pointer ID that web_dom_element_pointer_capture() runs.
@@ -715,14 +713,6 @@ enum PointerCapture {
     Set = 0,
     Release = 1,
     Has = 2,
-}
-
-/// The scrolling methods of an element that web_dom_element_scroll() and web_dom_element_scroll_to_coordinates() run.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum ElementScroll {
-    Scroll = 0,
-    ScrollBy = 1,
 }
 
 unsafe extern "C" {
@@ -748,23 +738,6 @@ unsafe extern "C" {
         result: *mut *mut c_void,
     ) -> bool;
     fn web_dom_element_check_visibility(element: *mut c_void, flags: u8) -> bool;
-    fn web_dom_element_scroll(
-        element: *mut c_void,
-        kind: ElementScroll,
-        behavior: u8,
-        has_left: bool,
-        left: f64,
-        has_top: bool,
-        top: f64,
-        promise: *mut c_void,
-    );
-    fn web_dom_element_scroll_to_coordinates(
-        element: *mut c_void,
-        kind: ElementScroll,
-        x: f64,
-        y: f64,
-        promise: *mut c_void,
-    );
     fn web_dom_element_scroll_into_view(
         element: *mut c_void,
         behavior: u8,
@@ -817,13 +790,38 @@ pub(crate) fn computed_style_map(this: &DomNode, _: &mut CallContext) -> WebIdlR
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect
-pub(crate) fn get_bounding_client_rect(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Ref<DOMRect>> {
-    Ok(element_object(this, ElementObject::BoundingClientRect))
+pub(crate) fn get_bounding_client_rect(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<Ref<DOMRect>> {
+    // SAFETY: The node is a live element, and the bindings run on the main thread.
+    let rect = unsafe { libweb_rust::dom::cssom_view::element_bounding_client_rect(this.cell()) };
+    Ok(allocate(cx.vm(), |_| {
+        DOMRect::new(
+            rect.x.to_double(),
+            rect.y.to_double(),
+            rect.width.to_double(),
+            rect.height.to_double(),
+        )
+    }))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
-pub(crate) fn get_client_rects(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Ref<DOMRectList>> {
-    Ok(element_object(this, ElementObject::ClientRects))
+pub(crate) fn get_client_rects(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<Ref<DOMRectList>> {
+    // SAFETY: The node is a live element, and the bindings run on the main thread.
+    let rects = unsafe { libweb_rust::dom::cssom_view::element_client_rects(this.cell()) };
+    let vm = cx.vm();
+    // NB: Creating a rectangle can collect, so the rectangles created before it are kept in a MarkedVec until the list
+    //     holds them.
+    let created = MarkedVec::with_capacity(vm, rects.len());
+    for rect in rects {
+        created.push(allocate(vm, |_| {
+            DOMRect::new(
+                rect.x.to_double(),
+                rect.y.to_double(),
+                rect.width.to_double(),
+                rect.height.to_double(),
+            )
+        }));
+    }
+    Ok(allocate(vm, |defer_gc| DOMRectList::new(defer_gc, &created.values())))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-attachshadow
@@ -990,33 +988,40 @@ pub(crate) fn check_visibility(
 }
 
 fn scroll_with_options(this: &DomNode, kind: ElementScroll, options: &ScrollToOptions, promise: WebIdlPromise) {
-    // SAFETY: The node is a live element, and the promise is live.
-    unsafe {
-        web_dom_element_scroll(
-            this.as_ptr(),
-            kind,
-            options.parent.behavior as u8,
-            options.left.is_some(),
-            options.left.unwrap_or_default(),
-            options.top.is_some(),
-            options.top.unwrap_or_default(),
-            promise.as_ptr().cast(),
-        );
-    }
+    let options = libweb_rust::dom::cssom_view::ScrollToOptions {
+        left: options.left,
+        top: options.top,
+        behavior: options.parent.behavior as u8,
+    };
+    // SAFETY: The node is a live element, the promise is live, and the bindings run on the main thread.
+    unsafe { element_scroll(this.cell(), kind, options, promise.as_ptr().cast()) };
 }
 
 fn scroll_with_coordinates(this: &DomNode, kind: ElementScroll, x: f64, y: f64, promise: WebIdlPromise) {
-    // SAFETY: The node is a live element, and the promise is live.
-    unsafe { web_dom_element_scroll_to_coordinates(this.as_ptr(), kind, x, y, promise.as_ptr().cast()) };
+    // 2. If invoked with two arguments, follow these substeps:
+    //     1. Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
+    //     2. Let x and y be the arguments, respectively.
+    //     3. Normalize non-finite values for x and y.
+    //     4. Let the left dictionary member of options have the value x.
+    //     5. Let the top dictionary member of options have the value y.
+    // NB: scroll() and scrollBy() with options normalize the values.
+    let options = libweb_rust::dom::cssom_view::ScrollToOptions {
+        left: Some(x),
+        top: Some(y),
+        behavior: ScrollBehavior::Auto as u8,
+    };
+    // SAFETY: The node is a live element, the promise is live, and the bindings run on the main thread.
+    unsafe { element_scroll(this.cell(), kind, options, promise.as_ptr().cast()) };
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
 pub(crate) fn scroll_into_view(
     this: &DomNode,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     arg: BooleanOrScrollIntoViewOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     let (behavior, block, inline, container) = match arg {
         BooleanOrScrollIntoViewOptions::Boolean(align_to_top) => (
             ScrollBehavior::Auto,
@@ -1053,9 +1058,10 @@ pub(crate) fn scroll_into_view(
 pub(crate) fn scroll(
     this: &DomNode,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_options(this, ElementScroll::Scroll, &options, promise);
     Ok(())
 }
@@ -1064,10 +1070,11 @@ pub(crate) fn scroll(
 pub(crate) fn scroll_coordinates(
     this: &DomNode,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_coordinates(this, ElementScroll::Scroll, x, y, promise);
     Ok(())
 }
@@ -1076,9 +1083,10 @@ pub(crate) fn scroll_coordinates(
 pub(crate) fn scroll_by(
     this: &DomNode,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_options(this, ElementScroll::ScrollBy, &options, promise);
     Ok(())
 }
@@ -1087,10 +1095,11 @@ pub(crate) fn scroll_by(
 pub(crate) fn scroll_by_coordinates(
     this: &DomNode,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_coordinates(this, ElementScroll::ScrollBy, x, y, promise);
     Ok(())
 }
@@ -1129,7 +1138,7 @@ pub(crate) fn has_pointer_capture(this: &DomNode, cx: &mut CallContext, pointer_
 pub(crate) fn request_pointer_lock(
     this: &DomNode,
     cx: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: crate::pointer_lock::pointer_lock_element_extensions::PointerLockOptions,
 ) -> WebIdlResult<()> {
     crate::pointer_lock::request_pointer_lock(cx.vm(), *this, promise, options.unadjusted_movement);
@@ -1137,7 +1146,8 @@ pub(crate) fn request_pointer_lock(
 }
 
 /// https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen
-pub(crate) fn request_fullscreen(this: &DomNode, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+pub(crate) fn request_fullscreen(this: &DomNode, _: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+    let promise = promise.raw();
     // SAFETY: The node is a live element, and the promise is live.
     unsafe { web_dom_element_request_fullscreen(this.as_ptr(), promise.as_ptr().cast()) };
     Ok(())

@@ -37,11 +37,8 @@ use crate::bindings::event_target::{CppEventTarget, GetTheParent, current_high_r
 use crate::bindings::interface::{
     Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
 };
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, mark_promise_as_handled, queue_a_global_task,
-    reject_promise_with_exception, resolve_promise,
-};
-use crate::bindings::world_value::promise_for_world_of_call;
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::css::css_animation::CSSAnimation;
 use crate::css::css_keyword_value::CSSKeywordValue;
@@ -255,12 +252,12 @@ pub(crate) struct Animation {
     // https://www.w3.org/TR/web-animations-1/#current-ready-promise
     // NB: Created as script first asks for it. Until then, it is pending while the animation has a pending play or
     //     pause task, and resolved otherwise.
-    current_ready_promise: Cell<Option<WebIdlPromise>>,
+    current_ready_promise: Cell<Option<StoredPromise>>,
 
     // https://www.w3.org/TR/web-animations-1/#current-finished-promise
     // NB: Created as script first asks for it. Until then, it is resolved while the animation is finished, and pending
     //     otherwise.
-    current_finished_promise: Cell<Option<WebIdlPromise>>,
+    current_finished_promise: Cell<Option<StoredPromise>>,
 }
 
 // SAFETY: Visits the event target, the realm, the promises and the cells of the host the record names.
@@ -268,12 +265,8 @@ unsafe impl Trace for Animation {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.event_target.trace(visitor);
         visitor.visit(self.realm);
-        if let Some(promise) = self.current_ready_promise.get() {
-            visitor.visit(promise);
-        }
-        if let Some(promise) = self.current_finished_promise.get() {
-            visitor.visit(promise);
-        }
+        self.current_ready_promise.trace(visitor);
+        self.current_finished_promise.trace(visitor);
         self.record.for_each_named_cell(|cell, _| {
             // SAFETY: The record names live cells of the host, which the animation keeps alive.
             visitor.visit(unsafe { Gc::from_non_null(cell) });
@@ -351,10 +344,15 @@ impl AnyAnimation {
             Self::CSSTransition(animation) => animation.parent().event_target.set_owner(animation),
         }
     }
+}
 
-    fn value_in(self, vm: &Vm, realm: Gc<Realm>) -> Value {
-        self.to_js(&CallContext::new(vm, realm))
-            .expect("wrapping an animation does not throw")
+impl ToWorldValue for AnyAnimation {
+    fn to_world_value<'w>(self, cx: &BrandedCallContext<'w>) -> world::Value<'w> {
+        match self {
+            Self::Animation(animation) => animation.to_world_value(cx),
+            Self::CSSAnimation(animation) => animation.to_world_value(cx),
+            Self::CSSTransition(animation) => animation.to_world_value(cx),
+        }
     }
 }
 
@@ -703,7 +701,7 @@ impl Animation {
     }
 
     // https://www.w3.org/TR/web-animations-1/#current-ready-promise
-    fn current_ready_promise(&self, vm: &Vm) -> WebIdlPromise {
+    fn current_ready_promise(&self, vm: &Vm) -> StoredPromise {
         if let Some(promise) = self.current_ready_promise.get() {
             return promise;
         }
@@ -711,38 +709,38 @@ impl Animation {
         // resolved Promise with the animation itself as its value and created in the relevant Realm of the animation.
         // NB: A promise the procedures replaced, which script did not ask for yet, is pending while the animation has
         //     a pending play or pause task.
-        let promise = create_promise(vm, self.realm);
+        let promise = StoredPromise::create(vm, self.realm);
         self.current_ready_promise.set(Some(promise));
         if !self.record.pending() {
-            resolve_promise(vm, promise, self.object().value_in(vm, self.realm));
+            promise.resolve(vm, self.object());
         }
         promise
     }
 
     // https://www.w3.org/TR/web-animations-1/#current-finished-promise
-    fn current_finished_promise(&self, vm: &Vm) -> WebIdlPromise {
+    fn current_finished_promise(&self, vm: &Vm) -> StoredPromise {
         if let Some(promise) = self.current_finished_promise.get() {
             return promise;
         }
         // The current finished promise is initially a pending Promise object.
         // NB: A promise the procedures resolved, which script did not ask for yet, is resolved while the animation is
         //     finished.
-        let promise = create_promise(vm, self.realm);
+        let promise = StoredPromise::create(vm, self.realm);
         self.current_finished_promise.set(Some(promise));
         if self.record.playback().is_finished {
-            resolve_promise(vm, promise, self.object().value_in(vm, self.realm));
+            promise.resolve(vm, self.object());
         }
         promise
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-ready
-    pub(crate) fn ready(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn ready<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         update_style_if_needed(&self.record);
-        Ok(promise_for_world_of_call(cx, self.current_ready_promise(cx.vm())))
+        Ok(self.current_ready_promise(cx.vm()).load(cx))
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-finished
-    pub(crate) fn finished(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn finished<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         update_style_if_needed(&self.record);
         // NB: An animation that script observes finished ahead of the timeline's own current time settles its finished
         //     promise as it reads it, at the time it observes.
@@ -761,37 +759,36 @@ impl Animation {
                 timeline.set_style_sampling_override(previous_override);
             }
         }
-        Ok(promise_for_world_of_call(cx, self.current_finished_promise(cx.vm())))
+        Ok(self.current_finished_promise(cx.vm()).load(cx))
     }
 
     /// Settles a promise of the animation, as a procedure asked.
     fn perform_promise_effect(&self, vm: &Vm, kind: HostEffectKind) {
-        let reject = |promise: &Cell<Option<WebIdlPromise>>| {
+        let reject = |promise: &Cell<Option<StoredPromise>>| {
             // OPTIMIZATION: A promise that was never created is one nothing can observe. Rejecting it does nothing,
             //               and the new promise the record then implies is just like it, so this only matters for a
             //               created one.
             let Some(promise) = promise.take() else {
                 return;
             };
-            reject_promise_with_exception(
+            promise.reject_with_exception(
                 vm,
-                promise,
                 Exception::Dom("AbortError", Utf16String::from_ascii(b"Animation was cancelled")),
             );
-            mark_promise_as_handled(vm, promise);
+            promise.mark_as_handled(vm);
         };
-        let resolve = |promise: &Cell<Option<WebIdlPromise>>| {
+        let resolve = |promise: &Cell<Option<StoredPromise>>| {
             // NB: Resolving a promise with the animation reads its "then" property, which script can observe, so a
             //     promise that was never created is created to be resolved.
             let promise = match promise.get() {
                 Some(promise) => promise,
                 None => {
-                    let created = create_promise(vm, self.realm);
+                    let created = StoredPromise::create(vm, self.realm);
                     promise.set(Some(created));
                     created
                 }
             };
-            resolve_promise(vm, promise, self.object().value_in(vm, self.realm));
+            promise.resolve(vm, self.object());
         };
         match kind {
             // NB: The new promise is the pending one the record now implies, which script creates as it asks for it.

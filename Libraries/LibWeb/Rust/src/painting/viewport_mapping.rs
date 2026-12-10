@@ -394,6 +394,12 @@ pub(crate) struct ResolvedViewportMapping {
 }
 
 impl ResolvedViewportMapping {
+    /// The mapping of a document without a tree, which leaves geometry as it is, as a zeroed [`FfiViewportMapping`]
+    /// resolves.
+    pub(crate) fn unmapped() -> Self {
+        Self { transforms: None }
+    }
+
     pub(crate) fn mapping(&self) -> ViewportMapping<'_> {
         match &self.transforms {
             Some(transforms) => ViewportMapping::new(
@@ -433,6 +439,24 @@ fn viewport_mapping_through(
 }
 
 /// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
+/// as [`render_state_viewport_mapping`] makes it without sampling the compositor's animations, resolved for a read.
+///
+/// # Safety
+///
+/// `host` must be a live document host, on its document's thread.
+pub(crate) unsafe fn resolved_viewport_mapping(
+    host: &DocumentHost,
+    read: &crate::render_state::BegunRead,
+    device_pixels_per_css_pixel: f32,
+) -> ResolvedViewportMapping {
+    // SAFETY: Guaranteed by the caller.
+    let Some(tree) = (unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }) else {
+        return ResolvedViewportMapping { transforms: None };
+    };
+    viewport_mapping_through(host, tree, None, device_pixels_per_css_pixel).resolve()
+}
+
+/// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
 /// with the compositor's animations sampled at `visual_animation_sample_time_ns` where `samples_visual_animations` says
 /// so, where the document's boxes are scrolled to as the host has it when the mapping is used. A document without a
 /// tree leaves the mapping zeroed.
@@ -459,17 +483,6 @@ pub unsafe extern "C" fn render_state_viewport_mapping<'a>(
         samples_visual_animations.then_some(visual_animation_sample_time_ns),
         device_pixels_per_css_pixel,
     );
-}
-
-/// The matrix that takes the local space of `spatial` into the viewport, both in device pixels.
-#[unsafe(no_mangle)]
-pub extern "C" fn viewport_mapping_matrix_to_viewport(
-    mapping: FfiViewportMapping<'_>,
-    spatial: SpatialNodeIndex,
-    space: ViewportSpace,
-    out: &mut FloatMatrix4x4,
-) {
-    *out = mapping.resolve().mapping().matrix_to_viewport(spatial, space);
 }
 
 #[unsafe(no_mangle)]

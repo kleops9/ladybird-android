@@ -677,8 +677,6 @@ pub struct ElementStepHooks {
     pub dialog_step: unsafe extern "C" fn(dialog: RawNodeRef, step: DialogStep, flag: bool),
     /// See [`top_layer_step`].
     pub top_layer_step: unsafe extern "C" fn(node: RawNodeRef, step: TopLayerStep) -> bool,
-    /// See [`bounding_client_rect_contains`].
-    pub bounding_client_rect_contains: unsafe extern "C" fn(element: RawNodeRef, x: f64, y: f64) -> bool,
     /// See [`details_step`].
     pub details_step: unsafe extern "C" fn(details: RawNodeRef, step: DetailsStep, flag: bool) -> RawNullableNodeRef,
     /// See [`marquee_step`].
@@ -741,6 +739,16 @@ pub struct ElementStepHooks {
     /// See [`offset_parent_step`].
     pub offset_parent_step:
         unsafe extern "C" fn(read: *const c_void, element: RawNodeRef, step: OffsetParentStep) -> bool,
+    /// See [`prepare_geometry_read`].
+    pub prepare_geometry_read:
+        unsafe extern "C" fn(element: RawNodeRef, read: GeometryRead, facts: &mut GeometryReadFacts),
+    /// See [`scroll_step`].
+    pub scroll_step: unsafe extern "C" fn(
+        element: RawNodeRef,
+        step: ScrollStep,
+        arguments: &ScrollStepArguments,
+        promise: *mut c_void,
+    ) -> bool,
     /// See [`html_serialization_step`].
     pub html_serialization_step:
         unsafe extern "C" fn(node: RawNodeRef, step: HtmlSerializationStep, string: &mut usize) -> bool,
@@ -2501,22 +2509,6 @@ pub enum DialogStep {
 pub(crate) fn dialog_step(main_thread: &mut MainThread<'_>, dialog: NodeRef, step: DialogStep, flag: bool) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.dialog_step)(dialog, step, flag) }
-}
-
-/// Whether the rectangle that getBoundingClientRect() answers for `element` contains the point (`x`, `y`), in the
-/// coordinates of the viewport.
-/// https://drafts.csswg.org/cssom-view-1/#dom-element-getboundingclientrect
-///
-/// Allocates and updates the layout. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn bounding_client_rect_contains(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    x: f64,
-    y: f64,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.bounding_client_rect_contains)(element, x, y) }
 }
 
 /// A step that C++ takes for an option element, whose selectedness the style engine and the accessibility tree report,
@@ -4370,6 +4362,155 @@ pub(crate) fn offset_parent_step(
 ) -> bool {
     // SAFETY: The callback is called on the main thread with a live element and the read that the caller holds.
     unsafe { (hooks(main_thread).element_steps.offset_parent_step)(read, element, step) }
+}
+
+/// The read of an element's geometry that a CSSOM View algorithm makes, which says how C++ brings layout up to date for
+/// it, see [`prepare_geometry_read`].
+/// https://drafts.csswg.org/cssom-view/
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeometryRead {
+    /// Brings nothing up to date, for the facts of the document alone.
+    DocumentState,
+    /// Brings layout up to date for the element, as scrollTop reads it.
+    ScrollTop,
+    /// Brings layout up to date for the element, as scrollLeft reads it.
+    ScrollLeft,
+    /// Brings the whole layout up to date, as scrollWidth reads it.
+    ScrollWidth,
+    /// Brings the whole layout up to date, as scrollHeight reads it.
+    ScrollHeight,
+    /// Finds the box whose committed size answers clientWidth, or brings layout up to date for it.
+    ClientWidth,
+    /// Finds the box whose committed size answers clientHeight, or brings layout up to date for it.
+    ClientHeight,
+    /// Brings layout up to date for the element, as offsetTop reads it.
+    OffsetTop,
+    /// Brings layout up to date for the element, as offsetLeft reads it.
+    OffsetLeft,
+    /// Finds the box whose committed size answers offsetWidth, or brings layout up to date for it.
+    OffsetWidth,
+    /// Finds the box whose committed size answers offsetHeight, or brings layout up to date for it.
+    OffsetHeight,
+    /// Brings layout up to date for the element, as offsetParent reads it.
+    OffsetParent,
+    /// Says whether the element, the body element, is potentially scrollable, which brings the whole layout up to date.
+    IsPotentiallyScrollable,
+    /// Finds the box whose committed rect answers getClientRects() for the element, or brings layout up to date for
+    /// it, where the document has a navigable.
+    ClientRects,
+    /// Brings the whole layout up to date, as scroll() reads it.
+    ElementScroll,
+    /// Brings the whole layout up to date, as setting scrollTop reads it.
+    ElementSetScrollTop,
+    /// Brings the whole layout up to date, as setting scrollLeft reads it.
+    ElementSetScrollLeft,
+    /// Brings the whole layout up to date, as getClientRects() of a range reads it, where the document of the node, a
+    /// boundary point's node, has a navigable.
+    RangeClientRects,
+    /// Brings the layout of the element up to date, as getBBox() of an SVG graphics element reads it.
+    SVGGraphicsElementGetBBox,
+    /// Brings the layout of the element up to date, as getScreenCTM() of an SVG graphics element reads it.
+    SVGGraphicsElementGetScreenCTM,
+    /// Brings the layout of the element up to date, as getCTM() of an SVG graphics element reads it.
+    SVGGraphicsElementGetCTM,
+}
+
+/// What C++ answers for a [`GeometryRead`]: the facts of the element's document after it brought layout up to date.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeometryReadFacts {
+    /// Whether the document is the active document of its navigable.
+    pub is_active: bool,
+    /// Whether the document has the committed box of its viewport.
+    pub is_rendered: bool,
+    /// For [`GeometryRead::IsPotentiallyScrollable`], whether the element is potentially scrollable.
+    pub is_potentially_scrollable: bool,
+    /// The device pixels per CSS pixel of the document's page.
+    pub device_pixels_per_css_pixel: f64,
+    /// The viewport of the document's navigable, as raw CSS pixels: where it is scrolled to and its size, or zero
+    /// without a navigable.
+    pub viewport_x: i32,
+    pub viewport_y: i32,
+    pub viewport_width: i32,
+    pub viewport_height: i32,
+    /// The index of the slot of the box whose committed size or rect answers the read, or the invalid index where
+    /// layout was brought up to date instead.
+    pub committed_box: u32,
+    /// For [`GeometryRead::ClientRects`], the scroll offset of the viewport, as raw CSS pixels, that the committed rect
+    /// of the box is to be moved back by.
+    pub committed_rect_scroll_offset_x: i32,
+    pub committed_rect_scroll_offset_y: i32,
+    /// Whether the document has a navigable.
+    pub has_navigable: bool,
+    /// Whether the document has the box of its layout root.
+    pub has_layout_root: bool,
+}
+
+/// Has C++ bring layout up to date for `read` of the geometry of `element`, and answers the facts of its document.
+///
+/// Can allocate and run layout. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn prepare_geometry_read(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    read: GeometryRead,
+) -> GeometryReadFacts {
+    let mut facts = GeometryReadFacts::default();
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.prepare_geometry_read)(element, read, &mut facts) };
+    facts
+}
+
+/// What scrolling an element asks C++ to do or answer, see [`scroll_step`].
+/// https://drafts.csswg.org/cssom-view/#element-scrolling-members
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollStep {
+    /// Resolves the promise.
+    ResolvePromise,
+    /// Invokes scroll() on the window of the element's document with x and y as arguments, and resolves the promise,
+    /// if any, with the promise that returns.
+    ScrollWindow,
+    /// Performs a scroll of the element to the position, with the behavior, where its document has a navigable, and
+    /// resolves the promise, if any, with the promise that returns, or else resolves it.
+    ScrollElement,
+    /// Whether the element's own scroll offset is zero and, once style is up to date, its computed scroll snap
+    /// strictness is none.
+    IsUnscrolledAndDoesNotSnap,
+}
+
+/// The arguments of a [`ScrollStep`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScrollStepArguments {
+    /// For [`ScrollStep::ScrollWindow`], the arguments of scroll().
+    pub x: f64,
+    pub y: f64,
+    /// For [`ScrollStep::ScrollElement`], the position to scroll to, as raw CSS pixels.
+    pub position_x: i32,
+    pub position_y: i32,
+    /// For [`ScrollStep::ScrollElement`], the Bindings::ScrollBehavior of the scroll.
+    pub behavior: u8,
+    /// The displacement of a scrollBy() call that the scroll is, as raw CSS pixels, where it is one.
+    pub has_relative_displacement: bool,
+    pub relative_displacement_x: i32,
+    pub relative_displacement_y: i32,
+}
+
+/// Has C++ do `step` of scrolling `element`, with `promise`, a WebIDL::Promise, or null. Can allocate and run layout.
+/// Can run script where `promise` is not null: resolving it with the promise of the scroll reads the `then` of that
+/// promise. The events of a scroll fire later.
+#[inline]
+pub(crate) fn scroll_step(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    step: ScrollStep,
+    arguments: &ScrollStepArguments,
+    promise: *mut c_void,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element and a live promise or null.
+    unsafe { (hooks(main_thread).element_steps.scroll_step)(element, step, arguments, promise) }
 }
 
 /// What the HTML fragment serialization algorithm asks C++ about a node, see [`html_serialization_step`].

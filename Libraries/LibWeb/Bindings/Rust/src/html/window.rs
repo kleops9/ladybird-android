@@ -31,10 +31,11 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Interface, Ref, implementation_of, with_temporary_execution_context_and_callbacks};
-use crate::bindings::interface::{cell_from_abi, report_an_exception, wrap};
+use crate::bindings::interface::{cell_from_abi, report_an_exception};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
+use crate::bindings::world::StoredPromise;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::css::css::ScrollToOptions;
 use crate::css::css_style_properties::CSSStyleProperties;
@@ -296,7 +297,7 @@ fn posted_message_task_steps(vm: &Vm, posted_message: Gc<EmbedderCell<PostedMess
     //    the source attribute initialized to source, the data attribute initialized to messageClone, and the ports
     //    attribute initialized to newPorts.
     let mut event_init = MessageEventInit::new(vm);
-    event_init.data = message_clone;
+    event_init.data = message_clone.into();
     event_init.source = source;
     event_init.ports = new_ports;
     let event = MessageEvent::create(
@@ -769,9 +770,10 @@ fn scroll_with_coordinates(this: &DomEventTarget, kind: WindowScroll, x: f64, y:
 pub(crate) fn scroll(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_options(this, WindowScroll::Scroll, &options, promise);
     Ok(())
 }
@@ -780,10 +782,11 @@ pub(crate) fn scroll(
 pub(crate) fn scroll_coordinates(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_coordinates(this, WindowScroll::Scroll, x, y, promise);
     Ok(())
 }
@@ -792,9 +795,10 @@ pub(crate) fn scroll_coordinates(
 pub(crate) fn scroll_by(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_options(this, WindowScroll::ScrollBy, &options, promise);
     Ok(())
 }
@@ -803,10 +807,11 @@ pub(crate) fn scroll_by(
 pub(crate) fn scroll_by_coordinates(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_coordinates(this, WindowScroll::ScrollBy, x, y, promise);
     Ok(())
 }
@@ -1143,11 +1148,9 @@ pub unsafe extern "C" fn web_html_invoke_idle_request_callback(
 ) {
     let vm = Vm::of_this_thread();
     let callback = CallbackFunction::from_lent(callback);
-    let callback_realm = callback.callback_realm();
     // SAFETY: Guaranteed by the caller.
     let deadline = unsafe { cell_from_abi::<IdleDeadline>(deadline.as_ptr()) };
-    let deadline = wrap(&CallContext::new(vm, callback_realm), deadline);
-    if let Err(error) = callback.invoke(vm, None, &[Value::from_object(deadline)]) {
+    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (deadline,)) {
         report_an_exception(CppWindow::from_lent(window).realm(), error.value());
     }
 }

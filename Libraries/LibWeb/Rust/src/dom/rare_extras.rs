@@ -38,8 +38,8 @@ use crate::html::hyperlink::HyperlinkUrlField;
 use crate::html::popover::PopoverField;
 use crate::html::popover::PopoverListsField;
 use crate::html::radio_button_group::RadioButtonGroupsField;
-use crate::html::reflected_token_lists::ReflectedTokenListsField;
 use crate::stage::MainThread;
+use crate::svg::reflected_objects::ReflectedObjectsField;
 
 /// Where Node::RareData keeps its RareExtrasField, in bytes from its start, right after the registered observer list,
 /// which Node.cpp asserts.
@@ -88,8 +88,9 @@ pub(crate) struct RarerExtras {
     pub(crate) constraint_validation: ConstraintValidationState,
     /// The radio button groups of a form, document or shadow root.
     pub(crate) radio_button_groups: RadioButtonGroupsField,
-    /// The DOMTokenLists of the reflected IDL attributes of an element.
-    pub(crate) reflected_token_lists: ReflectedTokenListsField,
+    /// The DOMTokenLists of the reflected IDL attributes of an element, and the objects of the reflecting IDL
+    /// attributes of an SVG element.
+    pub(crate) reflected_objects: ReflectedObjectsField,
 }
 
 impl RareExtras {
@@ -121,7 +122,7 @@ unsafe impl Trace for RareExtrasField {
                 rarer.top_layer.trace(visitor);
                 rarer.pending_fullscreen_events.trace(visitor);
                 rarer.radio_button_groups.trace(visitor);
-                rarer.reflected_token_lists.trace(visitor);
+                rarer.reflected_objects.trace(visitor);
             }
         }
     }

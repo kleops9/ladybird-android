@@ -47,7 +47,6 @@ const SVG_LENGTHTYPE_PC: u16 = 10;
 const LENGTH_UNIT_TYPE_UNITS: [&str; 8] = ["em", "ex", "px", "cm", "mm", "in", "pt", "pc"];
 
 /// The directionality of an SVGLength, as SVG::SVGLength::Directionality has it.
-#[expect(dead_code, reason = "C++ constructs the variants")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Directionality {
@@ -87,7 +86,13 @@ impl LengthValue {
         Self { kind, unit, value }
     }
 
-    fn number(value: f64) -> Self {
+    /// The percentage `value`, as SVG::SVGLengthValue::percentage() makes it.
+    pub(crate) fn percentage(value: f64) -> Self {
+        Self::new(LengthKind::Percentage, length_unit("px"), value)
+    }
+
+    /// The number `value`, as SVG::SVGLengthValue::number() makes it.
+    pub(crate) fn number(value: f64) -> Self {
         Self::new(LengthKind::Number, 0, value)
     }
 
@@ -167,7 +172,7 @@ fn is_container_relative(unit: &str) -> bool {
     unit.starts_with("cq")
 }
 
-fn length_unit(name: &str) -> u8 {
+pub(crate) fn length_unit(name: &str) -> u8 {
     let Some((DimensionType::Length, unit)) = dimension_for_unit(name) else {
         unreachable!("{name} is a length unit");
     };

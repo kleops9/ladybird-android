@@ -13,14 +13,14 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{
     Gc, Object, PrimitiveString, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr,
-    Value, Vm, raw_native, wrappable_of,
+    Value, Vm, wrappable_of,
 };
 
 use crate::bindings::CallContext;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::interface::InterfaceCell;
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
-use crate::bindings::world_value::value_for_world_of_call;
+use crate::bindings::world_boundary::web_native;
 use crate::dom::event_handlers::{UncompiledEventHandler, compile_event_handler};
 use crate::dom::event_listener_invocation::invoke_event_handler;
 use crate::html::before_unload_event::BeforeUnloadEvent;
@@ -184,7 +184,7 @@ fn process_event_handler_for_event(
             // NB: The error is a value of the wrapper world of the script that threw it, or that created the event.
             //     The callback of another world gets it as the event's error attribute gives it to script of that
             //     world, as it must never get an object of another world.
-            let error = value_for_world_of_call(&CallContext::new(vm, callback.associated_realm()), error);
+            let error = CallContext::new(vm, callback.associated_realm()).with_brand(|cx| error.load(cx).raw());
             let error_arguments = [
                 Value::from_string(PrimitiveString::create(vm, message)),
                 Value::from_string(PrimitiveString::create(vm, filename)),
@@ -192,7 +192,7 @@ fn process_event_handler_for_event(
                 value_from_u32(colno),
                 error,
             ];
-            invoke_event_handler(vm, &callback, event, Some(&error_arguments))?
+            invoke_event_handler(vm, &callback, event, Some(error_arguments))?
         }
         None => invoke_event_handler(vm, &callback, event, None)?,
     };
@@ -250,13 +250,13 @@ fn value_from_u32(value: u32) -> Value {
 /// The function of the callback that step 4 of activating an event handler creates, in the realm.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
 pub(crate) fn create_event_handler_listener_function(vm: &Vm, realm: Gc<Realm>) -> Gc<Object> {
-    create_listener_function(vm, realm, raw_native!(event_handler_listener_steps))
+    create_listener_function(vm, realm, web_native!(event_handler_listener_steps))
 }
 
 /// The function of the callback that step 4 of activating an event handler of a wrapper world other than the main one
 /// creates, in the realm of that world.
 pub(crate) fn create_other_world_event_handler_listener_function(vm: &Vm, realm: Gc<Realm>) -> Gc<Object> {
-    create_listener_function(vm, realm, raw_native!(other_world_event_handler_listener_steps))
+    create_listener_function(vm, realm, web_native!(other_world_event_handler_listener_steps))
 }
 
 fn create_listener_function(vm: &Vm, realm: Gc<Realm>, steps: RawNativeFunctionPointer) -> Gc<Object> {

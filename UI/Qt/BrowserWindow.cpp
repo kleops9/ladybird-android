@@ -1304,7 +1304,7 @@ void BrowserWindow::show_page_card(PageCardSlot slot, QString const& title, QStr
         QTimer::singleShot(0, this, [this] { reposition_page_cards(); });
     });
     if (m_page_cards_view)
-        m_page_cards_view->add_floating_surface(*card);
+        m_page_cards_view->add_floating_surface(*card, WebContentView::FloatingSurfaceStay::UntilDismissed);
     card->show();
     // The shadow of a card follows where the card moves while it is shown, so the card only moves once it is.
     reposition_page_cards();
@@ -1327,7 +1327,7 @@ void BrowserWindow::reposition_page_cards()
             if (card && m_page_cards_view)
                 m_page_cards_view->remove_floating_surface(*card);
             if (card && view)
-                view->add_floating_surface(*card);
+                view->add_floating_surface(*card, WebContentView::FloatingSurfaceStay::UntilDismissed);
         }
         m_page_cards_view = view;
     }
@@ -1373,7 +1373,12 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     cancel_window_close_preflight();
 
     if (m_tabs_container->count() == 1 && RemoteDownloads::the().has_active_downloads() && visible_browser_window_count() <= 1) {
+        QPointer<Tab> tab_to_close = m_tabs_container->tab(index);
         if (!Application::the().confirm_stop_active_downloads(this))
+            return false;
+
+        index = tab_index(tab_to_close);
+        if (index < 0)
             return false;
     }
 

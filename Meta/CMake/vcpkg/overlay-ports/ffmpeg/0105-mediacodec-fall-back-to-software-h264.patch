@@ -1,6 +1,6 @@
 --- a/libavcodec/mediacodecdec.c
 +++ b/libavcodec/mediacodecdec.c
-@@ -451,7 +451,21 @@
+@@ -453,7 +453,21 @@
      s->ctx->delay_flush = s->delay_flush;
      s->ctx->use_ndk_codec = s->use_ndk_codec;
  
@@ -25,7 +25,7 @@
      }
 --- a/libavcodec/mediacodecdec_common.c
 +++ b/libavcodec/mediacodecdec_common.c
-@@ -777,7 +777,10 @@
+@@ -787,7 +787,10 @@
          av_log(avctx, AV_LOG_WARNING, "Unsupported or unknown profile\n");
      }
  
@@ -34,12 +34,12 @@
 +        s->codec_name = av_strdup("c2.android.avc.decoder");
 +    else
 +        s->codec_name = ff_AMediaCodecList_getCodecNameByType(mime, profile, 0, avctx);
-     if (!s->codec_name) {
-         // getCodecNameByType() can fail due to missing JVM, while NDK
-         // mediacodec can be used without JVM.
+     if (!s->codec_name && (avctx->hwaccel_flags & AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH)) {
+         profile = -1;
+         s->codec_name = ff_AMediaCodecList_getCodecNameByType(mime, profile, 0, avctx);
 --- a/libavcodec/mediacodecdec_common.h
 +++ b/libavcodec/mediacodecdec_common.h
-@@ -71,6 +71,7 @@
+@@ -76,6 +76,7 @@
      atomic_int serial;
  
      bool use_ndk_codec;

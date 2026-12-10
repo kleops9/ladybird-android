@@ -11,11 +11,13 @@ use core::ffi::c_void;
 
 use ak::Utf16String;
 use libhttp_rust::http::{is_forbidden_method, is_method, normalize_method};
-use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::conversions::{ByteString, UsvString};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::{WebIdlPromise, create_promise, reject_promise_with_exception};
+use crate::bindings::world::StoredPromise;
+use crate::bindings::world::StoredValue;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::fetch::body::{self, ConsumeBodyType};
@@ -144,7 +146,7 @@ pub(crate) struct RequestInit {
     pub(crate) signal: Option<Option<Ref<AbortSignal>>>,
     pub(crate) duplex: Option<RequestDuplex>,
     pub(crate) priority: Option<RequestPriority>,
-    pub(crate) window: Option<Value>,
+    pub(crate) window: Option<StoredValue>,
 }
 
 impl RequestInit {
@@ -720,32 +722,38 @@ impl Request {
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-arraybuffer
-    pub(crate) fn array_buffer(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn array_buffer(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+        let promise = promise.raw();
         self.consume_body(cx.vm(), promise, ConsumeBodyType::ArrayBuffer)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-blob
-    pub(crate) fn blob(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn blob(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+        let promise = promise.raw();
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Blob)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-bytes
-    pub(crate) fn bytes(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn bytes(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+        let promise = promise.raw();
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Bytes)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-formdata
-    pub(crate) fn form_data(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn form_data(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+        let promise = promise.raw();
         self.consume_body(cx.vm(), promise, ConsumeBodyType::FormData)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-json
-    pub(crate) fn json(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn json(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+        let promise = promise.raw();
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Json)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-text
-    pub(crate) fn text(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn text(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+        let promise = promise.raw();
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Text)
     }
 
@@ -776,7 +784,7 @@ pub(crate) fn fetch_steps(vm: &Vm, realm: Gc<Realm>, input: &RequestInfo, init: 
         }
     };
 
-    fetch_method::fetch(vm, realm, promise, request_object);
+    fetch_method::fetch(vm, realm, promise.into(), request_object);
     promise
 }
 

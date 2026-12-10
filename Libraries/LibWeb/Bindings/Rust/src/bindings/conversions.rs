@@ -29,6 +29,7 @@ use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap}
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::{web_bindings_window_proxy_in_world, web_bindings_wrappable_implements_interface};
+use crate::bindings::world::StoredPromise;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::window_proxy::{WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_object_if_created};
 
@@ -888,13 +889,16 @@ unsafe fn borrowed_or_copied_bytes_of_buffer(buffer: &ArrayBuffer, bytes: Range<
 }
 
 /// A promise converted from a JS value, https://webidl.spec.whatwg.org/#js-promise
+pub(crate) fn to_promise(vm: &Vm, value: Value) -> ThrowCompletionOr<WebIdlPromise> {
+    to_promise_in_realm(vm, vm.current_realm().expect("a conversion runs in a realm"), value)
+}
+
+/// The same with the %Promise% of the realm instead of that of the current realm.
 #[allow(
     clippy::unnecessary_wraps,
     reason = "the bindings convert every argument with a conversion that can throw"
 )]
-pub(crate) fn to_promise(vm: &Vm, value: Value) -> ThrowCompletionOr<WebIdlPromise> {
-    let realm = vm.current_realm().expect("a conversion runs in a realm");
-
+pub(crate) fn to_promise_in_realm(vm: &Vm, realm: Gc<Realm>, value: Value) -> ThrowCompletionOr<WebIdlPromise> {
     // INTEROP: Web IDL resolves a new promise with V. If V is already rejected, it takes two microtasks to
     //          propagate the rejection. The first calls V.then() and the second rejects the new promise.
     //          Navigation API ordering tests depend on observing the rejection without those two microtasks.
@@ -1285,10 +1289,25 @@ impl ToJs for Gc<Object> {
 }
 
 /// https://webidl.spec.whatwg.org/#js-promise
+///
+/// NB: A promise of another wrapper world than that of the call, as one that an object created in the realm of its own
+///     world, is the promise of the realm of the call that mirrors it, which leaves what script of the promise's own
+///     world observes of it alone, see crate::bindings::world::StoredPromise.
 impl ToJs for WebIdlPromise {
-    fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
-        Ok(Value::from_object(self.promise()))
+    #[inline(always)]
+    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+        let promise = self.promise();
+        if promise.shape().realm() == cx.realm() {
+            return Ok(Value::from_object(promise));
+        }
+        Ok(promise_of_another_realm_to_js(cx, self))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn promise_of_another_realm_to_js(cx: &CallContext, promise: WebIdlPromise) -> Value {
+    Value::from_object(cx.with_brand(|cx| StoredPromise::from(promise).load(cx).raw()))
 }
 
 /// https://webidl.spec.whatwg.org/#js-octet

@@ -5,7 +5,6 @@
  */
 
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
-use crate::css::ffi_support::FfiUtf16View;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge};
@@ -13,12 +12,10 @@ use crate::layout::script_entries::FfiCaretPosition;
 use crate::layout::svg_formatting_context;
 use crate::layout::used_values::FfiCssPixelPoint;
 use crate::layout::used_values::FfiCssPixelRect;
-use crate::painting::host::visual_context::FfiSvgFilterPrimitive;
 use crate::painting::paint_changes::{PaintChange, queue};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::paintable_rows::{PaintableRowsRead, with_inline_pieces};
-use crate::painting::svg_filter::SvgFilterPrimitive;
 use crate::painting::visual_animation_builder::CompositorAnimationEffectState;
 use crate::render_state::{DocumentHost, RenderWait};
 use std::ffi::c_void;
@@ -283,42 +280,6 @@ pub extern "C" fn render_state_svg_geometry(
     true
 }
 
-#[repr(C)]
-pub struct FfiOptionalAffineTransform {
-    pub has_value: bool,
-    pub transform: svg_formatting_context::FfiAffineTransform,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_viewport_transform(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-) -> FfiOptionalAffineTransform {
-    read_arena(host, node_read(), slot, |arena, slot| {
-        let transform = if arena.paintable_row_is_populated(slot) {
-            crate::painting::paintable_geometry::committed_svg_viewport_transform(arena, slot)
-        } else {
-            None
-        };
-        FfiOptionalAffineTransform {
-            has_value: transform.is_some(),
-            transform: transform.unwrap_or_default(),
-        }
-    })
-}
-
-/// The transform an SVG element's box was laid out with: its own CSS transform about its transform origin, reduced to
-/// 2D, with a <use> element's x/y translation multiplied in.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_element_transform(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-) -> svg_formatting_context::FfiAffineTransform {
-    let mut geometry = svg_formatting_context::SvgGeometry::default();
-    render_state_svg_geometry(host, slot, &mut geometry);
-    geometry.local_transform
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_paintable_transform_reference_box(
     host: &DocumentHost,
@@ -465,59 +426,6 @@ pub enum FfiRecordingLanding {
     /// The committed frame's recording renders SVG images, which the host renders for it with
     /// `render_state_render_vector_images`, and flies again.
     NeedsVectorImages,
-}
-
-/// Adds a color stop to `sink`, the paint server handed to the callback.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_arena_paint_push_color_stop(
-    sink: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    color: libgfx_rust::Color,
-    position: f32,
-) {
-    if let crate::painting::svg_paint_resources::PublishedSvgPaintServer::Gradient(gradient) = sink {
-        gradient
-            .stops
-            .push(crate::painting::svg_paint_resources::PublishedSvgGradientStop { color, position });
-    }
-}
-
-/// Makes `sink`, the paint server handed to the callback, the gradient `description` describes.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_arena_svg_paint_resources_push_gradient(
-    sink: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    description: &crate::painting::host::FfiSvgGradientDescription,
-) {
-    *sink = crate::painting::svg_paint_resources::PublishedSvgPaintServer::Gradient(
-        crate::painting::svg_paint_resources::PublishedSvgGradient {
-            description: *description,
-            stops: Vec::new(),
-        },
-    );
-}
-
-/// # Safety
-///
-/// `css_transform_entries` must point at `css_transform_count` readable `ComputedResolvedTransform` values of a live
-/// computed style.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_svg_paint_resources_push_pattern(
-    sink: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    description: &crate::painting::host::FfiSvgPatternDescription,
-    css_transform_entries: *const c_void,
-    css_transform_count: usize,
-) {
-    *sink = crate::painting::svg_paint_resources::PublishedSvgPaintServer::Pattern(
-        crate::painting::svg_paint_resources::PublishedSvgPattern {
-            description: *description,
-            css_transform: unsafe {
-                ak::slice_from_raw_parts(
-                    css_transform_entries.cast::<crate::css::computed_value_types::ComputedResolvedTransform>(),
-                    css_transform_count,
-                )
-            }
-            .to_vec(),
-        },
-    );
 }
 
 /// The glyph cells a text content element's box committed for its own characters, one per code
@@ -1417,66 +1325,6 @@ pub unsafe extern "C" fn layout_arena_paint_push_bytes(sink: *mut c_void, bytes:
     if length > 0 {
         vec.extend_from_slice(unsafe { ak::slice_from_raw_parts(bytes, length) });
     }
-}
-
-/// # Safety
-///
-/// Every pointer in `primitive` must be readable for the length that accompanies it, each UTF-16
-/// view must satisfy [`FfiUtf16View::units`], and each non-null component transfer table must
-/// hold 256 bytes.
-unsafe fn svg_filter_primitive_from_ffi(primitive: &FfiSvgFilterPrimitive) -> SvgFilterPrimitive {
-    let name = |view: FfiUtf16View| view.to_utf16().unwrap_or_default();
-    SvgFilterPrimitive {
-        values: primitive.values,
-        in1: name(primitive.in1),
-        in2: name(primitive.in2),
-        result: name(primitive.result),
-        merge_inputs: unsafe { ak::slice_from_raw_parts(primitive.merge_inputs, primitive.merge_input_count) }
-            .iter()
-            .map(|view| name(*view))
-            .collect(),
-        color_matrix_values: unsafe {
-            ak::slice_from_raw_parts(primitive.color_matrix_values, primitive.color_matrix_value_count)
-        }
-        .to_vec(),
-        component_transfer_tables: primitive.component_transfer_tables.map(|table| {
-            (!table.is_null()).then(|| {
-                let table = unsafe { ak::slice_from_raw_parts(table, 256) };
-                Box::new(<[u8; 256]>::try_from(table).expect("a component transfer table holds 256 entries"))
-            })
-        }),
-        image_frame: (!primitive.image_frame.is_null())
-            .then(|| unsafe { libgfx_rust::image_frame::ImageFrameHandle::retain(primitive.image_frame) }),
-    }
-}
-
-/// # Safety
-///
-/// `sink` must be the pointer handed to the callback, used synchronously; every pointer in
-/// `primitive` must be readable for the length that accompanies it, each UTF-16 view satisfying
-/// [`FfiUtf16View::units`], each non-null component transfer table holding 256 bytes, and
-/// `image_frame` null or pointing to a live `Gfx::DecodedImageFrame`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_paint_push_svg_filter_primitive(
-    sink: *mut c_void,
-    primitive: &FfiSvgFilterPrimitive,
-) {
-    let filter = unsafe { &mut *sink.cast::<crate::painting::svg_paint_resources::PublishedSvgFilter>() };
-    filter
-        .primitives
-        .push(unsafe { svg_filter_primitive_from_ffi(primitive) });
-}
-
-/// # Safety
-///
-/// `sink` must be the pointer handed to the callback, used synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_paint_set_svg_filter_region(
-    sink: *mut c_void,
-    region: &crate::painting::host::visual_context::FfiSvgFilterRegion,
-) {
-    let filter = unsafe { &mut *sink.cast::<crate::painting::svg_paint_resources::PublishedSvgFilter>() };
-    filter.region = *region;
 }
 
 /// Notes that the SVG paint resources the document's rows enrolled may have changed, and answers whether any row

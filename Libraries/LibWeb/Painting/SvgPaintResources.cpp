@@ -5,6 +5,7 @@
  */
 
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -56,7 +57,7 @@ FfiSvgPaintResourceResolution push_svg_filter_reference(Layout::BegunRead const&
     }
 
     auto dest_size = Gfx::enclosing_int_rect(absolute_rect(layout_node).to_type<float>()).size();
-    filter_element->push_primitives(sink, dest_size);
+    Layout::RustFFI::rust_svg_filter_push_primitives(filter_element.ptr(), sink, dest_size.width(), dest_size.height());
     return FfiSvgPaintResourceResolution::Resolved;
 }
 
@@ -75,13 +76,25 @@ FfiSvgPaintResourceResolution push_svg_paint_server_description(Layout::BegunRea
     if (auto const* gradient = as_if<SVG::SVGGradientElement>(paint_server_element.ptr())) {
         if (!has_style(*gradient))
             return FfiSvgPaintResourceResolution::NotYet;
-        gradient->push_paint_server_description(sink);
+        Layout::RustFFI::rust_svg_gradient_push_paint_server(gradient, sink);
         return FfiSvgPaintResourceResolution::Resolved;
     }
     if (auto const* pattern = as_if<SVG::SVGPatternElement>(paint_server_element.ptr())) {
         if (!has_style(*pattern))
             return FfiSvgPaintResourceResolution::NotYet;
-        pattern->push_paint_server_description(sink, layout_node);
+        auto const* content_element = Layout::RustFFI::rust_svg_pattern_content_element(pattern);
+        if (!content_element)
+            return FfiSvgPaintResourceResolution::Resolved;
+        Layout::Box const* pattern_box = nullptr;
+        layout_node.for_each_child_of_type<Layout::Box>([&](auto const& candidate) {
+            if (candidate.is_svg_pattern_box() && candidate.dom_node() == content_element) {
+                pattern_box = &candidate;
+                return IterationDecision::Break;
+            }
+            return IterationDecision::Continue;
+        });
+        if (pattern_box)
+            Layout::RustFFI::rust_svg_pattern_push_paint_server(pattern, sink, Layout::Node::slot_id(pattern_box));
         return FfiSvgPaintResourceResolution::Resolved;
     }
     return FfiSvgPaintResourceResolution::NotFound;

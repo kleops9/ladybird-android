@@ -168,7 +168,8 @@ bool FormAssociatedElement::show_validation_message()
     auto message = Utf16String::adopt_raw(DOM::RustFFI::rust_html_validation_message_to_show(&element));
     if (message.is_empty())
         return false;
-    auto rect = anchor.get_bounding_client_rect();
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&anchor, &rect);
     auto position = navigable->to_page_position(CSSPixelPoint { rect.left(), rect.bottom() });
     document.page().client().page_did_show_validation_message(navigable->local_root()->id(), position, move(message));
     return true;
@@ -786,7 +787,7 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
     // NB: Moving the cursor by a page scrolls the text control by the same page, so the cursor keeps its place in the
     //     view. Extending the selection by a page only reveals its end, as any selection change does.
     if (collapse == CollapseSelection::Yes)
-        element.set_scroll_top(element.scroll_top() + (forward ? distance : -distance));
+        DOM::RustFFI::rust_dom_element_set_scroll_position(&element, DOM::RustFFI::LayoutMetric::ScrollTop, DOM::RustFFI::rust_dom_element_layout_metric(&element, DOM::RustFFI::LayoutMetric::ScrollTop) + (forward ? distance : -distance));
 
     move_cursor_on_lines(forward ? Layout::RustFFI::FfiTextCaretMovement::NextPage : Layout::RustFFI::FfiTextCaretMovement::PreviousPage, collapse, distance);
 }

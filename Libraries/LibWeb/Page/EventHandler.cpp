@@ -4395,9 +4395,7 @@ void EventHandler::run_activation_behavior(DOM::Node const& node, unsigned butto
 
 static bool range_contains_viewport_position(DOM::Range& range, CSSPixelPoint viewport_position)
 {
-    return any_of(range.client_rects(), [&](auto const& rect) {
-        return rect.contains(viewport_position.to_type<double>());
-    });
+    return DOM::RustFFI::rust_dom_range_client_rects_contain_point(&range, viewport_position.x().to_double(), viewport_position.y().to_double());
 }
 
 static bool node_or_ancestor_listens_for_contextmenu(DOM::Node const& node)
@@ -4662,7 +4660,9 @@ void EventHandler::show_keyboard_context_menu(DOM::Document& document, unsigned 
 
         CSSPixelRect viewport_rect { position, viewport_size };
 
-        if (auto visible_element_rect = element->get_bounding_client_rect().intersected(viewport_rect); !visible_element_rect.is_empty())
+        CSSPixelRect element_rect;
+        DOM::RustFFI::rust_dom_element_bounding_client_rect(element, &element_rect);
+        if (auto visible_element_rect = element_rect.intersected(viewport_rect); !visible_element_rect.is_empty())
             position = visible_element_rect.bottom_left();
     }
 

@@ -22,7 +22,10 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
+use crate::bindings::realm_data::is_of_another_world;
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
+use crate::bindings::world::{StoredValue, value_for_world_of_realm};
+use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
 
@@ -179,10 +182,51 @@ pub(crate) fn promise_realm(promise: WebIdlPromise) -> Gc<Realm> {
     promise.promise().shape().realm()
 }
 
+/// The value that settles the promise, as script of the world of the promise's realm sees it: the value itself if it is
+/// no object or an object of that world, and else the promise of the realm that mirrors it if it is a promise, or what
+/// value_for_world_of_call() gives for any other object.
+///
+/// NB: Steps that pass on what one promise settled with to another, as the reason of a handler that script gave
+///     NavigateEvent.intercept() to the promises of the navigation, can take a value of another world to a promise.
+#[inline(always)]
+fn value_for_world_of_promise(vm: &Vm, promise: WebIdlPromise, value: Value) -> Value {
+    if !value.is_object() {
+        return value;
+    }
+    let realm = promise_realm(promise);
+    let value_realm = value.as_object().shape().realm();
+    if value_realm == realm || !is_of_another_world(vm, realm, value_realm) {
+        return value;
+    }
+    value_of_another_world_for_promise(vm, realm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn value_of_another_world_for_promise(vm: &Vm, realm: Gc<Realm>, value: Value) -> Value {
+    // NB: Cloning the value runs the getters of its objects, so it runs with an execution context of the realm.
+    with_temporary_execution_context_and_callbacks(realm, || {
+        // NB: A promise that settles another is script's own, which its world may still handle or report as
+        //     unhandled, so the mirror leaves what that world observes of it alone, as for a stored promise.
+        CallContext::new(vm, realm).with_brand(|cx| StoredValue::from(value).load_mirroring_a_promise(cx).raw())
+    })
+}
+
 /// Resolves the promise with the value, https://webidl.spec.whatwg.org/#resolve
+#[track_caller]
 pub(crate) fn resolve_promise(vm: &Vm, promise: WebIdlPromise, value: Value) {
     // 1. If x is not given, then let it be the undefined value.
     // 2. Let value be the result of converting x to an ECMAScript value.
+    let value = value_for_world_of_promise(vm, promise, value);
+
+    verify_value_is_of_world_of_realm(
+        vm,
+        promise_realm(promise),
+        value,
+        "the value of a promise",
+        &String::new,
+    );
+
     // 3. Perform ! Call(p.[[Resolve]], undefined, « value »).
     // AD-HOC: We perform SafePromiseResolve instead, which never runs script.
     //         See https://github.com/whatwg/webidl/pull/1645
@@ -190,7 +234,18 @@ pub(crate) fn resolve_promise(vm: &Vm, promise: WebIdlPromise, value: Value) {
 }
 
 /// Rejects the promise with the reason, https://webidl.spec.whatwg.org/#reject
+#[track_caller]
 pub(crate) fn reject_promise(vm: &Vm, promise: WebIdlPromise, reason: Value) {
+    let reason = value_for_world_of_promise(vm, promise, reason);
+
+    verify_value_is_of_world_of_realm(
+        vm,
+        promise_realm(promise),
+        reason,
+        "the reason of a promise",
+        &String::new,
+    );
+
     // 1. Perform ! Call(p.[[Reject]], undefined, « r »).
     call(
         vm,
@@ -571,7 +626,9 @@ fn wait_for_all_with_steps(
         state.rejected.set(true);
 
         // 3. Perform failureSteps given arg.
-        state.failure_steps(vm, vm.argument(0));
+        // NB: A promise waited for can be of another world than the realm, whose script gets the reason as its own
+        //     world sees it.
+        state.failure_steps(vm, value_for_world_of_realm(vm, state.realm, vm.argument(0)));
         Ok(Value::UNDEFINED)
     };
 
@@ -599,9 +656,11 @@ fn wait_for_all_with_steps(
             let (state, promise_index) = *captures;
 
             // 1. Set result[promiseIndex] to arg.
+            // NB: As the reason of failureSteps, the value is as script of the world of the realm sees it.
             if let WaitForAllSteps::SettlePromise { result, .. } = &state.steps {
+                let value = value_for_world_of_realm(vm, state.realm, vm.argument(0));
                 result
-                    .create_data_property(vm, &PropertyKey::from(promise_index), vm.argument(0), None, None)
+                    .create_data_property(vm, &PropertyKey::from(promise_index), value, None, None)
                     .must();
             }
 

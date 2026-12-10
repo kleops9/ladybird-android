@@ -140,6 +140,12 @@ macro_rules! ffi_entry {
 }
 
 ffi_entry!(crate::layout::ArenaMainThreadFfiEntry);
+ffi_entry!(crate::svg::filter::MainThreadFfiEntry);
+ffi_entry!(crate::svg::geometry::MainThreadFfiEntry);
+ffi_entry!(crate::dom::svg_graphics_element::MainThreadFfiEntry);
+ffi_entry!(crate::svg::paint_servers::MainThreadFfiEntry);
+ffi_entry!(crate::svg::resources::MainThreadFfiEntry);
+ffi_entry!(crate::svg::view_box::MainThreadFfiEntry);
 ffi_entry!(crate::layout::UpdateMainThreadFfiEntry);
 ffi_entry!(crate::painting::ffi::MainThreadFfiEntry);
 ffi_entry!(crate::painting::display_list::dump::MainThreadFfiEntry);
@@ -217,7 +223,8 @@ ffi_entry!(crate::html::aria_role::MainThreadFfiEntry);
 ffi_entry!(crate::html::directionality::MainThreadFfiEntry);
 ffi_entry!(crate::html::autocomplete::MainThreadFfiEntry);
 ffi_entry!(crate::html::image::MainThreadFfiEntry);
-ffi_entry!(crate::html::offset_parent::MainThreadFfiEntry);
+ffi_entry!(crate::dom::cssom_view::MainThreadFfiEntry);
+ffi_entry!(crate::dom::observer_geometry::MainThreadFfiEntry);
 ffi_entry!(crate::html::label::MainThreadFfiEntry);
 ffi_entry!(crate::html::option::MainThreadFfiEntry);
 ffi_entry!(crate::html::options_collection::MainThreadFfiEntry);

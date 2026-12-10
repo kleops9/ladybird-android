@@ -150,6 +150,7 @@ public:
 
 private:
     void present();
+    void copy_frame_into_window();
     // Gives the backing store back to the Compositor to paint into, once the system's compositor no longer reads it.
     void release_backing_store_once_not_shown(u64 page_id, i32 bitmap_id);
     void did_stop_showing(SurfaceControlPresenter::BufferID);
@@ -167,6 +168,8 @@ private:
 
     ANativeWindow* m_window { nullptr };
     SurfacePresenter m_presenter;
+    // The size of the frame last copied into the window, which its own buffer has.
+    Gfx::IntSize m_window_buffer_size;
     Gfx::IntSize m_viewport_size;
     double m_device_pixel_ratio { 1.0 };
     bool m_presentation_paused { false };

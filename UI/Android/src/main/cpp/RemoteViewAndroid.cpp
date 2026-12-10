@@ -401,6 +401,7 @@ void RemoteViewAndroid::set_surface(ANativeWindow* window)
     if (m_window)
         ANativeWindow_release(m_window);
     m_window = window;
+    m_window_buffer_size = {};
     present();
 }
 
@@ -657,14 +658,25 @@ void RemoteViewAndroid::present()
             IPC::File acquire_fence;
             if (auto index = m_acquire_fences.find_first_index_if([&](auto const& entry) { return entry.buffer == buffer; }); index.has_value())
                 acquire_fence = m_acquire_fences.take(*index).fence;
+            // NB: The system's compositor scales a window whose own buffer is of another size than the window to fit it,
+            //     and the layer of the frame on top with it, as when the window shrinks to picture-in-picture. So the
+            //     window gets a buffer of its new size, under the frame.
+            if (m_window_buffer_size != m_viewport_size)
+                copy_frame_into_window();
             m_surface_control_presenter.show(buffer, hardware_buffer->buffer(), visible_size, move(acquire_fence));
             return;
         }
     }
     m_surface_control_presenter.hide();
+    copy_frame_into_window();
+}
+
+void RemoteViewAndroid::copy_frame_into_window()
+{
     auto* pixels = m_presenter.begin_frame(m_viewport_size);
     copy_frame_to_rgba(reinterpret_cast<u8*>(pixels), m_viewport_size.width() * sizeof(u32), m_viewport_size.width(), m_viewport_size.height());
     m_presenter.submit_frame();
+    m_window_buffer_size = m_viewport_size;
 }
 
 // Hub -> Kotlin

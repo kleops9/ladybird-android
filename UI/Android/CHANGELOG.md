@@ -7,6 +7,8 @@ made.
 
 ## Unreleased
 
+## 0.3.1 (2026-12-10)
+
 ### Changed
 - The Ladybird engine as of 10 December 2026, which plays video with FFmpeg 9.1.
 

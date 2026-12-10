@@ -81,7 +81,6 @@ public:
 
     Utf16FlyString type() const;
     TypeAttributeState type_state() const { return static_cast<TypeAttributeState>(class_state()); }
-    void set_type(Utf16View);
 
     Utf16String default_value() const { return get_attribute_value(HTML::AttributeNames::value); }
     void set_default_value(Utf16View value) { set_attribute_value(HTML::AttributeNames::value, value); }
@@ -108,13 +107,12 @@ public:
     void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { create_shadow_tree_if_needed(); }
 
     Utf16String placeholder() const;
-    Optional<Utf16String> placeholder_value() const;
+    bool shows_placeholder() const;
 
     bool checked() const { return has_text_control_flag(DOM::RustFFI::INPUT_CHECKED); }
     void set_checked(bool);
 
     bool indeterminate() const;
-    void set_indeterminate(bool);
 
     bool can_have_text_editing_cursor() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR); }
 
@@ -172,10 +170,8 @@ public:
     Optional<u32> number_input_size_in_characters() const;
 
     WebIDL::UnsignedLong height() const;
-    void set_height(WebIDL::UnsignedLong value);
 
     WebIDL::UnsignedLong width() const;
-    void set_width(WebIDL::UnsignedLong value);
 
     struct SelectedCoordinate {
         int x { 0 };

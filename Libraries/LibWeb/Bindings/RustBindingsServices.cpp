@@ -72,7 +72,6 @@ extern "C" {
 
 void* web_bindings_wrapper_world(HostDefined*, bool* is_main_world);
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
-void web_bindings_run_in_parallel(HTML::EnvironmentSettingsObject*, void* cell, void (*steps)(void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
 u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
@@ -220,19 +219,19 @@ bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentS
 HTML::CustomElementReactionsStack* web_bindings_push_element_queue()
 {
     auto& reactions_stack = main_thread_similar_origin_window_agent().custom_element_reactions_stack;
-    reactions_stack.element_queue_stack.append({});
+    reactions_stack.push_element_queue();
     return &reactions_stack;
 }
 
 void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack* reactions_stack)
 {
-    auto& element_queue_stack = reactions_stack->element_queue_stack;
     // OPTIMIZATION: Invoking the custom element reactions in an empty queue does nothing.
-    if (element_queue_stack.last().is_empty()) {
-        element_queue_stack.take_last();
+    if (reactions_stack->current_element_queue_is_empty()) {
+        reactions_stack->element_queue_starts.take_last();
         return;
     }
-    auto queue = element_queue_stack.take_last();
+    HTML::CustomElementReactionsStack::ElementQueue queue;
+    reactions_stack->pop_element_queue(queue);
     HTML::invoke_custom_element_reactions(queue);
 }
 
@@ -601,15 +600,6 @@ bool web_bindings_extract_an_origin(Wrappable* wrappable, void* ctx, void (*on_o
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*))
 {
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
-        steps(cell.ptr());
-    }));
-}
-
-void web_bindings_run_in_parallel(HTML::EnvironmentSettingsObject* settings_object, void* cell, void (*steps)(void*))
-{
-    // NB: The function's captures, which the collector traces, keep the cell alive until the steps run.
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *settings_object }, GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& settings_object, auto& cell, auto& steps) {
-        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         steps(cell.ptr());
     }));
 }

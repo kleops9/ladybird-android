@@ -28,15 +28,40 @@ process currently share its `SimilarOriginWindowAgent`, so they also share this
 cell; proper agent-cluster separation is future work (including the same-process
 COOP/`noopener` popup case noted in `PageClient.cpp`).
 
-Non-main worlds are realm-local: a non-main world has one realm. The current
-concrete types are `Internal` and `Extension`; each has its own wrapper cache
-and must not share main-world slots.
+A world other than the main one (the current concrete types are `Internal` and
+`Extension`) has its own wrapper cache and must not share main-world slots. It
+spans Windows as the main world does, as the isolated world of a content script
+does in other browsers: each Window has one realm per such world, which the
+bindings create the first time script of the world needs it, as when the world
+reaches a same-origin child window or wraps an object whose relevant global is
+that Window (`Libraries/LibWeb/Bindings/Rust/src/bindings/world_realms.rs`).
+Creating it runs no script. Its global object is the wrapper of the Window in
+the world, its global this value is the world's WindowProxy for the browsing
+context, and the principal realm of the Window keeps it alive. A new Window
+after a navigation gets new realms on demand; those of the old Window die with
+it, or come back with it from the back/forward cache.
+
+The agent keeps the worlds other than the main one by name
+(`Agent::extension_world()`), so that each Window of the agent, in any frame of
+any page, names the same world by the same name, as script of one extension in
+every frame must share its world. The test hook `internals.evaluateInWorld()`
+names its world this way.
+
+An object is wrapped in the realm that its relevant global object has in the
+world, so that it has one wrapper per world whichever realm of the world asks
+first. The realms of one world are one world: objects pass between them as
+between same-origin frames in the main world, and the same-origin checks between
+Windows apply to them as in the main world. Creating the realm of a world for a
+Window hands that world no object of the main world, and the main world never
+sees the realm of another world: the global object, the expandos and the
+prototypes of a Window are those of a (Window, world) pair.
 
 The Rust bindings own the storage of wrappers
 (`Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs`). The wrapper of an
 implementation object in the main world is in an inline weak slot of its
 `Wrappable`, which Rust reads and writes in place. The wrappers of a non-main
-world are in a weak map in the Rust data of the world's realm. A main-world
+world are in a weak map in the Rust data of the world, which the `WrapperWorld`
+cell and each realm of the world keep alive. A main-world
 wrapper cache hit from a different main-world cell is treated as an invariant
 violation; cross-agent object graphs are not directly shared.
 
@@ -52,9 +77,11 @@ The detailed policy, including exception wrapping and current opt-out
 categories, lives in
 [REALM_POLICY.md](../Meta/Generators/libweb_bindings/REALM_POLICY.md).
 
-`WindowProxy` has one special receiver rule: for main-world proxies,
-`Bindings::this_value_realm()` resolves to the active `[[Window]]` realm; for
-non-main-world proxies, it stays in the proxy's own realm.
+A `WindowProxy` object follows its `[[Window]]` into the realm that Window has
+in the proxy's world, so the realm of a call on the proxy is that of its active
+Window in every world. A main-world proxy whose `[[Window]]` is of another
+process is in the empty realm; one of another world stays in the realm of the
+Window it followed last.
 
 ## Realms for DOM developers
 
@@ -114,8 +141,8 @@ Ordinary wrapper/implementation edges are:
 - implementation to cached wrapper: weak, through the inline main-world slot
   and the map of a non-main world;
 - implementation to preserved wrapper: strong, visited by `Wrappable` in the
-  main world, and an ephemeron of the implementation in the Rust data of the
-  realm of any other world.
+  main world, and an ephemeron of the implementation in the Rust data of any
+  other world.
 
 LibGC finalization clears wrapper cache entries before weak pointers are
 observed as live again. Code that depends on weak wrapper caches relies on that
@@ -154,10 +181,15 @@ The generated bindings declare the members of an interface that take or return
 is `fn detail<'w>(&self, cx: &mut BrandedCallContext<'w>) ->
 WebIdlResult<world::Value<'w>>`. Returning the stored value without `load()`
 does not compile, and neither does returning a value that another call gave.
-Dictionaries hold their `any` and `object` members as `StoredValue`. Only the
-generated bindings brand the arguments of a call, through
-`BrandedCallContext::argument_unchecked()`. `raw()` leaves the brand, for code
-that does not take branded values yet.
+Dictionaries hold their `any` and `object` members as `StoredValue`, and a
+sequence of `any` or `object`, as a transfer list or variadic arguments, is a
+`MarkedVec` of `StoredValue`. A promise argument is a `StoredPromise`, as the
+implementation keeps it, as are the values of a record of promises, and the
+object of a union such as `(object or DOMString)` is a `StoredValue`. Only the generated bindings brand the arguments of a
+call, through
+`BrandedCallContext::argument_unchecked()`, and those of the type `object` as an
+`Object<'w>`, through `object_argument_unchecked()`. `raw()` leaves the brand,
+for code that does not take branded values yet.
 
 A `StoredPromise` also settles and reacts without leaving the brand.
 `StoredPromise::create()` makes one in a realm, and `resolve()` and `reject()`
@@ -220,10 +252,8 @@ off the second list settle and react to promises only through `StoredPromise`:
 the lint rejects the raw promise functions there.
 
 Some member shapes need support in the generator first. The generator then
-stops before any Rust error, with a message such as `Permissions.query() takes
-a value of the type object, which the Rust bindings do not brand yet` or `...
-has the type sequence<any>, which holds script values of a wrapper world that
-the Rust bindings do not brand yet`.
+stops before any Rust error, with a message that names the member and its type
+and ends in `which the Rust bindings do not brand yet`.
 
 `load()` may run script, as a structured clone runs getters. Hold no borrow of
 a cell across it. Keep a stored value of its own in a `Cell`, whose `get()`
@@ -282,7 +312,15 @@ different wrapper object.
   the caller's preferred realm. If its unpreserved wrapper dies, a replacement
   wrapper may therefore be allocated in a different realm in the same world.
   Wrapper-world identity remains unchanged; implementations with an override
-  derive stable placement from their owning global implementation.
+  derive stable placement from their owning global implementation. The same
+  holds in a world other than the main one.
+- A `WindowProxy` of a world other than the main one whose `[[Window]]` moved
+  to another process stays in the realm of the Window it followed last, which it
+  keeps alive while script of the world holds the proxy. The main world has the
+  empty realm for this; another world has no realm that holds nothing.
+- The clones of stored values and the mirrors of stored promises that script of
+  another world reads are per realm, not per world. A getter reads them in the
+  realm of its receiver, which is the same for one object in one world.
 - Cross-origin descriptor cache keys use raw environment-settings-object
   addresses. This is accepted because the key is only used inside a descriptor
   map owned by one live wrapper, and entries are not reused after the wrapper

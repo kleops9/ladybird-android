@@ -2575,7 +2575,7 @@ impl ForwardedStep {
                 "    virtual void children_changed(ChildrenChangedMetadata const& metadata) override\n    \
                  {\n        \
                  Base::children_changed(metadata);\n        \
-                 DOM::RustFFI::rust_dom_run_class_children_changed_steps(this, metadata.type == ChildrenChangedMetadata::Type::Removal ? metadata.node.ptr() : nullptr);\n    \
+                 DOM::RustFFI::rust_dom_run_class_children_changed_steps(this, static_cast<DOM::RustFFI::ChildrenChangeKind>(metadata.type), metadata.type == ChildrenChangedMetadata::Type::Removal ? metadata.node.ptr() : nullptr);\n    \
                  }\n"
             }
             Self::Adopting => {
@@ -3134,6 +3134,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("ShadowRootMember", "GC::Member<Web::DOM::ShadowRoot>"),
         ("EventTargetMember", "GC::Member<Web::DOM::EventTarget>"),
         ("WindowMember", "GC::Member<Web::HTML::Window>"),
+        ("SelectionMember", "GC::Member<Web::Selection::Selection>"),
         ("EventCell", "Web::DOM::Event"),
         ("EventRef", "GC::Ref<Web::DOM::Event>"),
         ("EventTargetCell", "Web::DOM::EventTarget"),
@@ -3264,6 +3265,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/close_watcher.rs"),
             manifest_dir.join("src/html/constraint_validation.rs"),
             manifest_dir.join("src/html/html_element.rs"),
+            manifest_dir.join("src/html/drag_and_drop.rs"),
+            manifest_dir.join("src/html/press_targets.rs"),
             manifest_dir.join("src/html/autocomplete.rs"),
             manifest_dir.join("src/html/available_images.rs"),
             manifest_dir.join("src/html/bitmap_image.rs"),
@@ -3295,6 +3298,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/link.rs"),
             manifest_dir.join("src/html/radio_button_group.rs"),
             manifest_dir.join("src/html/select.rs"),
+            manifest_dir.join("src/html/select_rendering.rs"),
             manifest_dir.join("src/html/selected_content.rs"),
             manifest_dir.join("src/html/source_set.rs"),
             manifest_dir.join("src/html/summary.rs"),
@@ -3304,7 +3308,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/title.rs"),
             manifest_dir.join("src/mathml/mod.rs"),
             manifest_dir.join("src/selection/caret_navigation.rs"),
+            manifest_dir.join("src/selection/modifier.rs"),
             manifest_dir.join("src/editing/algorithms.rs"),
+            manifest_dir.join("src/editing/command_table.rs"),
+            manifest_dir.join("src/editing/commands.rs"),
+            manifest_dir.join("src/editing/deletion.rs"),
+            manifest_dir.join("src/editing/exec_command.rs"),
+            manifest_dir.join("src/editing/formatting.rs"),
+            manifest_dir.join("src/editing/history.rs"),
+            manifest_dir.join("src/editing/clipboard.rs"),
+            manifest_dir.join("src/editing/document_editing.rs"),
+            manifest_dir.join("src/editing/spelling.rs"),
+            manifest_dir.join("src/editing/writing_suggestions.rs"),
         ],
         &out_dir,
         Path::new("DOM/RustFFI.h"),
@@ -3862,8 +3877,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "FfiNodeIdentity".to_string(),
         "FfiPseudoElement".to_string(),
         "FfiRenderedTextView".to_string(),
-        "FfiRenderedTextOffset".to_string(),
-        "FfiRenderedTextWithOffsetsView".to_string(),
         "FfiStylePayloads".to_string(),
         "FfiUtf16View".to_string(),
         // Lent and handed back through the layout header, which builds on this one.

@@ -172,6 +172,12 @@ bool HTMLElement::is_focusable() const
             && meets_focusable_area_rendering_requirements();
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-select-element
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+    if (is<HTMLSelectElement>(*this))
+        return enabled() && meets_focusable_area_rendering_requirements();
+
     // NB: Whether dialog elements are generally focusable is up to the user agent, see the dialog focusing steps. They
     //     are focusable areas wherever they meet the rendering requirements.
     if (is<HTMLDialogElement>(*this))
@@ -972,6 +978,9 @@ void HTMLElement::did_receive_focus()
         return;
     }
 
+    if (auto* select = as_if<HTMLSelectElement>(*this))
+        forget_select_type_ahead(*select);
+
     if (!first_is_one_of(content_editable_state(), ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
@@ -1099,19 +1108,9 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     }
 }
 
-bool HTMLElement::draggable() const
-{
-    return DOM::RustFFI::rust_html_draggable(this);
-}
-
 bool HTMLElement::spellcheck() const
 {
     return DOM::RustFFI::rust_html_spellcheck(this);
-}
-
-bool HTMLElement::writing_suggestions_are_false() const
-{
-    return DOM::RustFFI::rust_html_writing_suggestions_are_false(this);
 }
 
 HTMLElement::AutocorrectionState HTMLElement::used_autocorrection_state() const
@@ -1156,6 +1155,19 @@ static GC::Ref<CSS::CSSStyleProperties> slider_track_style_without_native_appear
 
 void HTMLElement::computed_properties_changed()
 {
+    // NB: libweb_rust keeps the shadow tree of a select element, whose chevron icon is hidden where its appearance is
+    //     none, see Rust/src/html/select_rendering.rs.
+    if (auto* select = as_if<HTMLSelectElement>(*this)) {
+        if (!select_core(*select).chevron_icon_element)
+            return;
+        auto style = computed_style();
+        VERIFY(style);
+        bool hide_chevron_icon = style->appearance() == CSS::Appearance::None;
+        if (hide_chevron_icon != static_cast<bool>(select_core(*select).flags & DOM::RustFFI::SELECT_CHEVRON_ICON_HIDDEN))
+            DOM::RustFFI::rust_html_select_appearance_changed(this, hide_chevron_icon);
+        return;
+    }
+
     // NB: libweb_rust keeps the shadow trees of progress and meter elements, see Rust/src/html/gauges.rs.
     if (!is<HTMLMeterElement>(*this) && !is<HTMLProgressElement>(*this))
         return;

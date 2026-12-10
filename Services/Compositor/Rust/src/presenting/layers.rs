@@ -26,7 +26,7 @@ use super::tiles::{
 use super::window_server::{WhyMediaIsReplayed, WindowServerLayers};
 use super::{
     ContextPresenting, FrameToPaint, NestedContexts, PresentingEnvironment, apply_raster_to_frame,
-    apply_raster_transform, composite_inside_effects_of_frame, inflated, replay_into, replay_with_scroll_offsets,
+    composite_inside_effects_of_frame, inflated, rect_of_size, replay_into, replay_with_scroll_offsets,
 };
 use crate::layer_plan::LayerPlan;
 use crate::raster_host::{LiveContent, RasterHost, SurfaceSampling};
@@ -39,10 +39,10 @@ use libcompositing_rust::display_list::effect_geometry::{
     backdrop_filter_read_reach, composited_filter_read_reach_in_device_pixels, spreading_filter_of,
 };
 use libcompositing_rust::display_list::layers::{
-    CompositeChild, CompositingIdentity, GroupIndex, Layer, LayerContent, LayerIdentity, LayerIndex, LayerPresentation,
-    LayerStack, LayeringObstacles, NodeNamesFromIndices, RasterSpaceIndex, SpaceToFrame, VisualContextNodeNamer,
-    WhatWindowServerShowsOfFrame, WhyFrameHoldsLayer, WhyListIsOneLayer, WindowServerCompositing,
-    WindowServerPlacementsOfEffects, WindowServerPlacementsOfMedia,
+    CompositeChild, CompositeClipPath, CompositingIdentity, GroupIndex, Layer, LayerContent, LayerIdentity, LayerIndex,
+    LayerPresentation, LayerStack, LayeringObstacles, NodeNamesFromIndices, RasterSpaceIndex, SpaceToFrame,
+    VisualContextNodeNamer, WhatWindowServerShowsOfFrame, WhyFrameHoldsLayer, WhyListIsOneLayer,
+    WindowServerCompositing, WindowServerPlacementsOfEffects, WindowServerPlacementsOfMedia,
 };
 use libcompositing_rust::display_list::placement::{
     RasterSpaceGeometry, RasterSpaceGeometrySnapshot, RasterSpaces, WhatEverySpaceOfTreeShares, raster_scroll_offsets,
@@ -140,7 +140,7 @@ impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
 }
 
 /// Where a frame composites a layer: offset by the scroll offsets of its space's anchors, within its composite clip
-/// and the rounded composite clips inside it, and how the layer reaches the screen.
+/// and the rounded composite clips and paths of composite clips inside it, and how the layer reaches the screen.
 #[derive(Clone, Debug)]
 pub struct LayerCompositingInFrame {
     /// Where the layer is in the stack the frame draws with.
@@ -149,6 +149,7 @@ pub struct LayerCompositingInFrame {
     pub(super) space_to_frame: SpaceToFrame,
     pub(super) composite_clip: Option<IntRect>,
     pub(super) rounded_composite_clips: Vec<(IntRect, CornerRadii)>,
+    pub(super) paths_of_composite_clips: Vec<CompositeClipPath>,
     /// An effect group it names is one of the stack the frame draws with.
     pub(super) presentation: LayerPresentation,
 }
@@ -163,12 +164,14 @@ impl PartialEq for LayerCompositingInFrame {
             space_to_frame,
             composite_clip,
             rounded_composite_clips,
+            paths_of_composite_clips,
             presentation,
         } = self;
         *identity == other.identity
             && *space_to_frame == other.space_to_frame
             && *composite_clip == other.composite_clip
             && *rounded_composite_clips == other.rounded_composite_clips
+            && *paths_of_composite_clips == other.paths_of_composite_clips
             && presentation.is_held_by_frame() == other.presentation.is_held_by_frame()
     }
 }
@@ -319,15 +322,14 @@ impl VisualContextNodeNamer for NodeNamesFromIndicesNotingNodes {
 /// The stack that frames draw with, and what they keep of it from one frame to the next while they draw with the same
 /// plan, whose trees hold the same nodes and differ only in their values.
 struct StackOfFrames {
-    /// The compositor's plan, or none for one layer that replays the whole list, for a frame that is not drawn as a
-    /// plan was made for. One plan stands for one list, one tree without the samples of the compositor's animations,
-    /// one viewport, and the scroll offsets the plan reads.
+    /// The compositor's plan, or none for one layer that replays the whole list, for frames of a plan that shows more
+    /// tiles than a frame may. One plan stands for one list, one tree without the samples of the compositor's
+    /// animations, one viewport, and the scroll offsets the plan reads.
     layer_plan: Option<LayerPlan>,
     /// The stack of the plan, or of one layer, at the raster scale of the frames.
     stack: Arc<LayerStack>,
     // Keeps the address of the list the frames draw from being taken by another list.
     display_list: Weak<DisplayList>,
-    viewport_to_raster_transform: FloatMatrix4x4,
     raster_spaces: Option<RasterSpaces>,
     geometry_by_space: Vec<Option<CachedRasterSpaceGeometry>>,
     /// With the copy of the tree without the samples of the compositor's animations it was worked out of, as it reads
@@ -344,24 +346,21 @@ struct StackOfFrames {
 
 impl StackOfFrames {
     /// Keeps the geometries of the spaces of the stack the latest frame drew with where the spaces are at the same
-    /// anchors under the same raster transform, as the geometry of a space does not depend on the viewport. Every layer
-    /// starts with no tile keys.
+    /// anchors, as the geometry of a space does not depend on the viewport. Every layer starts with no tile keys.
     fn new(
         layer_plan: Option<LayerPlan>,
         stack: Arc<LayerStack>,
         display_list: &Rc<DisplayList>,
-        viewport_to_raster_transform: FloatMatrix4x4,
         latest: Option<&StackOfFrames>,
     ) -> Self {
         let geometry_by_space = match latest {
             Some(latest)
-                if latest.viewport_to_raster_transform == viewport_to_raster_transform
-                    && latest
-                        .stack
-                        .spaces
-                        .iter()
-                        .map(|space| space.anchor)
-                        .eq(stack.spaces.iter().map(|space| space.anchor)) =>
+                if latest
+                    .stack
+                    .spaces
+                    .iter()
+                    .map(|space| space.anchor)
+                    .eq(stack.spaces.iter().map(|space| space.anchor)) =>
             {
                 latest.geometry_by_space.clone()
             }
@@ -374,7 +373,6 @@ impl StackOfFrames {
             tile_keys: (0..layer_count).map(|_| None).collect(),
             stack,
             display_list: Rc::downgrade(display_list),
-            viewport_to_raster_transform,
             raster_spaces: None,
             geometry_by_space,
             what_every_space_of_tree_shares: None,
@@ -453,7 +451,7 @@ impl StackOfFrames {
             let world = Rc::new(WorldTransformsWorkedOutAsRead::new(
                 tree.clone(),
                 raster_scroll_offsets.clone(),
-                Some(self.viewport_to_raster_transform),
+                Some(FloatMatrix4x4::identity()),
                 stack.spaces[space_index].raster_root(),
                 EntriesWorkedOutAsRead::default(),
             ));
@@ -530,7 +528,7 @@ pub struct ContextLayers {
     live_stack: Option<StackOfFrames>,
     /// The next stack, held while its first frame waits for the tile keying job.
     pending_stack: Option<StackOfFrames>,
-    layering_obstacles_of_frames_not_drawn_as_planned: Option<LayeringObstaclesOfListAndTree>,
+    layering_obstacles_of_one_layer_frames: Option<LayeringObstaclesOfListAndTree>,
     pub(super) tiles: LayerTiles,
     pub(super) surfaces_of_precomposited_effects: SurfacesOfPrecompositedEffects,
     pub(super) window_server: WindowServerLayers,
@@ -556,7 +554,6 @@ impl ContextLayers {
         &self,
         painted: &super::PaintedFrame,
         raster_scale: i32,
-        raster_transform: FloatMatrix4x4,
     ) -> Result<Option<LayerPlan>, &'static str> {
         let live_stack = self.live_stack.as_ref().ok_or("stack")?;
         if !Arc::ptr_eq(&live_stack.stack, &painted.layers.stack)
@@ -564,8 +561,7 @@ impl ContextLayers {
         {
             return Err("stack");
         }
-        if live_stack.viewport_to_raster_transform != raster_transform || live_stack.stack.raster_scale != raster_scale
-        {
+        if live_stack.stack.raster_scale != raster_scale {
             return Err("raster");
         }
         Ok(live_stack.layer_plan.clone())
@@ -597,17 +593,16 @@ impl ContextLayers {
         self.plan_showing_too_many_tiles = Some((Arc::downgrade(&layer_plan.stack), live_stack.stack.raster_scale));
     }
 
-    /// The stack of one layer that replays the whole list, for a frame that is not drawn as a plan was made for, with
-    /// what of the list and the tree keeps its tiles from replaying only the records that reach them, as a plan of one
-    /// layer has.
+    /// The stack of one layer that replays the whole list within the viewport of a plan that shows more tiles than a
+    /// frame may, with what of the list and the tree keeps its tiles from replaying only the records that reach them,
+    /// as a plan of one layer has.
     fn one_layer_stack_of_frame(
         &mut self,
         display_list: &Rc<DisplayList>,
         tree: &VisualContextTree,
         viewport_rect: IntRect,
-        why_list_is_one_layer: WhyListIsOneLayer,
     ) -> LayerStack {
-        let obstacles = match &self.layering_obstacles_of_frames_not_drawn_as_planned {
+        let obstacles = match &self.layering_obstacles_of_one_layer_frames {
             Some(of_list_and_tree)
                 if of_list_and_tree.tree_copy_number == tree.copy.number()
                     && std::ptr::eq(of_list_and_tree.display_list.as_ptr(), Rc::as_ptr(display_list)) =>
@@ -616,7 +611,7 @@ impl ContextLayers {
             }
             _ => {
                 let obstacles = LayeringObstacles::of(tree);
-                self.layering_obstacles_of_frames_not_drawn_as_planned = Some(LayeringObstaclesOfListAndTree {
+                self.layering_obstacles_of_one_layer_frames = Some(LayeringObstaclesOfListAndTree {
                     display_list: Rc::downgrade(display_list),
                     tree_copy_number: tree.copy.number(),
                     obstacles,
@@ -627,21 +622,19 @@ impl ContextLayers {
         LayerStack::one_layer_replaying_whole_list(
             viewport_rect,
             display_list.storage().whole_span(),
-            Some(why_list_is_one_layer),
+            Some(WhyListIsOneLayer::PlanShowsTooManyTiles),
             obstacles,
         )
     }
 
-    /// Takes the stack a frame draws with: the compositor's plan, or for a frame that is not drawn as a plan was
-    /// made for, one layer that replays the whole list. Keeps what frames kept of the stack where the frame before drew
-    /// with the same plan, or with the same one layer of the same list under the same raster transform, and answers
-    /// whether the frame took another stack.
+    /// Takes the stack a frame draws with: the compositor's plan, or for a plan that shows more tiles than a frame may,
+    /// one layer that replays the whole list. Keeps what frames kept of the stack where the frame before drew with the
+    /// same plan, or with the same one layer of the same list, and answers whether the frame took another stack.
     fn take_stack_of_frame(
         &mut self,
         layer_plan: Option<&LayerPlan>,
         display_list: &Rc<DisplayList>,
         one_layer: impl FnOnce(&mut Self) -> LayerStack,
-        viewport_to_raster_transform: FloatMatrix4x4,
         raster_scale: i32,
         displaced_live_stack: Option<&mut Option<StackOfFrames>>,
     ) -> bool {
@@ -663,7 +656,6 @@ impl ContextLayers {
                 let one_layer = one_layer(self);
                 let latest_drew_same_one_layer = self.live_stack.as_ref().is_some_and(|latest| {
                     latest.layer_plan.is_none()
-                        && latest.viewport_to_raster_transform == viewport_to_raster_transform
                         && std::ptr::eq(latest.display_list.as_ptr(), Rc::as_ptr(display_list))
                         && *latest.stack == one_layer
                 });
@@ -675,13 +667,7 @@ impl ContextLayers {
         };
         // Each stack checks its geometry against the frame and replaces its own cache entry if needed.
         // The worker gets immutable snapshots and builds its own transform cache.
-        let next = StackOfFrames::new(
-            layer_plan.cloned(),
-            stack,
-            display_list,
-            viewport_to_raster_transform,
-            self.live_stack.as_ref(),
-        );
+        let next = StackOfFrames::new(layer_plan.cloned(), stack, display_list, self.live_stack.as_ref());
         let latest = self.live_stack.replace(next);
         if let Some(displaced_live_stack) = displaced_live_stack {
             *displaced_live_stack = latest;
@@ -715,9 +701,14 @@ fn draw_from_pixels_of_raster(
     match raster_to_frame {
         Some(raster_to_frame) => {
             apply_raster_to_frame(raster, surface, raster_to_frame);
+            let sampling = if raster_to_frame.is_whole_pixel_translation() {
+                SurfaceSampling::Nearest
+            } else {
+                SurfaceSampling::Linear
+            };
             (
                 SpaceToFrame::Transform(raster_to_frame).rect_in_space(damage_rect),
-                SurfaceSampling::Linear,
+                sampling,
             )
         }
         None => (damage_rect, SurfaceSampling::Nearest),
@@ -919,6 +910,7 @@ fn hide_tiles_covered_by_opaque_tiles_above(
         let is_inside_composited_effects = stack.layer_is_inside_composited_effects(layer_index);
         let covers_layers_below = !is_inside_composited_effects
             && compositing.rounded_composite_clips.is_empty()
+            && compositing.paths_of_composite_clips.is_empty()
             && matches!(compositing.space_to_frame, SpaceToFrame::Offset(_))
             && !is_hidden_from_view(&compositing.identity);
         if covers_layers_below {
@@ -1151,14 +1143,15 @@ fn compositing_of_layer(
         composite_clip: stack.composite_clip_of_layer_in_viewport(layer_index, composite_offsets),
         rounded_composite_clips: stack
             .rounded_composite_clips_of_node_in_viewport(stack.layer(layer_index).placement, composite_offsets),
+        paths_of_composite_clips: stack
+            .paths_of_composite_clips_of_node_in_viewport(stack.layer(layer_index).placement, composite_offsets),
         presentation: LayerPresentation::HeldByFrame,
     }
 }
 
 impl ContextPresenting {
-    /// Works out the layers of the frame within `viewport_rect`, in the device pixels of the raster: those of the plan
-    /// where the frame is drawn as the plan was made for, and one layer that replays the whole list
-    /// otherwise. A frame drawn with a plan that shows more tiles than a frame may is drawn as one layer instead.
+    /// Works out the layers of the frame within `viewport_rect` of its own pixels: those of the plan, or for a plan that
+    /// shows more tiles than a frame may, one layer that replays the whole list.
     ///
     /// Keys the tiles the frame shows of each layer, and answers too the rect of the viewport that the tiles to raster
     /// again, the tiles that go, and the media replayed anew cover. A pooled tile holds current pixels for as long as
@@ -1176,33 +1169,23 @@ impl ContextPresenting {
     ) -> Option<(LayerUpdate, IntRect)> {
         let mut displaced_live_stack = None;
         if !matches!(tile_keying_attempt, TileKeyingAttempt::LiveStack) {
-            let raster_transform = self.raster_transform();
             let tree = &frame.frame_inputs.visual_context_tree;
-            // A plan places spaces that scroll at whole device pixels of the viewport it was made within, which a raster
-            // that scales them or shifts them by a fraction lacks, as does a viewport of another size. So only a stack of
-            // one layer, in the viewport's space, is drawn under a raster transform other than identity, and what
-            // composites the spaces and effects of a plan does not apply the raster transform.
-            let plan_drawn_as_made_for = frame.frame_inputs.layer_plan.held().filter(|layer_plan| {
-                raster_transform == FloatMatrix4x4::identity() && layer_plan.inputs.viewport_rect() == viewport_rect
-            });
+            let layer_plan = frame
+                .frame_inputs
+                .layer_plan
+                .held()
+                .expect("a frame that does not draw with the live stack has a plan");
             let raster_scale = frame.frame_inputs.raster_scale;
-            let layer_plan = plan_drawn_as_made_for
-                .filter(|layer_plan| !self.layers.plan_shows_too_many_tiles(layer_plan, raster_scale));
-            let why_list_is_one_layer = if plan_drawn_as_made_for.is_some() {
-                WhyListIsOneLayer::PlanShowsTooManyTiles
-            } else {
-                WhyListIsOneLayer::FrameIsNotDrawnAsPlanned
-            };
+            let plan_shows_too_many_tiles = self.layers.plan_shows_too_many_tiles(layer_plan, raster_scale);
             let one_layer = |layers: &mut ContextLayers| {
                 layers
-                    .one_layer_stack_of_frame(frame.display_list, tree, viewport_rect, why_list_is_one_layer)
+                    .one_layer_stack_of_frame(frame.display_list, tree, layer_plan.inputs.viewport_rect())
                     .at_raster_scale(raster_scale)
             };
             self.layers.take_stack_of_frame(
-                layer_plan,
+                (!plan_shows_too_many_tiles).then_some(layer_plan),
                 frame.display_list,
                 one_layer,
-                raster_transform,
                 raster_scale,
                 matches!(tile_keying_attempt, TileKeyingAttempt::MaySubmit(_)).then_some(&mut displaced_live_stack),
             );
@@ -1268,7 +1251,6 @@ impl ContextPresenting {
         let storage = frame.display_list.storage();
         let tree = &frame.frame_inputs.visual_context_tree;
         let scroll_offsets = frame.frame_inputs.presented_scroll_state_snapshot.device_offsets();
-        let raster_transform = self.raster_transform();
         let live_stack = self
             .layers
             .live_stack
@@ -1369,7 +1351,6 @@ impl ContextPresenting {
                     raster_space_identity: stack.spaces[stack.space_of_layer(layer_index).0].identity,
                     clear_color: clear_color_of_layer(stack, layer_index, surface_clear_color),
                     root_group_color,
-                    viewport_to_raster_transform: raster_transform,
                     allows_lcd_text: layer_allows_lcd_text(stack, layer_index, frame_allows_lcd_text),
                 }
                 .content_hash()
@@ -1990,12 +1971,11 @@ impl ContextPresenting {
         frame: &FrameToPaint<'_>,
         layer_update: &mut LayerUpdate,
     ) -> Vec<IntRect> {
-        let raster = env.raster;
         let viewport_rect = self.raster_rect();
-        let (raster_scale, raster_translation) = (self.raster_scale, self.raster_translation);
         let surface_clear_color = frame.surface_clear_color();
         let painted_at = frame.frame_inputs.painted_at;
         let holder_count_by_content_hash = self.layers.tiles.holder_counts(&layer_update.shown_tiles_by_layer);
+        let tile_surfaces_made_before = self.layers.tiles.surfaces_made();
         let live_stack = self
             .layers
             .live_stack
@@ -2045,7 +2025,6 @@ impl ContextPresenting {
                     effect_geometry_shared_among_replays: Some(&effect_geometry_by_raster_space[raster_space_index.0]),
                     ..ReplaySelection::default()
                 };
-                apply_raster_transform(raster, target, raster_scale, raster_translation);
                 replay_with_scroll_offsets(env, target, frame, selection, geometry.raster_scroll_offsets());
             };
             if let LayerContent::OwnSurface { record_span } = layer.content {
@@ -2054,8 +2033,6 @@ impl ContextPresenting {
                         content_hash: layer_update.layers.media_replayed_by_identity[&compositing.identity]
                             .content_hash,
                         rect: layer.reach,
-                        raster_scale,
-                        raster_translation,
                     };
                     let painted =
                         self.layers
@@ -2117,6 +2094,7 @@ impl ContextPresenting {
             );
             layer_update.work_counts.tiles_rastered += rastered.tile_count;
         }
+        layer_update.work_counts.tile_surfaces_made += self.layers.tiles.surfaces_made() - tile_surfaces_made_before;
         rects_painted_straight
     }
 
@@ -2145,8 +2123,9 @@ impl ContextPresenting {
         // The layers, and what is painted straight from the list, are in the pixels of the raster. The overlays are in
         // those of the frame.
         let save_count_outside_raster_to_frame = raster.save(surface);
-        if frame.frame_inputs.raster_to_frame.is_some() {
-            // The layers can leave pixels of the frame uncovered at its edges.
+        // The layers can leave pixels of the frame uncovered at its edges, where it does not show the raster as it is or
+        // holds more than the viewport, as the surface of a nested context drawn at a fractional phase does.
+        if frame.frame_inputs.raster_to_frame.is_some() || self.raster_rect() != rect_of_size(self.viewport_size) {
             raster.clear(surface, frame.surface_clear_color());
         }
         let (damage_rect_in_raster, sampling) =
@@ -2192,7 +2171,6 @@ impl ContextPresenting {
                 let save_count = raster.save(surface);
                 raster.clip_rect(surface, damaged_rect_painted_straight);
                 raster.clear(surface, frame.surface_clear_color());
-                self.apply_raster_transform(raster, surface);
                 replay_into(env, surface, frame, selection_painting_straight);
                 raster.restore_to_count(surface, save_count);
             }
@@ -2266,7 +2244,6 @@ impl ContextPresenting {
         {
             return;
         }
-        debug_assert!(self.raster_transform() == FloatMatrix4x4::identity());
         // The window server composites the effects around a precomposited effect, around the surface of that effect.
         let (composited_into, outermost_group) = match layers_to_composite {
             LayersToComposite::InsidePrecompositedEffect(group_index) => (
@@ -2332,6 +2309,7 @@ impl ContextPresenting {
                     let clips_of_layer = CompositeClipsOfRaster {
                         rect: compositing.composite_clip,
                         rounded_rects: &compositing.rounded_composite_clips,
+                        paths: &compositing.paths_of_composite_clips,
                     };
                     let (layer_to_frame_offset, layer_to_frame_transform) = match compositing.space_to_frame {
                         SpaceToFrame::Offset(offset) => (offset, None),
@@ -2427,27 +2405,13 @@ mod tests {
         )
     }
 
-    fn scaled_twice() -> FloatMatrix4x4 {
-        let mut matrix = FloatMatrix4x4::identity();
-        matrix.elements[0][0] = 2.0;
-        matrix.elements[1][1] = 2.0;
-        matrix
-    }
-
     fn frame_keeps_what_frames_kept_of_the_stack(
         layers: &mut ContextLayers,
         layer_plan: Option<&LayerPlan>,
         display_list: &Rc<DisplayList>,
         one_layer: LayerStack,
     ) -> bool {
-        !layers.take_stack_of_frame(
-            layer_plan,
-            display_list,
-            |_| one_layer,
-            FloatMatrix4x4::identity(),
-            1,
-            None,
-        )
+        !layers.take_stack_of_frame(layer_plan, display_list, |_| one_layer, 1, None)
     }
 
     // Frames distinguish stack objects even where their plans have the same content.
@@ -2491,7 +2455,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_not_drawn_as_planned_keep_their_stack_of_one_layer_only_while_it_is_the_same() {
+    fn frames_of_one_layer_keep_their_stack_only_while_it_is_the_same() {
         let tree = tree_of_viewport();
         let display_list = empty_display_list(&tree);
         let another_display_list = empty_display_list(&tree);
@@ -2509,20 +2473,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_stack_keeps_the_geometries_of_spaces_at_the_same_anchors_under_the_same_raster_transform() {
+    fn a_new_stack_keeps_the_geometries_of_spaces_at_the_same_anchors() {
         let tree = tree_of_viewport();
         let display_list = empty_display_list(&tree);
-        let identity = FloatMatrix4x4::identity();
         let resized_viewport = IntRect::new(0, 0, 400, 300);
         let mut layers = ContextLayers::default();
-        layers.take_stack_of_frame(
-            None,
-            &display_list,
-            |_| one_layer_of(&display_list, VIEWPORT),
-            identity,
-            1,
-            None,
-        );
+        layers.take_stack_of_frame(None, &display_list, |_| one_layer_of(&display_list, VIEWPORT), 1, None);
         let live_stack = layers.live_stack.as_mut().expect("the frame took a stack");
         let geometry = live_stack.geometries_of_spaces(&tree, &[]).remove(0);
 
@@ -2530,23 +2486,11 @@ mod tests {
             None,
             &display_list,
             |_| one_layer_of(&display_list, resized_viewport),
-            identity,
             1,
             None,
         ));
         let resized = layers.live_stack.as_mut().expect("the frame took a stack");
         assert!(Rc::ptr_eq(&resized.geometries_of_spaces(&tree, &[])[0], &geometry));
-
-        layers.take_stack_of_frame(
-            None,
-            &display_list,
-            |_| one_layer_of(&display_list, resized_viewport),
-            scaled_twice(),
-            1,
-            None,
-        );
-        let scaled = layers.live_stack.as_ref().expect("the frame took a stack");
-        assert!(scaled.geometry_by_space.iter().all(Option::is_none));
     }
 
     // A red plane in front of a blue plane that covers the viewport, though the red plane comes first in the list, as
@@ -2600,28 +2544,25 @@ mod tests {
         (tree, display_list)
     }
 
-    // A frame is not drawn as planned at a pinch, at a resize, or under the raster transform of a nested context.
     #[test]
-    fn frames_not_drawn_as_planned_look_at_a_list_and_a_tree_once_for_what_keeps_tiles_from_replaying_part_of_it() {
+    fn frames_of_one_layer_look_at_a_list_and_a_tree_once_for_what_keeps_tiles_from_replaying_part_of_it() {
         let (tree, display_list) = planes_sorted_by_depth();
         let mut layers = ContextLayers::default();
-        let not_as_planned = WhyListIsOneLayer::FrameIsNotDrawnAsPlanned;
-        let stack = layers.one_layer_stack_of_frame(&display_list, &tree, VIEWPORT, not_as_planned);
+        let stack = layers.one_layer_stack_of_frame(&display_list, &tree, VIEWPORT);
         assert!(stack.one_layer_list_cannot_tell_which_records_show_in_tile());
 
         // The list and the tree are looked at once for the frames that draw them.
         let obstacles_of_list_and_tree = stack.layering_obstacles;
         layers
-            .layering_obstacles_of_frames_not_drawn_as_planned
+            .layering_obstacles_of_one_layer_frames
             .as_mut()
             .expect("the obstacles of the list and the tree are kept")
             .obstacles
             .sorts_planes_by_depth = false;
-        let stack_of_next_frame = layers.one_layer_stack_of_frame(&display_list, &tree, VIEWPORT, not_as_planned);
+        let stack_of_next_frame = layers.one_layer_stack_of_frame(&display_list, &tree, VIEWPORT);
         assert!(!stack_of_next_frame.layering_obstacles.sorts_planes_by_depth);
         let another_tree = Arc::new((*tree).clone());
-        let stack_of_another_tree =
-            layers.one_layer_stack_of_frame(&display_list, &another_tree, VIEWPORT, not_as_planned);
+        let stack_of_another_tree = layers.one_layer_stack_of_frame(&display_list, &another_tree, VIEWPORT);
         assert_eq!(stack_of_another_tree.layering_obstacles, obstacles_of_list_and_tree);
     }
 
@@ -2658,6 +2599,7 @@ mod tests {
             space_to_frame: SpaceToFrame::Transform(AffineTransform::new(1.0, 0.0, 0.0, 1.0, 100.0, y)),
             composite_clip: None,
             rounded_composite_clips: Vec::new(),
+            paths_of_composite_clips: Vec::new(),
             presentation: LayerPresentation::HeldByFrame,
         };
         let (latest, current) = (composited_at(100.0), composited_at(200.0));
@@ -2795,7 +2737,6 @@ mod tests {
             Some(&plan),
             &display_list,
             |_| unreachable!("a frame drawn with a plan takes its stack"),
-            FloatMatrix4x4::identity(),
             1,
             None,
         );

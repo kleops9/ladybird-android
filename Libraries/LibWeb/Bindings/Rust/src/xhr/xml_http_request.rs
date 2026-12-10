@@ -42,6 +42,7 @@ use crate::bindings::interface::{
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::{CallContext, Exception, MustNotThrow as _, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::EventInit;
@@ -245,7 +246,8 @@ unsafe impl Trace for ResponseObject {
 struct CachedResponseObject {
     #[gc(untraced)]
     wrapper_world: WrapperWorld,
-    object: Value,
+    /// NB: The object is of the wrapper world, which only reads it back as it is, with StoredValue::raw().
+    object: StoredValue,
 }
 
 #[derive(Trace)]
@@ -752,7 +754,11 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-response
-    pub(crate) fn response(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn response<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
+        Ok(self.response_value(cx)?.to_world_value(cx))
+    }
+
+    fn response_value(&self, cx: &CallContext) -> WebIdlResult<Value> {
         let vm = cx.vm();
         let realm = cx.realm();
         let wrapper_world = wrapper_world_of(vm, realm);
@@ -761,12 +767,13 @@ impl XMLHttpRequest {
                 .borrow()
                 .iter()
                 .find(|cached| cached.wrapper_world == wrapper_world)
-                .map(|cached| cached.object)
+                .map(|cached| cached.object.raw())
         };
         let cache_response_object = |object: Value| {
-            self.cached_response_objects
-                .borrow_mut(vm)
-                .push(CachedResponseObject { wrapper_world, object });
+            self.cached_response_objects.borrow_mut(vm).push(CachedResponseObject {
+                wrapper_world,
+                object: object.into(),
+            });
         };
 
         // 1. If this’s response type is the empty string or "text", then:

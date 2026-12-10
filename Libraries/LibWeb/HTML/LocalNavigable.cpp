@@ -42,12 +42,9 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/ClipboardSerializer.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
-#include <LibWeb/Editing/SpellCheckController.h>
 #include <LibWeb/Editing/TextReplacement.h>
-#include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -3369,15 +3366,20 @@ void LocalNavigable::resolve_async_scroll_operation(Compositing::AsyncScrollOper
     // Notifying a scroll's completion can start the next scroll of the same scrolling box, so the finished scroll
     // leaves the list of scrolls in progress before it is reported.
     Optional<FinishedScroll> finished;
+    Optional<Web::AsyncScrollNodeStableID> box_clamped_by_layout;
     m_pending_async_scroll_operations.remove_first_matching([&](auto const& pending) {
         if (pending.operation_id != operation_id)
             return false;
         finished = finished_scroll(pending);
+        if (pending.box_clamped_by_layout)
+            box_clamped_by_layout = pending.stable_node_id;
         return true;
     });
     if (!finished.has_value())
         return;
 
+    if (box_clamped_by_layout.has_value())
+        request_offset_report(*box_clamped_by_layout);
     resolve_promises_of_finished_scroll(finished->promises);
     note_scroll_sequences_may_have_completed();
 }
@@ -4581,7 +4583,8 @@ Utf16String LocalNavigable::selected_text() const
     auto range = selection->range();
     if (!range)
         return Utf16String {};
-    return Editing::serialize_range_as_plain_text_for_clipboard(*range);
+    // NB: libweb_rust serializes the range, see Rust/src/editing/clipboard.rs.
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_plain_text_for_clipboard(range.ptr()));
 }
 
 Utf16String LocalNavigable::selected_html_for_clipboard() const
@@ -4595,9 +4598,11 @@ Utf16String LocalNavigable::selected_html_for_clipboard() const
         return {};
 
     auto range = selection->range();
-    if (!range)
+    if (!range || range->collapsed())
         return {};
-    return Editing::serialize_range_as_html_for_clipboard(*range);
+    document->update_layout_if_needed_for_node(range->common_ancestor_container(), DOM::UpdateLayoutReason::NavigableSelectedText);
+    // NB: libweb_rust serializes the range, see Rust/src/editing/clipboard.rs.
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_html_for_clipboard(range.ptr()));
 }
 
 Utf16String LocalNavigable::cut_selected_text() const
@@ -4664,7 +4669,7 @@ void LocalNavigable::undo()
     if (!document)
         return;
 
-    (void)Editing::perform_history_action(*document, Editing::HistoryAction::Undo);
+    DOM::RustFFI::rust_editing_perform_history_action(document.ptr(), DOM::RustFFI::HistoryAction::Undo);
 }
 
 void LocalNavigable::redo()
@@ -4673,7 +4678,7 @@ void LocalNavigable::redo()
     if (!document)
         return;
 
-    (void)Editing::perform_history_action(*document, Editing::HistoryAction::Redo);
+    DOM::RustFFI::rust_editing_perform_history_action(document.ptr(), DOM::RustFFI::HistoryAction::Redo);
 }
 
 bool LocalNavigable::dispatch_composition_event(Utf16FlyString const& event_name, Utf16View data)
@@ -4798,8 +4803,7 @@ void LocalNavigable::end_input_method_composition(Optional<Utf16View> final_text
         return;
 
     if (auto document = active_document()) {
-        document->spell_check_controller().did_end_input_method_composition();
-        document->writing_suggestion_controller().did_end_input_method_composition();
+        Editing::queue_editing_tasks(*document, DOM::RustFFI::rust_editing_did_end_input_method_composition(document.ptr(), Editing::editing_services(*document)));
     }
 
     // https://w3c.github.io/uievents/#event-type-compositionend
@@ -4902,8 +4906,8 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
     // of text.
     if (!m_input_method_composition_active) {
         document->set_is_input_method_composing(true);
-        if (auto* controller = document->writing_suggestion_controller_if_exists())
-            controller->did_start_input_method_composition();
+        if (document->editing_follows_caret())
+            DOM::RustFFI::rust_editing_did_start_input_method_composition(document.ptr());
         m_input_method_composition_active = true;
         // https://w3c.github.io/uievents/#events-composition-canceling
         // If the initial compositionstart event is canceled then the text composition session SHOULD be terminated.
@@ -5739,6 +5743,25 @@ void LocalNavigable::drop_unsent_smooth_scroll(Compositing::ScrollRequest& scrol
     note_scroll_sequences_may_have_completed();
 }
 
+// NB: The compositor answers every request with where it keeps the box, even one that asks for nothing. So, a request
+//     waiting for the next frame answers this too, and keeps its place among wheel steps. And a request would abort a
+//     smooth scroll of this thread's, so the request waits for the scroll's end instead.
+void LocalNavigable::request_offset_report(Web::AsyncScrollNodeStableID stable_node_id)
+{
+    auto state = m_scroll_request_states.get(stable_node_id);
+    if (state.has_value() && state->unsent_request.has_value())
+        return;
+    bool runs_a_smooth_scroll_of_this_thread = false;
+    for (auto& pending : m_pending_async_scroll_operations) {
+        if (pending.stable_node_id == stable_node_id && pending.operation_id >= Compositing::first_operation_id_the_main_thread_requests) {
+            pending.box_clamped_by_layout = true;
+            runs_a_smooth_scroll_of_this_thread = true;
+        }
+    }
+    if (!runs_a_smooth_scroll_of_this_thread)
+        (void)unsent_scroll_request_for(stable_node_id);
+}
+
 void LocalNavigable::request_scroll_jump(Web::AsyncScrollNodeStableID stable_node_id, ScrollTrigger trigger)
 {
     auto scroll_offset = scroll_offset_for(stable_node_id);
@@ -5838,6 +5861,10 @@ void LocalNavigable::did_store_scroll_offset(Web::AsyncScrollNodeStableID stable
     note_scroll_sequence_moved(stable_node_id);
     if (compositor_scroll_request == Painting::CompositorScrollRequest::None || !has_compositor_context())
         return;
+    if (compositor_scroll_request == Painting::CompositorScrollRequest::OffsetReport) {
+        request_offset_report(stable_node_id);
+        return;
+    }
     request_scroll_jump(stable_node_id, compositor_scroll_request == Painting::CompositorScrollRequest::UserInputJump ? ScrollTrigger::UserInput : ScrollTrigger::Programmatic);
 }
 

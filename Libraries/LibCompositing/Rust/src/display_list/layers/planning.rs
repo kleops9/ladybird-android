@@ -9,7 +9,7 @@
 //! Placement selects a raster space and composite clips for each scene item. Packing assigns whole runs to
 //! painted layers in each effect group, crossing earlier siblings only when their swept reaches are disjoint.
 
-use super::{LayerStack, LayeredPlan, LayeringObstacles, WhyListIsOneLayer};
+use super::{LayerStack, LayeredPlan, LayeringObstacles, WhyListIsOneLayer, rect_is_within_coordinate_limit};
 use crate::display_list::commands::{CanvasId, SpatialNodeIndex};
 use crate::display_list::placement::RasterSpace;
 use crate::display_list::storage::DisplayListStorage;
@@ -86,6 +86,9 @@ fn why_list_cannot_be_layered(inputs: &LayerStackInputs<'_>) -> Option<WhyListIs
     if inputs.viewport_rect.is_empty() {
         return Some(WhyListIsOneLayer::EmptyViewport);
     }
+    if !rect_is_within_coordinate_limit(inputs.viewport_rect) {
+        return Some(WhyListIsOneLayer::ViewportIsPastCoordinateLimit);
+    }
     if inputs.list.run_count() == 0 {
         return Some(WhyListIsOneLayer::EmptyDisplayList);
     }
@@ -102,38 +105,18 @@ fn why_list_cannot_be_layered(inputs: &LayerStackInputs<'_>) -> Option<WhyListIs
 /// `MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS`, gives the list one layer. Within those limits no layer that an effect the
 /// compositor composites or a canvas, video or nested context needs is given up, as that would draw the list wrong,
 /// and a layer holds tiles only where its content reaches, which the pool of tiles gives back.
-///
-/// A plan that fails its checks is a planner bug. Builds with debug assertions panic, and other builds give the
-/// list one layer.
 fn build_layer_stack(
     inputs: &LayerStackInputs<'_>,
     placement: ListPlacement,
     plan: Result<LayeredPlan, WhyListIsOneLayer>,
     spaces: Vec<RasterSpace>,
     layering_obstacles: LayeringObstacles,
-    nesting_of_live_effects: &NestingOfLiveEffects<'_>,
 ) -> PlannedLayers {
-    let stack_of_plan = plan.and_then(|plan| {
-        LayerStack::of_plan_passing_checks(
-            plan,
-            spaces,
-            inputs.list,
-            inputs.tree,
-            inputs.viewport_rect,
-            layering_obstacles,
-            nesting_of_live_effects,
-        )
-        .map_err(|why_plan_fails_checks| {
-            debug_assert!(
-                false,
-                "the layer planner produced an invalid plan: {why_plan_fails_checks}"
-            );
-            ak::warnln!("Layer planner: Using one layer after a plan failed its checks: {why_plan_fails_checks}");
-            WhyListIsOneLayer::PlanFailsChecksOfCompositor
-        })
-    });
-    match stack_of_plan {
-        Ok(stack) => PlannedLayers { stack, placement },
+    match plan {
+        Ok(plan) => PlannedLayers {
+            stack: LayerStack::of_layered_plan(plan, spaces, inputs.tree, layering_obstacles),
+            placement,
+        },
         Err(why_list_is_one_layer) => one_layer(inputs, why_list_is_one_layer, layering_obstacles, placement),
     }
 }
@@ -213,14 +196,7 @@ fn plan_layer_stack_at_anchors(
     );
     let spaces_of_stack = spaces.spaces().to_vec();
     let (placement, plan) = place_list(inputs, spaces, &geometries, &nesting_of_live_effects);
-    build_layer_stack(
-        inputs,
-        placement,
-        plan,
-        spaces_of_stack,
-        layering_obstacles,
-        &nesting_of_live_effects,
-    )
+    build_layer_stack(inputs, placement, plan, spaces_of_stack, layering_obstacles)
 }
 
 /// What a plan of the layers of a list is made from: the list, the tree, the viewport rect, and of the scroll offsets,

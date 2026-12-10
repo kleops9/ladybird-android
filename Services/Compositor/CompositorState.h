@@ -168,6 +168,9 @@ private:
     void hand_off_once_gpu_work_is_scheduled(u64 token);
     // The fence that signals once the GPU painted the frame of this submission, or -1, for the presentation to wait on.
     int take_acquire_fence(u64 token);
+#ifdef AK_OS_ANDROID
+    void hand_off_once_acquire_fence_is_taken(u64 token);
+#endif
     void release_store_later(Web::CompositorContextId, i32 bitmap_id);
     void gpu_work_finished(u64 token);
     void schedule_gpu_completion_check();

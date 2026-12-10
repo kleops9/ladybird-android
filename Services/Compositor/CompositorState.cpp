@@ -1464,12 +1464,30 @@ int CompositorState::take_acquire_fence(u64 token)
     return fence->take_fd();
 }
 
+#ifdef AK_OS_ANDROID
+void CompositorState::hand_off_once_acquire_fence_is_taken(u64 token)
+{
+    // Android's compositor waits for the GPU to paint a hardware buffer, through the fence the frame carries, so the
+    // frame is delivered on the next turn of the event loop. A frame without one is delivered once its GPU work is
+    // done, as before.
+    if (!m_acquire_fences.contains(token))
+        return;
+    Core::deferred_invoke([self = NonnullRefPtr { *this }, token] {
+        RustFFI::compositor_core_frame_ready_for_hand_off(self->m_core, token, now_nanoseconds());
+    });
+}
+#endif
+
 void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
 {
     // The frame waits for no GPU work, and is delivered as finished on the next turn of the event loop.
     if (m_frame_submitted_with_no_gpu_work_in_flight == token)
         return;
-#if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)) || defined(AK_OS_ANDROID)
+#ifdef AK_OS_ANDROID
+    hand_off_once_acquire_fence_is_taken(token);
+    return;
+#endif
+#if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
     auto& event_loop = Core::EventLoop::current();
     auto deliver = [self = NonnullRefPtr { *this }, &event_loop, token] {
         event_loop.deferred_invoke([self, token] {
@@ -1482,11 +1500,6 @@ void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
     m_skia_backend_context->metal_context().when_committed_work_is_scheduled(move(deliver));
 #elif defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)
     deliver();
-#elif defined(AK_OS_ANDROID)
-    // Android's compositor waits for the GPU to paint a hardware buffer, through the fence the frame carries. A frame
-    // without one is delivered once its GPU work is done, as before.
-    if (m_acquire_fences.contains(token))
-        deliver();
 #else
     VERIFY_NOT_REACHED();
 #endif

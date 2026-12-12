@@ -7,6 +7,14 @@ made.
 
 ## Unreleased
 
+This is a test prerelease.
+
+### Fixed
+- Pages with WebGL animations, such as ebay.de, could make the browser close on phones with an Adreno GPU, such as
+  the Shiftphone 8. A page whose WebGL can't start now goes on without it.
+- Password managers could fill the password into the user name field of login forms that don't label their fields,
+  or save the password as the user name.
+
 ## 0.3.1 (2026-12-10)
 
 ### Changed

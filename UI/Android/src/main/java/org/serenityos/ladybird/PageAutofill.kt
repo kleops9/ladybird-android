@@ -179,6 +179,8 @@ class PageAutofill(private val view: WebView) {
         val form = form ?: return
         val parentId = structure.autofillId ?: return
         structure.setWebDomain(form.site)
+        val types = form.fields.map { field -> if (virtualId(form, field) in passwordIds) "password" else field.type }
+        val allHints = hintsOf(form, types)
         val firstIndex = structure.addChildCount(form.fields.size)
         form.fields.forEachIndexed { i, field ->
             val child = structure.newChild(firstIndex + i)
@@ -188,12 +190,12 @@ class PageAutofill(private val view: WebView) {
             child.setClassName("android.widget.EditText")
             // Not every password manager looks for the site of a field on the view around it.
             child.setWebDomain(form.site)
-            child.setHtmlInfo(htmlInfo(child, field))
-            val hints = autofillHints(field.autocomplete).ifEmpty { guessedHints(field) }
+            child.setHtmlInfo(htmlInfo(child, field, types[i]))
+            val hints = allHints[i]
             if (hints.isNotEmpty())
                 child.setAutofillHints(hints.toTypedArray())
             child.setHint(field.placeholder)
-            child.setInputType(WebView.androidInputType(field.type))
+            child.setInputType(WebView.androidInputType(types[i]))
             child.setAutofillType(View.AUTOFILL_TYPE_TEXT)
             child.setAutofillValue(AutofillValue.forText(field.value))
             child.setDataIsSensitive(true)
@@ -206,9 +208,32 @@ class PageAutofill(private val view: WebView) {
         }
     }
 
-    private fun htmlInfo(structure: ViewStructure, field: Field): ViewStructure.HtmlInfo {
+    /**
+     * The hints of each field, given its [types]. A login form that doesn't mark its fields, as many sites built with
+     * frameworks don't, would leave the password manager to guess which field is which: it can tell the password by its
+     * type, but not the user name, and it guesses wrong once the page shows the password as text. The fields get the
+     * hints that Chrome gives them: the password ones are passwords, and the user name is the last field before the first
+     * password that could hold one.
+     */
+    private fun hintsOf(form: Form, types: List<String>): List<List<String>> {
+        val hints = form.fields.mapIndexed { i, field ->
+            autofillHints(field.autocomplete).ifEmpty {
+                if (types[i] == "password") listOf(View.AUTOFILL_HINT_PASSWORD) else guessedHints(field)
+            }
+        }.toMutableList()
+        val firstPassword = types.indexOf("password")
+        val hasUserName = hints.any { View.AUTOFILL_HINT_USERNAME in it || View.AUTOFILL_HINT_EMAIL_ADDRESS in it }
+        if (firstPassword > 0 && !hasUserName) {
+            val userName = (firstPassword - 1 downTo 0).firstOrNull { types[it] in USER_NAME_TYPES && hints[it].isEmpty() }
+            if (userName != null)
+                hints[userName] = listOf(View.AUTOFILL_HINT_USERNAME)
+        }
+        return hints
+    }
+
+    private fun htmlInfo(structure: ViewStructure, field: Field, type: String): ViewStructure.HtmlInfo {
         val builder = structure.newHtmlInfoBuilder("input")
-        builder.addAttribute("type", field.type)
+        builder.addAttribute("type", type)
         for ((name, value) in listOf("name" to field.name, "id" to field.htmlId, "autocomplete" to field.autocomplete, "placeholder" to field.placeholder)) {
             if (value.isNotEmpty())
                 builder.addAttribute(name, value)
@@ -233,6 +258,9 @@ class PageAutofill(private val view: WebView) {
 
     companion object {
         private const val MAXIMUM_NAVIGATIONS = 6
+
+        // The types of the fields that a login asks the user name in.
+        private val USER_NAME_TYPES = setOf("text", "email", "tel")
 
         // No two fields of any page ever share an ID, so that an answer that comes late can't fill another field.
         private var nextVirtualId = 1

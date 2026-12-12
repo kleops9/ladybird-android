@@ -25,8 +25,9 @@ use crate::bindings::global_object::{
 };
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::{structured_deserialize_message, structured_serialize_for_message};
@@ -146,7 +147,7 @@ pub(crate) fn forget_broadcast_channels_of_agent() {
 
 impl BroadcastChannel {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel
-    pub(crate) fn construct(cx: &mut CallContext, name: Utf16String) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<Ref<Self>> {
         let vm = cx.vm();
         let realm = cx.realm();
         let channel = allocate(vm, |_| Self {
@@ -168,7 +169,7 @@ impl BroadcastChannel {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel-name
-    pub(crate) fn name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The name getter steps are to return this's channel name.
         Ok(self.channel_name.clone())
     }
@@ -310,40 +311,40 @@ impl BroadcastChannel {
 
         // 2. Let targetRealm be destination's relevant realm.
         let target_realm = destination.realm;
-        let cx = CallContext::new(vm, target_realm);
+        with_call_context(vm, target_realm, |cx| {
+            // 3. Let data be StructuredDeserialize(serialized, targetRealm).
+            let data = structured_deserialize_message(cx, &message.serialized);
+            let Ok(data) = data else {
+                //    If this throws an exception, catch it, fire an event named messageerror at destination, using MessageEvent, with its
+                //    origin initialized to sourceOrigin, and then abort these steps.
+                let event = MessageEvent::create(
+                    vm,
+                    target_realm,
+                    &Utf16String::from_utf8("messageerror"),
+                    MessageEventInit::new(vm),
+                    Some(message.source_origin.clone()),
+                );
+                destination.event_target.dispatch_event(event.event());
+                return;
+            };
 
-        // 3. Let data be StructuredDeserialize(serialized, targetRealm).
-        let data = structured_deserialize_message(&cx, &message.serialized);
-        let Ok(data) = data else {
-            //    If this throws an exception, catch it, fire an event named messageerror at destination, using MessageEvent, with its
-            //    origin initialized to sourceOrigin, and then abort these steps.
+            // 4. Fire an event named message at destination, using MessageEvent, with the data attribute initialized to data and
+            //    its origin initialized to sourceOrigin.
+            let mut event_init = MessageEventInit::new(vm);
+            event_init.data = data.into();
             let event = MessageEvent::create(
                 vm,
                 target_realm,
-                &Utf16String::from_utf8("messageerror"),
-                MessageEventInit::new(vm),
+                &Utf16String::from_utf8("message"),
+                event_init,
                 Some(message.source_origin.clone()),
             );
             destination.event_target.dispatch_event(event.event());
-            return;
-        };
-
-        // 4. Fire an event named message at destination, using MessageEvent, with the data attribute initialized to data and
-        //    its origin initialized to sourceOrigin.
-        let mut event_init = MessageEventInit::new(vm);
-        event_init.data = data.into();
-        let event = MessageEvent::create(
-            vm,
-            target_realm,
-            &Utf16String::from_utf8("message"),
-            event_init,
-            Some(message.source_origin.clone()),
-        );
-        destination.event_target.dispatch_event(event.event());
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-broadcastchannel-close
-    pub(crate) fn close(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The close() method steps are to set this's closed flag to true.
         self.closed_flag.set(true);
 

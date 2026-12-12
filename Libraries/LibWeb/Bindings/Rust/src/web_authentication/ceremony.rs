@@ -22,7 +22,6 @@ use liburl_rust::url::HostKind;
 
 use super::authenticator_assertion_response::AuthenticatorAssertionResponse;
 use super::authenticator_attestation_response::AuthenticatorAttestationResponse;
-use super::authenticator_response::array_buffer_from_bytes;
 use super::public_key_credential::{
     AnyAuthenticatorResponse, AuthenticationExtensionsClientOutputs, CredentialPropertiesOutput, PublicKeyCredential,
     PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor, PublicKeyCredentialRequestOptions,
@@ -32,10 +31,12 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, allocate, with_temporary_execution_context, wrap};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::StoredPromise;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::credential_management::credential::CredentialMediationRequirement;
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::dom::document::{CppDocument, is_a_registrable_domain_suffix_of_or_is_equal_to};
+use crate::webidl::world_bytes::WorldBytes;
 
 /// What LibWeb/WebAuthentication/Ceremony.cpp takes for a registration ceremony.
 #[repr(C)]
@@ -324,7 +325,7 @@ fn resolve_with_credential(vm: &Vm, promise: StoredPromise, credential: Ref<Publ
             // 1. Resolve p with the result of promise-calling r given global.
             let realm = promise.realm();
             with_temporary_execution_context(realm, || {
-                let wrapper = wrap(&CallContext::new(vm, realm), credential);
+                let wrapper = with_call_context(vm, realm, |cx| wrap(cx, credential));
                 promise.resolve(vm, Value::from_object(wrapper));
             });
         },
@@ -342,8 +343,6 @@ unsafe extern "C" fn make_credential_completed(
         reject_with_authenticator_error(vm, promise, error);
         return;
     };
-    let realm = promise.realm();
-
     // If any authenticator indicates success,
     // 3. Let credentialCreationData be a struct whose items are:
     //    attestationObjectResult: whose value is the bytes returned from the successful authenticatorMakeCredential
@@ -377,10 +376,12 @@ unsafe extern "C" fn make_credential_completed(
         .collect();
     transports.sort();
     transports.dedup();
+    let client_data_json = WorldBytes::create(vm, response.client_data_json.as_slice());
+    let attestation_object = WorldBytes::create(vm, response.attestation_object.as_slice());
     let attestation_response = allocate(vm, |_| {
         AuthenticatorAttestationResponse::new(
-            array_buffer_from_bytes(vm, realm, response.client_data_json.as_slice()),
-            array_buffer_from_bytes(vm, realm, response.attestation_object.as_slice()),
+            client_data_json,
+            attestation_object,
             transports
                 .iter()
                 .map(|transport| Utf16String::from_utf8(transport))
@@ -400,7 +401,7 @@ unsafe extern "C" fn make_credential_completed(
             rk: Some(response.is_resident_key),
         }),
     };
-    let raw_id = array_buffer_from_bytes(vm, realm, response.credential_id.as_slice());
+    let raw_id = WorldBytes::create(vm, response.credential_id.as_slice());
     let credential = allocate(vm, |_| {
         PublicKeyCredential::new(
             raw_id,
@@ -423,8 +424,6 @@ unsafe extern "C" fn get_assertion_completed(
         reject_with_authenticator_error(vm, promise, error);
         return;
     };
-    let realm = promise.realm();
-
     // If any authenticator indicates success,
     // 3. Let constructAssertionAlg be an algorithm that takes a global object global, and whose steps are:
     //    1. Let pubKeyCred be a new PublicKeyCredential object associated with global whose fields are:
@@ -437,17 +436,16 @@ unsafe extern "C" fn get_assertion_completed(
     //       [[clientExtensionsResults]]: A new ArrayBuffer, created using global's %ArrayBuffer%, containing the
     //           bytes of assertionCreationData.clientExtensionResults.
     //    2. Return pubKeyCred.
+    let client_data_json = WorldBytes::create(vm, response.client_data_json.as_slice());
+    let authenticator_data = WorldBytes::create(vm, response.authenticator_data.as_slice());
+    let signature = WorldBytes::create(vm, response.signature.as_slice());
+    let user_handle = response
+        .has_user_handle
+        .then(|| WorldBytes::create(vm, response.user_handle.as_slice()));
     let assertion_response = allocate(vm, |_| {
-        AuthenticatorAssertionResponse::new(
-            array_buffer_from_bytes(vm, realm, response.client_data_json.as_slice()),
-            array_buffer_from_bytes(vm, realm, response.authenticator_data.as_slice()),
-            array_buffer_from_bytes(vm, realm, response.signature.as_slice()),
-            response
-                .has_user_handle
-                .then(|| array_buffer_from_bytes(vm, realm, response.user_handle.as_slice())),
-        )
+        AuthenticatorAssertionResponse::new(client_data_json, authenticator_data, signature, user_handle)
     });
-    let raw_id = array_buffer_from_bytes(vm, realm, response.credential_id.as_slice());
+    let raw_id = WorldBytes::create(vm, response.credential_id.as_slice());
     let credential = allocate(vm, |_| {
         PublicKeyCredential::new(
             raw_id,

@@ -42,15 +42,11 @@ use crate::dom::remove::remove;
 use crate::dom::replace::replace;
 use crate::dom::replace::replace_all_collecting;
 use crate::dom::rooted_nodes::with_rooted_node_list;
+use crate::editing::algorithms::is_text;
 use crate::html::option;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// Whether `node` is a Text node.
-fn is_text(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::Text)
-}
 
 /// Appends `node`, a new node, to `fragment`, a new DocumentFragment node.
 fn append_to_fragment(main_thread: &mut MainThread<'_>, node: NodeRef, fragment: NodeRef) {
@@ -248,9 +244,7 @@ pub unsafe extern "C" fn rust_html_set_the_inner_text_steps(
     length: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The code units are live for the call.
     let value = unsafe { units_of_view(latin1, utf16, length) };
     set_the_inner_text_steps(&mut main_thread, element, value);
@@ -758,8 +752,6 @@ pub unsafe extern "C" fn rust_html_get_the_text_steps(
     element_is_inline: bool,
 ) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     get_the_text_steps(&mut main_thread, read, element, element_is_inline).into_raw()
 }

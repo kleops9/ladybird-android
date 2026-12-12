@@ -118,7 +118,7 @@ public:
     void did_request_alert(Utf16String const&);
     void did_request_confirm(Utf16String const&);
     void did_request_prompt(Utf16String const&, Utf16String const& default_value);
-    void did_request_select_dropdown(Vector<Web::HTML::SelectItem> const&);
+    void did_request_select_dropdown(u64 request_id, Vector<Web::HTML::SelectItem> const&);
     void did_request_file_picker(Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles);
     void did_request_color_picker(Color current_color);
     void did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum);
@@ -160,6 +160,7 @@ private:
 
     jobject m_java_instance { nullptr };
     u64 m_view_id { 0 };
+    u64 m_select_dropdown_request_id { 0 };
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     Hub::ViewState m_state;
 

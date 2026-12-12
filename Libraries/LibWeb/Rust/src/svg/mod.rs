@@ -10,10 +10,12 @@ pub(crate) mod filter;
 pub(crate) mod geometry;
 pub(crate) mod paint_servers;
 mod parser;
+mod path_data;
 mod path_parser;
 pub(crate) mod reflected_objects;
 pub(crate) mod resources;
 pub(crate) mod stroke_style;
+pub(crate) mod style_references;
 pub(crate) mod text;
 pub(crate) mod view_box;
 

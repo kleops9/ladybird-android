@@ -27,7 +27,6 @@
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/CSS.h>
-#include <LibWeb/Bindings/Sanitizer.h>
 #include <LibWeb/Bindings/Window.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -105,7 +104,6 @@
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLInsertion.h>
 #include <LibWeb/HTML/HTMLLIElement.h>
 #include <LibWeb/HTML/HTMLLabelElement.h>
 #include <LibWeb/HTML/HTMLMenuElement.h>
@@ -134,9 +132,9 @@
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilder.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/MathML/MathMLAnchorElement.h>
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/MathML/TagNames.h>
@@ -161,9 +159,9 @@
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWeb/XML/XMLParser.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -362,11 +360,6 @@ void Element::add_to_subtree_name_filter(u64 bits)
     // An element's filter holds those of its children, so the walk up ends at the first that has the bits.
     for (auto* element = this; element && (element->m_element_core.subtree_name_filter & bits) != bits; element = element->parent_element().ptr())
         element->m_element_core.subtree_name_filter |= bits;
-}
-
-void Element::ensure_attribute_capacity(size_t capacity)
-{
-    RustFFI::rust_dom_reserve_attributes(this, capacity);
 }
 
 void Element::synchronize_all_attributes() const
@@ -1120,10 +1113,10 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
                 svg_element->publish_svg_attribute_facts();
         }
         if (local_name.is_one_of(HTML::AttributeNames::colspan, HTML::AttributeNames::rowspan, HTML::AttributeNames::span)) {
-            Layout::publish_table_spans(*this);
+            RustFFI::rust_html_table_publish_spans(this);
             Layout::ForcedReadScope read { document() };
             if (auto* layout_node = unsafe_layout_node(read))
-                layout_node->synchronize_table_span_data();
+                Layout::RustFFI::render_state_restamp_table_spans(layout_node->document_host(), Layout::Node::slot_id(layout_node));
             // NB: The spans decide which cells of the table's grid are missing, which its boxes fill.
             auto effective_span = [&](Optional<Utf16String> const& attribute_value) {
                 if (local_name == HTML::AttributeNames::colspan)
@@ -1565,10 +1558,10 @@ CSS::RequiredInvalidationAfterStyleChange Element::compose_style_pseudo_element_
         if (!(composed & bit) || !has_style(pseudo_element))
             continue;
         // The transition step of a pseudo-element runs where its record is installed, against the record it moved
-        // away from.
+        // away from, or its starting style where it held none.
         auto const& before_change = before_change_styles[i];
         style_computer.compose_installed_engine_record(read, { *this, pseudo_element }, before_change);
-        if ((transition_steps & bit) && before_change)
+        if (transition_steps & bit)
             invalidation |= style_computer.run_transition_step_for_installed_record(read, { *this, pseudo_element }, before_change);
         // https://drafts.csswg.org/css-animations-2/#owning-element-section
         // If the display property of an element is set to none and its display value would compute to none when
@@ -1590,20 +1583,16 @@ CSS::RequiredInvalidationAfterStyleChange Element::compose_style_pseudo_element_
 void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainEffects effects, CSS::LayoutTreeRebuildRoot rebuild_root, CSS::RequiredInvalidationAfterStyleChange const& invalidation, CSS::InstalledStyle const& old_style)
 {
     auto& style_computer = document().style_computer();
-    auto new_computed_values = computed_style();
-    VERIFY(new_computed_values);
-    auto old_computed_values = old_style ? style_computer.computed_style_record_view(old_style) : CSS::ComputedStyleRecordView {};
-    CSS::ComputedValues const* old_values = old_computed_values ? &*old_computed_values : nullptr;
-
     if (has_flag(effects, CSS::MainEffects::ContainerEffects))
         record_engine_container_query_effects(read, *this);
 
     // A style change that needs a relayout can change which nodes render and what generated content they have, and so
     // the accessible names that come from them. Of the changes that need just a repaint, only one of visibility can:
     // Content that isn't visible is left out of a name that comes from content.
-    auto visibility_changed = old_values && old_values->visibility() != new_computed_values->visibility();
-    if ((invalidation.needs_relayout() || visibility_changed) && document().page().accessibility_interested())
-        document().invalidate_cached_accessibility_data(*this);
+    if (document().page().accessibility_interested()) {
+        if (invalidation.needs_relayout() || (old_style && style_computer.computed_style_record_view(old_style)->visibility() != computed_style()->visibility()))
+            document().invalidate_cached_accessibility_data(*this);
+    }
 
     // The environment the record was published with: what the element inherits, or what the engine resolved its own
     // custom declarations to over that, and those of the pseudo-elements over the element's.
@@ -1612,7 +1601,7 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
         if (current_environment && custom_property_data_is_animation_overlay({}))
             current_environment = current_environment->parent();
         auto const current_identity = current_environment ? current_environment->identity() : 0;
-        if (!old_values || current_identity != installed_style().custom_property_environment())
+        if (!old_style || current_identity != installed_style().custom_property_environment())
             set_custom_property_data({}, style_custom_property_environment(read, installed_style()));
         for (auto pseudo_element : computed_pseudo_elements) {
             if (auto const& pseudo_style = installed_style(pseudo_element); pseudo_style)
@@ -1620,15 +1609,17 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
         }
     }
 
-    if (has_flag(effects, CSS::MainEffects::AnchorNames))
-        update_anchor_name_registry(old_values, *new_computed_values);
+    if (has_flag(effects, CSS::MainEffects::AnchorNames)) {
+        auto old_values = style_computer.computed_style_record_view(old_style);
+        update_anchor_name_registry(old_values ? &*old_values : nullptr, *computed_style());
+    }
 
     if (has_flag(effects, CSS::MainEffects::RootFontMetrics) && is_document_element()) {
         // Root-relative units read document-global font metrics rather than inherited style.
         auto const root_font_metrics_before = style_computer.root_element_font_metrics();
         auto const root_font_metrics_depended_on_viewport_before = style_computer.root_element_font_metrics_depend_on_viewport_metrics();
-        style_computer.update_root_element_font_metrics(*new_computed_values);
-        if (old_values
+        style_computer.update_root_element_font_metrics(*computed_style());
+        if (old_style
             && (root_font_metrics_before != style_computer.root_element_font_metrics()
                 || root_font_metrics_depended_on_viewport_before != style_computer.root_element_font_metrics_depend_on_viewport_metrics()))
             document().bump_style_environment_version();
@@ -1643,8 +1634,7 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
         // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
         // attributes for the layout tree build to resolve, so they follow every record the element takes.
         if (Layout::element_publishes_svg_style_references(*this)) {
-            Layout::publish_svg_style_references(*this);
-            if (old_style && Layout::svg_style_references_differ(*this, old_style, m_installed_style))
+            if (Layout::publish_svg_style_references(*this, old_style))
                 set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
         }
         if (auto* svg_element = as_if<SVG::SVGElement>(*this)) {
@@ -1774,11 +1764,11 @@ void Element::clear_computed_style_below_display_none(Layout::BegunRead const& r
     // The layout tree is torn down after the style update. Keep its style alive until then without
     // retaining the record as the descendant's current computed style.
     if (auto* layout_node = unsafe_layout_node(read))
-        layout_node->pin_style_record_for_detachment();
+        layout_node->pin_style_record_for_cxx_consumers();
     auto const had_css_box_clip_path = !is<SVG::SVGElement>(*this) && Layout::clip_path_is_url(m_installed_style);
     m_installed_style = {};
     if (had_css_box_clip_path)
-        Layout::publish_svg_style_references(*this);
+        Layout::publish_svg_style_references(*this, {});
 
     // NB: SVG resources can still affect rendering when a DOM ancestor has display:none.
     //     Restore their styles in this style update, so painting never needs to materialize
@@ -1939,29 +1929,17 @@ WebIDL::ExceptionOr<DOM::Element const*> Element::closest(Utf16String const& sel
     return query->closest(*this).ptr();
 }
 
+extern "C" {
+// Defined in Bindings/Rust/src/dom/element.rs.
+bool web_rust_dom_element_set_inner_html(Node*, FlatPtr html);
+bool web_rust_dom_element_set_outer_html(Node*, FlatPtr html);
+}
+
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
-WebIDL::ExceptionOr<void> Element::set_inner_html(Utf16View html, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> trusted_options)
+bool Element::set_inner_html(Utf16String const& html)
 {
-    Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> target = GC::Ref { *this };
-    auto* template_element = as_if<HTML::HTMLTemplateElement>(*this);
-    if (template_element)
-        target = HTML::template_contents(*template_element);
-
-    // OPTIMIZATION: Markup the fast fragment parser supports needs no fragment. Inserting the parsed nodes directly
-    //               runs their insertion steps once and skips removing them from a fragment no one can observe.
-    GC::RootVector<GC::Ref<Node>> fast_parsed_nodes;
-    if (!template_element && !trusted_options && HTML::HTMLParser::try_parse_html_fragment_fast_into_detached_nodes(*this, html, fast_parsed_nodes)) {
-        replace_all(move(fast_parsed_nodes));
-    } else {
-        auto fragment = TRY(parse_fragment(target, html, HTML::ParserScriptingMode::Inert, HTML::FragmentFastPath::Skip, trusted_options));
-
-        // 5. Replace all with fragment within target.
-        target.visit([&](auto node) {
-            node->replace_all(fragment);
-        });
-    }
-
-    return {};
+    // NB: Bindings/Rust/src/dom/element.rs runs the steps.
+    return web_rust_dom_element_set_inner_html(this, Utf16String { html }.into_raw());
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
@@ -2217,13 +2195,6 @@ HTML::TaskID Element::queue_an_element_task(HTML::Task::Source source, GC::Ref<G
 bool Element::is_void_element() const
 {
     return local_name().is_one_of(HTML::TagNames::area, HTML::TagNames::base, HTML::TagNames::br, HTML::TagNames::col, HTML::TagNames::embed, HTML::TagNames::hr, HTML::TagNames::img, HTML::TagNames::input, HTML::TagNames::link, HTML::TagNames::meta, HTML::TagNames::param, HTML::TagNames::source, HTML::TagNames::track, HTML::TagNames::wbr);
-}
-
-// https://html.spec.whatwg.org/multipage/parsing.html#serializes-as-void
-bool Element::serializes_as_void() const
-{
-    return is_html_element()
-        && (is_void_element() || local_name().is_one_of(HTML::TagNames::basefont, HTML::TagNames::bgsound, HTML::TagNames::frame, HTML::TagNames::keygen));
 }
 
 CSSPixelRect Element::bounding_client_rect_assuming_layout_clean() const
@@ -2928,8 +2899,8 @@ void Element::rust_prepare_geometry_read(Node* node, RustFFI::GeometryRead read,
     //     document that may never be laid out.
     auto answer_committed_box = [&](UpdateLayoutReason reason) {
         Layout::ForcedReadScope begun_read { document };
-        if (auto const* layout_node = document.box_whose_committed_size_answers_read(element(), reason, begun_read))
-            facts->committed_box = Layout::Node::slot_id(layout_node).index;
+        if (auto slot = document.box_whose_committed_size_answers_read(element(), reason, begun_read); slot.has_value())
+            facts->committed_box = slot->index;
     };
     switch (read) {
     case RustFFI::GeometryRead::DocumentState:
@@ -2999,8 +2970,8 @@ void Element::rust_prepare_geometry_read(Node* node, RustFFI::GeometryRead read,
         //     visual context.
         CSSPixelPoint viewport_scroll_offset_to_take_off;
         Layout::ForcedReadScope begun_read { document };
-        if (auto const* layout_node = document.box_whose_committed_rect_answers_read(element(), begun_read, viewport_scroll_offset_to_take_off)) {
-            facts->committed_box = Layout::Node::slot_id(layout_node).index;
+        if (auto slot = document.box_whose_committed_rect_answers_read(element(), begun_read, viewport_scroll_offset_to_take_off); slot.has_value()) {
+            facts->committed_box = slot->index;
             facts->committed_rect_scroll_offset_x = viewport_scroll_offset_to_take_off.x().raw_value();
             facts->committed_rect_scroll_offset_y = viewport_scroll_offset_to_take_off.y().raw_value();
         }
@@ -3074,29 +3045,6 @@ bool Element::is_disabled_form_control() const
     return is_actually_disabled();
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-parsing-algorithm-steps
-WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> Element::parse_fragment(Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> target, Utf16View markup, HTML::ParserScriptingMode scripting_mode, HTML::FragmentFastPath fast_path, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> trusted_options)
-{
-    // NB: When a Trusted Types default policy supplied the options, they determine the sanitizer configuration and
-    //     the scripting mode.
-    if (trusted_options)
-        return HTML::fragment_parsing_algorithm_steps(target, markup, GC::Ref { *trusted_options }, HTML::FragmentParserMode::Legacy);
-
-    // NB: This helper implements Legacy mode with no sanitizer configuration; callers supply scriptingMode.
-    //     The HTML fragment parser requires scriptingMode to be either Inert or Fragment.
-    VERIFY(scripting_mode == HTML::ParserScriptingMode::Inert || scripting_mode == HTML::ParserScriptingMode::Fragment);
-
-    // 1. If mode is Legacy and target's node document is an XML document, then return the result of invoking the
-    //    XML fragment parsing algorithm given target and markup.
-    if (target.visit([](auto node) { return node->document().is_xml_document(); }))
-        return XMLParser::parse_fragment(target, markup);
-
-    // 8. Return the result of the HTML fragment parsing algorithm given target, markup, allowDeclarativeShadowRoots,
-    //    scriptingMode, and sanitizerConfig.
-    // NB: Legacy mode sets allowDeclarativeShadowRoots to false and uses a null sanitizerConfig.
-    return HTML::HTMLParser::parse_html_fragment(target, markup, HTML::HTMLParser::AllowDeclarativeShadowRoots::No, scripting_mode, fast_path);
-}
-
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
 WebIDL::ExceptionOr<Utf16String> Element::outer_html() const
 {
@@ -3104,106 +3052,10 @@ WebIDL::ExceptionOr<Utf16String> Element::outer_html() const
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
-WebIDL::ExceptionOr<void> Element::set_outer_html(StringView html, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> trusted_options)
+bool Element::set_outer_html(Utf16String const& html)
 {
-    // 2. Let parent be this's parent.
-    GC::Ptr<Node> parent = this->parent();
-
-    // 3. If parent is null, return. There would be no way to obtain a reference to the nodes created even if the remaining steps were run.
-    if (!parent)
-        return {};
-
-    // 4. If parent is a Document, throw a "NoModificationAllowedError" DOMException.
-    if (parent->is_document())
-        return WebIDL::NoModificationAllowedError::create("Cannot set outer HTML on document"_utf16);
-
-    // 5. If parent is a DocumentFragment, set parent to the result of creating an element given this's node document, "body", and the HTML namespace.
-    if (parent->is_document_fragment())
-        parent = TRY(create_element(document(), HTML::TagNames::body, Namespace::HTML));
-
-    // 6. Let fragment be the result of invoking the fragment parsing algorithm steps given parent and compliantString.
-    auto markup = Utf16String::from_utf8(html);
-    auto fragment = TRY(parse_fragment(Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> { GC::Ref { as<Element>(*parent) } }, markup.utf16_view(), HTML::ParserScriptingMode::Inert, HTML::FragmentFastPath::Allow, trusted_options));
-
-    // 6. Replace this with fragment within this's parent.
-    TRY(this->parent()->replace_child(fragment, *this));
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#the-insertadjacenthtml()-method
-WebIDL::ExceptionOr<void> Element::insert_adjacent_html(String const& position, StringView html, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> trusted_options)
-{
-    // 2. Let context be null.
-    GC::Ptr<Node> context;
-
-    // 3. Use the first matching item from this list:
-    // - If position is an ASCII case-insensitive match for the string "beforebegin"
-    // - If position is an ASCII case-insensitive match for the string "afterend"
-    if (position.equals_ignoring_ascii_case("beforebegin"sv)
-        || position.equals_ignoring_ascii_case("afterend"sv)) {
-        // 1. Set context to this's parent.
-        context = this->parent();
-
-        // 2. If context is null or a Document, throw a "NoModificationAllowedError" DOMException.
-        if (!context || context->is_document())
-            return WebIDL::NoModificationAllowedError::create("insertAdjacentHTML: context is null or a Document"_utf16);
-    }
-    // - If position is an ASCII case-insensitive match for the string "afterbegin"
-    // - If position is an ASCII case-insensitive match for the string "beforeend"
-    else if (position.equals_ignoring_ascii_case("afterbegin"sv)
-        || position.equals_ignoring_ascii_case("beforeend"sv)) {
-        // Set context to this.
-        context = this;
-    }
-    // Otherwise
-    else {
-        // Throw a "SyntaxError" DOMException.
-        return WebIDL::SyntaxError::create("insertAdjacentHTML: invalid position argument"_utf16);
-    }
-
-    // 4. If context is not an Element or the following are all true:
-    //    - context's node document is an HTML document,
-    //    - context's local name is "html", and
-    //    - context's namespace is the HTML namespace;
-    if (!is<Element>(*context)
-        || (context->document().document_type() == Document::Type::HTML
-            && static_cast<Element const&>(*context).local_name() == "html"_utf16_fly_string
-            && static_cast<Element const&>(*context).namespace_uri() == Namespace::HTML)) {
-        // then set context to the result of creating an element given this's node document, "body", and the HTML namespace.
-        context = TRY(create_element(document(), HTML::TagNames::body, Namespace::HTML));
-    }
-
-    // 5. Let fragment be the result of invoking the fragment parsing algorithm steps with context and compliantString.
-    auto markup = Utf16String::from_utf8(html);
-    auto fragment = TRY(parse_fragment(Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> { GC::Ref { as<Element>(*context) } }, markup.utf16_view(), HTML::ParserScriptingMode::Inert, HTML::FragmentFastPath::Allow, trusted_options));
-
-    // 6. Use the first matching item from this list:
-
-    // - If position is an ASCII case-insensitive match for the string "beforebegin"
-    if (position.equals_ignoring_ascii_case("beforebegin"sv)) {
-        // Insert fragment into this's parent before this.
-        parent()->insert_before(fragment, this);
-    }
-
-    // - If position is an ASCII case-insensitive match for the string "afterbegin"
-    else if (position.equals_ignoring_ascii_case("afterbegin"sv)) {
-        // Insert fragment into this before its first child.
-        insert_before(fragment, first_child());
-    }
-
-    // - If position is an ASCII case-insensitive match for the string "beforeend"
-    else if (position.equals_ignoring_ascii_case("beforeend"sv)) {
-        // Append fragment to this.
-        TRY(append_child(fragment));
-    }
-
-    // - If position is an ASCII case-insensitive match for the string "afterend"
-    else if (position.equals_ignoring_ascii_case("afterend"sv)) {
-        // Insert fragment into this's parent before this's next sibling.
-        parent()->insert_before(fragment, next_sibling());
-    }
-    return {};
+    // NB: Bindings/Rust/src/dom/element.rs runs the steps.
+    return web_rust_dom_element_set_outer_html(this, Utf16String { html }.into_raw());
 }
 
 // https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen
@@ -3351,7 +3203,7 @@ static CSSPixelPoint determine_the_scroll_into_view_position(Layout::BegunRead c
         visible_scrollport_rect = scrolling_box_rect;
         if (auto* layout_node = document.layout_node(read)) {
             scrolling_box_rect = Painting::scroll_snapport_rect(*layout_node, scrolling_box_rect);
-            scrolling_box_layout_node = as_if<Layout::NodeWithStyle>(layout_node);
+            scrolling_box_layout_node = layout_node;
         }
         current_scroll_position = document.navigable()->viewport_scroll_offset();
         if (auto* layout_node = document.layout_node(read))
@@ -3448,7 +3300,10 @@ void scroll_a_target_into_view(Layout::BegunRead const& read, ScrollIntoViewTarg
     //          anchor moves with that scroll, so it is not fixed to the viewport.
     auto is_fixed_to_the_viewport = [&](Node const& node) {
         auto const* layout_node = as_if<Layout::NodeWithStyle>(node.layout_node(read));
-        if (!layout_node || !layout_node->is_fixed_position() || layout_node->compensates_for_default_anchor_scroll())
+        if (!layout_node || !layout_node->is_fixed_position())
+            return false;
+        auto compensates_for_default_anchor_scroll = static_cast<u32>(Layout::RustFFI::NodeFlag::CompensatesForHorizontalScroll) | static_cast<u32>(Layout::RustFFI::NodeFlag::CompensatesForVerticalScroll);
+        if (Layout::RustFFI::layout_row_flags(layout_node->document_host(), Layout::Node::slot_id(layout_node)) & compensates_for_default_anchor_scroll)
             return false;
         auto const* containing_block = layout_node->containing_block();
         return containing_block && containing_block->is_viewport();
@@ -3970,6 +3825,20 @@ void Element::set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry> r
     ensure_element_rare_data().custom_element_registry = registry;
 }
 
+bool Element::keep_custom_element_registry_null() const
+{
+    auto const* rare_data = element_rare_data();
+    return rare_data && rare_data->keep_custom_element_registry_null;
+}
+
+void Element::set_keep_custom_element_registry_null(bool keep)
+{
+    if (keep)
+        ensure_element_rare_data().keep_custom_element_registry_null = true;
+    else if (auto* rare_data = element_rare_data())
+        rare_data->keep_custom_element_registry_null = false;
+}
+
 void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& callback_name, CustomElementCallbackReactionArguments arguments)
 {
     // 1. Let definition be element's custom element definition.
@@ -4278,8 +4147,7 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
             || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
     };
     if (!!style_record_identity && style_names_svg_resources()) {
-        Layout::publish_svg_style_references(*this);
-        if (held_before && Layout::svg_style_references_differ(*this, held_before, m_installed_style))
+        if (Layout::publish_svg_style_references(*this, held_before))
             set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
     }
     if (auto* svg_element = as_if<SVG::SVGElement>(*this))
@@ -5207,49 +5075,6 @@ CSS::StyleScope& Element::document_or_shadow_root_style_scope()
     return document().style_scope();
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
-WebIDL::ExceptionOr<Utf16String> Element::get_html(HTMLSerializationOptions const& options) const
-{
-    // Element's getHTML(options) method steps are to return the result
-    // of HTML fragment serialization algorithm with this,
-    // options["serializableShadowRoots"], and options["shadowRoots"].
-    return HTML::HTMLParser::serialize_html_fragment(
-        *this,
-        options.serializable_shadow_roots ? HTML::HTMLParser::SerializableShadowRoots::Yes : HTML::HTMLParser::SerializableShadowRoots::No,
-        options.shadow_roots);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtml
-WebIDL::ExceptionOr<void> Element::set_html(Utf16String const& html, Bindings::SetHTMLOptions const& options)
-{
-    // 1. Let target be the target for HTML insertion given this.
-    auto target = HTML::target_for_html_insertion(*this);
-
-    // 2. Filter and set HTML given target, html, options, and Safe.
-    return HTML::filter_and_set_html(target, html.utf16_view(), &options, HTML::FragmentParserMode::Safe);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtml
-WebIDL::ExceptionOr<void> Element::append_html(Utf16String const& html, Bindings::SetHTMLOptions const& options)
-{
-    // 1. Let target be the target for HTML insertion given this.
-    auto target = HTML::target_for_html_insertion(*this);
-
-    // 2. Filter and pre-insert HTML given target, null, html, options, and Safe.
-    return HTML::filter_and_pre_insert_html(target, nullptr, html.utf16_view(), &options, HTML::FragmentParserMode::Safe);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-prependhtml
-WebIDL::ExceptionOr<void> Element::prepend_html(Utf16String const& html, Bindings::SetHTMLOptions const& options)
-{
-    // 1. Let target be the target for HTML insertion given this.
-    auto target = HTML::target_for_html_insertion(*this);
-
-    // 2. Filter and pre-insert HTML given target, target's first child, html, options, and Safe.
-    auto first_child = target.visit([](auto node) { return GC::Ptr<Node> { node->first_child() }; });
-    return HTML::filter_and_pre_insert_html(target, first_child, html.utf16_view(), &options, HTML::FragmentParserMode::Safe);
-}
-
 // https://html.spec.whatwg.org/multipage/dom.html#advisory-information
 Utf16String Element::advisory_information() const
 {
@@ -5414,6 +5239,13 @@ bool Element::meets_focusable_area_rendering_requirements() const
     // NB: Skipped contents of a content-visibility: hidden element are not focusable, as in a closed details element.
     for (auto const* ancestor = flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
         if (content_visibility_hidden_skips_contents(*ancestor))
+            return false;
+    }
+
+    // Nothing in a child navigable's document is rendered while its container isn't (an iframe in a display: none
+    // subtree, e.g.).
+    if (auto navigable = document().navigable()) {
+        if (auto container = navigable->container(); container && !container->meets_focusable_area_rendering_requirements())
             return false;
     }
 
@@ -5792,99 +5624,14 @@ bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCe
     return web_bindings_frozen_element_array_contains_same_elements(*array, reinterpret_cast<DOM::Element* const*>(elements->data()), elements->size());
 }
 
-WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element& element)
-{
-    return TRY(element.inner_html());
 }
 
-WebIDL::ExceptionOr<void> set_inner_html(DOM::Element& element, TrustedTypes::TrustedHTMLOrString const& value)
+namespace Web::DOM::RustFFI {
+
+bool web_element_keeps_custom_element_registry_null(DOM::Node* element)
 {
-    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
-    //    algorithm with this's relevant global object, the given value, a new SetHTMLUnsafeOptions dictionary,
-    //    "Element innerHTML", this's node document's type, and false.
-    auto const [compliant_string, trusted_options] = TRY(HTML::get_trusted_type_compliant_input_for_legacy_sink(element, value, TrustedTypes::InjectionSink::Element_innerHTML));
-
-    return element.set_inner_html(compliant_string, trusted_options);
-}
-
-WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> outer_html(DOM::Element& element)
-{
-    return TRY(element.outer_html());
-}
-
-WebIDL::ExceptionOr<void> set_outer_html(DOM::Element& element, TrustedTypes::TrustedHTMLOrString const& value)
-{
-    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
-    //    algorithm with this's relevant global object, the given value, a new SetHTMLUnsafeOptions dictionary,
-    //    "Element outerHTML", this's node document's type, and false.
-    auto const [compliant_string, trusted_options] = TRY(HTML::get_trusted_type_compliant_input_for_legacy_sink(element, value, TrustedTypes::InjectionSink::Element_outerHTML));
-
-    return element.set_outer_html(compliant_string.to_utf8_but_should_be_ported_to_utf16(), trusted_options);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtmlunsafe
-WebIDL::ExceptionOr<void> set_html_unsafe(DOM::Element& element, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const& html, Variant<SetHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const& options)
-{
-    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
-    //    with this's relevant global object, html, options, and "Element setHTMLUnsafe".
-    auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_settings_object(element),
-        html,
-        options,
-        TrustedTypes::InjectionSink::Element_setHTMLUnsafe));
-
-    // 2. Let target be the target for HTML insertion given this.
-    auto target = HTML::target_for_html_insertion(element);
-
-    // 3. Filter and set HTML given target, compliantHTML, compliantOptions, and Unsafe.
-    return HTML::filter_and_set_html(target, compliant_html.utf16_view(), HTML::to_sanitizer_options(compliant_options), HTML::FragmentParserMode::Unsafe);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
-WebIDL::ExceptionOr<void> append_html_unsafe(DOM::Element& element, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const& html, Variant<SetHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const& options)
-{
-    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
-    //    with this's relevant global object, html, options, and "Element appendHTMLUnsafe".
-    auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_settings_object(element),
-        html,
-        options,
-        TrustedTypes::InjectionSink::Element_appendHTMLUnsafe));
-
-    // 2. Let target be the target for HTML insertion given this.
-    auto target = HTML::target_for_html_insertion(element);
-
-    // 3. Filter and pre-insert HTML given target, null, compliantHTML, compliantOptions, and Unsafe.
-    return HTML::filter_and_pre_insert_html(target, nullptr, compliant_html.utf16_view(), HTML::to_sanitizer_options(compliant_options), HTML::FragmentParserMode::Unsafe);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-prependhtmlunsafe
-WebIDL::ExceptionOr<void> prepend_html_unsafe(DOM::Element& element, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const& html, Variant<SetHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const& options)
-{
-    // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
-    //    with this's relevant global object, html, options, and "Element prependHTMLUnsafe".
-    auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_settings_object(element),
-        html,
-        options,
-        TrustedTypes::InjectionSink::Element_prependHTMLUnsafe));
-
-    // 2. Let target be the target for HTML insertion given this.
-    auto target = HTML::target_for_html_insertion(element);
-
-    // 3. Filter and pre-insert HTML given target, target's first child, compliantHTML, compliantOptions, and Unsafe.
-    auto first_child = target.visit([](auto node) { return GC::Ptr<DOM::Node> { node->first_child() }; });
-    return HTML::filter_and_pre_insert_html(target, first_child, compliant_html.utf16_view(), HTML::to_sanitizer_options(compliant_options), HTML::FragmentParserMode::Unsafe);
-}
-
-WebIDL::ExceptionOr<void> insert_adjacent_html(DOM::Element& element, Utf16String const& position, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const& text)
-{
-    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
-    //    algorithm with this's relevant global object, the given value, a new SetHTMLUnsafeOptions dictionary,
-    //    "Element insertAdjacentHTML", this's node document's type, and false.
-    auto const [compliant_string, trusted_options] = TRY(HTML::get_trusted_type_compliant_input_for_legacy_sink(element, text, TrustedTypes::InjectionSink::Element_insertAdjacentHTML));
-
-    return element.insert_adjacent_html(position.to_utf8(), compliant_string.to_utf8_but_should_be_ported_to_utf16(), trusted_options);
+    auto const& as_element = as<DOM::Element>(*element);
+    return !as_element.custom_element_registry() && as_element.keep_custom_element_registry_null();
 }
 
 }

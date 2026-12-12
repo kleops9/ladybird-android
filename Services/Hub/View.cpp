@@ -102,6 +102,7 @@ View::View(InitialState initial_state)
     , m_is_tab(initial_state.is_tab)
 {
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
+    m_is_extension_popup = initial_state.is_extension_popup;
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
     m_display_id = initial_state.display_id;
     m_high_dynamic_range_headroom = initial_state.high_dynamic_range_headroom;
@@ -335,6 +336,18 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 push_state_to_ui();
                 ui->async_view_open_new_view(view_id(), view.view_id(), view.current_state(), activate_tab, hints);
             }
+            return view.handle();
+        };
+    } else if (is_extension_popup()) {
+        // A page that the popup of an extension opens, by window.open() or a link, opens in a tab of the window of the
+        // tab that the popup is part of, as the popup goes away when the user leaves it.
+        on_new_web_view = [this](Web::HTML::ActivateTab, Web::HTML::WebViewHints, WebView::CanonicalTraversable& traversable) -> String {
+            // NB: Without a window to show it in, the page gets no view, which nothing could close.
+            auto* ui = ConnectionFromUI::the();
+            if (!ui || !owner_view_id().has_value())
+                return {};
+            auto& view = Application::the().create_view(initial_state_for_related_view(), traversable);
+            ui->async_view_open_new_view(*owner_view_id(), view.view_id(), view.current_state(), Web::HTML::ActivateTab::Yes, {});
             return view.handle();
         };
     }
@@ -672,6 +685,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_show_validation_message = [this](auto position, auto const& message) {
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_show_validation_message(view_id(), position, message);
+    };
+
+    on_close_select_dropdown = [this] {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_close_select_dropdown(view_id());
     };
 
     on_request_select_dropdown = [this](auto const&... arguments) {

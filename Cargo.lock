@@ -2108,6 +2108,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "rustc-demangle",
+ "smallvec",
 ]
 
 [[package]]
@@ -2331,10 +2332,15 @@ name = "libwebview_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
+ "libcompress_rust",
  "libcrypto_rust",
+ "liburl_rust",
+ "libwebcommon_rust",
  "rustc-demangle",
+ "serde_json",
 ]
 
 [[package]]

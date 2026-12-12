@@ -28,6 +28,7 @@
 #include <LibWeb/DOM/Slottable.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/CustomElements/CustomStateSet.h>
+#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
@@ -44,12 +45,12 @@
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTableCellElement.h>
+#include <LibWeb/HTML/HTMLTableColElement.h>
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/MathML/TagNames.h>
@@ -792,7 +793,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
                 auto identity = identities[next_element_identity++];
                 element->set_style_node_id(identity);
                 style_computer.register_style_node(identity, *element);
-                Layout::publish_table_spans(*element);
+                if (is<HTML::HTMLTableCellElement>(*element) || is<HTML::HTMLTableColElement>(*element))
+                    DOM::RustFFI::rust_html_table_publish_spans(element);
                 if (is<HTML::HTMLFrameSetElement>(*element))
                     DOM::RustFFI::rust_html_frameset_element_publish_layout_data(element);
                 if (element->is_size_query_container() || element->style_depends_on_size_container_query())
@@ -858,7 +860,7 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
         // As is being in the shadow tree of the focused text control.
         if (focused_text_control) {
             if (auto* shadow_root = as_if<DOM::ShadowRoot>(node->root()); shadow_root && shadow_root->host() == focused_text_control)
-                Layout::publish_is_in_focused_text_control(*node);
+                DOM::RustFFI::rust_html_publish_is_in_focused_text_control(node.ptr(), true);
         }
     }
 
@@ -1490,13 +1492,14 @@ static void set_natural_size_input(StyleEngine& style_engine, StyleNodeID node, 
 }
 
 // An image box's natural size: its image's, or zero while no image is available.
-static void set_image_natural_size_input(StyleEngine& style_engine, StyleNodeID node, Layout::ImageProvider const& image_provider)
+static void set_image_natural_size_input(StyleEngine& style_engine, StyleNodeID node, DOM::Element const& element)
 {
-    if (!image_provider.is_image_available()) {
+    auto image = HTML::shown_image_of(element);
+    if (!image->data) {
         set_natural_size_input(style_engine, node, { 0, 0, {} });
         return;
     }
-    set_natural_size_input(style_engine, node, { image_provider.intrinsic_width(), image_provider.intrinsic_height(), image_provider.intrinsic_aspect_ratio() });
+    set_natural_size_input(style_engine, node, image->natural_size);
 }
 
 // What the element gives the natural size of its replaced content, which layout resolves against the style of the
@@ -1537,7 +1540,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
     if (auto const* input = as_if<HTML::HTMLInputElement>(element)) {
         // An image button's box is an image box, which no size attribute sizes.
         if (input->type_state() == HTML::HTMLInputElement::TypeAttributeState::ImageButton) {
-            set_image_natural_size_input(style_engine, node, input->image_button_image_provider());
+            set_image_natural_size_input(style_engine, node, *input);
             return;
         }
         if (input->type_state() == HTML::HTMLInputElement::TypeAttributeState::Range) {
@@ -1576,8 +1579,8 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
     if (auto const* image = as_if<SVG::SVGImageElement>(element)) {
         // An SVG <image> takes its image's natural size as the image reports it, and the default object size once
         // something has decoded.
-        set_natural_size_input(style_engine, node, { image->intrinsic_width(), image->intrinsic_height(), image->intrinsic_aspect_ratio() },
-            image->decoded_image_data() ? Kind::DecodedSvgImage : Kind::NaturalSize);
+        auto shown_image = HTML::shown_image_of(*image);
+        set_natural_size_input(style_engine, node, shown_image->natural_size, shown_image->data ? Kind::DecodedSvgImage : Kind::NaturalSize);
         return;
     }
     if (auto const* canvas = as_if<HTML::HTMLCanvasElement>(element))
@@ -2866,6 +2869,7 @@ static StyleComputer::NonAuthorStyleSheetsKey non_author_style_sheets_key(DOM::D
         .needs_mathml_and_svg_user_agent_style_sheets = document.needs_mathml_and_svg_user_agent_style_sheets(),
         .is_html_document = document.document_type() == DOM::Document::Type::HTML,
         .user_style_sheet = style_scope.m_user_style_sheet.ptr(),
+        .injected_user_style_sheets_version = style_scope.injected_user_style_sheets_version(),
     };
 }
 

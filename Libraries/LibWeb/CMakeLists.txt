@@ -279,7 +279,6 @@ set(SOURCES
     HTML/DragEvent.cpp
     HTML/ElementInternals.cpp
     HTML/ErrorEvent.cpp
-    HTML/EventHandler.cpp
     HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
     HTML/EventLoop/FrameCompletion.cpp
@@ -291,7 +290,6 @@ set(SOURCES
     HTML/FormAssociatedElement.cpp
     HTML/FormControlInfrastructure.cpp
     HTML/FormDataEvent.cpp
-    HTML/GlobalEventHandlers.cpp
     HTML/GlobalScopeBindingsExports.cpp
     HTML/HashChangeEvent.cpp
     HTML/History.cpp
@@ -307,7 +305,6 @@ set(SOURCES
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
-    HTML/HTMLInputElementDateTimeFields.cpp
     HTML/HTMLInsertion.cpp
     HTML/HTMLLinkElement.cpp
     HTML/HTMLMediaElement.cpp
@@ -391,11 +388,9 @@ set(SOURCES
     HTML/SourceSnapshotParams.cpp
     HTML/TargetSnapshotParams.cpp
     HTML/Storage.cpp
-    HTML/StorageEvent.cpp
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
     HTML/SubmitEvent.cpp
-    HTML/SupportedImageTypes.cpp
     HTML/SyntaxHighlighter/SyntaxHighlighter.cpp
     HTML/TagNames.cpp
     HTML/TextTrack.cpp
@@ -433,16 +428,12 @@ set(SOURCES
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
     LargestContentfulPaint/LargestContentfulPaint.cpp
-    Layout/Box.cpp
-    Layout/ImageProvider.cpp
     Layout/LayoutRustBridge.cpp
     Layout/Node.cpp
     Layout/NodeArena.cpp
     Layout/RenderDocument.cpp
-    Layout/TextNode.cpp
     Layout/TreeBuilder.cpp
     Layout/UpdateLayout.cpp
-    Layout/Viewport.cpp
     Loader/FileRequest.cpp
     Loader/ResourceLoader.cpp
     Loader/SourceHighlighter.cpp
@@ -561,13 +552,11 @@ set(SOURCES
     TrustedTypes/TrustedTypePolicyFactory.cpp
     UIEvents/CompositionEvent.cpp
     UIEvents/EventNames.cpp
-    UIEvents/FocusEvent.cpp
     UIEvents/InputEvent.cpp
     UIEvents/InputTypes.cpp
     UIEvents/KeyboardEvent.cpp
     UIEvents/MouseEvent.cpp
     UIEvents/PointerTypes.cpp
-    UIEvents/TextEvent.cpp
     UIEvents/Touch.cpp
     UIEvents/UIEvent.cpp
     ViewTransition/ViewTransition.cpp
@@ -600,6 +589,8 @@ set(SOURCES
     WebDriver/JSON.cpp
     WebDriver/Screenshot.cpp
     WebDriver/UserPrompt.cpp
+    WebExtensions/ContentScripts.cpp
+    WebExtensions/ExtensionAPI.cpp
     WebGL/WebGLRenderingContextBase.cpp
     WebIDL/AbstractOperations.cpp
     WebIDL/CallbackType.cpp
@@ -640,6 +631,8 @@ generate_html_implementation()
 
 generate_picture_in_picture_implementation()
 
+generate_web_extensions_implementation()
+
 set(GENERATED_SOURCES
     CSS/DefaultStyleSheetSource.cpp
     CSS/DescriptorID.cpp
@@ -657,6 +650,7 @@ set(GENERATED_SOURCES
     SVG/SVGStyleSheetSource.cpp
     HTML/MediaControlsDOM.cpp
     PictureInPicture/PictureInPicturePlayerDOM.cpp
+    WebExtensions/ExtensionAPISurfaceScriptSource.cpp
 )
 
 ladybird_lib(LibWeb web EXPLICIT_SYMBOL_EXPORT)

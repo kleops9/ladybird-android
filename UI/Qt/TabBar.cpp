@@ -123,7 +123,7 @@ static constexpr int HORIZONTAL_TAB_MAX_WIDTH = 232;
 static constexpr int PINNED_TAB_COLUMNS = 4;
 static constexpr int HORIZONTAL_PINNED_TAB_WIDTH = 44;
 // The line between the sidebar's pinned tiles and its other tabs, with the room around it.
-static constexpr int PINNED_TABS_SEPARATOR_HEIGHT = 15;
+static constexpr int PINNED_TABS_SEPARATOR_HEIGHT = 16;
 // Rows in the sidebar are 30 px, a point apart.
 static constexpr int VERTICAL_TAB_HEIGHT = 31;
 static constexpr qreal VERTICAL_TAB_RADIUS = 6;
@@ -138,6 +138,10 @@ static constexpr int VERTICAL_TABS_EXPANDED_SIDE_MARGIN = 3;
 // A collapsed sidebar's tab is a card as far from the sidebar's edge as an open sidebar's tab, and its favicon sits where
 // the open sidebar's tab has it, so the tabs only grow as the sidebar opens.
 static constexpr int COLLAPSED_VERTICAL_TAB_CARD_INSET = 2;
+// In the collapsed sidebar, the line below the pinned tabs is as long as the toolbar's separator beside it. In the open
+// sidebar, it is inset as far from the tabs' cards.
+static constexpr int COLLAPSED_VERTICAL_TAB_CARD_WIDTH = VERTICAL_TABS_COLLAPSED_WIDTH - (2 * VERTICAL_TABS_COLLAPSED_SIDE_MARGIN) - (2 * COLLAPSED_VERTICAL_TAB_CARD_INSET);
+static constexpr int PINNED_TABS_SEPARATOR_INSET = (COLLAPSED_VERTICAL_TAB_CARD_WIDTH - ChromeStyle::SEPARATOR_LENGTH) / 2;
 static constexpr int VERTICAL_TAB_CONTENT_LEADING_INSET = 10;
 static constexpr int VERTICAL_TABS_TOP_MARGIN = 8;
 static constexpr int VERTICAL_TABS_TOGGLE_BUTTON_SIZE = 32;
@@ -150,6 +154,9 @@ static constexpr int TAB_CARD_SHAPE_TOP_INSET = 0;
 static constexpr int TAB_CARD_SHAPE_BOTTOM_INSET = 1;
 // The sidebar's tab bar leaves this much room above its first tab and below its last.
 static constexpr int VERTICAL_TAB_BAR_END_ROOM = 2;
+// Between the cards on either side of it, the line has as much room above it as below it.
+static constexpr int PINNED_TABS_SEPARATOR_ROOM = TAB_CARD_SHAPE_BOTTOM_INSET + PINNED_TABS_SEPARATOR_HEIGHT + TAB_CARD_SHAPE_TOP_INSET;
+static_assert(PINNED_TABS_SEPARATOR_ROOM % 2 == 1);
 // With everything in the sidebar, the toolbar's rows and footer keep this far from the sidebar's edges, like its tabs.
 static constexpr int SIDEBAR_CONTENT_INSET = 8;
 // The gap between the address field's row and the sidebar's tabs below it.
@@ -1586,9 +1593,11 @@ void TabBar::paintEvent(QPaintEvent*)
             paint_fade(width() - HORIZONTAL_TAB_STRIP_FADE_WIDTH, true);
     }
     if (is_vertical && (region.count > 0 || pinned_region_growth > 0)) {
-        painter.setPen(Theme::chrome(*this).separator);
-        auto separator_y = VERTICAL_TAB_BAR_END_ROOM + region.height + pinned_region_growth - (PINNED_TABS_SEPARATOR_HEIGHT / 2) - (region.scrolls ? m_scroll_offset : 0);
-        painter.drawLine(QPoint(10, separator_y), QPoint(width() - 10, separator_y));
+        auto room_top = VERTICAL_TAB_BAR_END_ROOM + region.height + pinned_region_growth - PINNED_TABS_SEPARATOR_HEIGHT - TAB_CARD_SHAPE_BOTTOM_INSET - (region.scrolls ? m_scroll_offset : 0);
+        QRect tabs_rect { vertical_tabs_left(), 0, vertical_bar_width(), VERTICAL_TAB_HEIGHT };
+        auto cards_rect = is_collapsed_vertical ? collapsed_vertical_tab_shape_rect(tabs_rect) : tab_card_shape_rect(tabs_rect);
+        QRect separator_rect { cards_rect.left() + PINNED_TABS_SEPARATOR_INSET, room_top + (PINNED_TABS_SEPARATOR_ROOM / 2), cards_rect.width() - (2 * PINNED_TABS_SEPARATOR_INSET), 1 };
+        painter.fillRect(separator_rect, ChromeStyle::chrome_separator(Theme::chrome_palette(*this)));
     }
 }
 
@@ -3949,6 +3958,7 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
             m_tab_bar->refresh_tab_layout();
             float_sidebar_buttons_while_toggling();
             slide_page_with_toggling_sidebar();
+            place_sidebar_toggle_in_corner();
             update_vertical_tabs_content_overlay();
         });
         connect(m_vertical_tabs_toggle_animation, &QVariantAnimation::finished, this, [this] {
@@ -4152,7 +4162,7 @@ void TabWidget::slide_page_with_toggling_sidebar()
     }
     // NB: The toolbar's contents start where they sit beside the collapsed sidebar, until the sidebar's edge reaches them.
     auto toggle_size = m_show_sidebar_button && !sidebar_toggle_stays_in_corner() ? COLLAPSED_VERTICAL_TABS_TOGGLE_BUTTON_SIZE : QSize {};
-    m_toolbar->set_leading_room(max(0, m_toolbar->lead_beside_collapsed_sidebar(*m_ladybird_buttons, toggle_size) - current_vertical_tabs_width()));
+    m_toolbar->set_leading_room(max(0, m_toolbar->lead_beside_collapsed_sidebar(*m_ladybird_buttons, toggle_size, m_window_controls_visible) - current_vertical_tabs_width()));
     auto page_width = m_vertical_tabs_content->width() - min(m_vertical_tabs_toggle_from_width, m_vertical_tabs_toggle_to_width);
     m_page_column->setGeometry(current_vertical_tabs_width(), 0, page_width, m_vertical_tabs_content->height());
 }
@@ -4206,7 +4216,7 @@ void TabWidget::move_toolbar_with_toggling_sidebar()
         m_toolbar->stackUnder(m_vertical_tab_bar_column);
         // NB: The row's contents stay where they are beside the collapsed sidebar, whose buttons are in the sidebar now.
         auto toggle_size = m_show_sidebar_button && !sidebar_toggle_stays_in_corner() ? COLLAPSED_VERTICAL_TABS_TOGGLE_BUTTON_SIZE : QSize {};
-        m_toolbar->set_leading_room(m_toolbar->lead_beside_collapsed_sidebar(*m_ladybird_buttons, toggle_size));
+        m_toolbar->set_leading_room(m_toolbar->lead_beside_collapsed_sidebar(*m_ladybird_buttons, toggle_size, m_window_controls_visible));
         m_toolbar->set_contents_opacity(clamp(1 - (static_cast<qreal>(opening_time) / TOOLBAR_ROW_FADE_DURATION), 0.0, 1.0));
         // NB: The field's panel is above the page, which slides up over the row.
         m_toolbar->set_field_clip(QRect(mapTo(window(), QPoint()), QSize(width(), row_height)));
@@ -5011,7 +5021,7 @@ void TabWidget::update_all_tabs_entries()
         auto* tab = this->tab(index);
         auto url = tab->url();
         entries.unchecked_append({
-            .icon = tab->favicon(),
+            .icon = tab->favicon_on_panel(),
             .title = tab->title(),
             .detail = url.host().has_value() ? qstring_from_ak_string(url.serialized_host()) : QString {},
             .is_current = index == current_index(),
@@ -5084,22 +5094,45 @@ void TabWidget::place_sidebar_toggle_in_corner()
     // Hover expansion keeps the toolbar in its row, so the sidebar places its bookmarks button itself.
     if (m_bookmarks_menu_button->parentWidget() != m_vertical_tab_bar_column)
         return;
-    auto bookmarks_x = (VERTICAL_TABS_COLLAPSED_WIDTH - m_bookmarks_menu_button->width()) / 2;
-    if (m_show_sidebar_button) {
-        if (vertical_tabs_effectively_expanded())
-            bookmarks_x = m_vertical_tabs_toggle_button->geometry().right() + 1;
-        else
-            center_y -= footer_height;
+    auto collapsed_x = (VERTICAL_TABS_COLLAPSED_WIDTH - m_bookmarks_menu_button->width()) / 2;
+    auto collapsed_center_y = m_show_sidebar_button ? center_y - footer_height : center_y;
+    auto bookmarks_x = collapsed_x;
+    auto bookmarks_center_y = collapsed_center_y;
+    if (toggle_moves_toolbar()) {
+        // While the sidebar opens or closes, the button travels between its place above the toggle and its place in
+        // the footer, after the all-tabs button.
+        auto open_x = sidebar_first_footer_button_x();
+        if (m_show_all_tabs_button)
+            open_x += m_all_tabs_button->width() + m_toolbar->sidebar_footer().layout()->spacing();
+        auto openness = 1 - vertical_tabs_toggle_collapsedness();
+        bookmarks_x += qRound((open_x - collapsed_x) * openness);
+        bookmarks_center_y += qRound((center_y - collapsed_center_y) * openness);
+    } else if (m_show_sidebar_button && vertical_tabs_effectively_expanded()) {
+        bookmarks_x = m_vertical_tabs_toggle_button->geometry().right() + 1;
+        bookmarks_center_y = center_y;
     }
-    m_bookmarks_menu_button->move(bookmarks_x, center_y - m_bookmarks_menu_button->height() / 2);
+    m_bookmarks_menu_button->move(bookmarks_x, bookmarks_center_y - m_bookmarks_menu_button->height() / 2);
     m_bookmarks_menu_button->raise();
+}
+
+// The first footer button follows the toggle in the corner. With the toggle hidden, it is centered where the toggle
+// would be.
+int TabWidget::sidebar_first_footer_button_x() const
+{
+    if (m_show_sidebar_button)
+        return m_vertical_tabs_toggle_button->geometry().right() + 1;
+    return (VERTICAL_TABS_COLLAPSED_WIDTH - ALL_TABS_BUTTON_SIZE.width()) / 2;
 }
 
 // With everything in the open sidebar, the all-tabs and bookmarks buttons start its footer. On the right the all-tabs
 // button stays beside the sidebar toggle, and everywhere else it sits beside the Ladybird button.
 void TabWidget::place_all_tabs_and_sidebar_toggle()
 {
-    if (!toolbar_is_in_sidebar() && m_bookmarks_menu_button->parentWidget() != m_vertical_tab_bar_column)
+    // While the sidebar opens or closes, the bookmarks button stays out of the footer, which fades. As it passes over
+    // the sidebar toggle, clicks go through it to the toggle.
+    auto bookmarks_travel = toggle_moves_toolbar();
+    m_bookmarks_menu_button->setAttribute(Qt::WA_TransparentForMouseEvents, bookmarks_travel);
+    if ((!toolbar_is_in_sidebar() || bookmarks_travel) && m_bookmarks_menu_button->parentWidget() != m_vertical_tab_bar_column)
         m_bookmarks_menu_button->setParent(m_vertical_tab_bar_column);
 
     if (m_tab_bar->tab_layout() != TabLayout::Horizontal && vertical_tabs_are_on_right()) {
@@ -5127,11 +5160,7 @@ void TabWidget::place_all_tabs_and_sidebar_toggle()
         m_vertical_tabs_toggle_button->set_size(COLLAPSED_VERTICAL_TABS_TOGGLE_BUTTON_SIZE);
         m_vertical_tabs_toggle_button->setVisible(m_show_sidebar_button);
         place_sidebar_toggle_in_corner();
-        // With the toggle hidden, center the first footer button where the toggle would be.
-        auto first_footer_button_x = m_show_sidebar_button
-            ? m_vertical_tabs_toggle_button->geometry().right() + 1
-            : (VERTICAL_TABS_COLLAPSED_WIDTH - ALL_TABS_BUTTON_SIZE.width()) / 2;
-        m_toolbar->set_sidebar_footer_leading_room(first_footer_button_x - vertical_tabs_side_margin(true));
+        m_toolbar->set_sidebar_footer_leading_room(sidebar_first_footer_button_x() - vertical_tabs_side_margin(true));
     }
 
     if (!toolbar_is_in_sidebar()) {
@@ -5151,7 +5180,7 @@ void TabWidget::place_all_tabs_and_sidebar_toggle()
         footer_layout->insertWidget(0, m_all_tabs_button, 0, Qt::AlignVCenter);
     }
 
-    if (m_bookmarks_menu_button->parentWidget() != &footer) {
+    if (!bookmarks_travel && m_bookmarks_menu_button->parentWidget() != &footer) {
         m_bookmarks_menu_button->setParent(&footer);
         footer_layout->insertWidget(1, m_bookmarks_menu_button, 0, Qt::AlignVCenter);
     }
@@ -5163,6 +5192,9 @@ void TabWidget::place_toolbar_sidebar_buttons()
 {
     auto is_vertical = m_tab_bar->tab_layout() != TabLayout::Horizontal;
     auto on_right = is_vertical && vertical_tabs_are_on_right();
+
+    // The toolbar's contents make room for the slot at once, or they keep its old room for a frame.
+    ScopeGuard activate_toolbar_layout = [&] { m_toolbar->activate_layout(); };
 
     auto& slot = m_toolbar->sidebar_slot();
     auto& trailing_slot = m_toolbar->trailing_sidebar_slot();

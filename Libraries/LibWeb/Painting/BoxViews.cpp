@@ -14,13 +14,10 @@
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -58,7 +55,7 @@ Compositing::RustFFI::NodeSlotId viewport_row_slot(Layout::BegunRead const& read
     return Layout::Node::slot_id(document.unsafe_layout_node(read));
 }
 
-Optional<Layout::RustFFI::PaintableData> committed_row(Layout::Node const& node)
+static Optional<Layout::RustFFI::PaintableData> committed_row(Layout::Node const& node)
 {
     Layout::RustFFI::PaintableData row;
     if (!Layout::RustFFI::render_state_paintable_row(node.document_host(), committed_row_slot(node), &row))
@@ -100,18 +97,6 @@ CSSPixelRect absolute_border_box_rect(Layout::Node const& node)
     CSSPixelRect rect;
     Layout::RustFFI::layout_script_paintable_absolute_border_box_rect(node.document_host(), committed_row_slot(node), &rect);
     return rect;
-}
-
-CSSPixelRect border_box_rect_of_fragments(Layout::Node const& node)
-{
-    CSSPixelRect rect;
-    Layout::RustFFI::layout_script_paintable_border_box_rect_of_fragments(node.document_host(), committed_row_slot(node), &rect);
-    return rect;
-}
-
-size_t box_fragment_count(Layout::Node const& node)
-{
-    return Layout::RustFFI::layout_script_paintable_box_fragment_count(node.document_host(), committed_row_slot(node));
 }
 
 CSSPixelPoint absolute_position(Layout::Node const& node)
@@ -203,17 +188,12 @@ bool is_navigable_container_viewport_paintable(Layout::Node const& node)
     return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::NavigableContainerViewport;
 }
 
-bool is_viewport_paintable(Layout::Node const& node)
-{
-    return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::Viewport;
-}
-
 static bool is_inline_paintable(Layout::Node const& node)
 {
-    return has_committed_box(node) && node.is_fragmented_inline();
+    return has_committed_box(node) && Layout::RustFFI::layout_row_is_fragmented_inline(node.document_host(), Layout::Node::slot_id(&node));
 }
 
-Compositing::ContextRef accumulated_visual_context(Layout::Node const& node)
+static Compositing::ContextRef accumulated_visual_context(Layout::Node const& node)
 {
     auto row = committed_row(node);
     return row.has_value() ? row->accumulated_visual_context : Compositing::ContextRef {};
@@ -248,7 +228,7 @@ CSS::RustStyleValueHandle used_value_for_grid_template(Layout::Node const& node,
     return CSS::RustStyleValueHandle { static_cast<CSS::StyleValueFFI::StyleValueData const*>(value) };
 }
 
-CSSPixelPoint box_type_agnostic_position(Layout::Node const& node)
+static CSSPixelPoint box_type_agnostic_position(Layout::Node const& node)
 {
     auto row = committed_row(node);
     if (!row.has_value())
@@ -262,7 +242,7 @@ CSSPixelPoint box_type_agnostic_position(Layout::Node const& node)
     return absolute_position(node);
 }
 
-Optional<Layout::RustFFI::FfiCaretPosition> layout_caret_position(Layout::BegunRead const& read, DOM::Node const& node, size_t offset, TextAffinity affinity)
+static Optional<Layout::RustFFI::FfiCaretPosition> layout_caret_position(Layout::BegunRead const& read, DOM::Node const& node, size_t offset, TextAffinity affinity)
 {
     auto const* layout_node = node.unsafe_layout_node(read);
     if (!layout_node)
@@ -329,53 +309,18 @@ Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead co
     return caret_paint;
 }
 
-Layout::RustFFI::FfiFocusedTextControlSelection resolve_focused_text_control_selection(Layout::BegunRead const& read, DOM::Document const& document)
-{
-    Layout::RustFFI::FfiFocusedTextControlSelection selection {};
-    auto const* text_control = as_if<HTML::FormAssociatedTextControlElement>(document.focused_area().ptr());
-    if (!text_control)
-        return selection;
-    auto text_node = text_control->form_associated_element_to_text_node();
-    if (!text_node)
-        return selection;
-    auto selection_start = text_control->selection_start();
-    auto selection_end = text_control->selection_end();
-    if (selection_start == selection_end)
-        return selection;
-    auto const* text_layout_node = text_node->unsafe_layout_node(read);
-    if (!text_layout_node)
-        return selection;
-    selection.text_node = Layout::Node::slot_id(text_layout_node);
-    selection.start = selection_start;
-    selection.end = selection_end;
-    return selection;
-}
-
 Layout::RustFFI::FfiFocusedAreaOutline resolve_focused_area_outline(Layout::BegunRead const& read, DOM::Document const& document)
 {
-    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    // The shapes of area elements in an image map associated with an img element that is being rendered and is not
-    // inert. Focused area elements have no box of their own, so the image whose rendering makes the area's shape a
-    // focusable area paints the focus outline along that shape.
-    Layout::RustFFI::FfiFocusedAreaOutline outline {};
     auto const* area_element = as_if<HTML::HTMLAreaElement>(document.focused_area().ptr());
     if (!area_element)
-        return outline;
-    auto image_element = HTML::HTMLImageElement::first_associated_with_area(*area_element, [&read](HTML::HTMLImageElement& image_element) {
-        auto const* layout_node = image_element.layout_node(read);
-        return layout_node && has_committed_box(*layout_node) && !image_element.is_inert();
-    });
-    if (!image_element)
-        return outline;
-    auto const* layout_node = image_element->layout_node(read);
-    if (!layout_node || !has_committed_box(*layout_node))
-        return outline;
+        return {};
     auto area_computed_values = area_element->computed_style();
     if (!area_computed_values || area_computed_values->outline_style() != CSS::OutlineStyle::Auto)
-        return outline;
-    outline.image = committed_row_slot(*layout_node);
-    outline.area = DOM::NodeIdentity::of(*area_element).style_node().value();
-    return outline;
+        return {};
+    auto const* arena = document.layout_node_arena_if_created();
+    if (!arena)
+        return {};
+    return Layout::RustFFI::render_state_focused_area_outline(area_element, arena->host(), &read);
 }
 
 CSSPixelRect transform_reference_box(Layout::Node const& node)

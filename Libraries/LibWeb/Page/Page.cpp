@@ -49,7 +49,7 @@
 #include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/NotificationsAPI/Notification.h>
@@ -68,6 +68,7 @@
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
+#include <LibWebCommon/Page/Screenshot.h>
 
 extern "C" {
 
@@ -316,23 +317,30 @@ void Page::navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigab
         m_mouse_event_tracking_navigable = nullptr;
 }
 
-void Page::queue_screenshot_task(Optional<UniqueNodeID> node_id, ScreenshotOrigin origin)
+void Page::queue_screenshot_task(Compositing::ScreenshotRequestId request_id, Optional<UniqueNodeID> node_id, ScreenshotOrigin origin)
 {
-    m_screenshot_tasks.enqueue({ node_id, origin });
+    m_screenshot_tasks.enqueue({ request_id, node_id, origin });
     local_traversable()->set_needs_repaint();
     client().request_frame();
 }
+
+// The Browser hears from the compositor whether the screenshot was taken.
+static void ignore_screenshot_result(Compositor::ScreenshotResult) { }
 
 void Page::process_screenshot_requests()
 {
     // Screenshots are of the tab as the view displays it.
     if (m_screenshot_tasks.is_empty())
         return;
-    auto& client = this->client();
     auto navigable = local_traversable();
     // The compositor measures a screenshot's origin from the viewport's corner, and these rects from the document's.
     auto screenshot_origin = [&](DevicePixelRect const& rect) {
         return (rect.location() - enclosing_device_rect(navigable->viewport_rect()).location()).to_type<int>();
+    };
+    // A screenshot larger than the compositor takes shows the part of the area at its top left.
+    auto screenshot_size = [](DevicePixelRect const& rect) {
+        auto size = rect.size().to_type<int>();
+        return Gfx::IntSize { min(size.width(), Web::maximum_screenshot_dimension), min(size.height(), Web::maximum_screenshot_dimension) };
     };
     while (!m_screenshot_tasks.is_empty()) {
         auto task = m_screenshot_tasks.dequeue();
@@ -347,29 +355,18 @@ void Page::process_screenshot_requests()
                 return dom_node->layout_node(read);
             }();
             if (!layout_node || !Painting::has_committed_box(*layout_node)) {
-                client.page_did_take_screenshot({});
+                cancel_screenshot(task.request_id);
                 continue;
             }
-            auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node));
+            CSSPixelRect border_box_rect_of_fragments;
+            Layout::RustFFI::layout_script_paintable_border_box_rect_of_fragments(layout_node->document_host(), Layout::Node::slot_id(layout_node), &border_box_rect_of_fragments);
+            auto rect = enclosing_device_rect(border_box_rect_of_fragments);
             // The box's client rect is where it shows in the viewport, past every scroll that moves it (or none, for a
             // fixed box).
             auto client_rect = Painting::bounding_client_rect(*layout_node, Painting::viewport_mapping(layout_node->document()));
             auto origin = enclosing_device_rect(client_rect).location().to_type<int>();
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
-            if (bitmap_or_error.is_error()) {
-                client.page_did_take_screenshot({});
-                continue;
-            }
-            auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .canvas_fill_rect = rect.to_type<int>() };
-            auto on_screenshot = [bitmap, &client](auto result) {
-                if (result == Compositor::ScreenshotResult::Failed) {
-                    client.page_did_take_screenshot({});
-                    return;
-                }
-                client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            };
-            navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), origin);
+            navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
@@ -378,21 +375,8 @@ void Page::process_screenshot_requests()
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
             auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
             auto origin = task.origin == ScreenshotOrigin::Viewport ? Gfx::IntPoint {} : screenshot_origin(rect);
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
-            if (bitmap_or_error.is_error()) {
-                client.page_did_take_screenshot({});
-                continue;
-            }
-            auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
-            auto on_screenshot = [bitmap, &client](auto result) {
-                if (result == Compositor::ScreenshotResult::Failed) {
-                    client.page_did_take_screenshot({});
-                    return;
-                }
-                client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            };
-            navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), origin);
+            navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
         }
     }
 }
@@ -1617,19 +1601,49 @@ void Page::file_picker_closed(Span<HTML::SelectedFile> selected_files)
     }
 }
 
-void Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items)
+bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items)
 {
-    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
-        m_pending_non_blocking_dialog = PendingNonBlockingDialog::Select;
-        m_pending_non_blocking_dialog_target = move(target);
-        m_client->page_did_request_select_dropdown(local_root_id, content_position, minimum_width, move(items));
+    // A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks
+    // nothing: That select can't take the choice.
+    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
+        auto pending_target = m_pending_non_blocking_dialog_target.ptr();
+        if (!pending_target || !pending_target->document().is_fully_active()) {
+            m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+            m_pending_non_blocking_dialog_target = nullptr;
+            m_select_dropdown_items.clear();
+        }
     }
+
+    // The select whose picker shows sends its options again when they change.
+    bool updates_the_picker = m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && m_pending_non_blocking_dialog_target.ptr() == target.ptr();
+    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::None && !updates_the_picker)
+        return false;
+    // A choice comes back with the ID of the request that showed its picker, so one made in a picker that has since
+    // closed doesn't reach the select of the next.
+    if (!updates_the_picker)
+        ++m_select_dropdown_request_id;
+    m_pending_non_blocking_dialog = PendingNonBlockingDialog::Select;
+    m_pending_non_blocking_dialog_target = move(target);
+    m_select_dropdown_items = items;
+    m_client->page_did_request_select_dropdown(m_select_dropdown_request_id, local_root_id, content_position, minimum_width, move(items));
+    return true;
 }
 
-void Page::select_dropdown_closed(Optional<u32> const& selected_item_id)
+void Page::close_select_dropdown_of(HTML::HTMLSelectElement const& select)
 {
-    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
+    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::Select || m_pending_non_blocking_dialog_target.ptr().ptr() != &select)
+        return;
+    m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+    m_pending_non_blocking_dialog_target = nullptr;
+    m_select_dropdown_items.clear();
+    m_client->page_did_close_select_dropdown();
+}
+
+void Page::select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id)
+{
+    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && request_id == m_select_dropdown_request_id) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+        m_select_dropdown_items.clear();
 
         if (m_pending_non_blocking_dialog_target) {
             auto& select_element = as<HTML::HTMLSelectElement>(*m_pending_non_blocking_dialog_target);
@@ -2167,6 +2181,22 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
     });
 }
 
+void Page::hold_screenshot_until_finished(Compositing::ScreenshotRequestId request_id, Function<void(Page&)> name_frame_again)
+{
+    m_screenshots_held_until_finished.set(request_id, move(name_frame_again));
+}
+
+void Page::screenshot_finished(Compositing::ScreenshotRequestId request_id)
+{
+    m_screenshots_held_until_finished.remove(request_id);
+}
+
+void Page::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    m_screenshots_held_until_finished.remove(request_id);
+    client().page_did_cancel_screenshot(request_id);
+}
+
 void Page::when_compositor_reconnects(Function<void()> callback)
 {
     if (!m_compositor_lost) {
@@ -2188,6 +2218,9 @@ void Page::did_reconnect_compositor()
 
 void Page::did_finish_reconnecting_compositor()
 {
+    // The screenshots whose frames the callbacks below name are held anew, and aren't named twice.
+    auto held_screenshots = exchange(m_screenshots_held_until_finished, {});
+
     // The relaunched process can be lost too, and what hasn't run by then waits again, ahead of anything queued since.
     auto callbacks = exchange(m_waiting_for_compositor_reconnection, {});
     for (size_t i = 0; i < callbacks.size(); ++i) {
@@ -2197,10 +2230,15 @@ void Page::did_finish_reconnecting_compositor()
                 still_waiting.append(move(callbacks[i]));
             still_waiting.extend(move(m_waiting_for_compositor_reconnection));
             m_waiting_for_compositor_reconnection = move(still_waiting);
+            for (auto& [request_id, name_frame_again] : held_screenshots)
+                m_screenshots_held_until_finished.ensure(request_id, [&] { return move(name_frame_again); });
             return;
         }
         callbacks[i]();
     }
+
+    for (auto& [_, name_frame_again] : held_screenshots)
+        name_frame_again(*this);
 }
 
 void Page::restore_all_media_element_video_sinks()
@@ -2295,7 +2333,7 @@ void Page::copy_context_menu_image()
         return;
     // NB: The copy holds the image's own pixels, which an image shown smaller than its natural size may only have once it
     //     is decoded at its full size, so that waits until the copy is asked for.
-    auto frame = image_element->default_image_frame();
+    auto frame = HTML::shown_image_of(*image_element)->default_frame();
     if (!frame.has_value())
         return;
     auto encoded = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());
@@ -2489,6 +2527,7 @@ void Page::invalidate_style_for_preference_change()
     auto invalidate_document = [](DOM::Document& document) {
         document.record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
         document.set_needs_media_query_evaluation();
+        document.update_svg_favicon_for_color_scheme();
     };
 
     // Each page invalidates the documents it hosts.

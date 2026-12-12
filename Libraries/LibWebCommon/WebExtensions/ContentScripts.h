@@ -1,0 +1,72 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/String.h>
+#include <AK/Vector.h>
+
+namespace Web::WebExtensions {
+
+// A file of a content script.
+struct ContentScriptFile {
+    // The extension URL of the file, which names the script in its errors.
+    String url;
+    String source;
+};
+
+// The files of the content scripts of an extension that go into a document, which the Hub chose for it, each list in
+// the order of the manifest.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts
+struct ContentScriptsOfExtension {
+    // The host of the extension's URLs, which names the wrapper world that the scripts run in.
+    String extension_uuid;
+    // The load of the extension that the scripts are of. The scripts of each load run in a world of their own, so that
+    // those of a load that was replaced cannot use the API of the load that replaced it.
+    // NB: It has no default, so that each place that makes the struct with designated initializers has to name it.
+    u64 extension_load_serial;
+    // What the API of the scripts needs from its start, as JSON.
+    String api_bootstrap_json;
+    // The style sheets, which go in before any DOM is built.
+    Vector<ContentScriptFile> style_sheets;
+    // The scripts of each value of run_at.
+    Vector<ContentScriptFile> document_start_scripts;
+    Vector<ContentScriptFile> document_end_scripts;
+    Vector<ContentScriptFile> document_idle_scripts;
+};
+
+// What tabs.executeScript(), tabs.insertCSS() and tabs.removeCSS() do in a document.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/executeScript
+enum class ContentInjectionKind : u8 {
+    Script,
+    InsertStyleSheet,
+    // Takes out the style sheets with the same text that InsertStyleSheet put in.
+    RemoveStyleSheet,
+};
+
+// When an injection happens in a document, as the run_at of content scripts tells.
+enum class ContentInjectionTime : u8 {
+    DocumentStart,
+    DocumentEnd,
+    DocumentIdle,
+};
+
+// A script or a style sheet that an extension puts into a document, or a style sheet that it takes out of it.
+struct ContentInjection {
+    ContentInjectionKind kind { ContentInjectionKind::Script };
+    // As for ContentScriptsOfExtension.
+    String extension_uuid;
+    u64 extension_load_serial;
+    String api_bootstrap_json;
+    // The extension URL that names the script in its errors.
+    String url;
+    String source;
+    ContentInjectionTime run_at { ContentInjectionTime::DocumentIdle };
+    // Whether the style sheet is of the user origin rather than the author origin.
+    bool is_user_style_sheet { false };
+};
+
+}

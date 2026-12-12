@@ -12,11 +12,11 @@ use core::ops::Deref;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Realm, ThrowCompletionOr, Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{ToJs, UsvString};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
-use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::document::DocumentVisibilityState;
 use crate::html::message_port::StructuredSerializeOptions;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
@@ -111,7 +111,7 @@ impl Deref for AnyClient {
 }
 
 impl ToJs for AnyClient {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         match self {
             Self::Client(client) => client.to_js(cx),
             Self::WindowClient(window_client) => window_client.to_js(cx),
@@ -147,25 +147,25 @@ impl Client {
     }
 
     // https://w3c.github.io/ServiceWorker/#client-url
-    pub(crate) fn url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         // The url getter steps are to return this's associated service worker client's serialized creation URL.
         Ok(self.url.clone())
     }
 
     // https://w3c.github.io/ServiceWorker/#client-frametype
-    pub(crate) fn frame_type(&self, _: &mut CallContext) -> WebIdlResult<FrameType> {
+    pub(crate) fn frame_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<FrameType> {
         // The frameType getter steps are to return this's frame type.
         Ok(self.frame_type)
     }
 
     // https://w3c.github.io/ServiceWorker/#client-id
-    pub(crate) fn id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The id getter steps are to return this's associated service worker client's id.
         Ok(self.id.clone())
     }
 
     // https://w3c.github.io/ServiceWorker/#client-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<ClientType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ClientType> {
         // 1. Let client be this's service worker client.
         // 2. If client is an environment settings object, then:
         //    1. If client is a window client, return "window".
@@ -201,7 +201,7 @@ impl Client {
 
     fn post_message_steps(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         message: Value,
         transfer: &[impl TransferListEntry],
     ) -> WebIdlResult<()> {

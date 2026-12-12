@@ -14,7 +14,7 @@ use ak::Utf16StringUnits;
 use crate::css::css_enums::keyword;
 use crate::css::property_metadata::property_id;
 use crate::dom::editability::{is_editable, is_editable_or_editing_host, is_editing_host};
-use crate::dom::hooks::{self, ElementCreation};
+use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
@@ -23,14 +23,15 @@ use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::units_equal_ascii;
 use crate::editing::algorithms::{
     BoundaryPoint, CanonicalizeWhitespaceMode, NodeOrName, active_range, block_extend_a_range, block_node_of_node,
-    canonicalize_whitespace, child_at_index, editing_ignores_content, first_equivalent_point, has_visible_children,
-    index_of, is_allowed_child_of_node, is_block_node, is_br, is_collapsed_block_prop, is_img, is_in_same_editing_host,
-    is_inline_node, is_invisible_node, is_li, is_non_list_single_line_container, is_text, last_equivalent_point,
-    length_of, local_name, move_node_preserving_ranges, next_in_pre_order, normalize_sublists_in_node,
-    previous_in_pre_order, property_in_style_attribute, rebalance_whitespace_in_text_node,
-    remove_collapsed_spaces_in_text_node, remove_collapsed_spaces_in_text_node_at,
-    remove_extraneous_line_breaks_at_the_end_of_node, remove_node_preserving_its_descendants, resolved_keyword,
-    split_the_parent_of_nodes, text_preserves_spaces, unwrap_node_preserving_ranges,
+    canonicalize_whitespace, child_at_index, create_html_element, editing_ignores_content, first_equivalent_point,
+    has_anchor_ancestor, has_visible_children, index_of, is_allowed_child_of_node, is_block_node, is_br,
+    is_collapsed_block_prop, is_img, is_in_same_editing_host, is_inline_node, is_invisible_node, is_li, is_li_dt_or_dd,
+    is_non_list_single_line_container, is_text, last_equivalent_point, length_of, local_name,
+    move_node_preserving_ranges, next_in_pre_order, normalize_sublists_in_node, previous_in_pre_order,
+    property_in_style_attribute, rebalance_whitespace_in_text_node, remove_collapsed_spaces_in_text_node,
+    remove_collapsed_spaces_in_text_node_at, remove_extraneous_line_breaks_at_the_end_of_node,
+    remove_node_preserving_its_descendants, resolved_keyword, split_the_parent_of_nodes, text_preserves_spaces,
+    unwrap_node_preserving_ranges,
 };
 use crate::editing::command_values::{Command, is_indentation_element};
 use crate::editing::commands::{
@@ -38,18 +39,22 @@ use crate::editing::commands::{
 };
 use crate::editing::formatting::{
     boundary_points_of, child_count, element_changes_formatting, fix_disallowed_ancestors_of_node,
-    for_each_contained_node, is_ancestor_of, outdent, record_the_values_of_nodes, restore_the_values_of_nodes,
-    set_range_boundary, set_the_tag_name,
+    for_each_contained_node, outdent, record_the_values_of_nodes, restore_the_values_of_nodes, set_range_boundary,
+    set_the_tag_name,
 };
 use crate::editing::history;
 use crate::selection::caret_navigation::{
-    SelectionDirection, code_point_has_mark_general_category, grapheme_boundary, move_caret_by_character_for_editing,
+    SelectionDirection, grapheme_boundary, move_caret_by_character_for_editing,
+    unicode_code_point_has_mark_general_category,
 };
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
 
+unsafe extern "C" {
+    fn unicode_backward_deletion_offset(grapheme_cluster: *const u16, length: usize) -> usize;
+}
+
 /// The direction of a deletion.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeletionDirection {
     Forward,
@@ -94,10 +99,6 @@ impl ResolvedWhiteSpace {
     }
 }
 
-fn is_inclusive_ancestor_of(ancestor: NodeRef, node: NodeRef) -> bool {
-    ancestor == node || is_ancestor_of(ancestor, node)
-}
-
 fn is_a(node: NodeRef, class: NodeClassId) -> bool {
     node.class_id().is_a(class)
 }
@@ -113,20 +114,6 @@ pub(crate) fn active_range_points(
 ) -> Option<(BoundaryPoint, BoundaryPoint)> {
     let range = active_range(main_thread, document)?;
     Some(boundary_points_of(main_thread, range))
-}
-
-fn create_element(main_thread: &mut MainThread<'_>, document: NodeRef, name: &str) -> NodeRef {
-    hooks::create_element_named(
-        main_thread,
-        document,
-        &ak::Utf16FlyString::from_utf8(name),
-        ElementCreation::HtmlNamespace,
-    )
-}
-
-/// Calls collapse(`node`, `offset`) on the selection of `document`, and answers false where it throws.
-fn collapse(main_thread: &mut MainThread<'_>, document: NodeRef, (node, offset): BoundaryPoint) -> bool {
-    selection_core::collapse_selection(main_thread, document, (node, offset))
 }
 
 /// Calls collapseToStart() on the selection if direction is "forward", and collapseToEnd() otherwise.
@@ -380,7 +367,7 @@ fn restore_white_space_of_nodes(
             continue;
         }
 
-        let span = create_element(main_thread, document, "span");
+        let span = create_html_element(main_thread, document, "span");
         history::insert_node_before(main_thread, span, parent, Some(first));
         hooks::set_inline_style_property(main_thread, span, property_id::WHITE_SPACE, Some(&value));
         let active_range = active_range(main_thread, document);
@@ -561,7 +548,7 @@ fn delete_the_selection_steps(
     // 9. Call collapse(start node, start offset) on the context object's selection.
     // NB: Collapsing can run script, which can change the nodes so that a boundary point is no longer valid. Nothing
     //     is deleted then.
-    if !collapse(main_thread, document, start) {
+    if !selection_core::collapse_selection(main_thread, document, start) {
         return;
     }
 
@@ -651,7 +638,7 @@ fn delete_the_selection_steps(
         //     any) is not an ancestor of node; node is editable; and node is not a thead, tbody, tfoot, tr, th, or td.
         if let Some(range) = active_range_points(main_thread, document) {
             for_each_contained_node(main_thread, range, |main_thread, node| {
-                if !node_list.is_empty() && is_ancestor_of(node_list.last(), node) {
+                if !node_list.is_empty() && node_list.last().is_ancestor_of(node) {
                     return ControlFlow::Continue(());
                 }
                 if !is_editable(main_thread, node) {
@@ -701,7 +688,7 @@ fn delete_the_selection_steps(
                 // 4. If strip wrappers is true or parent is not an inclusive ancestor of start node, while parent is an
                 //    editable inline node with length 0, let grandparent be the parent of parent, then remove parent
                 //    from grandparent, then set parent to grandparent.
-                if strip_wrappers || !is_inclusive_ancestor_of(*parent, start.0) {
+                if strip_wrappers || !parent.is_inclusive_ancestor_of(start.0) {
                     while let Some(grandparent) = parent.parent()
                         && is_editable(main_thread, *parent)
                         && is_inline_node(main_thread, *parent)
@@ -730,7 +717,7 @@ fn delete_the_selection_steps(
                 && !has_visible_children(main_thread, block_node_of_parent)
                 && is_editable_or_editing_host(main_thread, parent)
             {
-                let br = create_element(main_thread, document, "br");
+                let br = create_html_element(main_thread, document, "br");
                 history::insert_node_before(main_thread, br, parent, None);
             }
 
@@ -768,7 +755,7 @@ fn delete_the_selection_steps(
     //          only delete the selected content and the preceding lines, without moving the first line of end block
     //          out of it. The caret then goes to where the selection ended. If the selection contained nothing, the
     //          steps below are what deletes the line break before end block, so this does not apply.
-    if starts_at_start_of_line && selection_has_content && is_ancestor_of(start_block, end_block) {
+    if starts_at_start_of_line && selection_has_content && start_block.is_ancestor_of(end_block) {
         selection_core::collapse_selection_to(main_thread, document, false);
         restore_states_and_values(main_thread, document, &overrides);
         return;
@@ -845,7 +832,7 @@ fn delete_the_selection_steps(
             // 39. If start block has no children, call createElement("br") on the context object and append the result
             //     as the last child of start block.
             if start_block.first_child().is_none() {
-                let br = create_element(main_thread, document, "br");
+                let br = create_html_element(main_thread, document, "br");
                 history::insert_node_before(main_thread, br, start_block, None);
             }
 
@@ -901,7 +888,7 @@ fn merge_blocks(
     recorded_white_space: &mut Vec<ResolvedWhiteSpace>,
 ) -> Option<Vec<Option<ak::Utf16String>>> {
     // 32. If start block is an ancestor of end block:
-    if is_ancestor_of(start_block, end_block) {
+    if start_block.is_ancestor_of(end_block) {
         // 1. Let reference node be end block.
         let mut reference_node = end_block;
 
@@ -915,7 +902,7 @@ fn merge_blocks(
         // 3. Call collapse() on the context object's selection, with first argument start block and second argument the
         //    index of reference node.
         let reference_index = index_of(main_thread, reference_node);
-        collapse(main_thread, document, (start_block, reference_index));
+        selection_core::collapse_selection(main_thread, document, (start_block, reference_index));
 
         // 4. If end block has no children:
         if end_block.first_child().is_none() {
@@ -943,7 +930,7 @@ fn merge_blocks(
                 && is_inline_node(main_thread, next_sibling)
                 && let Some(parent) = end_block.parent()
             {
-                let br = create_element(main_thread, document, "br");
+                let br = create_html_element(main_thread, document, "br");
                 history::insert_node_before(main_thread, br, parent, end_block.next_sibling());
             }
 
@@ -1003,11 +990,11 @@ fn merge_blocks(
     }
 
     // 33. Otherwise, if start block is a descendant of end block:
-    if is_ancestor_of(end_block, start_block) {
+    if end_block.is_ancestor_of(start_block) {
         // 1. Call collapse() on the context object's selection, with first argument start block and second argument
         //    start block's length.
         let start_block_length = length_of(main_thread, start_block);
-        collapse(main_thread, document, (start_block, start_block_length));
+        selection_core::collapse_selection(main_thread, document, (start_block, start_block_length));
 
         // 2. Let reference node be start block.
         let mut reference_node = start_block;
@@ -1055,7 +1042,7 @@ fn merge_blocks(
     // 1. Call collapse() on the context object's selection, with first argument start block and second argument
     //    start block's length.
     let start_block_length = length_of(main_thread, start_block);
-    collapse(main_thread, document, (start_block, start_block_length));
+    selection_core::collapse_selection(main_thread, document, (start_block, start_block_length));
 
     // 2. If end block's firstChild is an inline node and start block's lastChild is a br, remove start block's
     //    lastChild from it.
@@ -1105,14 +1092,6 @@ fn merge_blocks(
     Some(values)
 }
 
-fn is_li_dt_or_dd(node: NodeRef) -> bool {
-    local_name(&node).is_some_and(|name| {
-        ["li", "dt", "dd"]
-            .iter()
-            .any(|candidate| units_equal_ascii(name, candidate))
-    })
-}
-
 fn is_editable_invisible_node(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
     is_editable(main_thread, node) && is_invisible_node(main_thread, node)
 }
@@ -1128,7 +1107,8 @@ fn child_before(node: NodeRef, offset: u32) -> Option<NodeRef> {
 /// answers false where either call throws. Collapsing can run script, which can change the nodes so that `end` is no
 /// longer valid.
 fn select(main_thread: &mut MainThread<'_>, document: NodeRef, start: BoundaryPoint, end: BoundaryPoint) -> bool {
-    collapse(main_thread, document, start) && selection_core::extend_selection(main_thread, document, end)
+    selection_core::collapse_selection(main_thread, document, start)
+        && selection_core::extend_selection(main_thread, document, end)
 }
 
 /// The code point at the code unit `offset` of the data of the Text node `text`.
@@ -1143,6 +1123,46 @@ fn code_point_at(main_thread: &MainThread<'_>, text: NodeRef, offset: usize) -> 
         return 0x10000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(next) - 0xdc00);
     }
     u32::from(unit)
+}
+
+/// Where Backspace at `offset` in the data of the Text node `text` deletes from, where the caret would move back to
+/// `start`.
+pub(crate) fn backspace_start(main_thread: &mut MainThread<'_>, text: NodeRef, start: usize, offset: usize) -> usize {
+    // The caret also moves over collapsed white space, which is deleted as a whole.
+    if offset.saturating_sub(start) < 2 || grapheme_boundary(main_thread, text, offset, false) != Some(start) {
+        return start;
+    }
+
+    // A password shows one mark for each grapheme cluster, which deleting only a part of the cluster would not change.
+    if text.read(main_thread).core().is_password_input_text() {
+        return start;
+    }
+
+    let data = text.read(main_thread).data().units();
+    let grapheme_cluster: Vec<u16> = (start..offset).map(|index| data.code_unit_at(index)).collect();
+    // SAFETY: The code units are live for the call.
+    start + unsafe { unicode_backward_deletion_offset(grapheme_cluster.as_ptr(), grapheme_cluster.len()) }
+}
+
+/// Where Backspace with the caret at `end` deletes from, where the caret would move back to `start`.
+pub(crate) fn backspace_start_point(
+    main_thread: &mut MainThread<'_>,
+    start: BoundaryPoint,
+    end: BoundaryPoint,
+) -> BoundaryPoint {
+    let (text, start_offset) = start;
+    if !is_text(text) {
+        return start;
+    }
+
+    // NB: The caret may be after the Text node that the character is in, such as at the start of the next Text node.
+    let end_offset = if text == end.0 {
+        end.1
+    } else {
+        length_of(main_thread, text)
+    };
+    let offset = backspace_start(main_thread, text, start_offset as usize, end_offset as usize);
+    (text, offset as u32)
 }
 
 /// Whether `node` is an inline element whose content editing does not ignore, which text that is inline content of the
@@ -1176,18 +1196,12 @@ fn previous_text_in_inline_content(main_thread: &mut MainThread<'_>, text: NodeR
             return Some(current);
         }
         // NB: Inclusive ancestors of text precede it in tree order but are not between it and the previous Text node.
-        if !is_inclusive_ancestor_of(current, text) && !is_inline_element_with_content(main_thread, current) {
+        if !current.is_inclusive_ancestor_of(text) && !is_inline_element_with_content(main_thread, current) {
             return None;
         }
         node = previous_in_pre_order(current);
     }
     None
-}
-
-/// Whether `text` has an a element as an ancestor.
-fn has_anchor_ancestor(text: NodeRef) -> bool {
-    core::iter::successors(text.parent(), |ancestor| ancestor.parent())
-        .any(|ancestor| is_a(ancestor, NodeClassId::HTMLAnchorElement))
 }
 
 /// INTEROP: When the user deletes a character in text, browsers delete the content between the caret and the adjacent
@@ -1211,7 +1225,7 @@ fn delete_character_in_text(
     if is_text(caret.0) {
         let offset = remove_collapsed_spaces_in_text_node_at(main_thread, caret.0, caret.1, None);
         if offset != caret.1 {
-            collapse(main_thread, document, (caret.0, offset));
+            selection_core::collapse_selection(main_thread, document, (caret.0, offset));
         }
         let Some((start, _)) = active_range_points(main_thread, document) else {
             return false;
@@ -1251,6 +1265,10 @@ fn delete_character_in_text(
     };
     if block_node_of_node(main_thread, end_text) != Some(block) {
         return false;
+    }
+
+    if direction == SelectionDirection::Backward {
+        start = backspace_start_point(main_thread, start, end);
     }
 
     // NB: Start from the upstream equivalent of the start, the end of the preceding Text node.
@@ -1381,9 +1399,9 @@ fn delete_character_in_text(
         {
             let index = index_of(main_thread, start_text);
             history::remove_node(main_thread, start_text);
-            collapse(main_thread, document, (parent, index));
+            selection_core::collapse_selection(main_thread, document, (parent, index));
         } else {
-            collapse(main_thread, document, (start_text, start.1));
+            selection_core::collapse_selection(main_thread, document, (start_text, start.1));
         }
         true
     })
@@ -1486,7 +1504,8 @@ pub(crate) fn delete_action(main_thread: &mut MainThread<'_>, document: NodeRef)
     });
     if (is_text(node) && offset != 0) || child_is_deletable {
         let start_offset = if is_text(node) {
-            grapheme_boundary(main_thread, node, offset as usize, false).map_or(offset - 1, |boundary| boundary as u32)
+            let start = grapheme_boundary(main_thread, node, offset as usize, false).unwrap_or(offset as usize - 1);
+            backspace_start(main_thread, node, start, offset as usize) as u32
         } else {
             offset - 1
         };
@@ -1623,7 +1642,7 @@ pub(crate) fn delete_action(main_thread: &mut MainThread<'_>, document: NodeRef)
             //    of node list (if any) is not an ancestor of current node, and current node is editable but has no
             //    editable descendants.
             for_each_contained_node(main_thread, new_range, |main_thread, current_node| {
-                if !node_list.is_empty() && is_ancestor_of(node_list.last(), current_node) {
+                if !node_list.is_empty() && node_list.last().is_ancestor_of(current_node) {
                     return ControlFlow::Continue(());
                 }
                 if !is_editable(main_thread, current_node) {
@@ -1695,7 +1714,7 @@ pub(crate) fn delete_action(main_thread: &mut MainThread<'_>, document: NodeRef)
         delete_the_selection(main_thread, document, true, true, DeletionDirection::Forward);
 
         // 4. Call collapse(node, offset) on the selection.
-        collapse(main_thread, document, (node, offset));
+        selection_core::collapse_selection(main_thread, document, (node, offset));
 
         // 5. Return true.
         return true;
@@ -1721,7 +1740,7 @@ pub(crate) fn delete_action(main_thread: &mut MainThread<'_>, document: NodeRef)
             && is_inline_node(main_thread, last_child)
             && !is_br(last_child)
         {
-            let br = create_element(main_thread, document, "br");
+            let br = create_html_element(main_thread, document, "br");
             history::insert_node_before(main_thread, br, previous_item, None);
         }
 
@@ -1731,7 +1750,7 @@ pub(crate) fn delete_action(main_thread: &mut MainThread<'_>, document: NodeRef)
         if let Some(last_child) = previous_item_last_child
             && is_inline_node(main_thread, last_child)
         {
-            let br = create_element(main_thread, document, "br");
+            let br = create_html_element(main_thread, document, "br");
             history::insert_node_before(main_thread, br, previous_item, None);
         }
     }
@@ -1900,7 +1919,7 @@ pub(crate) fn forward_delete_action(main_thread: &mut MainThread<'_>, document: 
         // 2. While end offset is not node's length and the end offsetth code unit of node's data has general category M
         //    when interpreted as a Unicode code point, add one to end offset.
         while end_offset != length_of(main_thread, node)
-            && code_point_has_mark_general_category(code_point_at(main_thread, node, end_offset as usize))
+            && unicode_code_point_has_mark_general_category(code_point_at(main_thread, node, end_offset as usize))
         {
             end_offset = next_boundary(main_thread, end_offset);
         }
@@ -2018,7 +2037,7 @@ pub(crate) fn forward_delete_action(main_thread: &mut MainThread<'_>, document: 
         delete_the_selection(main_thread, document, true, true, DeletionDirection::Forward);
 
         // 4. Call collapse(node, offset) on the selection.
-        collapse(main_thread, document, (node, offset));
+        selection_core::collapse_selection(main_thread, document, (node, offset));
 
         // 5. Return true.
         return true;

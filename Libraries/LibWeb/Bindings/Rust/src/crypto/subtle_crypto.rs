@@ -12,10 +12,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use ak::Utf16String;
-use libjs_rust::api::{
-    ArrayBuffer, ArrayBufferShared, ErrorKind, ErrorType, Gc, Must, Object, PrimitiveString, PropertyKey, Realm, Trace,
-    Value, Vm,
-};
+use libjs_rust::api::{ErrorKind, ErrorType, Gc, Must, Object, PrimitiveString, PropertyKey, Realm, Trace, Value, Vm};
 
 use crate::bindings::conversions::BufferSource;
 #[cfg(web_idl_bindings)]
@@ -24,12 +21,10 @@ use crate::bindings::interface::{
     Ref, Wrappable, create_dictionary_object, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, create_promise, create_rejected_promise, deferred_invoke, promise_realm,
-    queue_a_global_task, reject_promise, resolve_promise,
-};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::crypto::crypto_algorithms::{
     AesCbc, AesCtr, AesGcm, AesKw, AesOcb, AesParameterType, AlgorithmMethods, AlgorithmParams, Argon2, Argon2Params,
     Bytes, CShakeParams, ChaCha20Poly1305, EcParameterType, Ecdh, Ecdsa, Ed448, Ed25519, EncapsulatedKeyData,
@@ -46,7 +41,7 @@ pub(crate) use crate::crypto::crypto_bindings::{
 };
 use crate::crypto::crypto_bindings::{
     array_buffer, crypto_key_pair, encapsulated_bits as encapsulated_bits_value,
-    encapsulated_key as encapsulated_key_value, parse_json_web_key, resolve_crypto_key_promise,
+    encapsulated_key as encapsulated_key_value, parse_json_web_key,
 };
 use crate::crypto::crypto_key::{CryptoKey, KeyType, KeyUsage};
 
@@ -71,7 +66,7 @@ pub(crate) enum CryptoKeyOrCryptoKeyPair {
 }
 
 pub(crate) enum ArrayBufferOrJsonWebKey {
-    ArrayBuffer(Gc<libjs_rust::api::ArrayBuffer>),
+    ArrayBuffer(StoredValue),
     JsonWebKey(JsonWebKey),
 }
 
@@ -237,16 +232,11 @@ impl Wrappable for SubtleCrypto {}
 
 fn export_key_result_to_js_value(vm: &Vm, realm: Gc<Realm>, result: ExportKeyResult) -> WebIdlResult<Value> {
     let result = match result {
-        ExportKeyResult::Bytes(bytes) => ArrayBufferOrJsonWebKey::ArrayBuffer(ArrayBuffer::create_from_bytes(
-            vm,
-            realm,
-            bytes.as_slice(),
-            ArrayBufferShared::No,
-        )),
+        ExportKeyResult::Bytes(bytes) => ArrayBufferOrJsonWebKey::ArrayBuffer(array_buffer(vm, realm, &bytes).into()),
         ExportKeyResult::JsonWebKey(key) => ArrayBufferOrJsonWebKey::JsonWebKey(key),
     };
     #[cfg(web_idl_bindings)]
-    return result.to_js(&CallContext::new(vm, realm)).map_err(Into::into);
+    return with_call_context(vm, realm, |cx| result.to_js(cx)).map_err(Into::into);
     #[cfg(not(web_idl_bindings))]
     crate::crypto::crypto_bindings::bindings_unavailable(result)
 }
@@ -270,15 +260,15 @@ pub(super) fn dom_error(name: &'static str, message: &[u8]) -> Exception {
     Exception::Dom(name, Utf16String::from_ascii(message))
 }
 
-fn create_rejected_promise_from_exception(vm: &Vm, realm: Gc<Realm>, exception: Exception) -> WebIdlPromise {
+fn create_rejected_promise_from_exception(vm: &Vm, realm: Gc<Realm>, exception: Exception) -> StoredPromise {
     with_temporary_execution_context(realm, || {
-        let reason = exception.throw(&CallContext::new(vm, realm)).value();
-        create_rejected_promise(vm, realm, reason)
+        let reason = with_call_context(vm, realm, |cx| exception.throw(cx)).value();
+        StoredPromise::create_rejected(vm, realm, reason)
     })
 }
 
-fn queue_crypto_rejection(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, exception: Exception) {
-    let value = exception.throw(&CallContext::new(vm, realm)).value();
+fn queue_crypto_rejection(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, exception: Exception) {
+    let value = with_call_context(vm, realm, |cx| exception.throw(cx)).value();
     queue_a_global_task(
         vm,
         realm.global_object(),
@@ -286,27 +276,23 @@ fn queue_crypto_rejection(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, exc
         (realm, promise, value),
         |vm, (realm, promise, value)| {
             with_temporary_execution_context_and_callbacks(realm, || {
-                reject_promise(vm, promise, value);
+                promise.reject(vm, value);
             });
         },
     );
 }
 
-fn reject_promise_with_exception(vm: &Vm, promise: WebIdlPromise, exception: Exception) {
-    let realm = promise_realm(promise);
+fn reject_with_exception(vm: &Vm, promise: StoredPromise, exception: Exception) {
+    let realm = promise.realm();
     with_temporary_execution_context(realm, || {
-        let reason = exception.throw(&CallContext::new(vm, realm)).value();
-        reject_promise(vm, promise, reason);
+        let reason = with_call_context(vm, realm, |cx| exception.throw(cx)).value();
+        promise.reject(vm, reason);
     });
 }
 
 /// NB: The operations create their promises in the realm of the call.
-fn promise_of_call<'w>(cx: &BrandedCallContext<'w>, promise: WebIdlPromise) -> world::Promise<'w> {
-    StoredPromise::from(promise).load(cx)
-}
-
 fn rejected_promise_of_call<'w>(cx: &BrandedCallContext<'w>, error: Exception) -> world::Promise<'w> {
-    promise_of_call(cx, create_rejected_promise_from_exception(cx.vm(), cx.realm(), error))
+    create_rejected_promise_from_exception(cx.vm(), cx.realm(), error).load(cx)
 }
 
 // https://w3c.github.io/webcrypto/#dfn-normalize-an-algorithm
@@ -539,7 +525,7 @@ impl SubtleCrypto {
         // 5. Let realm be the relevant realm of this.
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -573,9 +559,8 @@ impl SubtleCrypto {
                     }
 
                     // 11. Let ciphertext be the result of performing the encrypt operation specified by normalizedAlgorithm using algorithm and key and with data as plaintext.
-                    let cipher_text = normalized_algorithm
-                        .methods
-                        .encrypt(&CallContext::new(vm, realm), key, &data);
+                    let cipher_text =
+                        with_call_context(vm, realm, |cx| normalized_algorithm.methods.encrypt(cx, key, &data));
                     if let Err(error) = cipher_text {
                         queue_crypto_rejection(vm, realm, promise, error);
                         return;
@@ -591,7 +576,7 @@ impl SubtleCrypto {
                             with_temporary_execution_context_and_callbacks(realm, || {
                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing ciphertext.
                                 // 14. Resolve promise with result.
-                                resolve_promise(vm, promise, array_buffer(vm, realm, &cipher_text_bytes));
+                                promise.resolve(vm, array_buffer(vm, realm, &cipher_text_bytes));
                             });
                         },
                     );
@@ -599,7 +584,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-decrypt
@@ -632,7 +617,7 @@ impl SubtleCrypto {
         // 5. Let realm be the relevant realm of this.
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -666,9 +651,8 @@ impl SubtleCrypto {
                     }
 
                     // 11. Let plaintext be the result of performing the decrypt operation specified by normalizedAlgorithm using key and algorithm and with data as ciphertext.
-                    let plain_text = normalized_algorithm
-                        .methods
-                        .decrypt(&CallContext::new(vm, realm), key, &data);
+                    let plain_text =
+                        with_call_context(vm, realm, |cx| normalized_algorithm.methods.decrypt(cx, key, &data));
                     if let Err(error) = plain_text {
                         queue_crypto_rejection(vm, realm, promise, error);
                         return;
@@ -684,7 +668,7 @@ impl SubtleCrypto {
                             with_temporary_execution_context_and_callbacks(realm, || {
                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing plaintext.
                                 // 14. Resolve promise with result.
-                                resolve_promise(vm, promise, array_buffer(vm, realm, &plain_text_bytes));
+                                promise.resolve(vm, array_buffer(vm, realm, &plain_text_bytes));
                             });
                         },
                     );
@@ -692,7 +676,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#dfn-SubtleCrypto-method-digest
@@ -725,7 +709,7 @@ impl SubtleCrypto {
         // 5. Let realm be the relevant realm of this.
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -756,7 +740,7 @@ impl SubtleCrypto {
                             with_temporary_execution_context_and_callbacks(realm, || {
                                 // 11. Let result be the result of creating an ArrayBuffer in realm, containing digest.
                                 // 12. Resolve promise with result.
-                                resolve_promise(vm, promise, array_buffer(vm, realm, &digest_bytes));
+                                promise.resolve(vm, array_buffer(vm, realm, &digest_bytes));
                             });
                         },
                     );
@@ -764,7 +748,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#dfn-SubtleCrypto-method-generateKey
@@ -790,7 +774,7 @@ impl SubtleCrypto {
 
         // 4. Let realm be the relevant realm of this.
         // 5. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 6. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -805,15 +789,17 @@ impl SubtleCrypto {
 
                     // 8. Let result be the result of performing the generate key operation specified by
                     //    normalizedAlgorithm using algorithm, extractable and usages.
-                    let result_or_error = normalized_algorithm.methods.generate_key(
-                        &CallContext::new(vm, realm),
-                        &normalized_algorithm.parameter,
-                        extractable,
-                        &key_usages,
-                    );
+                    let result_or_error = with_call_context(vm, realm, |cx| {
+                        normalized_algorithm.methods.generate_key(
+                            cx,
+                            &normalized_algorithm.parameter,
+                            extractable,
+                            &key_usages,
+                        )
+                    });
 
                     if let Err(error) = result_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
                     let result = result_or_error.must();
@@ -826,12 +812,12 @@ impl SubtleCrypto {
                             if (key.key_type() == KeyType::Secret || key.key_type() == KeyType::Private)
                                 && key_usages.is_empty()
                             {
-                                reject_promise(
+                                promise.reject(
                                     vm,
-                                    promise,
-                                    dom_error("SyntaxError", b"usages must not be empty")
-                                        .throw(&CallContext::new(vm, realm))
-                                        .value(),
+                                    with_call_context(vm, realm, |cx| {
+                                        dom_error("SyntaxError", b"usages must not be empty").throw(cx)
+                                    })
+                                    .value(),
                                 );
                                 return;
                             }
@@ -840,7 +826,7 @@ impl SubtleCrypto {
                             // 11. Let result be the result of converting result to an ECMAScript Object in realm, as
                             //    defined by [WebIDL].
                             // 12. Resolve promise with result.
-                            resolve_crypto_key_promise(vm, realm, promise, key);
+                            promise.resolve(vm, key);
                         }
                         // 9. If result is a CryptoKeyPair object:
                         //    If the [[usages]] internal slot of the privateKey attribute of result is the empty sequence,
@@ -850,12 +836,12 @@ impl SubtleCrypto {
                             private_key,
                         } => {
                             if private_key.internal_usages().is_empty() {
-                                reject_promise(
+                                promise.reject(
                                     vm,
-                                    promise,
-                                    dom_error("SyntaxError", b"usages must not be empty")
-                                        .throw(&CallContext::new(vm, realm))
-                                        .value(),
+                                    with_call_context(vm, realm, |cx| {
+                                        dom_error("SyntaxError", b"usages must not be empty").throw(cx)
+                                    })
+                                    .value(),
                                 );
                                 return;
                             }
@@ -865,18 +851,18 @@ impl SubtleCrypto {
                             //    defined by [WebIDL].
                             let object = crypto_key_pair(vm, realm, public_key, private_key);
                             if let Err(error) = object {
-                                reject_promise_with_exception(vm, promise, error.into());
+                                reject_with_exception(vm, promise, error.into());
                                 return;
                             }
                             // 12. Resolve promise with result.
-                            resolve_promise(vm, promise, object.must());
+                            promise.resolve(vm, object.must());
                         }
                     }
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey
@@ -952,7 +938,7 @@ impl SubtleCrypto {
         // 5. Let realm be the relevant realm of this.
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -975,16 +961,18 @@ impl SubtleCrypto {
 
                     // 9. Let result be the CryptoKey object that results from performing the import key operation
                     //    specified by normalizedAlgorithm using keyData, algorithm, format, extractable and usages.
-                    let maybe_result = normalized_algorithm.methods.import_key(
-                        &CallContext::new(vm, realm),
-                        &normalized_algorithm.parameter,
-                        format,
-                        real_key_data,
-                        extractable,
-                        &key_usages,
-                    );
+                    let maybe_result = with_call_context(vm, realm, |cx| {
+                        normalized_algorithm.methods.import_key(
+                            cx,
+                            &normalized_algorithm.parameter,
+                            format,
+                            real_key_data,
+                            extractable,
+                            &key_usages,
+                        )
+                    });
                     if let Err(error) = maybe_result {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
                     let result = maybe_result.must();
@@ -993,12 +981,12 @@ impl SubtleCrypto {
                     if (result.key_type() == KeyType::Secret || result.key_type() == KeyType::Private)
                         && key_usages.is_empty()
                     {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("SyntaxError", b"usages must not be empty")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("SyntaxError", b"usages must not be empty").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1013,12 +1001,12 @@ impl SubtleCrypto {
                     // FIXME: 14. Let result be the result of converting result to an ECMAScript Object in realm, as defined by [WebIDL].
 
                     // 15. Resolve promise with result.
-                    resolve_crypto_key_promise(vm, realm, promise, result);
+                    promise.resolve(vm, result);
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#dfn-SubtleCrypto-method-exportKey
@@ -1033,7 +1021,7 @@ impl SubtleCrypto {
 
         // 2. Let realm be the relevant realm of this.
         // 3. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 4. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1057,19 +1045,19 @@ impl SubtleCrypto {
                         "exportKey",
                     );
                     if let Err(error) = normalized_algorithm_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
                     let normalized_algorithm = normalized_algorithm_or_error.must();
 
                     // 7. If the [[extractable]] internal slot of key is false, then throw an InvalidAccessError.
                     if !key.is_extractable() {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Key is not extractable")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Key is not extractable").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1077,11 +1065,9 @@ impl SubtleCrypto {
                     // 8. Let result be the result of performing the export key operation specified by the [[algorithm]]
                     //    internal slot of key using key and format.
                     let result_or_error =
-                        normalized_algorithm
-                            .methods
-                            .export_key(&CallContext::new(vm, realm), format, key);
+                        with_call_context(vm, realm, |cx| normalized_algorithm.methods.export_key(cx, format, key));
                     if let Err(error) = result_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1093,16 +1079,16 @@ impl SubtleCrypto {
                     //     Let result be the result of creating an ArrayBuffer in realm, containing result.
                     let result = export_key_result_to_js_value(vm, realm, result_or_error.must());
                     if let Err(error) = result {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
                     // 11. Resolve promise with result.
-                    resolve_promise(vm, promise, result.must());
+                    promise.resolve(vm, result.must());
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-sign
@@ -1135,7 +1121,7 @@ impl SubtleCrypto {
         // 5. Let realm be the relevant realm of this.
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1171,12 +1157,11 @@ impl SubtleCrypto {
 
                     // 11. Let signature be the result of performing the sign operation specified by normalizedAlgorithm using key
                     //     and algorithm and with data as message.
-                    let signature = normalized_algorithm.methods.sign(
-                        &CallContext::new(vm, realm),
-                        &normalized_algorithm.parameter,
-                        key,
-                        &data,
-                    );
+                    let signature = with_call_context(vm, realm, |cx| {
+                        normalized_algorithm
+                            .methods
+                            .sign(cx, &normalized_algorithm.parameter, key, &data)
+                    });
                     if let Err(error) = signature {
                         queue_crypto_rejection(vm, realm, promise, error);
                         return;
@@ -1192,7 +1177,7 @@ impl SubtleCrypto {
                             with_temporary_execution_context_and_callbacks(realm, || {
                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing signature.
                                 // 14. Resolve promise with result.
-                                resolve_promise(vm, promise, array_buffer(vm, realm, &signature_bytes));
+                                promise.resolve(vm, array_buffer(vm, realm, &signature_bytes));
                             });
                         },
                     );
@@ -1200,7 +1185,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
@@ -1241,7 +1226,7 @@ impl SubtleCrypto {
         // 6. Let realm be the relevant realm of this.
 
         // 7. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 8. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1277,13 +1262,11 @@ impl SubtleCrypto {
 
                     // 12. Let result be the result of performing the verify operation specified by normalizedAlgorithm using key,
                     //     algorithm and signature and with data as message.
-                    let result = normalized_algorithm.methods.verify(
-                        &CallContext::new(vm, realm),
-                        &normalized_algorithm.parameter,
-                        key,
-                        &signature,
-                        &data,
-                    );
+                    let result = with_call_context(vm, realm, |cx| {
+                        normalized_algorithm
+                            .methods
+                            .verify(cx, &normalized_algorithm.parameter, key, &signature, &data)
+                    });
                     if let Err(error) = result {
                         queue_crypto_rejection(vm, realm, promise, error);
                         return;
@@ -1298,7 +1281,7 @@ impl SubtleCrypto {
                         |vm, (realm, promise, verification_result)| {
                             with_temporary_execution_context_and_callbacks(realm, || {
                                 // 14. Resolve promise with result.
-                                resolve_promise(vm, promise, Value::from_bool(verification_result));
+                                promise.resolve(vm, Value::from_bool(verification_result));
                             });
                         },
                     );
@@ -1306,7 +1289,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-deriveBits
@@ -1330,7 +1313,7 @@ impl SubtleCrypto {
 
         // 4. Let realm be the relevant realm of this.
         // 5. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 6. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1346,12 +1329,12 @@ impl SubtleCrypto {
                     // 8. If the name member of normalizedAlgorithm is not equal to the name attribute of the
                     //    [[algorithm]] internal slot of baseKey then throw an InvalidAccessError.
                     if normalized_algorithm.parameter.name != base_key.algorithm_name() {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Algorithm mismatch")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Algorithm mismatch").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1359,26 +1342,28 @@ impl SubtleCrypto {
                     // 9. If the [[usages]] internal slot of baseKey does not contain an entry that is "deriveBits",
                     //    then throw an InvalidAccessError.
                     if !base_key.internal_usages().contains(&KeyUsage::DeriveBits) {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Key does not support deriving bits")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Key does not support deriving bits").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
 
                     // 10. Let bits be the result of performing the derive bits operation specified by
                     //    normalizedAlgorithm using baseKey, algorithm and length.
-                    let result = normalized_algorithm.methods.derive_bits(
-                        &CallContext::new(vm, realm),
-                        &normalized_algorithm.parameter,
-                        base_key,
-                        length_optional,
-                    );
+                    let result = with_call_context(vm, realm, |cx| {
+                        normalized_algorithm.methods.derive_bits(
+                            cx,
+                            &normalized_algorithm.parameter,
+                            base_key,
+                            length_optional,
+                        )
+                    });
                     if let Err(error) = result {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1386,12 +1371,12 @@ impl SubtleCrypto {
                     //    the remaining steps.
                     // 12. Let result be the result of creating an ArrayBuffer in realm, containing bits.
                     // 13. Resolve promise with result.
-                    resolve_promise(vm, promise, array_buffer(vm, realm, &result.must()));
+                    promise.resolve(vm, array_buffer(vm, realm, &result.must()));
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-deriveKey
@@ -1434,7 +1419,7 @@ impl SubtleCrypto {
 
         // 8. Let realm be the relevant realm of this.
         // 9. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 10. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1469,12 +1454,12 @@ impl SubtleCrypto {
                     // 12. If the name member of normalizedAlgorithm is not equal to the name attribute of the
                     //    [[algorithm]] internal slot of baseKey then throw an InvalidAccessError.
                     if normalized_algorithm.parameter.name != base_key.algorithm_name() {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Algorithm mismatch")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Algorithm mismatch").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1482,12 +1467,12 @@ impl SubtleCrypto {
                     // 13. If the [[usages]] internal slot of baseKey does not contain an entry that is "deriveKey",
                     //    then throw an InvalidAccessError.
                     if !base_key.internal_usages().contains(&KeyUsage::DeriveKey) {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Key does not support deriving keys")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Key does not support deriving keys").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1498,7 +1483,7 @@ impl SubtleCrypto {
                         .methods
                         .get_key_length(realm, &normalized_derived_key_algorithm_length.parameter);
                     if let Err(error) = length_result {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1506,14 +1491,13 @@ impl SubtleCrypto {
 
                     // 15. Let secret be the result of performing the derive bits operation specified by
                     //    normalizedAlgorithm using key, algorithm and length.
-                    let secret = normalized_algorithm.methods.derive_bits(
-                        &CallContext::new(vm, realm),
-                        &normalized_algorithm.parameter,
-                        base_key,
-                        length,
-                    );
+                    let secret = with_call_context(vm, realm, |cx| {
+                        normalized_algorithm
+                            .methods
+                            .derive_bits(cx, &normalized_algorithm.parameter, base_key, length)
+                    });
                     if let Err(error) = secret {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1521,16 +1505,18 @@ impl SubtleCrypto {
                     //    normalizedDerivedKeyAlgorithmImport using "raw" as format, secret as keyData, derivedKeyType
                     //    as algorithm and using extractable and usages.
                     let secret_bytes = secret.must();
-                    let result_or_error = normalized_derived_key_algorithm_import.methods.import_key(
-                        &CallContext::new(vm, realm),
-                        &normalized_derived_key_algorithm_import.parameter,
-                        KeyFormat::Raw,
-                        ImportKeyData::Bytes(secret_bytes),
-                        extractable,
-                        &key_usages,
-                    );
+                    let result_or_error = with_call_context(vm, realm, |cx| {
+                        normalized_derived_key_algorithm_import.methods.import_key(
+                            cx,
+                            &normalized_derived_key_algorithm_import.parameter,
+                            KeyFormat::Raw,
+                            ImportKeyData::Bytes(secret_bytes),
+                            extractable,
+                            &key_usages,
+                        )
+                    });
                     if let Err(error) = result_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
                     let result = result_or_error.must();
@@ -1540,12 +1526,12 @@ impl SubtleCrypto {
                     if (result.key_type() == KeyType::Secret || result.key_type() == KeyType::Private)
                         && key_usages.is_empty()
                     {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("SyntaxError", b"usages must not be empty")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("SyntaxError", b"usages must not be empty").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1561,12 +1547,12 @@ impl SubtleCrypto {
                     // 21. Let result be the result of converting result to an ECMAScript Object in realm, as defined by
                     //    [WebIDL].
                     // 22. Resolve promise with result.
-                    resolve_crypto_key_promise(vm, realm, promise, result);
+                    promise.resolve(vm, result);
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-wrapKey
@@ -1609,7 +1595,7 @@ impl SubtleCrypto {
         let normalized_algorithm = normalized_algorithm_or_error.must();
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1630,24 +1616,24 @@ impl SubtleCrypto {
                     // 9. If the name member of normalizedAlgorithm is not equal to the name attribute
                     //    of the [[algorithm]] internal slot of wrappingKey then throw an InvalidAccessError.
                     if normalized_algorithm.parameter.name != wrapping_key.algorithm_name() {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Algorithm mismatch")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Algorithm mismatch").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
 
                     // 10. If the [[usages]] internal slot of wrappingKey does not contain an entry that is "wrapKey", then throw an InvalidAccessError.
                     if !wrapping_key.internal_usages().contains(&KeyUsage::WrapKey) {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Key does not support wrapping keys")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Key does not support wrapping keys").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1662,12 +1648,12 @@ impl SubtleCrypto {
                     //       support the ext JWK member, so that wrapped non-extractable keys created elsewhere, for
                     //       example by a server, can be unwrapped using this API.
                     if !key.is_extractable() {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Key is not extractable")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Key is not extractable").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1681,17 +1667,15 @@ impl SubtleCrypto {
                         "exportKey",
                     );
                     if let Err(error) = normalized_key_algorithm {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
-                    let exported_key_or_error =
-                        normalized_key_algorithm
-                            .must()
-                            .methods
-                            .export_key(&CallContext::new(vm, realm), format, key);
+                    let exported_key_or_error = with_call_context(vm, realm, |cx| {
+                        normalized_key_algorithm.must().methods.export_key(cx, format, key)
+                    });
                     if let Err(error) = exported_key_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1710,7 +1694,7 @@ impl SubtleCrypto {
                     //       required, as otherwise it would prohibit implementations from introducing added padding.
                     let bytes_or_error = export_key_result_to_bytes(vm, exported_key_or_error.must());
                     if let Err(error) = bytes_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
                     let bytes = bytes_or_error.must();
@@ -1721,7 +1705,7 @@ impl SubtleCrypto {
                         // using algorithm, wrappingKey as key and bytes as plaintext.
                         let result_or_error = normalized_algorithm.methods.wrap_key(realm, wrapping_key, &bytes);
                         if let Err(error) = result_or_error {
-                            reject_promise_with_exception(vm, promise, error);
+                            reject_with_exception(vm, promise, error);
                             return;
                         }
 
@@ -1731,12 +1715,11 @@ impl SubtleCrypto {
                     else if operation == "encrypt" {
                         // Let result be the result of performing the encrypt operation specified by normalizedAlgorithm
                         // using algorithm, wrappingKey as key and bytes as plaintext.
-                        let result_or_error =
-                            normalized_algorithm
-                                .methods
-                                .encrypt(&CallContext::new(vm, realm), wrapping_key, &bytes);
+                        let result_or_error = with_call_context(vm, realm, |cx| {
+                            normalized_algorithm.methods.encrypt(cx, wrapping_key, &bytes)
+                        });
                         if let Err(error) = result_or_error {
-                            reject_promise_with_exception(vm, promise, error);
+                            reject_with_exception(vm, promise, error);
                             return;
                         }
 
@@ -1745,12 +1728,12 @@ impl SubtleCrypto {
                     // Otherwise:
                     else {
                         // throw a NotSupportedError.
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("NotSupportedError", b"Algorithm does not support wrapping")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("NotSupportedError", b"Algorithm does not support wrapping").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     };
@@ -1758,12 +1741,12 @@ impl SubtleCrypto {
                     // FIXME: 16. Queue a global task on the crypto task source, given realm's global object, to perform the remaining steps.
                     // FIXME: 17. Let result be the result of creating an ArrayBuffer in realm, containing result.
                     // 18. Resolve promise with result.
-                    resolve_promise(vm, promise, array_buffer(vm, realm, &result));
+                    promise.resolve(vm, array_buffer(vm, realm, &result));
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/webcrypto/#SubtleCrypto-method-unwrapKey
@@ -1827,7 +1810,7 @@ impl SubtleCrypto {
         let real_wrapped_key = real_wrapped_key_or_error.must();
 
         // 9. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 10. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -1859,24 +1842,24 @@ impl SubtleCrypto {
                     // 12. If the name member of normalizedAlgorithm is not equal to the name attribute of the [[algorithm]] internal slot
                     //     of unwrappingKey then throw an InvalidAccessError.
                     if normalized_algorithm.parameter.name != unwrapping_key.algorithm_name() {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Algorithm mismatch")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Algorithm mismatch").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
 
                     // 13. If the [[usages]] internal slot of unwrappingKey does not contain an entry that is "unwrapKey", then throw an InvalidAccessError.
                     if !unwrapping_key.internal_usages().contains(&KeyUsage::UnwrapKey) {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("InvalidAccessError", b"Key does not support unwrapping keys")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("InvalidAccessError", b"Key does not support unwrapping keys").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1893,11 +1876,11 @@ impl SubtleCrypto {
                     else if operation == "decrypt" {
                         // Let bytes be the result of performing the decrypt operation specified by normalizedAlgorithm
                         // using algorithm, unwrappingKey as key and wrappedKey as ciphertext.
-                        normalized_algorithm.methods.decrypt(
-                            &CallContext::new(vm, realm),
-                            unwrapping_key,
-                            &real_wrapped_key,
-                        )
+                        with_call_context(vm, realm, |cx| {
+                            normalized_algorithm
+                                .methods
+                                .decrypt(cx, unwrapping_key, &real_wrapped_key)
+                        })
                     }
                     // Otherwise:
                     else {
@@ -1905,7 +1888,7 @@ impl SubtleCrypto {
                         Err(dom_error("NotSupportedError", b"Algorithm does not support wrapping"))
                     };
                     if let Err(error) = bytes_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1916,7 +1899,7 @@ impl SubtleCrypto {
                         // Let key be the result of executing the parse a JWK algorithm, with bytes as the data to be parsed.
                         let maybe_parsed = parse_json_web_key(vm, bytes.as_slice());
                         if let Err(error) = maybe_parsed {
-                            reject_promise_with_exception(vm, promise, error);
+                            reject_with_exception(vm, promise, error);
                             return;
                         }
 
@@ -1930,16 +1913,18 @@ impl SubtleCrypto {
 
                     // 16. Let result be the result of performing the import key operation specified by normalizedKeyAlgorithm
                     //    using unwrappedKeyAlgorithm as algorithm, format, usages and extractable and with key as keyData.
-                    let result_or_error = normalized_key_algorithm.methods.import_key(
-                        &CallContext::new(vm, realm),
-                        &normalized_key_algorithm.parameter,
-                        format,
-                        key,
-                        extractable,
-                        &key_usages,
-                    );
+                    let result_or_error = with_call_context(vm, realm, |cx| {
+                        normalized_key_algorithm.methods.import_key(
+                            cx,
+                            &normalized_key_algorithm.parameter,
+                            format,
+                            key,
+                            extractable,
+                            &key_usages,
+                        )
+                    });
                     if let Err(error) = result_or_error {
-                        reject_promise_with_exception(vm, promise, error);
+                        reject_with_exception(vm, promise, error);
                         return;
                     }
 
@@ -1949,12 +1934,12 @@ impl SubtleCrypto {
                     if (result.key_type() == KeyType::Secret || result.key_type() == KeyType::Private)
                         && key_usages.is_empty()
                     {
-                        reject_promise(
+                        promise.reject(
                             vm,
-                            promise,
-                            dom_error("SyntaxError", b"Usages must not be empty")
-                                .throw(&CallContext::new(vm, realm))
-                                .value(),
+                            with_call_context(vm, realm, |cx| {
+                                dom_error("SyntaxError", b"Usages must not be empty").throw(cx)
+                            })
+                            .value(),
                         );
                         return;
                     }
@@ -1968,12 +1953,12 @@ impl SubtleCrypto {
                     // FIXME: 20. Queue a global task on the crypto task source, given realm's global object, to perform the remaining steps.
                     // FIXME: 21. Let result be the result of converting result to an ECMAScript Object in realm, as defined by [WebIDL].
                     // 22. Resolve promise with result.
-                    resolve_crypto_key_promise(vm, realm, promise, result);
+                    promise.resolve(vm, result);
                 });
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-encapsulateKey
@@ -2017,7 +2002,7 @@ impl SubtleCrypto {
         // 6. Let realm be the relevant realm of this.
 
         // 7. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 8. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -2084,14 +2069,16 @@ impl SubtleCrypto {
                     // 13. Let sharedKey be the result of performing the import key operation specified by
                     //     normalizedSharedKeyAlgorithm using "raw-secret" as format, the sharedKey field of encapsulatedBits as
                     //     keyData, sharedKeyAlgorithm as algorithm and using extractable and usages.
-                    let maybe_shared_key = normalized_shared_key_algorithm.methods.import_key(
-                        &CallContext::new(vm, realm),
-                        &normalized_shared_key_algorithm.parameter,
-                        KeyFormat::RawSecret,
-                        ImportKeyData::Bytes(encapsulated_bits.shared_key),
-                        extractable,
-                        &usages,
-                    );
+                    let maybe_shared_key = with_call_context(vm, realm, |cx| {
+                        normalized_shared_key_algorithm.methods.import_key(
+                            cx,
+                            &normalized_shared_key_algorithm.parameter,
+                            KeyFormat::RawSecret,
+                            ImportKeyData::Bytes(encapsulated_bits.shared_key),
+                            extractable,
+                            &usages,
+                        )
+                    });
                     if let Err(error) = maybe_shared_key {
                         queue_crypto_rejection(vm, realm, promise, error);
                         return;
@@ -2135,13 +2122,13 @@ impl SubtleCrypto {
                                 //    realm, as defined by [WebIDL].
                                 let maybe_result = encapsulated_key_value(vm, realm, &encapsulated_key);
                                 if let Err(error) = maybe_result {
-                                    reject_promise(vm, promise, error.value());
+                                    promise.reject(vm, error.value());
                                     return;
                                 }
                                 let result = maybe_result.must();
 
                                 // 20. Resolve promise with result.
-                                resolve_promise(vm, promise, result);
+                                promise.resolve(vm, result);
                             });
                         },
                     );
@@ -2149,7 +2136,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-encapsulateBits
@@ -2178,7 +2165,7 @@ impl SubtleCrypto {
         // 4. Let realm be the relevant realm of this.
 
         // 5. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 6. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -2236,13 +2223,13 @@ impl SubtleCrypto {
                                 // 12. Let result be the result of converting encapsulatedBits to an ECMAScript Object in realm, as defined by [WebIDL].
                                 let maybe_result = encapsulated_bits_value(vm, realm, &encapsulated_bits);
                                 if let Err(error) = maybe_result {
-                                    reject_promise(vm, promise, error.value());
+                                    promise.reject(vm, error.value());
                                     return;
                                 }
                                 let result = maybe_result.must();
 
                                 // 13. Resolve promise with result.
-                                resolve_promise(vm, promise, result);
+                                promise.resolve(vm, result);
                             });
                         },
                     );
@@ -2250,7 +2237,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-decapsulateKey
@@ -2300,7 +2287,7 @@ impl SubtleCrypto {
         // 7. Let realm be the relevant realm of this.
 
         // 8. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 9. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -2369,14 +2356,16 @@ impl SubtleCrypto {
                     // 14. Let sharedKey be the result of performing the import key operation specified by
                     //     normalizedSharedKeyAlgorithm using "raw-secret" as format, the decapsulatedBits as keyData,
                     //     sharedKeyAlgorithm as algorithm and using extractable and usages.
-                    let maybe_shared_key = normalized_shared_key_algorithm.methods.import_key(
-                        &CallContext::new(vm, realm),
-                        &normalized_shared_key_algorithm.parameter,
-                        KeyFormat::RawSecret,
-                        ImportKeyData::Bytes(decapsulated_bits),
-                        extractable,
-                        &usages,
-                    );
+                    let maybe_shared_key = with_call_context(vm, realm, |cx| {
+                        normalized_shared_key_algorithm.methods.import_key(
+                            cx,
+                            &normalized_shared_key_algorithm.parameter,
+                            KeyFormat::RawSecret,
+                            ImportKeyData::Bytes(decapsulated_bits),
+                            extractable,
+                            &usages,
+                        )
+                    });
                     if let Err(error) = maybe_shared_key {
                         queue_crypto_rejection(vm, realm, promise, error);
                         return;
@@ -2412,7 +2401,7 @@ impl SubtleCrypto {
                                 // 19. Let result be the result of converting sharedKey to an ECMAScript Object in
                                 //    realm, as defined by [WebIDL].
                                 // 20. Resolve promise with result.
-                                resolve_crypto_key_promise(vm, realm, promise, shared_key);
+                                promise.resolve(vm, shared_key);
                             });
                         },
                     );
@@ -2420,7 +2409,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-decapsulateBits
@@ -2457,7 +2446,7 @@ impl SubtleCrypto {
         // 5. Let realm be the relevant realm of this.
 
         // 6. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 7. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -2521,7 +2510,7 @@ impl SubtleCrypto {
                             with_temporary_execution_context_and_callbacks(realm, || {
                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing decapsulatedBits.
                                 // 14. Resolve promise with result.
-                                resolve_promise(vm, promise, array_buffer(vm, realm, &decapsulated_bits));
+                                promise.resolve(vm, array_buffer(vm, realm, &decapsulated_bits));
                             });
                         },
                     );
@@ -2529,7 +2518,7 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-getPublicKey
@@ -2573,7 +2562,7 @@ impl SubtleCrypto {
         // 4. Let realm be the relevant realm of this.
 
         // 5. Let promise be a new Promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 6. Return promise and perform the remaining steps in parallel.
         deferred_invoke(
@@ -2655,7 +2644,7 @@ impl SubtleCrypto {
                                 // 17. Let result be the result of converting publicKey to an ECMAScript Object in realm, as defined by
                                 //     [WebIDL].
                                 // 18. Resolve promise with result.
-                                resolve_crypto_key_promise(vm, realm, promise, public_key);
+                                promise.resolve(vm, public_key);
                             });
                         },
                     );
@@ -2663,12 +2652,12 @@ impl SubtleCrypto {
             },
         );
 
-        Ok(promise_of_call(cx, promise))
+        Ok(promise.load(cx))
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-supports
     pub(crate) fn supports_length(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         operation: Utf16String,
         algorithm: AlgorithmIdentifier,
         length: Option<u32>,
@@ -2691,7 +2680,7 @@ impl SubtleCrypto {
 
     // https://wicg.github.io/webcrypto-modern-algos/#dfn-SubtleCrypto-method-supports-additionalAlgorithm
     pub(crate) fn supports_additional_algorithm(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         operation: Utf16String,
         algorithm: AlgorithmIdentifier,
         additional_algorithm: AlgorithmIdentifier,
@@ -2768,17 +2757,17 @@ impl SubtleCrypto {
             //     tells whether every such keyData fails.
             let key_data = ImportKeyData::Bytes(Bytes::new(vec![0; shared_key_length.must().div_ceil(8) as usize]));
             let import_algorithm = normalized_additional_algorithm;
-            if import_algorithm
-                .methods
-                .import_key(
-                    &CallContext::new(vm, realm),
+            if with_call_context(vm, realm, |cx| {
+                import_algorithm.methods.import_key(
+                    cx,
                     &import_algorithm.parameter,
                     KeyFormat::RawSecret,
                     key_data,
                     false,
                     &[],
                 )
-                .is_err()
+            })
+            .is_err()
             {
                 return Ok(false);
             }
@@ -3324,7 +3313,7 @@ fn define_an_algorithm(
 }
 
 fn create_algorithm_dictionary(vm: &Vm, realm: Gc<Realm>, name: &Utf16String) -> WebIdlResult<Gc<Object>> {
-    let dictionary = create_dictionary_object(&CallContext::new(vm, realm));
+    let dictionary = with_call_context(vm, realm, create_dictionary_object);
     dictionary.create_data_property(
         vm,
         &PropertyKey::from_utf8("name"),

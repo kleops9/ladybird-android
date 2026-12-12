@@ -15,13 +15,15 @@ use super::layout_node_arena::{OwedImageResources, sync_enrolled_content_for_lay
 use super::node_data::{NodeFlag, NodeSlotId};
 use super::node_facts;
 use super::partial_relayout::FfiPartialRelayoutHostFacts;
-use super::tree_builder::{FfiGeneratedImage, FfiPseudoElement, TreeBuildAnswer, TreeBuildJob};
+use super::tree_builder::{FfiGeneratedImage, TreeBuildAnswer, TreeBuildJob};
 use super::tree_mutation::{HostWorkDue, OwedHostWork};
 use super::{ArenaHandle, LayoutNodeArena};
 use crate::abort_on_panic;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::engine_calls::{has_size_containers_needing_evaluation_after_layout, with_engine};
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::node::NodeCell;
+use crate::dom::node_ref::NodeRef;
 use crate::painting::host::FfiNodeIdentity;
 use crate::painting::recording_slot::FlightLicense;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
@@ -212,19 +214,13 @@ pub struct FfiLayoutUpdateHostCallbacks {
     attach_style_resources: extern "C" fn(*mut c_void, &BegunRead, NodeSlotId, bool, FfiStyleImageFacts),
     /// Gives a generated image box the provider of the image it shows, which the box owns, and
     /// attaches the box's style resources. The image is the `<image>` at the given index of the
-    /// pseudo-element's `content`, or the given marker's `list-style-image`.
-    attach_generated_image: extern "C" fn(
-        *mut c_void,
-        &BegunRead,
-        NodeSlotId,
-        u32,
-        FfiPseudoElement,
-        FfiGeneratedImage,
-        FfiStyleImageFacts,
-    ),
-    /// Whether the node the StyleNodeID names is an image element with an image map, whose box takes the map's areas
-    /// as it attaches its style resources.
-    node_has_image_map: extern "C" fn(*mut c_void, &BegunRead, u32) -> bool,
+    /// pseudo-element's `content`, or the given marker's `list-style-image`. The pseudo-element is numbered as a row's
+    /// generated_for numbers it.
+    attach_generated_image:
+        extern "C" fn(*mut c_void, &BegunRead, NodeSlotId, u32, u8, FfiGeneratedImage, FfiStyleImageFacts),
+    /// The node the StyleNodeID names where it is an image element with a usemap attribute, whose box takes the areas
+    /// of the map it is associated with as it attaches its style resources, or null.
+    image_with_usemap: extern "C" fn(*mut c_void, &BegunRead, u32) -> Option<&NodeCell>,
 }
 
 /// What the loop needs to know about the document at one point in time. Every host call can
@@ -244,6 +240,9 @@ pub struct FfiLayoutUpdateDocumentFacts {
     pub suppresses_viewport_scrolling: bool,
     pub viewport_inline_size_raw: i32,
     pub viewport_block_size_raw: i32,
+    /// Whether a full layout measures the max-content inline size of the document's content, as for a page that is as
+    /// big as its content.
+    pub measures_max_content_inline_size: bool,
     /// The document's style node, which a layout tree build walks from.
     pub document_style_node: u32,
     /// The document holds list owners whose item counters went stale without changing what they
@@ -341,6 +340,7 @@ impl FfiLayoutUpdateHostCallbacks {
     ///               document. A row keeps doing without one until something asks for it.
     fn style_owes_box_nothing(
         &self,
+        main_thread: &MainThread,
         host: &DocumentHost,
         read: &BegunRead,
         identities: &super::row_reads::RowIdentities,
@@ -362,13 +362,18 @@ impl FfiLayoutUpdateHostCallbacks {
         }
         let is_anonymous = identities.identity_flags(row) & NodeFlag::Anonymous as u32 != 0;
         let node = identities.style_node(row).filter(|_| !is_anonymous);
-        !node.is_some_and(|node| (self.node_has_image_map)(self.context, read, node.raw()))
+        let image = node.and_then(|node| (self.image_with_usemap)(self.context, read, node.raw()));
+        // SAFETY: The img element the host hands over is live.
+        !image.is_some_and(|image| {
+            crate::html::image::associated_map_element(main_thread, unsafe { NodeRef::from_cell(image, main_thread) })
+                .is_some()
+        })
     }
 
     /// Hands the boxes the tree builds of the update stamped the image resources they are owed,
     /// in the order the builds came to owe them. Until now a box that owns its image's provider
     /// had no image; one handed a provider whose image is already there lays out again.
-    fn attach_owed_image_resources(&self, _: &MainThread, host: &DocumentHost, read: &BegunRead) {
+    fn attach_owed_image_resources(&self, main_thread: &MainThread, host: &DocumentHost, read: &BegunRead) {
         let owed = host.host_tables().owed_images.take();
         if owed.is_empty() {
             return;
@@ -387,7 +392,7 @@ impl FfiLayoutUpdateHostCallbacks {
                     owns_content_replacement_image,
                 } => {
                     if !owns_content_replacement_image
-                        && self.style_owes_box_nothing(host, read, &identities, row, images)
+                        && self.style_owes_box_nothing(main_thread, host, read, &identities, row, images)
                     {
                         continue;
                     }
@@ -395,7 +400,7 @@ impl FfiLayoutUpdateHostCallbacks {
                 }
                 OwedImageResources::GeneratedImage {
                     generator,
-                    pseudo_element,
+                    generated_for,
                     image,
                 } => {
                     (self.attach_generated_image)(
@@ -403,7 +408,7 @@ impl FfiLayoutUpdateHostCallbacks {
                         read,
                         row,
                         generator.raw(),
-                        pseudo_element,
+                        generated_for,
                         image,
                         images,
                     );
@@ -999,6 +1004,7 @@ impl LayoutRoundJob {
             layout_root,
             stage,
             facts.should_collect_devtools_layout_data,
+            facts.measures_max_content_inline_size,
         );
         answer.commits.push(commit);
         answer
@@ -1449,6 +1455,7 @@ mod tests {
             suppresses_viewport_scrolling: false,
             viewport_inline_size_raw: 0,
             viewport_block_size_raw: 0,
+            measures_max_content_inline_size: false,
             document_style_node: 0,
             has_stale_list_item_counters: false,
         }

@@ -25,8 +25,10 @@ use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::encrypted_media_extensions::media_key_system_access::{MediaKeySystemAccess, MediaKeysRequirement};
 
 unsafe extern "C" {
@@ -154,7 +156,7 @@ pub(crate) struct MediaCapabilitiesDecodingInfo {
 }
 
 impl MediaCapabilitiesDecodingInfo {
-    fn into_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn into_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         // NB: The generated bindings convert the dictionary, which a build of the crate on its own leaves out.
         #[cfg(web_idl_bindings)]
         return ToJs::to_js(self, cx);
@@ -327,7 +329,7 @@ impl MediaCapabilities {
     // https://w3c.github.io/media-capabilities/#dom-mediacapabilities-decodinginfo
     pub(crate) fn decoding_info(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         configuration: MediaDecodingConfiguration,
     ) -> WebIdlResult<()> {
@@ -418,7 +420,7 @@ impl MediaCapabilities {
                 with_temporary_execution_context_and_callbacks(realm, || {
                     let info =
                         create_a_media_capabilities_decoding_info(&captures.configuration, captures.capabilities);
-                    match info.into_js(&CallContext::new(vm, realm)) {
+                    match with_call_context(vm, realm, |cx| info.into_js(cx)) {
                         Ok(value) => captures.promise.resolve(vm, value),
                         Err(throw) => captures.promise.reject(vm, throw.value()),
                     }

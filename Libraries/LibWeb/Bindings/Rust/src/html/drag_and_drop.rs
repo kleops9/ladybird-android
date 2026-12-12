@@ -26,16 +26,17 @@ use super::drag_data_store::{DragDataStore, FileBytes, NativeDragImage, NativeFi
 use super::drag_event::DragEvent;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::event_target::{CppEvent, UIEventKind, web_bindings_dispatch_event};
+use crate::bindings::event_target::{
+    CppEvent, UIEventKind, current_high_resolution_time_of_node_document, web_bindings_dispatch_event,
+};
 use crate::bindings::interface::Ref;
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::services::{web_bindings_node_document, web_bindings_relevant_settings_object_of_node_document};
+use crate::bindings::services::web_bindings_node_document;
 use crate::ui_events::mouse_event::{MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT, MouseEventData};
 
 unsafe extern "C" {
-    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
-    /// The WindowProxy of the relevant Window of the node.
-    fn web_html_relevant_window_proxy(node: *mut c_void) -> *mut c_void;
+    /// The WindowProxy of the relevant Window of the node, which it writes to `window` if that is not null.
+    fn web_html_relevant_window_proxy(node: *mut c_void, window: *mut *mut c_void) -> *mut c_void;
     /// The drag data store default feedback for a drag of the element that started at the point, in the coordinates of
     /// the viewport: an image that LibWeb allocates with new, and the point in it under the drag origin. Null if the
     /// element has no rendering.
@@ -238,7 +239,7 @@ impl DragAndDropOperation {
         // NB: The view is the WindowProxy of that Window, and none where there is no target.
         // SAFETY: The target is a live node.
         let view = target.map_or(core::ptr::null_mut(), |target| unsafe {
-            web_html_relevant_window_proxy(target.as_ptr())
+            web_html_relevant_window_proxy(target.as_ptr(), core::ptr::null_mut())
         });
 
         // 9. Let event be the result of creating an event using DragEvent.
@@ -247,11 +248,7 @@ impl DragAndDropOperation {
         //     If e is not dragleave or dragend, then initialize event's cancelable attribute to true.
         // NB: The event is composed, as the "create an event" AO in step 9 should make it.
         // SAFETY: The document is live.
-        let time_stamp = unsafe {
-            web_high_resolution_time_current_high_resolution_time(
-                web_bindings_relevant_settings_object_of_node_document(document.as_ptr()),
-            )
-        };
+        let time_stamp = unsafe { current_high_resolution_time_of_node_document(document.as_ptr()) };
         let r#type = Utf16String::from_utf8(name);
         let cancelable = name != "dragleave" && name != "dragend";
         // SAFETY: The view is null or the relevant WindowProxy of a live node, which LibWeb returns live.

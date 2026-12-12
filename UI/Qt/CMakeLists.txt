@@ -35,6 +35,8 @@ add_library(ladybird_impl STATIC
     ElidedLabel.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
+    ExtensionInstall.cpp
+    ExtensionPopover.cpp
     FeedbackPopover.cpp
     FindInPageWidget.cpp
     HiddenPageSizing.cpp

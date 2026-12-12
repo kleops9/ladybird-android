@@ -1463,12 +1463,17 @@ impl FfiLayoutHostCallbacks {
     /// Hands the document the scroll containers a build gave a style, in `read`.
     pub(crate) fn take_built_scroll_containers(
         &self,
-        _: &crate::stage::MainThread,
+        main_thread: &crate::stage::MainThread,
         read: &crate::render_state::BegunRead,
         built: &[FfiBuiltScrollContainer],
     ) {
         if built.is_empty() {
             return;
+        }
+        if let Some(host_tables) = main_thread.host_tables() {
+            for scroll_container in built.iter().filter(|built| built.is_scroll_snap_container) {
+                host_tables.register_scroll_snap_container(scroll_container.slot);
+            }
         }
         // The document registered the host with the arena and outlives this call.
         (self.take_built_scroll_containers)(self.context, read, built.as_ptr(), built.len());
@@ -2097,18 +2102,38 @@ fn size_block_level_root_ahead_of_its_contents(
     let block_size_is_definite_from_aspect_ratio = root.has_definite_inline_size()
         && facts.has_preferred_aspect_ratio()
         && sizing.box_is_sized_as_replaced_element(sized_root.sized_box(), resolution_space, constraints);
+    let style = StyleValues::for_node(&run.pass, node);
     if facts.has_auto_content_box_size()
         || block_size_is_definite_from_aspect_ratio
-        || (StyleValues::for_node(&run.pass, node).display().is_flex_inside() && flex_self_resolution_space.is_none())
+        || (style.display().is_flex_inside() && flex_self_resolution_space.is_none())
     {
-        sizing.resolve_used_block_size_if_treated_as_auto(sized_root, resolution_space, constraints, None, || {
-            block_formatting_context::automatic_block_size_of_independent_root_ahead_of_its_contents(
-                &sizing,
-                sized_root.sized_box(),
-                root.available_inner_space_or_constraints_from(resolution_space),
-                constraints,
-            )
-        });
+        // INTEROP: Like Chrome and Firefox, a column flex container lays its items out in the block size its content
+        //          gives it, and only grows to fill the html element as a quirks-mode body once they are laid out. So,
+        //          its items don't flex, justify or take auto margins against the grown size.
+        let body_quirk = if style.display().is_flex_inside()
+            && matches!(
+                style.effective_flex_direction(),
+                flex_direction::COLUMN | flex_direction::COLUMN_REVERSE
+            ) {
+            sizing_context::BodyFillsHtmlElementQuirk::Defer
+        } else {
+            sizing_context::BodyFillsHtmlElementQuirk::Apply
+        };
+        sizing.resolve_used_block_size_if_treated_as_auto_with_body_quirk(
+            sized_root,
+            resolution_space,
+            constraints,
+            None,
+            || {
+                block_formatting_context::automatic_block_size_of_independent_root_ahead_of_its_contents(
+                    &sizing,
+                    sized_root.sized_box(),
+                    root.available_inner_space_or_constraints_from(resolution_space),
+                    constraints,
+                )
+            },
+            body_quirk,
+        );
     }
     flex_self_resolution_space
 }
@@ -3951,6 +3976,7 @@ pub(crate) fn lay_out_root(
     root: NodeSlotId,
     stage: LayoutStageFacts,
     should_collect_devtools_layout_data: bool,
+    measures_max_content_inline_size: bool,
 ) -> commit::CommitNotifications {
     assert!(!root.is_invalid());
     // The style rewrites enroll the affected boxes' text children for content sync, so the sync
@@ -3966,6 +3992,7 @@ pub(crate) fn lay_out_root(
     LayoutStageJob {
         kind: LayoutStageKind::Root {
             should_collect_devtools_layout_data,
+            measures_max_content_inline_size,
         },
         root,
         stage,
@@ -4016,6 +4043,8 @@ struct LayoutStageInput<'a> {
 struct LayoutStageOutput {
     fragments: fragment_tree::CompletedPassFragments,
     host_findings: super::run_state::HostFindings,
+    /// The max-content inline size of the document's content, if the stage was asked to measure it.
+    max_content_inline_size: Option<CssPixels>,
 }
 
 /// One layout stage: computes the fragments of the whole document from its viewport, or of one
@@ -4028,8 +4057,15 @@ struct LayoutStageJob {
 
 #[derive(Clone, Copy)]
 enum LayoutStageKind {
-    Root { should_collect_devtools_layout_data: bool },
-    Boundary { containing_block: NodeSlotId },
+    Root {
+        should_collect_devtools_layout_data: bool,
+        /// Whether the stage measures the max-content inline size of the document's content, as for a page that is
+        /// as big as its content.
+        measures_max_content_inline_size: bool,
+    },
+    Boundary {
+        containing_block: NodeSlotId,
+    },
 }
 
 impl LayoutStageJob {
@@ -4049,7 +4085,12 @@ impl LayoutStageJob {
         let output = match kind {
             LayoutStageKind::Root {
                 should_collect_devtools_layout_data,
-            } => compute_root_layout(input, should_collect_devtools_layout_data),
+                measures_max_content_inline_size,
+            } => compute_root_layout(
+                input,
+                should_collect_devtools_layout_data,
+                measures_max_content_inline_size,
+            ),
             LayoutStageKind::Boundary { containing_block } => compute_subtree_layout_fragments(input, containing_block),
         };
         let mut notifications = commit::commit_replacing(root, state.arena_mut(), &output.fragments);
@@ -4067,6 +4108,11 @@ impl LayoutStageJob {
             .arena_mut()
             .note_container_bases_read_by_committed_layout(container_length_reads);
         notifications.prepend_layout_messages(messages);
+        if matches!(kind, LayoutStageKind::Root { .. }) {
+            state
+                .arena_mut()
+                .note_max_content_inline_size(output.max_content_inline_size);
+        }
         let (arena, scratch) = state.arena_mut_and_layout_scratch();
         scratch.layout_trace.hand_back_to(&mut arena.layout_trace);
         scratch.end_layout_pass(arena);
@@ -4090,7 +4136,11 @@ impl LayoutStageJob {
 
 /// The full layout stage: computes the fragments of the document from its viewport, without the
 /// host.
-fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layout_data: bool) -> LayoutStageOutput {
+fn compute_root_layout(
+    input: LayoutStageInput<'_>,
+    should_collect_devtools_layout_data: bool,
+    measures_max_content_inline_size: bool,
+) -> LayoutStageOutput {
     let LayoutStageInput {
         arena,
         scratch,
@@ -4163,6 +4213,17 @@ fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layo
                     &mut root_cells,
                 );
             }
+            // NB: The svg element of an SVG document is as wide as its width, or as the viewport if that is not a
+            //     length, which is the width that its content asks for.
+            let svg_root_inline_size = (root_for_layout != root).then(|| {
+                root_cells.content_inline_size
+                    + root_cells.padding_left
+                    + root_cells.padding_right
+                    + root_cells.border_left
+                    + root_cells.border_right
+                    + root_cells.margin_left
+                    + root_cells.margin_right
+            });
             let input = LayoutInput::new(
                 AvailableSpace {
                     inline_size: AvailableSize::definite(viewport_inline_size),
@@ -4192,13 +4253,24 @@ fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layo
                 None,
                 root_layout.into_fragment_arrival(&entry_run),
             );
-            finish_entry_pass(
+            // NB: The content's max-content inline size does not depend on the viewport's, so a page that is as big as
+            //     its content is measured in whatever viewport it has now. An SVG document is as wide as its svg
+            //     element.
+            let max_content_inline_size = measures_max_content_inline_size.then(|| {
+                svg_root_inline_size.unwrap_or_else(|| {
+                    sizing_context::SizingContext::new(entry_run_state, pass)
+                        .calculate_max_content_inline_size(sizing_context::SizedBox::unheld(root), root_constraints)
+                })
+            });
+            let mut output = finish_entry_pass(
                 entry_run_state,
                 entry_fragments,
                 &pass,
                 &host_findings_outside_runs,
                 should_collect_devtools_layout_data,
-            )
+            );
+            output.max_content_inline_size = max_content_inline_size;
+            output
         },
     )
 }
@@ -4241,6 +4313,7 @@ fn finish_entry_pass(
     LayoutStageOutput {
         fragments: pass_fragments,
         host_findings,
+        max_content_inline_size: None,
     }
 }
 

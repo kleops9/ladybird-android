@@ -1128,7 +1128,7 @@ void EventLoop::update_the_rendering()
             navigable->end_scroll_sequences_that_completed_since_the_last_frame();
         }
         // AD-HOC: A text control that script edited reveals its cursor now, once for all of the edits. See the note
-        //         at FormAssociatedTextControlElement::CursorRevealAfterEdit.
+        //         at FormAssociatedTextControlElement::reveal_cursor_if_pending().
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
             text_control->reveal_cursor_if_pending();
         document->run_the_scroll_steps(frame_timestamp);
@@ -1709,7 +1709,7 @@ void EventLoop::ensure_frame_completion_registered()
 
 bool EventLoop::has_frame_in_flight() const
 {
-    if (m_rendering_update_in_flight && m_rendering_update_in_flight->document().style_computer().style_engine().render_document().frame_flies())
+    if (m_rendering_update_in_flight && Layout::RustFFI::document_host_frame_flies(m_rendering_update_in_flight->document().style_computer().style_engine().render_document().host()))
         return true;
     return !m_navigables_with_frames_in_flight.is_empty();
 }

@@ -281,6 +281,12 @@ impl NodeRef {
         Self::follow(self.core().parent())
     }
 
+    /// https://dom.spec.whatwg.org/#concept-tree-child
+    #[inline(always)]
+    pub fn children(self) -> impl Iterator<Item = NodeRef> {
+        core::iter::successors(self.first_child(), |child| child.next_sibling())
+    }
+
     /// https://dom.spec.whatwg.org/#concept-tree-first-child
     #[inline(always)]
     pub fn first_child(self) -> Option<NodeRef> {
@@ -303,6 +309,16 @@ impl NodeRef {
     #[inline(always)]
     pub fn previous_sibling(self) -> Option<NodeRef> {
         Self::follow(self.core().previous_sibling())
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-tree-ancestor
+    pub fn is_ancestor_of(self, other: NodeRef) -> bool {
+        core::iter::successors(other.parent(), |node| node.parent()).any(|node| node == self)
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor
+    pub fn is_inclusive_ancestor_of(self, other: NodeRef) -> bool {
+        other == self || self.is_ancestor_of(other)
     }
 
     /// https://dom.spec.whatwg.org/#concept-tree-root
@@ -455,6 +471,17 @@ impl NodeRef {
         }
     }
 
+    /// The maximum length of the text of the form control whose value this node holds, which DOM::Text keeps in the
+    /// core in its rare data, if it is a Text node and has one.
+    #[inline(always)]
+    pub(crate) fn text_max_length(self) -> Option<u32> {
+        if !matches!(self.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE) {
+            return None;
+        }
+        // SAFETY: The node is a Text node.
+        unsafe { self.rare_data().text_core() }?.max_length()
+    }
+
     /// The node after this one in tree order that is a descendant of `root`, an inclusive ancestor of it, or none.
     #[inline(always)]
     pub(crate) fn next_in_subtree(self, root: NodeRef) -> Option<NodeRef> {
@@ -581,6 +608,15 @@ impl NodeRef {
                 .core
                 .host(),
         )
+    }
+
+    /// The parent of the node, or its host where it is a shadow root.
+    #[inline(always)]
+    pub fn parent_or_shadow_host(self) -> Option<NodeRef> {
+        match self.is_shadow_root() {
+            true => self.host(),
+            false => self.parent(),
+        }
     }
 }
 

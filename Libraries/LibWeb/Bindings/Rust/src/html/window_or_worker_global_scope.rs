@@ -30,7 +30,7 @@ use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::wrapper::wrap_rust_interface_object;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::fetch::request::{RequestInfo, RequestInit, fetch_steps};
 use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::message_port::StructuredSerializeOptions;
@@ -54,7 +54,7 @@ unsafe extern "C" {
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
 pub(crate) fn structured_clone(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     value: Value,
     transfer: &[impl TransferListEntry],
 ) -> WebIdlResult<Value> {
@@ -185,6 +185,7 @@ unsafe extern "C" {
         exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
+        wrapper_world: *mut c_void,
         which: GlobalScopeObject,
         result: *mut ObjectToWrap,
     ) -> bool;
@@ -262,7 +263,7 @@ struct ObjectToWrap {
 /// The object of the global scope, wrapped in the realm of the call context.
 pub(crate) fn global_scope_object(
     this: &DomEventTarget,
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     which: GlobalScopeObject,
 ) -> WebIdlResult<Value> {
     let (global_scope, is_window) = window_or_worker(this);
@@ -272,9 +273,18 @@ pub(crate) fn global_scope_object(
         is_rust_interface_object: false,
         interface_name: 0,
     };
-    // SAFETY: The slot holds no exception, and the global scope is live.
-    let completed =
-        unsafe { web_html_global_scope_object(&raw mut exception, global_scope, is_window, which, &raw mut object) };
+    let wrapper_world = wrapper_world_of(cx.vm(), cx.realm()).as_ptr();
+    // SAFETY: The slot holds no exception, and the global scope and the world are live.
+    let completed = unsafe {
+        web_html_global_scope_object(
+            &raw mut exception,
+            global_scope,
+            is_window,
+            wrapper_world,
+            which,
+            &raw mut object,
+        )
+    };
     if !completed {
         return Err(hook_exception(cx.vm(), &mut exception));
     }
@@ -322,7 +332,7 @@ fn string_result(vm: &Vm, completed: bool, exception: &mut HookException, string
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-origin
-pub(crate) fn origin(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<UsvString> {
+pub(crate) fn origin(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
     // NB: The serialization of an origin is ASCII.
     Ok(UsvString::from_ascii_string(global_scope_string(
         this,
@@ -331,12 +341,12 @@ pub(crate) fn origin(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-issecurecontext
-pub(crate) fn is_secure_context(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<bool> {
+pub(crate) fn is_secure_context(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     Ok(global_scope_boolean(this, GlobalScopeBoolean::IsSecureContext))
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-crossoriginisolated
-pub(crate) fn cross_origin_isolated(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<bool> {
+pub(crate) fn cross_origin_isolated(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     Ok(global_scope_boolean(this, GlobalScopeBoolean::CrossOriginIsolated))
 }
 
@@ -356,7 +366,7 @@ pub(crate) fn report_error<'w>(
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-btoa
-pub(crate) fn btoa(this: &DomEventTarget, cx: &mut CallContext, data: Utf16String) -> WebIdlResult<Utf16String> {
+pub(crate) fn btoa(this: &DomEventTarget, cx: &BrandedCallContext<'_>, data: Utf16String) -> WebIdlResult<Utf16String> {
     let (global_scope, is_window) = window_or_worker(this);
     let mut exception = HookException::new();
     let mut string = 0;
@@ -374,7 +384,7 @@ pub(crate) fn btoa(this: &DomEventTarget, cx: &mut CallContext, data: Utf16Strin
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-atob
-pub(crate) fn atob(this: &DomEventTarget, cx: &mut CallContext, data: Utf16String) -> WebIdlResult<ByteString> {
+pub(crate) fn atob(this: &DomEventTarget, cx: &BrandedCallContext<'_>, data: Utf16String) -> WebIdlResult<ByteString> {
     let (global_scope, is_window) = window_or_worker(this);
     let mut exception = HookException::new();
     let mut string = 0;
@@ -414,7 +424,7 @@ impl EmbedderValue for TimerArguments {
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
 fn set_timer(
     this: &DomEventTarget,
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     handler: TimerHandler,
     timeout: i32,
     arguments: &MarkedVec<'_, StoredValue>,
@@ -545,7 +555,7 @@ pub(crate) fn set_interval(
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-cleartimeout
-pub(crate) fn clear_timeout(this: &DomEventTarget, _: &mut CallContext, id: i32) -> WebIdlResult<()> {
+pub(crate) fn clear_timeout(this: &DomEventTarget, _: &BrandedCallContext<'_>, id: i32) -> WebIdlResult<()> {
     let (global_scope, is_window) = window_or_worker(this);
     // SAFETY: The global scope is live.
     unsafe { web_html_global_scope_clear_timer(global_scope, is_window, id, false) };
@@ -553,7 +563,7 @@ pub(crate) fn clear_timeout(this: &DomEventTarget, _: &mut CallContext, id: i32)
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-clearinterval
-pub(crate) fn clear_interval(this: &DomEventTarget, _: &mut CallContext, id: i32) -> WebIdlResult<()> {
+pub(crate) fn clear_interval(this: &DomEventTarget, _: &BrandedCallContext<'_>, id: i32) -> WebIdlResult<()> {
     let (global_scope, is_window) = window_or_worker(this);
     // SAFETY: The global scope is live.
     unsafe { web_html_global_scope_clear_timer(global_scope, is_window, id, true) };
@@ -563,7 +573,7 @@ pub(crate) fn clear_interval(this: &DomEventTarget, _: &mut CallContext, id: i32
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
 pub(crate) fn queue_microtask(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     callback: CallbackFunction,
 ) -> WebIdlResult<()> {
     // NB: The realm of the global object, which is that of its wrapper in the main world.
@@ -589,27 +599,27 @@ pub(crate) fn structured_clone_member<'w>(
 }
 
 /// https://w3c.github.io/webcrypto/#dom-windoworworkerglobalscope-crypto
-pub(crate) fn crypto(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn crypto(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     global_scope_object(this, cx, GlobalScopeObject::Crypto)
 }
 
 /// https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
-pub(crate) fn performance(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn performance(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     global_scope_object(this, cx, GlobalScopeObject::Performance)
 }
 
 /// https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb
-pub(crate) fn indexed_db(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn indexed_db(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     global_scope_object(this, cx, GlobalScopeObject::IndexedDB)
 }
 
 /// https://w3c.github.io/ServiceWorker/#global-caches
-pub(crate) fn caches(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn caches(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     global_scope_object(this, cx, GlobalScopeObject::Caches)
 }
 
 /// https://w3c.github.io/trusted-types/dist/spec/#dom-windoworworkerglobalscope-trustedtypes
-pub(crate) fn trusted_types_member(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+pub(crate) fn trusted_types_member(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
     global_scope_object(this, cx, GlobalScopeObject::TrustedTypes)
 }
 
@@ -627,7 +637,7 @@ pub(crate) fn fetch<'w>(
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe
 pub(crate) fn request_animation_frame(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     callback: CallbackFunction,
 ) -> WebIdlResult<u32> {
     let (global_scope, is_window) = window_or_worker(this);
@@ -650,7 +660,11 @@ pub(crate) fn request_animation_frame(
 }
 
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animationframeprovider-cancelanimationframe
-pub(crate) fn cancel_animation_frame(this: &DomEventTarget, cx: &mut CallContext, handle: u32) -> WebIdlResult<()> {
+pub(crate) fn cancel_animation_frame(
+    this: &DomEventTarget,
+    cx: &BrandedCallContext<'_>,
+    handle: u32,
+) -> WebIdlResult<()> {
     let (global_scope, is_window) = window_or_worker(this);
     let mut exception = HookException::new();
     // SAFETY: The slot holds no exception, and the global scope is live.

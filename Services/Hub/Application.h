@@ -12,6 +12,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionToolbarIcons.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
 
@@ -52,13 +53,15 @@ class Application final : public WebView::Application {
     WEB_VIEW_APPLICATION(Application)
 
 public:
+    virtual ~Application() override;
+
     // The host is going away, and takes no more calls.
     void detach_from_host() { m_host = nullptr; }
 
     View& create_view(View::InitialState, WebView::CanonicalTraversable&);
     View* create_view_for_new_tab(View::InitialState);
     void destroy_view(u64 view_id);
-    void destroy_all_views() { m_views.clear(); }
+    void destroy_all_views();
 
     void set_active_view(Optional<u64> view_id);
 
@@ -77,8 +80,13 @@ public:
     void did_read_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem);
     void did_get_download_path(u64 request_id, Optional<ByteString>);
 
+    // Puts the toolbar button of the extension with the ID in the toolbar, or takes it off, as the user asked.
+    void set_extension_pinned(StringView extension_id, bool pinned);
+
 private:
     explicit Application(ApplicationHost*);
+
+    void send_extension_actions_to_ui();
 
     // ^WebView::Application
     virtual Core::EventLoop& create_platform_event_loop() override;
@@ -122,6 +130,11 @@ private:
     virtual void open_url_in_new_tab_from_notification(URL::URL const& url, Web::PageId originating_page, WebView::CanonicalTraversable* canonical_traversable, WebView::IsPrivate is_private) override;
     virtual bool supports_picture_in_picture() const override;
     virtual OwnPtr<WebView::PictureInPictureWindow> create_picture_in_picture_window(WebView::WebContentPage& requesting_page, WebView::CanonicalTraversable& canonical_traversable, Gfx::IntSize video_size) override;
+    virtual OwnPtr<WebView::ExtensionPopup> create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id) override;
+    virtual void extensions_did_change() override;
+    virtual void show_extension_install_prompt(WebView::ExtensionInstallPrompt const&) override;
+    virtual void show_extension_notice(String const& title, String const& text) override;
+    virtual void choose_extension_to_install() override;
     virtual void resolve_external_url_handler(URL::URL const& url, WebView::ExternalURLHandlerCallback callback) const override;
     virtual bool supports_clipboard_type(WebView::Application::ClipboardType type) const override;
     virtual bool supports_system_menu_bar() const override;
@@ -146,6 +159,8 @@ private:
     HashMap<u64, NonnullOwnPtr<View>> m_views;
     Optional<u64> m_active_view_id;
     bool m_ui_did_start { false };
+    // NB: The Hub lives as long as the process does, and so does what its icons call back.
+    WebView::ExtensionToolbarIcons m_extension_toolbar_icons { [this] { send_extension_actions_to_ui(); } };
     Vector<String> m_webdriver_windows_awaiting_ui;
     // The system probe reports while the UI may still be opening its windows.
     Optional<PlatformFeatures::OpenSSLFacts> m_openssl_mismatch_awaiting_ui;

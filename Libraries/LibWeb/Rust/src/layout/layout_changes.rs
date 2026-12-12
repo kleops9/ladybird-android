@@ -586,6 +586,21 @@ pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHos
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
 }
 
+/// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
+/// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
+/// scroll offsets after the layout they read.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+    if !host.take_scrolled_since_layout_update()
+        || host
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+    {
+        return;
+    }
+    queue(host, LayoutChange::RelayoutBoxesWithPositionOptions);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_record_last_successful_position_options(host: &DocumentHost) {
     // NB: A document that laid out no box with position options records nothing, which the host knows right after the
@@ -658,22 +673,17 @@ pub extern "C" fn render_state_set_element_scroll_offset(host: &DocumentHost, el
         return;
     };
     let offset = offset.into();
+    host.note_scrolled_since_layout_update();
     queue(host, LayoutChange::SetElementScrollOffset { element, offset });
 }
 
 /// Publishes the writing suggestion showing after the caret: `remainder` is what it would add at `offset` in the text
-/// node `text`. A zero `text` publishes that none shows.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_writing_suggestion(
-    host: &DocumentHost,
-    text: u32,
-    offset: usize,
-    remainder: ak::Span<'_, u16>,
-) {
-    let suggestion = StyleNodeID::from_raw(text).map(|text| super::layout_node_arena::PublishedWritingSuggestion {
+/// node `text`. No `text` publishes that none shows.
+pub(crate) fn set_writing_suggestion(host: &DocumentHost, text: Option<StyleNodeID>, offset: usize, remainder: &[u16]) {
+    let suggestion = text.map(|text| super::layout_node_arena::PublishedWritingSuggestion {
         text,
         offset,
-        remainder: remainder.as_slice().to_vec(),
+        remainder: remainder.to_vec(),
     });
     queue(host, LayoutChange::SetWritingSuggestion(suggestion));
 }
@@ -693,14 +703,12 @@ pub extern "C" fn render_state_set_pseudo_element_scroll_offset(
         generated_for,
         offset: offset.into(),
     };
+    host.note_scrolled_since_layout_update();
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_identity_in_focused_text_control(host: &DocumentHost, node: u32, value: bool) {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
+/// Publishes whether the rows built for the node `node` sit in the user agent shadow tree of the focused text control.
+pub(crate) fn set_identity_in_focused_text_control(host: &DocumentHost, node: StyleNodeID, value: bool) {
     queue(host, LayoutChange::SetIdentityInFocusedTextControl { node, value });
 }
 
@@ -737,11 +745,12 @@ pub extern "C" fn render_state_set_svg_style_references(
     let Some(element) = StyleNodeID::from_raw(element) else {
         return;
     };
-    let change = LayoutChange::SvgStyleReferences {
-        element,
-        references: [mask, clip_path, fill, stroke],
-    };
-    queue(host, change);
+    set_svg_style_references(host, element, [mask, clip_path, fill, stroke]);
+}
+
+/// Publishes the resources the `mask`, `clip-path`, `fill` and `stroke` of the style of the element `element` name.
+pub(crate) fn set_svg_style_references(host: &DocumentHost, element: StyleNodeID, references: [u32; 4]) {
+    queue(host, LayoutChange::SvgStyleReferences { element, references });
 }
 
 /// Publishes the clip paths the styles of an element's `::before` and `::after` name.
@@ -783,12 +792,8 @@ pub extern "C" fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlot
     queue(host, LayoutChange::SetNodeFlag { node, flag, value });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_owned_image_natural_size(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    natural_size: FfiNaturalSize,
-) {
+/// The image box `node` shows an image of generated content of the natural size `natural_size`.
+pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId, natural_size: FfiNaturalSize) {
     let change = LayoutChange::SetOwnedImageNaturalSize {
         node,
         natural_size: natural_size.into(),

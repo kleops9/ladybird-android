@@ -16,10 +16,10 @@ use libjs_rust::api::{Trace, Vm};
 
 use super::data_transfer::DataTransfer;
 use super::drag_data_store::{DragDataStore, Mode};
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::ui_events::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
 
 /// The dictionary DragEventInit of HTML/DragEvent.idl.
@@ -64,7 +64,11 @@ impl DragEvent {
         owner
     }
 
-    pub(crate) fn construct(cx: &mut CallContext, name: Utf16String, init: DragEventInit) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        name: Utf16String,
+        init: DragEventInit,
+    ) -> WebIdlResult<Ref<Self>> {
         let mouse = &init.parent;
         let event = mouse.create_event(cx.realm(), &name, UIEventKind::MouseEvent);
         Ok(Self::create(
@@ -80,7 +84,7 @@ impl DragEvent {
         self.mouse_event.event()
     }
 
-    pub(crate) fn data_transfer(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DataTransfer>>> {
+    pub(crate) fn data_transfer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DataTransfer>>> {
         Ok(self.data_transfer)
     }
 
@@ -89,11 +93,9 @@ impl DragEvent {
     }
 }
 
-/// The DragEvent of Document.createEvent("dragevent"), which has no data transfer.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_rust_initialize_drag_event_for_create_event(event: &LentCppCell<cpp_class::Event>) {
-    let vm = event.vm();
-    DragEvent::create(vm, CppEvent::from_lent(event), MouseEventData::default(), None, false);
+/// Makes the RustUIEvent the DragEvent of Document.createEvent("dragevent"), which has no data transfer.
+pub(crate) fn initialize_drag_event_for_create_event(vm: &Vm, event: CppEvent) {
+    DragEvent::create(vm, event, MouseEventData::default(), None, false);
 }
 
 impl DragEvent {

@@ -30,8 +30,10 @@ use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
     Inherits, Ref, Wrappable, Wrapped, allocate, with_temporary_execution_context_and_callbacks,
 };
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 
 pub(crate) struct OfflineAudioContextOptions {
     pub number_of_channels: u32,
@@ -112,7 +114,7 @@ impl OfflineAudioContext {
 
     // https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-offlineaudiocontext
     pub(crate) fn construct_options(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context_options: OfflineAudioContextOptions,
     ) -> WebIdlResult<Ref<Self>> {
         // AD-HOC: This spec text is currently only mentioned in the constructor overload that takes separate arguments,
@@ -171,7 +173,7 @@ impl OfflineAudioContext {
 
     // https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-offlineaudiocontext-numberofchannels-length-samplerate
     pub(crate) fn construct_channels(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         number_of_channels: u32,
         length: u32,
         sample_rate: f32,
@@ -187,7 +189,7 @@ impl OfflineAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-startrendering
-    pub(crate) fn start_rendering(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+    pub(crate) fn start_rendering(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         // 1. If this’s relevant global object’s associated Document is not fully active then return a promise rejected with "InvalidStateError" DOMException.
         if !self.context.document_is_fully_active() {
             return Err(Exception::Dom(
@@ -300,60 +302,61 @@ impl OfflineAudioContext {
     fn finish_rendering(&self, vm: &Vm, promise: StoredPromise, rendered_channels: &[Vec<f32>]) {
         // NB: Copy the rendered samples into [[rendered buffer]].
         let buffer = self.rendered_buffer.get().expect("offline rendering has a buffer");
-        let mut cx = CallContext::new(vm, self.context.realm());
-        for channel_index in 0..self.number_of_channels {
-            let channel_data = AudioBuffer::get_channel_data(&buffer, &mut cx, channel_index)
-                .unwrap_or_else(|_| panic!("the rendered channel exists"));
-            overwrite_float32_array(&channel_data, &rendered_channels[channel_index as usize]);
-        }
+        with_call_context(vm, self.context.realm(), |cx| {
+            for channel_index in 0..self.number_of_channels {
+                let channel_data = AudioBuffer::get_channel_data(&buffer, cx, channel_index)
+                    .unwrap_or_else(|_| panic!("the rendered channel exists"));
+                overwrite_float32_array(&channel_data, &rendered_channels[channel_index as usize]);
+            }
 
-        // AD-HOC: Other engines transition the context to "closed" once rendering completes.
-        self.context.set_control_state(AudioContextState::Closed);
-        self.context.set_state(AudioContextState::Closed);
-        self.context.set_rendering_state(AudioContextState::Closed);
-        self.queue_a_statechange_event(vm);
+            // AD-HOC: Other engines transition the context to "closed" once rendering completes.
+            self.context.set_control_state(AudioContextState::Closed);
+            self.context.set_state(AudioContextState::Closed);
+            self.context.set_rendering_state(AudioContextState::Closed);
+            self.queue_a_statechange_event(vm);
 
-        // NB: Break the reference cycle between the renderer's callbacks and this context.
-        self.renderer.borrow().as_ref().unwrap().set_client(None);
+            // NB: Break the reference cycle between the renderer's callbacks and this context.
+            self.renderer.borrow().as_ref().unwrap().set_client(None);
 
-        // 4. Once the rendering is complete, queue a media element task to execute the following steps:
-        self.context
-            .queue_a_media_element_task(vm, (self.this(), promise), |vm, (context, promise)| {
-                let realm = promise.realm();
-                with_temporary_execution_context_and_callbacks(realm, || {
-                    let buffer = context.rendered_buffer.get().unwrap();
+            // 4. Once the rendering is complete, queue a media element task to execute the following steps:
+            self.context
+                .queue_a_media_element_task(vm, (self.this(), promise), |vm, (context, promise)| {
+                    let realm = promise.realm();
+                    with_temporary_execution_context_and_callbacks(realm, || {
+                        let buffer = context.rendered_buffer.get().unwrap();
 
-                    // 4.1. Resolve the promise created by startRendering() with buffer.
-                    promise.resolve(vm, buffer);
+                        // 4.1. Resolve the promise created by startRendering() with buffer.
+                        promise.resolve(vm, buffer);
 
-                    // 4.2. Remove the promise from [[pending promises]].
-                    context
-                        .context
-                        .pending_promises
-                        .borrow_mut(vm)
-                        .retain(|pending| *pending != promise);
+                        // 4.2. Remove the promise from [[pending promises]].
+                        context
+                            .context
+                            .pending_promises
+                            .borrow_mut(vm)
+                            .retain(|pending| *pending != promise);
 
-                    // FIXME: 4.3. Remove buffer from [[rendered buffers]].
-                    // FIXME: 4.4. Set [[rendered frames]] to the sum of [[rendered frames]] and the length of buffer.
-                    // 4.5. If length is not null:
-                    // NB: One-shot rendering always has a length.
-                    // 4.5.1. If [[rendered frames]] is greater than or equal to length, Queue a control message to close the OfflineAudioContext.
-                    // NB: The context was closed when rendering completed.
-                    // 4.5.2. Queue a media element task to fire an event named complete at the OfflineAudioContext using OfflineAudioCompletionEvent whose renderedBuffer property is set to buffer.
-                    context.context.queue_a_media_element_task(vm, context, |vm, context| {
-                        let event = CppEvent::create_for_owner(
-                            context.context.realm(),
-                            &Utf16String::from_ascii(b"complete"),
-                            false,
-                            false,
-                            false,
-                        );
-                        let event =
-                            OfflineAudioCompletionEvent::create(vm, event, context.rendered_buffer.get().unwrap());
-                        context.context.event_target().dispatch_event(&event.event);
+                        // FIXME: 4.3. Remove buffer from [[rendered buffers]].
+                        // FIXME: 4.4. Set [[rendered frames]] to the sum of [[rendered frames]] and the length of buffer.
+                        // 4.5. If length is not null:
+                        // NB: One-shot rendering always has a length.
+                        // 4.5.1. If [[rendered frames]] is greater than or equal to length, Queue a control message to close the OfflineAudioContext.
+                        // NB: The context was closed when rendering completed.
+                        // 4.5.2. Queue a media element task to fire an event named complete at the OfflineAudioContext using OfflineAudioCompletionEvent whose renderedBuffer property is set to buffer.
+                        context.context.queue_a_media_element_task(vm, context, |vm, context| {
+                            let event = CppEvent::create_for_owner(
+                                context.context.realm(),
+                                &Utf16String::from_ascii(b"complete"),
+                                false,
+                                false,
+                                false,
+                            );
+                            let event =
+                                OfflineAudioCompletionEvent::create(vm, event, context.rendered_buffer.get().unwrap());
+                            context.context.event_target().dispatch_event(&event.event);
+                        });
                     });
                 });
-            });
+        });
     }
 
     fn handle_suspended(&self, vm: &Vm, suspend_time: f64) {
@@ -396,7 +399,7 @@ impl OfflineAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-resume
-    pub(crate) fn resume(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+    pub(crate) fn resume(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         // FIXME: 1. If this’s relevant global object’s associated Document is not fully active then return a promise rejected with "InvalidStateError" DOMException.
         // 2. Let promise be a new Promise.
         // NB: The binding creates promise before calling this method.
@@ -427,7 +430,12 @@ impl OfflineAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-suspend
-    pub(crate) fn suspend(&self, cx: &mut CallContext, promise: StoredPromise, suspend_time: f64) -> WebIdlResult<()> {
+    pub(crate) fn suspend(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        promise: StoredPromise,
+        suspend_time: f64,
+    ) -> WebIdlResult<()> {
         if !suspend_time.is_finite() || suspend_time < 0. {
             return Err(Exception::range_error(
                 "Suspend time must be a finite, non-negative number",
@@ -473,7 +481,7 @@ impl OfflineAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         // The size of the buffer in sample-frames. This is the same as the value of the length parameter for the constructor.
         Ok(self.length)
     }

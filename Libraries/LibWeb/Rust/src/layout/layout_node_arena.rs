@@ -729,7 +729,8 @@ pub(crate) enum OwedImageResources {
     /// owns, and the box's style resources.
     GeneratedImage {
         generator: StyleNodeID,
-        pseudo_element: super::tree_builder::FfiPseudoElement,
+        /// The pseudo-element, as the row's generated_for numbers it: its CSS::PseudoElement plus one.
+        generated_for: u8,
         image: super::tree_builder::FfiGeneratedImage,
     },
 }
@@ -852,10 +853,9 @@ impl FreedSubtree {
             }
             for &slot in &self.rows {
                 host_tables.rows_with_layer_image_paint_facts.borrow_mut().remove(&slot);
-                let provider = host_tables.owned_image_providers.borrow_mut().remove(&slot);
-                if let Some(provider) = provider {
-                    crate::layout::tree_mutation::destroy_owned_image_provider(main_thread, provider);
-                }
+                // NB: The image drops its client set as it goes, which never re-enters the arena.
+                let image = host_tables.owned_image_providers.borrow_mut().remove(&slot);
+                drop(image);
                 let observers = host_tables.replace_image_observers(slot, std::ptr::null_mut());
                 crate::layout::tree_mutation::destroy_image_observers(main_thread, observers);
             }
@@ -1386,6 +1386,8 @@ pub(crate) struct LayoutNodeArena {
     /// The natural size layout last negotiated for the box of an `<svg>` document element, and that
     /// box. An `<object>` showing the document is sized from it.
     document_svg_root_natural_size: Option<(NodeSlotId, crate::css::style::NaturalSize)>,
+    /// The max-content inline size of the document's content as the last full layout measured it, if it was asked to.
+    max_content_inline_size: Option<CssPixels>,
     container_bases_read_by_committed_layout:
         CowMap<NodeSlotId, Vec<(StyleNodeID, crate::css::style::ContainerUnitBases)>>,
     /// The document element's natural size as it was last handed to the `<object>` showing the
@@ -1550,6 +1552,7 @@ impl LayoutNodeArena {
             nodes_enrolled_for_replaced_content_facts_sync: Vec::new(),
             owned_image_natural_sizes: Default::default(),
             document_svg_root_natural_size: None,
+            max_content_inline_size: None,
             container_bases_read_by_committed_layout: Default::default(),
             handed_over_document_svg_root_natural_size: (None),
             layout_style_snapshot_commit: Vec::new(),
@@ -2582,7 +2585,6 @@ impl LayoutNodeArena {
         };
         if previous_offset.unwrap_or_default() != offset {
             self.note_scroll_offsets_moved();
-            self.mark_boxes_with_position_options_for_layout();
         }
         let bound_row = self.bound_row(element);
         let mut cursor = (!bound_row.is_invalid()).then_some(bound_row);
@@ -2616,7 +2618,6 @@ impl LayoutNodeArena {
         };
         if previous_offset != offset {
             self.note_scroll_offsets_moved();
-            self.mark_boxes_with_position_options_for_layout();
         }
         let bound_row = self.bound_pseudo_element_row(generator, generated_for);
         if !bound_row.is_invalid() {
@@ -2628,7 +2629,6 @@ impl LayoutNodeArena {
     pub(crate) fn set_viewport_scroll_offset(&mut self, offset: CssPixelPoint) {
         if std::mem::replace(&mut self.viewport_scroll_offset, offset) != offset {
             self.note_scroll_offsets_moved();
-            self.mark_boxes_with_position_options_for_layout();
         }
     }
 
@@ -3549,6 +3549,14 @@ impl LayoutNodeArena {
         natural_size: crate::css::style::NaturalSize,
     ) {
         self.document_svg_root_natural_size = Some((root_box, natural_size));
+    }
+
+    pub(crate) fn note_max_content_inline_size(&mut self, size: Option<CssPixels>) {
+        self.max_content_inline_size = size;
+    }
+
+    pub(crate) fn max_content_inline_size(&self) -> Option<CssPixels> {
+        self.max_content_inline_size
     }
 
     pub(crate) fn note_container_bases_read_by_committed_layout(
@@ -6119,10 +6127,13 @@ impl LayoutNodeArena {
         }
     }
 
-    /// The text rows that wait for their text to be rendered again, by slot index.
-    pub(super) fn text_rows_awaiting_sync(&self) -> Box<[NodeSlotId]> {
-        let mut rows: Box<[NodeSlotId]> = self.pending_text_nodes_for_content_sync().into_boxed_slice();
-        rows.sort_unstable_by_key(|row| row.index);
+    /// Share the pending set with the snapshot. A style update can publish the rows many times
+    /// before the next text sync, and readers only need to test membership.
+    pub(super) fn text_rows_awaiting_sync(&self) -> CowSet<NodeSlotId> {
+        let mut rows = self.text_nodes_enrolled_for_content_sync.clone();
+        for row in self.built_text_rows_still_awaiting_sync() {
+            rows.insert(row);
+        }
         rows
     }
 
@@ -7070,10 +7081,7 @@ pub(crate) fn tell_host_of_row_detach(main_thread: &MainThread, row: NodeSlotId,
         crate::layout::tree_mutation::destroy_image_observers(main_thread, observers);
     }
     if kind == NodeKind::ImageBox {
-        crate::layout::tree_mutation::notify_owned_image_provider_of_detach(
-            main_thread,
-            host_tables.owned_image_provider(row),
-        );
+        host_tables.tell_owned_image_provider_of_detach(row);
     }
 }
 

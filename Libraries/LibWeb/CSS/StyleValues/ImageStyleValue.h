@@ -9,51 +9,17 @@
 
 #pragma once
 
-#include <AK/HashMap.h>
-#include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Forward.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/ImageStyleValueResourceKey.h>
 #include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
 #include <LibWeb/CSS/URL.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 
 namespace Web::CSS {
-
-class ImageStyleValue;
-
-class ImageStyleValueResource final : public HTML::DecodedImageData::Client {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    ImageStyleValueResource(ImageStyleValueResourceKey, GC::Ref<HTML::SharedResourceRequest>, GC::Ref<DOM::Document> const&);
-    ~ImageStyleValueResource();
-
-    void visit_edges(GC::Cell::Visitor&);
-
-    void register_image_style_value(ImageStyleValue const&);
-    void unregister_image_style_value(ImageStyleValue const&);
-    bool can_be_removed() const { return m_registration_counts_by_image_style_value.is_empty(); }
-    bool fetch_was_stopped() const;
-
-    ImageStyleValueResourceKey const& key() const { return m_key; }
-
-    [[nodiscard]] virtual GC::Ptr<HTML::DecodedImageData> decoded_image_data() const override;
-
-private:
-    virtual void decoded_image_data_did_update() override { notify_image_style_values_did_update(); }
-
-    void on_decoded_image_data_loaded();
-    void notify_image_style_values_did_update();
-
-    ImageStyleValueResourceKey m_key;
-    GC::Ref<HTML::SharedResourceRequest> m_resource_request;
-    HashMap<ImageStyleValue const*, size_t> m_registration_counts_by_image_style_value;
-};
 
 class ImageStyleValue final
     : public AbstractImageStyleValue
@@ -62,25 +28,6 @@ class ImageStyleValue final
     using Base = AbstractImageStyleValue;
 
 public:
-    class Client {
-        friend class ImageStyleValue;
-
-    public:
-        Client(DOM::Document&, ImageStyleValue const&);
-        virtual ~Client();
-        virtual void image_style_value_did_update(ImageStyleValue&) = 0;
-
-        GC::Ptr<HTML::DecodedImageData> decoded_image_data() const;
-
-    protected:
-        void image_style_value_finalize();
-        GC::Ptr<DOM::Document> document() const { return m_document.ptr(); }
-
-        ImageStyleValue const& m_image_style_value;
-        GC::Weak<DOM::Document> m_document;
-        ImageStyleValueResource* m_resource { nullptr };
-    };
-
     static ValueComparingNonnullRefPtr<ImageStyleValue const> create(URL const&);
     static ValueComparingNonnullRefPtr<ImageStyleValue const> create(URL const&, Optional<::URL::URL> style_resource_base_url);
     static ValueComparingNonnullRefPtr<ImageStyleValue const> create(::URL::URL const&);
@@ -91,22 +38,23 @@ public:
 
     virtual bool is_paintable(GC::Ptr<HTML::DecodedImageData> decoded_image_data) const override { return !!decoded_image_data; }
 
+    // The CSS image resource of the document that the value names, see Bindings/Rust/src/css/image_resources.rs, which
+    // a client set of the document registers with: the one there is, or a new one whose image is fetched now. 0 where
+    // the value names no resource.
+    u64 resource_for_client(DOM::Document&) const;
+
 private:
-    friend class ImageStyleValueResource;
-    friend class Client;
     friend class StyleSheetState;
     ImageStyleValue(URL const&, Optional<::URL::URL> style_resource_base_url = {});
     explicit ImageStyleValue(StyleValueFFI::StyleValueData const*);
 
-    void register_client(Client&) const;
-    void unregister_client(Client&) const;
-    void notify_clients_did_update() const;
     void update_style_sheet_resource_context(StyleSheetState const&);
     GC::Ptr<HTML::SharedResourceRequest> fetch_image(DOM::Document&) const;
     Optional<::URL::URL> resolved_url(DOM::Document const&) const;
-    Optional<ImageStyleValueResourceKey> resource_key(DOM::Document const&) const;
+    template<typename Callback>
+    u64 with_resource_key(DOM::Document const&, Callback) const;
+    u64 resource_for_new_user(DOM::Document&) const;
     ::URL::URL style_resource_base_url(DOM::Document const&) const;
-    ImageStyleValueResource* resource_registered_by_clients(DOM::Document const&) const;
 
     // NB: StyleValue dispatches operations by type tag, so it may call private impls.
     friend class StyleValue;
@@ -122,7 +70,10 @@ private:
     bool m_should_absolutize_url_for_computed_value { false };
     mutable Optional<::URL::URL> m_resolved_url;
 
-    mutable HashTable<Client*> m_clients;
+    // NB: The resource of the document that the value last found for a client, which the next client of the value in
+    //     that document takes without working out the key of the resource again.
+    mutable GC::Weak<DOM::Document> m_resource_document;
+    mutable u64 m_resource_id { 0 };
 };
 
 }

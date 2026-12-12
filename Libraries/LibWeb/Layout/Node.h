@@ -7,16 +7,13 @@
 
 #pragma once
 
-#include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/OwnPtr.h>
-#include <AK/RefCounted.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <AK/kmalloc.h>
 #include <LibGC/Cell.h>
-#include <LibGC/Root.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
@@ -54,7 +51,6 @@ public:
 
     virtual ~Node();
     static void delete_arena_owned_shell(Node&);
-    StringView class_name() const;
 
     static Compositing::RustFFI::NodeSlotId slot_id(Node const*);
     RustFFI::NodeKind kind() const { return m_kind; }
@@ -128,7 +124,6 @@ public:
     }
 
     bool is_anonymous() const { return has_identity_flag<RustFFI::NodeFlag::Anonymous>(); }
-    bool is_missing_table_cell() const { return has_flag(RustFFI::NodeFlag::IsMissingTableCell); }
     bool is_body() const { return has_identity_flag<RustFFI::NodeFlag::IsBody>(); }
     DOM::Node const* dom_node() const;
     DOM::Node* dom_node();
@@ -140,16 +135,10 @@ public:
     GC::Ptr<DOM::Element> pseudo_element_generator();
     DOM::NodeIdentity pseudo_element_generator_identity() const;
 
-    bool needs_layout_update() const { return has_flag(RustFFI::NodeFlag::NeedsLayoutUpdate); }
-    bool retains_compositor_animated_content() const { return has_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform); }
-    bool compensates_for_default_anchor_scroll() const { return has_flag(RustFFI::NodeFlag::CompensatesForHorizontalScroll) || has_flag(RustFFI::NodeFlag::CompensatesForVerticalScroll); }
-    void set_retains_compositor_animated_content(bool value) { set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, value); }
     bool needs_compositor_effects_layer() const { return has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::Opacity); }
     void set_needs_compositor_effects_layer(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::Opacity, value); }
     bool needs_compositor_background_color_frame() const { return has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor); }
     void set_needs_compositor_background_color_frame(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor, value); }
-
-    void set_needs_layout_update(DOM::SetNeedsLayoutReason);
 
     bool is_generated_for_pseudo_element() const { return generated_for() != 0; }
     Optional<CSS::PseudoElement> generated_for_pseudo_element() const
@@ -174,26 +163,16 @@ public:
     static CSS::StyleNodeID style_node_of(DOM::Node const*);
     static void dom_node_style_node_changed(DOM::Node&, CSS::StyleNodeID old_style_node);
 
-    void prepare_subtree_for_detach_from_layout_tree();
-    void pin_style_record_for_detachment();
-
     DOM::Document& document();
     DOM::Document const& document() const;
-
-    GC::Ptr<HTML::LocalNavigable> navigable() const;
-
-    String debug_description() const;
 
     bool has_style() const { return has_flag(RustFFI::NodeFlag::HasStyle); }
     bool has_style_or_parent_with_style() const;
 
-    bool is_atomic_inline() const;
-    bool is_fragmented_inline() const;
-
     // These optimize hot is<T> variants for the surviving layout classes where dynamic_cast is too slow.
-    virtual bool is_box() const { return false; }
-    virtual bool is_text_node() const { return false; }
-    virtual bool is_viewport() const { return false; }
+    bool is_box() const { return !(RustFFI::NON_BOX_NODE_KINDS & (1ull << to_underlying(kind()))); }
+    bool is_text_node() const { return kind() == RustFFI::NodeKind::TextNode || kind() == RustFFI::NodeKind::GeneratedTextNode; }
+    bool is_viewport() const { return kind() == RustFFI::NodeKind::Viewport; }
     virtual bool is_node_with_style() const { return false; }
 
     bool is_inline_node() const { return kind() == RustFFI::NodeKind::InlineNode; }
@@ -205,8 +184,8 @@ public:
     bool fast_is() const = delete;
 
     // The arena finds the containing block by walking up the layout tree; it is always a Box or null.
-    [[nodiscard]] Box const* containing_block() const;
-    [[nodiscard]] Box* containing_block();
+    [[nodiscard]] NodeWithStyle const* containing_block() const;
+    [[nodiscard]] NodeWithStyle* containing_block();
 
     Gfx::Font const& first_available_font() const;
 
@@ -215,12 +194,9 @@ public:
 
     static u8 dom_paint_facts_of(DOM::Node const*);
 
-    // https://drafts.csswg.org/css-ui/#propdef-user-select
-    CSS::UserSelect user_select_used_value() const;
-
-protected:
     Node(DOM::Document&, BindToPreparedArenaSlot, Compositing::RustFFI::NodeSlotId, RustFFI::NodeKind);
 
+protected:
     bool has_flag(RustFFI::NodeFlag flag) const
     {
         return (RustFFI::layout_row_flags(document_host(), m_slot) & static_cast<u32>(flag)) != 0;
@@ -283,31 +259,16 @@ public:
 
     virtual ~NodeWithStyle() override;
 
-    class ImageObserver final : public CSS::ImageStyleValue::Client {
-    public:
-        AK_ALLOC_WITH_KMALLOC;
-
-        ImageObserver(NodeWithStyle&, NonnullRefPtr<CSS::ImageStyleValue const> image);
-        virtual ~ImageObserver() override;
-
-        virtual void image_style_value_did_update(CSS::ImageStyleValue&) override;
-
-        CSS::ImageStyleValue const& image() const { return m_image; }
-
-        // https://w3c.github.io/paint-timing/#associated-background-image-requests
-        // NB: The element whose associated background image requests have the image request this observes, and
-        //     whether paint timing was told that it became completely available.
-        void set_observes_background_image_of(DOM::Element&, bool reported_to_paint_timing);
-        bool reported_to_paint_timing() const { return m_reported_to_paint_timing; }
-
-    private:
-        void report_to_paint_timing_if_available();
-
-        WeakPtr<NodeWithStyle> m_owner;
-        NonnullRefPtr<CSS::ImageStyleValue const> m_image;
-        // NB: The image may finish decoding beside a frame in flight, which the owner's box can't be read from.
-        GC::Weak<DOM::Element> m_background_image_element;
-        bool m_reported_to_paint_timing { false };
+    // The lists of the images a node's style asks for. The images are the entries of one client set of the document's
+    // CSS image resources, see Bindings/Rust/src/css/image_resources.rs, list by list in this order, with an entry for
+    // each item of a list whether or not it names an image resource.
+    enum class StyleImageList : u8 {
+        Background,
+        Mask,
+        Cursor,
+        BorderImageSource,
+        MaskBorderSource,
+        ListStyleImage,
     };
 
     // The image resources a node's style asks for, which the layout arena's host tables hold by the
@@ -315,27 +276,35 @@ public:
     struct ImageObserverSlots {
         AK_ALLOC_WITH_KMALLOC;
 
+        explicit ImageObserverSlots(NodeWithStyle&);
+        ~ImageObserverSlots();
+
+        // The image data of the image the list `list` has at `index`, or null where it has none.
+        GC::Ptr<HTML::DecodedImageData> image_data_of(StyleImageList list, size_t index = 0) const;
+
         Vector<RefPtr<CSS::CursorStyleValue const>> cursor_style_values;
-        // NB: The images these observers paint with, which a decode beside a frame in flight reads, as the frame may
-        //     have swept the style the node last read.
+        // NB: The images the node paints with, which a decode beside a frame in flight reads, as the frame may have
+        //     swept the style the node last read.
         Vector<RefPtr<CSS::AbstractImageStyleValue const>> background_images;
         Vector<RefPtr<CSS::AbstractImageStyleValue const>> mask_images;
         RefPtr<CSS::AbstractImageStyleValue const> border_image_source_value;
         RefPtr<CSS::AbstractImageStyleValue const> mask_border_source_value;
-        Vector<OwnPtr<ImageObserver>> background_layers;
-        Vector<OwnPtr<ImageObserver>> mask_layers;
-        Vector<OwnPtr<ImageObserver>> cursors;
-        OwnPtr<ImageObserver> border_image_source;
-        OwnPtr<ImageObserver> mask_border_source;
-        OwnPtr<ImageObserver> list_style_image;
+        // NB: The image data of each entry of the client set, which the requests of the resources keep alive while the
+        //     set is registered.
+        Vector<GC::Weak<HTML::DecodedImageData>> image_data;
+
+        WeakPtr<NodeWithStyle> owner;
+        // https://w3c.github.io/paint-timing/#associated-background-image-requests
+        // NB: The element whose associated background image requests have the background images, which the images
+        //     may become available beside a frame in flight to report to, when the owner's box can't be read.
+        GC::Weak<DOM::Element> background_image_element;
+        GC::Weak<GC::ForeignCell> css_image_resources;
+        u64 client_set { 0 };
     };
 
     ImageObserverSlots const* image_observers() const;
-    ImageObserver const* background_image_observer(size_t layer_index) const;
-    ImageObserver const* mask_image_observer(size_t layer_index) const;
-    ImageObserver const* cursor_image_observer(size_t cursor_index) const;
-    ImageObserver const* border_image_source_observer() const;
-    ImageObserver const* mask_border_source_observer() const;
+    // The image data of the image the list `list` of the node's style has at `index`, or null where it has none.
+    GC::Ptr<HTML::DecodedImageData> style_image_data(StyleImageList list, size_t index = 0) const;
 
     CSS::StyleRecordID style_record_identity() const { return m_style_record_identity; }
 
@@ -350,10 +319,8 @@ public:
     CSS::Display display() const { return CSS::display_from_ffi_display(style_group<CSS::ComputedValues::BoxValues>().display); }
     CSS::ComputedValuesFFI::ResetBits reset_bits() const { return CSS::style_record_reset_bits(m_style_record); }
     CSS::Positioning position() const { return CSS::position_from_reset_bits(reset_bits()); }
-    CSS::BoxSizing box_sizing() const { return CSS::box_sizing_from_reset_bits(reset_bits()); }
     CSS::Overflow overflow_x() const { return CSS::overflow_x_from_reset_bits(reset_bits()); }
     CSS::Overflow overflow_y() const { return CSS::overflow_y_from_reset_bits(reset_bits()); }
-    CSS::Resize resize() const { return static_cast<CSS::Resize>(style_group<CSS::ComputedValues::BoxValues>().resize); }
     CSS::ContentVisibility content_visibility() const { return static_cast<CSS::ContentVisibility>(style_group<CSS::ComputedValues::MiscLayoutValues>().content_visibility); }
     CSS::Direction direction() const { return CSS::direction_from_inherited_bits(inherited_set_values().bits); }
     CSS::WritingMode writing_mode() const { return CSS::writing_mode_from_inherited_bits(inherited_set_values().bits); }
@@ -370,7 +337,6 @@ public:
     ReadonlySpan<CSS::ComputedValuesFFI::ComputedCursor> cursor() const { return style_group<CSS::ComputedValues::InheritedUIValues>().cursor_span(); }
     ReadonlySpan<RefPtr<CSS::CursorStyleValue const>> cursor_style_values() const;
     CSS::PointerEvents pointer_events() const { return CSS::pointer_events_from_inherited_bits(inherited_set_values().bits); }
-    CSS::UserSelect user_select() const { return static_cast<CSS::UserSelect>(style_group<CSS::ComputedValues::MiscInteractionValues>().user_select); }
     Optional<Utf16FlyString> view_transition_name() const { return style_group<CSS::ComputedValues::MiscInteractionValues>().view_transition_name_value(); }
     Color background_color() const { return style_group<CSS::ComputedValues::BackgroundValues>().background_color_value(color()); }
     // One image per background layer, null where the layer has no image.
@@ -414,9 +380,6 @@ public:
         return m_border_image_source->ptr();
     }
     Color color() const { return style_group<CSS::ComputedValues::InheritedTextValues>().color_value(); }
-    CSSPixels letter_spacing() const { return style_group<CSS::ComputedValues::InheritedTextValues>().letter_spacing_value(); }
-    CSSPixels line_height() const { return style_group<CSS::ComputedValues::FontValues>().line_height_used_value(); }
-    double font_size_for_lengths() const { return style_group<CSS::ComputedValues::FontValues>().font_size_for_lengths(); }
     Gfx::FontCascadeList const& font_list() const { return style_group<CSS::ComputedValues::FontValues>().font_list_value(); }
     bool has_transformations() const { return style_group<CSS::ComputedValues::TransformValues>().has_transformations(); }
     template<typename Callback>
@@ -425,12 +388,9 @@ public:
         style_group<CSS::ComputedValues::TransformValues>().for_each_resolved_transform(callback);
     }
     CSS::TransformOrigin transform_origin() const { return style_group<CSS::ComputedValues::TransformValues>().transform_origin_value(); }
-    RefPtr<CSS::TransformationStyleValue const> rotate() const { return style_group<CSS::ComputedValues::TransformValues>().rotate_value(); }
-    RefPtr<CSS::TransformationStyleValue const> translate() const { return style_group<CSS::ComputedValues::TransformValues>().translate_value(); }
-    RefPtr<CSS::TransformationStyleValue const> scale() const { return style_group<CSS::ComputedValues::TransformValues>().scale_value(); }
-    bool has_rotate() const { return rotate() != nullptr; }
-    bool has_translate() const { return translate() != nullptr; }
-    bool has_scale() const { return scale() != nullptr; }
+    bool has_rotate() const { return style_group<CSS::ComputedValues::TransformValues>().rotate_value() != nullptr; }
+    bool has_translate() const { return style_group<CSS::ComputedValues::TransformValues>().translate_value() != nullptr; }
+    bool has_scale() const { return style_group<CSS::ComputedValues::TransformValues>().scale_value() != nullptr; }
     Optional<CSSPixels> perspective() const { return style_group<CSS::ComputedValues::TransformValues>().perspective_value(); }
     Optional<CSS::URL> fill_url() const { return style_group<CSS::ComputedValues::InheritedSVGValues>().fill_url_value(); }
     Optional<CSS::URL> stroke_url() const { return style_group<CSS::ComputedValues::InheritedSVGValues>().stroke_url_value(); }
@@ -440,18 +400,11 @@ public:
     bool is_fixed_position() const;
     bool is_sticky_position() const;
 
-    bool establishes_an_absolute_positioning_containing_block() const;
-    bool establishes_a_fixed_positioning_containing_block() const;
-
-    [[nodiscard]] bool has_css_transform() const;
-
     void clear_image_observers();
     void apply_style(CSS::StyleRecordID);
     void attach_style_resources();
     // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values.
     void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues);
-    // Gives the row the spans its element published again; where they moved, the row lays out again.
-    void synchronize_table_span_data();
 
     Gfx::Font const& first_available_font() const;
 
@@ -525,8 +478,6 @@ inline Gfx::Font const& NodeWithStyle::first_available_font() const
 {
     return font_list().first_available_font();
 }
-
-bool overflow_value_makes_box_a_scroll_container(CSS::Overflow overflow);
 
 // Whether the render side installed `style_record_identity` in the row of `node` ahead of the host, with the relayout
 // and the repaint the move asks for, as it installs a style update.

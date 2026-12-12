@@ -38,6 +38,7 @@
 #include <LibGfx/SharedImage.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <LibHTTP/Header.h>
+#include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/Forward.h>
 #include <LibRequests/NetworkError.h>
@@ -49,6 +50,7 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FaviconChangeCause.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/MuteState.h>
@@ -207,6 +209,12 @@ public:
     // A view that shows a page on behalf of another view, such as a Picture-in-Picture window, is part of that view's
     // tab rather than a tab or window of its own.
     Optional<u64> owner_view_id() const { return m_owner_view_id; }
+    // Whether the view is the hidden page that a WebExtension's background scripts run in, which is no window.
+    bool is_extension_background_page() const { return m_is_extension_background_page; }
+    // Whether the view is the popup of a WebExtension's toolbar button, which is sized to fit its content.
+    bool is_extension_popup() const { return m_is_extension_popup; }
+    // Whether WebDriver sees the view as a window: a view that another view owns, or a background page, it does not.
+    bool is_exposed_to_webdriver() const { return !m_owner_view_id.has_value() && !m_is_extension_background_page; }
     // The view whose tab this view is part of, which is none for a view whose owner is gone or that has left its tab.
     Optional<ViewImplementation&> tab_view();
     // The owner's document that this view acts for, which limits what the view is allowed, until it leaves the tab.
@@ -235,7 +243,9 @@ public:
     void set_title(Badge<WebContentPage>, Utf16String title) { set_title(move(title)); }
     Utf16String const& title() const { return m_title; }
 
-    void set_favicon(Badge<WebContentPage>, Gfx::Bitmap const& favicon, Optional<URL::URL const&> icon_url) { set_favicon(favicon, icon_url); }
+    void set_favicon(Badge<WebContentPage>, Gfx::Bitmap const& favicon, Optional<URL::URL const&> icon_url, Web::HTML::FaviconChangeCause cause) { set_favicon(favicon, icon_url, cause); }
+    // The URL of the favicon, if the page has one that came from a URL.
+    Optional<URL::URL> const& favicon_url() const { return m_favicon_url; }
 
     String const& handle() const { return m_window_handle; }
 
@@ -268,7 +278,9 @@ public:
     Optional<Vector<u64>> other_tabs_to_unload_by_user(MonotonicTime now) const;
     void unload_by_user();
     void set_pinned(bool pinned);
+    bool is_pinned() const { return m_pinned; }
     void set_current_tab_of_window(bool current_tab_of_window);
+    bool is_current_tab_of_window() const { return m_current_tab_of_window; }
     // When the user last stopped seeing the view, if they don't see it now.
     Optional<MonotonicTime> hidden_since() const { return m_hidden_since; }
     bool discard_requested() const { return m_discard_requested; }
@@ -328,6 +340,9 @@ public:
     void answer_certificate_warning(Badge<CertificateUI>, URL::URL const& url, StringView fingerprint, bool trust);
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab);
     void open_url_in_new_window(URL::URL const&, IsPrivate);
+    // Opens a blank tab that an extension asked for from this view: one of the application's, or a view of this view's
+    // own if the application has none, as in a headless browser.
+    Optional<ViewImplementation&> open_blank_new_tab_for_extension(Web::HTML::ActivateTab);
     void load(Web::HTML::PreparedNavigationDescriptor);
     void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab);
     void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, IsPrivate);
@@ -401,6 +416,9 @@ public:
     bool scales_frames_to_fit() const { return m_scales_frames_to_fit; }
     void enable_picture_in_picture_controls();
     void enqueue_input_event(Web::InputEvent);
+    // A view that does not accept input drops the events it gets, such as one that the user cannot see yet.
+    bool accepts_input() const { return m_accepts_input; }
+    void set_accepts_input(bool accepts_input) { m_accepts_input = accepts_input; }
     // The page reporting on an event must be the one handling it.
     void did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result);
     void did_forward_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, WebContentPage& endpoint);
@@ -606,7 +624,7 @@ public:
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state);
     void date_picker_closed(Optional<Utf16String> picked_value);
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files);
-    void select_dropdown_closed(Optional<u32> const& selected_item_id);
+    void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id);
 
     void paste_from_clipboard(Web::Clipboard::PasteMode);
 
@@ -702,10 +720,10 @@ public:
     void take_and_save_screenshot(ScreenshotType);
     void save_screenshot(Gfx::Bitmap const&);
     NonnullRefPtr<Core::Promise<LexicalPath>> take_dom_node_screenshot(Web::UniqueNodeID);
-    virtual void did_receive_screenshot(Badge<WebContentPage>, Gfx::ShareableBitmap const&);
+    virtual void did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const&);
 
     NonnullRefPtr<Core::Promise<String>> request_internal_page_info(PageInfoType);
-    void did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<Core::AnonymousBuffer> const&);
+    void did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<IPC::BufferCopiedOnReceipt> const&);
 
     ErrorOr<LexicalPath> dump_gc_graph();
 
@@ -732,6 +750,8 @@ public:
     Function<String(Web::HTML::ActivateTab, Web::HTML::WebViewHints, CanonicalTraversable&)> on_new_web_view;
     Function<void()> on_activate_tab;
     Function<void()> on_close;
+    // The size in CSS pixels that the content of an extension's popup asks for, which nothing has checked.
+    Function<void(Gfx::IntSize)> on_preferred_size_change;
     Function<void(URL::URL const&)> on_link_hover;
     Function<void()> on_link_unhover;
     Function<void(Utf16String const&)> on_title_change;
@@ -831,7 +851,8 @@ public:
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
-    Function<void(Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void(u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void()> on_close_select_dropdown;
     Function<void(Web::KeyEvent const&)> on_finish_handling_key_event;
     Function<void(Web::MouseEvent const&, Web::EventResult)> on_finish_handling_mouse_event;
     Function<void(Compositing::PictureInPictureControl)> on_picture_in_picture_control_activated;
@@ -868,7 +889,8 @@ public:
     void did_request_color_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Color current_color);
     void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum);
     void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles);
-    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items);
+    void did_close_select_dropdown(Badge<WebContentPage>, WebContentPage&);
+    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items);
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
@@ -922,6 +944,10 @@ public:
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const = 0;
 
 protected:
+    // Asks the Compositor for a screenshot that the page is then sent the request for, and that did_receive_screenshot()
+    // is called with.
+    Compositing::ScreenshotRequestId request_screenshot_of_page();
+
     virtual void did_request_context_menu(ContextMenuRequest) { }
     virtual void did_make_link_to_highlight(Optional<URL::URL>) { }
 
@@ -965,7 +991,7 @@ protected:
     void cancel_paste_confirmation();
     void answer_paste_confirmation_if_ready_for_testing();
     void set_title(Utf16String);
-    void set_favicon(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url = {});
+    void set_favicon(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url = {}, Web::HTML::FaviconChangeCause = Web::HTML::FaviconChangeCause::Page);
     bool shows_background_activity() const;
     void finish_discard_request();
     void stop_counting_as_owned_view();
@@ -1049,7 +1075,10 @@ protected:
     struct NavigationToRetry {
         URL::URL url;
         Optional<Web::HTML::PreparedNavigationDescriptor> navigation;
+        // Whether the user started the navigation to retry in the browser's UI, which the retry is then too.
+        StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
     };
+    void load(Web::HTML::PreparedNavigationDescriptor, StartedInBrowserUI);
     Optional<NavigationToRetry> navigation_to_retry_for_ongoing_navigation() const;
     void retry_navigation(NavigationToRetry, Web::Bindings::NavigationHistoryBehavior);
 
@@ -1282,6 +1311,7 @@ protected:
 
     RefPtr<Core::Promise<LexicalPath>> m_pending_screenshot;
     Optional<LexicalPath> m_pending_screenshot_destination;
+    Optional<Compositing::ScreenshotRequestId> m_pending_screenshot_request_id;
     RefPtr<Core::Promise<String>> m_pending_info_request;
 
     u64 m_next_webdriver_user_prompt_request_id { 0 };
@@ -1400,6 +1430,9 @@ protected:
     RefPtr<WebContentPage> m_date_picker_page;
     RefPtr<WebContentPage> m_file_picker_page;
     RefPtr<WebContentPage> m_select_dropdown_page;
+    u64 m_select_dropdown_page_request_id { 0 };
+    Optional<Web::PageId> m_closed_select_dropdown_page_id;
+    u64 m_select_dropdown_request_id { 0 };
 
     static constexpr size_t MAX_SPELLING_GUESSES = 5;
     void update_context_menu_misspelling(Optional<Utf16String> misspelled_word, Function<void()> on_complete);
@@ -1484,6 +1517,9 @@ protected:
     //        is required to be globally unique for Firefox DevTools.
     u64 m_view_id { 0 };
     Optional<u64> m_owner_view_id;
+    bool m_is_extension_background_page { false };
+    bool m_is_extension_popup { false };
+    bool m_accepts_input { true };
     // NB: Counted so that whether this view owns another is known without looking at every view.
     size_t m_owned_view_count { 0 };
     bool m_counts_as_owned_view { false };
@@ -1521,6 +1557,7 @@ protected:
     bool m_changed_title_while_hidden { false };
     bool m_changed_favicon_while_hidden { false };
     RefPtr<Gfx::Bitmap const> m_favicon;
+    Optional<URL::URL> m_favicon_url;
     bool m_pinned { false };
     // NB: The current tab of a minimized window is hidden, but the user sees it again as soon as they bring the window
     //     back.

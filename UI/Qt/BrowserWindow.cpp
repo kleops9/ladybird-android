@@ -644,6 +644,9 @@ void BrowserWindow::initialize_ladybird_menu()
         toolbar().show_downloads_popover();
     });
     set_shortcut_hint(*downloads_action, *application.open_downloads_action());
+    add_menu_action(*m_ladybird_menu, "Extensions"sv, [this] {
+        new_tab_from_url(URL::URL::about("extensions"sv), Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
+    });
     m_ladybird_menu->addSeparator();
 
     m_ladybird_menu_zoom_row = new MenuZoomRow(*m_ladybird_menu, *application.zoom_out_action(), *application.reset_zoom_action(), *application.zoom_in_action(), toolbar().zoom_level_action());
@@ -747,6 +750,8 @@ void BrowserWindow::update_tabs_display()
     if (m_sidebar_layout != layout) {
         m_sidebar_layout = layout;
         m_sidebar_expanded = settings.vertical_tabs_expanded;
+        // The window's background follows the layout.
+        update();
     }
 
     m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
@@ -2530,6 +2535,16 @@ bool BrowserWindow::should_draw_window_border() const
 #endif
 }
 
+// The window's background shows between its outline and its contents. It continues the chrome at the window's edges, as
+// the system's palette may not match the interface theme, the color theme or a private window.
+QColor BrowserWindow::window_background() const
+{
+    auto palette = Theme::chrome_palette(*this);
+    if (m_sidebar_layout.has_value() && m_sidebar_layout->vertical_tabs_enabled)
+        return ChromeStyle::chrome_sidebar_background(palette);
+    return ChromeStyle::chrome_tab_strip_background(palette);
+}
+
 void BrowserWindow::update_window_border()
 {
 #if defined(AK_OS_WINDOWS)
@@ -2567,18 +2582,19 @@ void BrowserWindow::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     if (!should_draw_window_border()) {
 #if !defined(AK_OS_MACOS)
-        painter.fillRect(rect(), palette().window());
+        painter.fillRect(rect(), window_background());
 #endif
         return;
     }
 
+    auto background = window_background();
     if (testAttribute(Qt::WA_OpaquePaintEvent))
-        painter.fillRect(rect(), palette().window());
+        painter.fillRect(rect(), background);
     painter.setRenderHint(QPainter::Antialiasing);
 
     auto color = ChromeStyle::chrome_window_outline(Theme::chrome_palette(*this));
     painter.setPen(QPen(color, 1));
-    painter.setBrush(palette().window());
+    painter.setBrush(background);
     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), WINDOW_CORNER_RADIUS - 0.5, WINDOW_CORNER_RADIUS - 0.5);
 }
 

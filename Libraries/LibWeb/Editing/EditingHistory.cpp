@@ -20,14 +20,11 @@
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
@@ -53,11 +50,6 @@ bool RustEditingHooks::dispatch_history_input_event(DOM::Node* editing_host, DOM
 void RustEditingHooks::editing_history_state_changed(DOM::Node* document, bool can_undo, bool can_redo)
 {
     document->document().page().client().page_did_update_editing_history_state(can_undo, can_redo);
-}
-
-void RustEditingHooks::text_area_record_user_edit(DOM::Node* text_area, size_t previous_value)
-{
-    as<HTML::HTMLTextAreaElement>(*text_area).record_user_edit(Utf16String::from_raw(previous_value));
 }
 
 DOM::Node* RustEditingHooks::create_element_named(DOM::Node* document, size_t local_name, DOM::RustFFI::ElementCreation creation)
@@ -142,10 +134,7 @@ DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* rang
 {
     auto& live_range = static_cast<DOM::Range&>(*range);
     ProxyMutationScope mutation_scope { *live_range.start_container() };
-    auto result = live_range.create_contextual_fragment(Utf16String::from_raw(html).to_utf8_but_should_be_ported_to_utf16());
-    if (result.is_exception())
-        return nullptr;
-    return result.release_value().ptr();
+    return live_range.create_contextual_fragment(Utf16String::from_raw(html)).ptr();
 }
 
 // NB: A page may edit for the user, such as with execCommand("insertText") from a keydown handler, or from the click
@@ -180,65 +169,23 @@ bool RustEditingHooks::perform_clipboard_action(DOM::Node* node, bool cut)
     return navigable->event_handler().perform_cut_action(trigger);
 }
 
-void RustEditingHooks::edit_text_control(DOM::Node* element, DOM::RustFFI::EditingCommand command, size_t raw_value)
+size_t RustEditingHooks::text_content_of_html_fragment(DOM::Node* document, size_t html)
 {
-    using EditingCommand = DOM::RustFFI::EditingCommand;
-    HTML::FormAssociatedTextControlElement& control = is<HTML::HTMLInputElement>(*element)
-        ? static_cast<HTML::FormAssociatedTextControlElement&>(as<HTML::HTMLInputElement>(*element))
-        : as<HTML::HTMLTextAreaElement>(*element);
-    auto value = Utf16String::from_raw(raw_value);
-
-    // NB: See the note at CursorRevealAfterEdit.
-    using CursorRevealAfterEdit = HTML::FormAssociatedTextControlElement::CursorRevealAfterEdit;
-    control.set_cursor_reveal_after_edit(CursorRevealAfterEdit::InNextRenderingUpdate);
-    ScopeGuard reveal_cursor_immediately_again = [&] {
-        control.set_cursor_reveal_after_edit(CursorRevealAfterEdit::Immediately);
-    };
-
-    if (command == EditingCommand::Delete) {
-        control.handle_delete(UIEvents::InputTypes::deleteContentBackward);
-    } else if (command == EditingCommand::ForwardDelete) {
-        control.handle_delete(UIEvents::InputTypes::deleteContentForward);
-    } else if (command == EditingCommand::InsertText) {
-        control.handle_insert(UIEvents::InputTypes::insertText, value);
-    } else if (command == EditingCommand::InsertHTML) {
-        // NB: A text control can only contain text, so insert the text of the HTML. Parse it with a div as the
-        //     context element, since a textarea as the context element would parse it as text.
-        auto context = MUST(DOM::create_element(control.text_control_to_html_element().document(), HTML::TagNames::div, Namespace::HTML));
-        auto fragment = HTML::HTMLParser::parse_html_fragment(context, value);
-        auto text = fragment.is_error() ? Utf16String {} : fragment.value()->text_content().value_or({});
-        control.handle_insert(UIEvents::InputTypes::insertText, text);
-    } else if (command == EditingCommand::InsertLineBreak) {
-        control.handle_insert(UIEvents::InputTypes::insertLineBreak, u"\n"sv);
-    } else if (command == EditingCommand::InsertParagraph) {
-        control.handle_insert(UIEvents::InputTypes::insertParagraph, u"\n"sv);
-    } else if (command == EditingCommand::SelectAll) {
-        control.select_all();
-    } else {
-        VERIFY_NOT_REACHED();
-    }
+    auto context = MUST(DOM::create_element(as<DOM::Document>(*document), HTML::TagNames::div, Namespace::HTML));
+    auto fragment = HTML::HTMLParser::parse_html_fragment(context, Utf16String::from_raw(html));
+    auto text = fragment.is_error() ? Utf16String {} : fragment.value()->text_content().value_or({});
+    return move(text).into_raw();
 }
 
-void RustEditingHooks::finish_editing_command(DOM::Node* node, DOM::Node* editing_host, u8 tasks, size_t input_type, size_t data)
+void RustEditingHooks::queue_user_edit_tasks(DOM::Node* document, u8 tasks)
+{
+    Editing::queue_editing_tasks(as<DOM::Document>(*document), tasks);
+}
+
+void RustEditingHooks::finish_editing_command(DOM::Node* node, u8 tasks)
 {
     auto& document = as<DOM::Document>(*node);
-    queue_editing_tasks(document, tasks);
-
-    if (input_type) {
-        UIEvents::InputEventOptions event_init;
-        event_init.input_type = Utf16FlyString::from_raw(input_type);
-        if (data)
-            event_init.data = Utf16String::from_raw(data);
-
-        // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
-        // true if the input event occurs as part of a composition session; that is, after a compositionstart event and
-        // before the corresponding compositionend event.
-        event_init.is_composing = document.is_input_method_composing();
-
-        auto event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
-        editing_host->dispatch_event(event);
-    }
-
+    Editing::queue_editing_tasks(document, tasks);
     if (auto selection = document.get_selection())
         selection->scroll_focus_into_view();
 }
@@ -285,16 +232,10 @@ void RustEditingHooks::request_writing_suggestion(DOM::Node* node, u64 request_i
     }));
 }
 
-void RustEditingHooks::writing_suggestion_changed(DOM::Node* node, DOM::Node* old_text, DOM::Node* new_text, size_t offset, size_t remainder)
+void RustEditingHooks::writing_suggestion_changed(DOM::Node* text)
 {
-    auto invalidate = [](DOM::Node* text) {
-        if (text && text->parent())
-            text->parent()->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::WritingSuggestionChange);
-    };
-    invalidate(old_text);
-    auto remainder_string = new_text ? Utf16String::from_raw(remainder) : Utf16String {};
-    Layout::publish_writing_suggestion(as<DOM::Document>(*node), as_if<DOM::Text>(new_text), offset, remainder_string.utf16_view());
-    invalidate(new_text);
+    if (text->parent())
+        text->parent()->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::WritingSuggestionChange);
 }
 
 // Whether layout draws a suggestion in the text. Text that a ::first-letter may split gets none, so a suggestion there
@@ -317,8 +258,9 @@ void dismiss_writing_suggestion(DOM::Document& document)
         DOM::RustFFI::rust_editing_dismiss_writing_suggestion(&document);
 }
 
-u8 editing_services(DOM::Document& document)
+u8 editing_services(DOM::Node* node)
 {
+    auto& document = as<DOM::Document>(*node);
     u8 services = 0;
     if (document.page().spell_checking_available())
         services |= DOM::RustFFI::EDITING_SERVICE_SPELL_CHECKING;
@@ -337,7 +279,7 @@ void did_user_edit_text_control(DOM::Node& control)
     // OPTIMIZATION: Neither does anything while the page can neither check spelling nor suggest text.
     if (!document.page().spell_checking_available() && !document.page().writing_suggestions_available())
         return;
-    queue_editing_tasks(document, DOM::RustFFI::rust_editing_did_user_edit(&control, editing_services(document)));
+    queue_editing_tasks(document, DOM::RustFFI::rust_editing_did_user_edit(&control, editing_services(&document)));
 }
 
 void queue_editing_tasks(DOM::Document& document, u8 tasks)
@@ -349,7 +291,7 @@ void queue_editing_tasks(DOM::Document& document, u8 tasks)
             auto strong_document = document.ptr();
             if (!strong_document)
                 return;
-            queue_editing_tasks(*strong_document, DOM::RustFFI::rust_editing_run_task(strong_document.ptr(), task, editing_services(*strong_document)));
+            queue_editing_tasks(*strong_document, DOM::RustFFI::rust_editing_run_task(strong_document.ptr(), task, editing_services(strong_document.ptr())));
             if (task & (DOM::RustFFI::EDITING_TASK_SPELL_TYPING_CHECK | DOM::RustFFI::EDITING_TASK_SPELL_EXEMPT_WORD_CHECK))
                 strong_document->page().notify_spell_check_progress();
             else

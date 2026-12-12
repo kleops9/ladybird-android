@@ -29,8 +29,9 @@ use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::domurl::url_input;
 use crate::html::structured_serialize::{structured_deserialize_for_storage, structured_serialize_for_storage};
 use crate::notifications_api::notification_permission::get_the_notifications_permission_state;
@@ -273,7 +274,7 @@ struct PermissionRequest {
 impl Notification {
     // https://notifications.spec.whatwg.org/#dom-notification-notification
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         title: Utf16String,
         options: NotificationOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -299,7 +300,7 @@ impl Notification {
 
     // https://notifications.spec.whatwg.org/#constructors
     fn create_with_global_scope(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         title: Utf16String,
         options: CreateNotificationOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -354,7 +355,7 @@ impl Notification {
 
     // https://notifications.spec.whatwg.org/#create-a-notification-with-a-settings-object
     fn create_a_notification_with_a_settings_object(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         title: Utf16String,
         options: CreateNotificationOptions,
         settings: &CppEnvironmentSettingsObject,
@@ -380,7 +381,7 @@ impl Notification {
 
     // https://notifications.spec.whatwg.org/#create-a-notification
     fn create_a_notification(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         title: Utf16String,
         options: CreateNotificationOptions,
         origin: Origin,
@@ -751,7 +752,7 @@ impl Notification {
     }
 
     // https://notifications.spec.whatwg.org/#dom-notification-close
-    pub(crate) fn close(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The close() method steps are to run the close steps for this's notification.
         self.close_steps();
         Ok(())
@@ -805,7 +806,7 @@ impl Notification {
     }
 
     // https://notifications.spec.whatwg.org/#dom-notification-permission
-    pub(crate) fn permission(cx: &mut CallContext) -> WebIdlResult<NotificationPermission> {
+    pub(crate) fn permission(cx: &BrandedCallContext<'_>) -> WebIdlResult<NotificationPermission> {
         // The static permission getter steps are to return the result of getting the notifications permission state.
         // https://notifications.spec.whatwg.org/#permissions-integration
         // 1. Let permissionState be the result of getting the current permission state with "notifications".
@@ -903,23 +904,24 @@ impl Notification {
                     _ => PermissionState::Prompt,
                 };
                 with_temporary_execution_context_and_callbacks(request.realm, || {
-                    let cx = CallContext::new(vm, request.realm);
-                    let permission = enumeration_value_to_js(
-                        &cx,
-                        match notification_permission_from(permission_state) {
-                            NotificationPermission::Default => const { EnumerationValue::new("default") },
-                            NotificationPermission::Denied => const { EnumerationValue::new("denied") },
-                            NotificationPermission::Granted => const { EnumerationValue::new("granted") },
-                        },
-                    );
+                    with_call_context(vm, request.realm, |cx| {
+                        let permission = enumeration_value_to_js(
+                            cx,
+                            match notification_permission_from(permission_state) {
+                                NotificationPermission::Default => const { EnumerationValue::new("default") },
+                                NotificationPermission::Denied => const { EnumerationValue::new("denied") },
+                                NotificationPermission::Granted => const { EnumerationValue::new("granted") },
+                            },
+                        );
 
-                    // 1. If deprecatedCallback is given, then invoke deprecatedCallback with « permissionState » and "report".
-                    if let Some(deprecated_callback) = &request.deprecated_callback {
-                        deprecated_callback.invoke_and_report(vm, (), (permission,));
-                    }
+                        // 1. If deprecatedCallback is given, then invoke deprecatedCallback with « permissionState » and "report".
+                        if let Some(deprecated_callback) = &request.deprecated_callback {
+                            deprecated_callback.invoke_and_report(vm, (), (permission,));
+                        }
 
-                    // 2. Resolve promise with permissionState.
-                    request.promise.resolve(vm, permission);
+                        // 2. Resolve promise with permissionState.
+                        request.promise.resolve(vm, permission);
+                    });
                 });
             },
         );
@@ -931,59 +933,59 @@ impl Notification {
     const MAX_ACTIONS: u32 = 2;
 
     // https://notifications.spec.whatwg.org/#dom-notification-maxactions
-    pub(crate) fn max_actions(_: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn max_actions(_: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(Self::MAX_ACTIONS)
     }
 
-    pub(crate) fn title(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn title(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.notification.title.clone())
     }
 
-    pub(crate) fn dir(&self, _: &mut CallContext) -> WebIdlResult<NotificationDirection> {
+    pub(crate) fn dir(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<NotificationDirection> {
         Ok(self.notification.direction)
     }
 
-    pub(crate) fn lang(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn lang(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.notification.language.clone())
     }
 
-    pub(crate) fn body(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn body(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.notification.body.clone())
     }
 
-    pub(crate) fn navigate(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn navigate(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(serialize_url_for_bindings(self.notification.navigation_url.as_ref()))
     }
 
-    pub(crate) fn tag(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn tag(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.notification.tag.clone())
     }
 
-    pub(crate) fn image(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn image(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(serialize_url_for_bindings(self.notification.image_url.as_ref()))
     }
 
-    pub(crate) fn icon(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn icon(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(serialize_url_for_bindings(self.notification.icon_url.as_ref()))
     }
 
-    pub(crate) fn badge(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn badge(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(serialize_url_for_bindings(self.notification.badge_url.as_ref()))
     }
 
-    pub(crate) fn timestamp(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn timestamp(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         Ok(self.notification.timestamp)
     }
 
-    pub(crate) fn renotify(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn renotify(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.notification.renotify_preference)
     }
 
-    pub(crate) fn silent(&self, _: &mut CallContext) -> WebIdlResult<Option<bool>> {
+    pub(crate) fn silent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<bool>> {
         Ok(self.notification.silent_preference)
     }
 
-    pub(crate) fn require_interaction(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn require_interaction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.notification.require_interaction_preference)
     }
 
@@ -997,7 +999,7 @@ impl Notification {
     }
 
     // https://notifications.spec.whatwg.org/#dom-notification-actions
-    pub(crate) fn actions(&self, _: &mut CallContext) -> WebIdlResult<Vec<NotificationAction>> {
+    pub(crate) fn actions(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<NotificationAction>> {
         // 1. Let frozenActions be an empty list of type NotificationAction.
         let mut frozen_actions = Vec::with_capacity(self.notification.actions.len());
 

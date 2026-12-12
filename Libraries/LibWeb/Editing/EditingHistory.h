@@ -18,7 +18,6 @@ namespace Web::Editing {
 struct RustEditingHooks {
     static bool dispatch_history_input_event(DOM::Node* editing_host, DOM::RustFFI::HistoryAction, bool before_input);
     static void editing_history_state_changed(DOM::Node* document, bool can_undo, bool can_redo);
-    static void text_area_record_user_edit(DOM::Node* text_area, size_t previous_value);
     static DOM::Node* create_element_named(DOM::Node* document, size_t local_name, DOM::RustFFI::ElementCreation);
     static void set_inline_style_property(DOM::Node* element, u16 property, size_t value);
     static bool parse_a_css_color(size_t value, DOM::Node* context, u32* rgba, u8* flags);
@@ -29,19 +28,20 @@ struct RustEditingHooks {
     static bool script_edits_for_the_user(DOM::Node* document);
     static void did_make_user_edit(DOM::Node* document);
     static bool perform_clipboard_action(DOM::Node* document, bool cut);
-    static void edit_text_control(DOM::Node* control, DOM::RustFFI::EditingCommand, size_t value);
-    static void finish_editing_command(DOM::Node* document, DOM::Node* editing_host, u8 tasks, size_t input_type, size_t data);
+    static size_t text_content_of_html_fragment(DOM::Node* document, size_t html);
+    static void queue_user_edit_tasks(DOM::Node* document, u8 tasks);
+    static void finish_editing_command(DOM::Node* document, u8 tasks);
     static void request_spell_check(DOM::Node* document, u64 request_id, size_t text);
     static bool is_accepted_spelling_word(DOM::Node* document, size_t word);
     static void spelling_markers_changed(DOM::Node* document);
     static void request_writing_suggestion(DOM::Node* document, u64 request_id, size_t text, u32 caret_offset);
-    static void writing_suggestion_changed(DOM::Node* document, DOM::Node* old_text, DOM::Node* new_text, size_t offset, size_t remainder);
+    static void writing_suggestion_changed(DOM::Node* text);
     static bool can_draw_writing_suggestion_at(DOM::Node* text);
 };
 
 // What the spellchecker and the writing suggestions in Rust need to know of the page, the window and the input method,
 // as DOM::RustFFI::EDITING_SERVICE_* flags, see Rust/src/editing/document_editing.rs.
-u8 editing_services(DOM::Document&);
+u8 editing_services(DOM::Node* document);
 
 // Queues the global tasks the spellchecker and the writing suggestions in Rust want, as DOM::RustFFI::EDITING_TASK_*
 // flags.

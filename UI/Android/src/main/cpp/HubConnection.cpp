@@ -459,9 +459,9 @@ void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16S
     FOR_VIEW(view_id, did_request_prompt(message, default_value));
 }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem> items)
+void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem> items)
 {
-    FOR_VIEW(view_id, did_request_select_dropdown(items));
+    FOR_VIEW(view_id, did_request_select_dropdown(request_id, items));
 }
 
 void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)

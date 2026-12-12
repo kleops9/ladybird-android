@@ -13,6 +13,7 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RelativeBoundaryPointPosition, position_of_boundary_point};
 use crate::editing::algorithms::{BoundaryPoint, EditingBoundaryPoint};
+use crate::editing::deletion::backspace_start_point;
 use crate::editing::visible_position::VisiblePosition;
 use crate::selection::caret_navigation::{SelectionAlteration, SelectionDirection, SelectionGranularity};
 use crate::selection::core::selection_object_of;
@@ -225,8 +226,13 @@ fn collapsed_deletion_target(
     if editing_host(main_thread, boundary.0) != Some(host) {
         return None;
     }
-    let backward = direction == SelectionDirection::Backward;
-    let (target_start, target_end) = if backward { (boundary, start) } else { (start, boundary) };
+    let (target_start, target_end) = match (direction, granularity) {
+        (SelectionDirection::Backward, SelectionGranularity::Character) => {
+            (backspace_start_point(main_thread, boundary, start), start)
+        }
+        (SelectionDirection::Backward, _) => (boundary, start),
+        (SelectionDirection::Forward, _) => (start, boundary),
+    };
     let position = position_of_boundary_point(
         (target_start.0.read(main_thread), target_start.1),
         (target_end.0.read(main_thread), target_end.1),
@@ -247,9 +253,7 @@ pub unsafe extern "C" fn rust_selection_modify(
     granularity: SelectionGranularity,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     modify(&mut main_thread, document, alteration, direction, granularity);
 }
 
@@ -261,9 +265,7 @@ pub unsafe extern "C" fn rust_selection_modify(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_selection_select_all(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     select_all(&mut main_thread, document);
 }
 

@@ -26,9 +26,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/LargestContentfulPaint/LargestContentfulPaint.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/PaintTiming/PerformancePaintTiming.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -102,13 +100,13 @@ static bool background_size_is_empty(Layout::NodeWithStyle const& node, size_t l
 }
 
 // https://w3c.github.io/paint-timing/#contentful-image
-static bool is_contentful_image(Layout::NodeWithStyle::ImageObserver const* observer)
+static bool is_contentful_image(GC::Ptr<HTML::DecodedImageData> decoded_image_data)
 {
     // A CSS image img is a contentful image when all of the following apply:
     // - img is url valued.
     // - img is available.
-    // NB: Only url-valued images have an observer, which holds the decoded image data once it is available.
-    return observer && observer->decoded_image_data();
+    // NB: Only url-valued images have decoded image data, once they are available.
+    return !!decoded_image_data;
 }
 
 static bool svg_has_rendered_descendants(Layout::Node const& svg_box)
@@ -143,11 +141,11 @@ static bool is_contentful(Layout::Node const& node)
 
     // - target has a text node child, representing non-empty text, and the node's used opacity is greater than zero.
     // NB: The opacity of the text node's ancestors is checked as part of whether it is paintable.
-    if (auto const* text_node = as_if<Layout::TextNode>(node)) {
-        if (auto const* dom_text = text_node->dom_text())
+    if (node.is_text_node()) {
+        if (auto const* dom_text = node.kind() == Layout::RustFFI::NodeKind::TextNode ? as_if<DOM::Text>(node.dom_node()) : nullptr)
             return is_non_empty(dom_text->data().utf16_view());
         // NB: Generated text has no DOM node, so its rendered text is looked at instead.
-        auto rendered_text = text_node->rendered_text_for_dom();
+        auto rendered_text = Utf16String::adopt_raw(Layout::RustFFI::layout_script_rendered_text(node.document_host(), Layout::Node::slot_id(&node)));
         return is_non_empty(rendered_text.utf16_view());
     }
 
@@ -159,8 +157,7 @@ static bool is_contentful(Layout::Node const& node)
     // - target is a replaced element representing an available image.
     case Layout::RustFFI::NodeKind::ImageBox:
     case Layout::RustFFI::NodeKind::SVGImageBox: {
-        auto const* image_provider = as<Layout::Box>(node).image_provider_if_any();
-        if (image_provider && image_provider->is_image_available())
+        if (auto image = HTML::shown_image_of_box(node); image.has_value() && image->data)
             return true;
         break;
     }
@@ -202,14 +199,14 @@ static bool is_contentful(Layout::Node const& node)
     //   and height values.
     auto background_layer_count = node_with_style->background_images().size();
     for (size_t layer_index = 0; layer_index < background_layer_count; ++layer_index) {
-        if (is_contentful_image(node_with_style->background_image_observer(layer_index)) && !background_size_is_empty(*node_with_style, layer_index))
+        if (is_contentful_image(node_with_style->style_image_data(Layout::NodeWithStyle::StyleImageList::Background, layer_index)) && !background_size_is_empty(*node_with_style, layer_index))
             return true;
     }
 
     // - target has a border-image-source which is a contentful image, and its used border-image-width has non-zero
     //   value.
     // FIXME: Check the used border-image-width.
-    if (is_contentful_image(node_with_style->border_image_source_observer()))
+    if (is_contentful_image(node_with_style->style_image_data(Layout::NodeWithStyle::StyleImageList::BorderImageSource)))
         return true;
 
     // - target is an originating element for a paintable pseudo-element that represents a contentful image or
@@ -293,7 +290,7 @@ public:
     }
 
     Layout::BegunRead const& read() const { return m_read; }
-    Layout::Viewport const* viewport() const { return m_scrolling_area.has_value() ? m_viewport : nullptr; }
+    Layout::NodeWithStyle const* viewport() const { return m_scrolling_area.has_value() ? m_viewport : nullptr; }
 
     enum class CheckAncestorOpacity {
         No,
@@ -377,7 +374,7 @@ private:
 
     GC::Ref<DOM::Document> m_document;
     Layout::ForcedReadScope m_read;
-    Layout::Viewport const* m_viewport { nullptr };
+    Layout::NodeWithStyle const* m_viewport { nullptr };
     Optional<CSSPixelRect> m_scrolling_area;
     CSSPixelPoint m_scroll_offset;
     mutable Optional<Layout::RustFFI::FfiViewportMapping> m_viewport_mapping;
@@ -488,16 +485,6 @@ static GC::Ptr<DOM::Element> element_which_determines_the_containing_block_of(DO
         }
     }
     return nullptr;
-}
-
-// NB: Generated text has no DOM node, so its rendered text is looked at instead.
-static Utf16String rendered_text_of_row(Layout::RustFFI::DocumentHost* host, Compositing::RustFFI::NodeSlotId text_row)
-{
-    Utf16String text;
-    Layout::RustFFI::layout_script_rendered_text(host, text_row, &text, [](void* context, Layout::RustFFI::FfiRenderedTextView view) {
-        *static_cast<Utf16String*>(context) = Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(view.text), view.length_in_code_units });
-    });
-    return text;
 }
 
 // https://w3c.github.io/paint-timing/#mark-paint-timing
@@ -615,7 +602,7 @@ void mark_paint_timing(DOM::Document& document)
             //               looked at again until its data changes to something else.
             if (text)
                 return !is_non_empty(text->data().utf16_view());
-            auto rendered_text = rendered_text_of_row(host, slot);
+            auto rendered_text = Utf16String::adopt_raw(Layout::RustFFI::layout_script_rendered_text(host, slot));
             return !is_non_empty(rendered_text.utf16_view());
         }
 
@@ -700,10 +687,9 @@ ImageRequestInfo image_request_info(Utf16String url, GC::Ptr<HTML::DecodedImageD
 {
     ImageRequestInfo info { .url = move(url), .natural_size = {} };
     if (image_data) {
-        auto width = image_data->intrinsic_width();
-        auto height = image_data->intrinsic_height();
-        if (width.has_value() && height.has_value())
-            info.natural_size = CSSPixelSize { *width, *height };
+        auto natural_size = image_data->natural_size();
+        if (natural_size.width.has_value() && natural_size.height.has_value())
+            info.natural_size = CSSPixelSize { *natural_size.width, *natural_size.height };
     }
     return info;
 }

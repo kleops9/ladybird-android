@@ -15,7 +15,7 @@ use core::cell::Cell;
 use libgc_api::Trace;
 
 use crate::dom::attributes::remove_an_attribute_by_name;
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
@@ -86,14 +86,6 @@ fn details_core(details: &NodeRef) -> &DetailsCore {
     assert!(details.class_id() == NodeClassId::HTMLDetailsElement);
     // SAFETY: The payload of a details element is a DetailsCore.
     unsafe { details.payload::<DetailsCore>() }
-}
-
-/// `details` as an element, to read its attributes, for as long as `main_thread` is borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, details: NodeRef) -> Element<'a> {
-    details
-        .read(main_thread)
-        .as_element()
-        .expect("a details element is an element")
 }
 
 fn has_open_attribute(main_thread: &MainThread<'_>, details: NodeRef) -> bool {
@@ -337,7 +329,7 @@ fn update_shadow_tree_slots(main_thread: &mut MainThread<'_>, details: NodeRef) 
         return;
     };
 
-    let children = || core::iter::successors(details.first_child(), |child| child.next_sibling());
+    let children = || details.children();
     let summary = children().find(|child| child.class_id() == NodeClassId::HTMLSummaryElement);
     let summary_assignment: Vec<NodeRef> = summary.into_iter().collect();
 
@@ -375,7 +367,8 @@ fn needs_default_summary(details: NodeRef) -> bool {
     if summary_slot.first_child().is_some() {
         return false;
     }
-    !core::iter::successors(details.first_child(), |child| child.next_sibling())
+    !details
+        .children()
         .any(|child| child.class_id() == NodeClassId::HTMLSummaryElement)
 }
 
@@ -388,9 +381,7 @@ fn needs_default_summary(details: NodeRef) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_details_create_default_summary_if_needed(details: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let details = unsafe { NodeRef::from_cell(details, &main_thread) };
+    let (mut main_thread, details) = unsafe { main_thread_and_node(details) };
     if !needs_default_summary(details) {
         return;
     }

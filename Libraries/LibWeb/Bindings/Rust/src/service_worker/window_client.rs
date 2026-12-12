@@ -18,8 +18,9 @@ use crate::bindings::interface::{
     Inherits, Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::DocumentVisibilityState;
 use crate::service_worker::client::{Client, ServiceWorkerClientSnapshot};
 use crate::service_worker::service_worker_container::{
@@ -99,19 +100,19 @@ impl WindowClient {
     }
 
     // https://w3c.github.io/ServiceWorker/#client-visibilitystate
-    pub(crate) fn visibility_state(&self, _: &mut CallContext) -> WebIdlResult<DocumentVisibilityState> {
+    pub(crate) fn visibility_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<DocumentVisibilityState> {
         // The visibilityState getter steps are to return this's visibility state.
         Ok(self.visibility_state)
     }
 
     // https://w3c.github.io/ServiceWorker/#client-focused
-    pub(crate) fn focused(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn focused(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The focused getter steps are to return this's focus state.
         Ok(self.focus_state)
     }
 
     // https://w3c.github.io/ServiceWorker/#client-ancestororigins
-    pub(crate) fn ancestor_origins(&self, _: &mut CallContext) -> WebIdlResult<Vec<UsvString>> {
+    pub(crate) fn ancestor_origins(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<UsvString>> {
         // The ancestorOrigins getter steps are to return this's associated ancestor origins array.
         Ok(self.ancestor_origins.clone())
     }
@@ -241,9 +242,10 @@ pub(crate) fn service_worker_client_navigated(vm: &Vm, request_id: u64, outcome:
                 //    frameType, visibilityState, focusState, and ancestorOriginsList.
                 // 3. Resolve promise with windowClient.
                 ClientNavigationOutcome::Navigated(Some(client)) => {
-                    let cx = CallContext::new(vm, realm);
-                    let window_client = WindowClient::create(vm, realm, client);
-                    result.promise.resolve(vm, Value::from_object(wrap(&cx, window_client)));
+                    with_call_context(vm, realm, |cx| {
+                        let window_client = WindowClient::create(vm, realm, client);
+                        result.promise.resolve(vm, Value::from_object(wrap(cx, window_client)));
+                    });
                 }
             });
         },

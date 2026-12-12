@@ -15,6 +15,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Variant.h>
+#include <LibCompositing/RustFFI.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
@@ -82,9 +83,9 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
@@ -338,6 +339,14 @@ bool LocalNavigable::is_script_closable()
     // - its session history entries's size is 1.
     if (!is_top_level_traversable())
         return false;
+
+    // AD-HOC: The browser can keep script from closing a top-level traversable that it opened for itself.
+    if (!page().top_level_traversable_is_closable_by_script())
+        return false;
+
+    // AD-HOC: Script of an extension's popup can close it, however far the popup navigated.
+    if (page().is_extension_popup())
+        return true;
 
     return as<LocalTraversableNavigable>(this)->is_created_by_web_content()
         || as<LocalTraversableNavigable>(this)->session_history_entry_count() == 1;
@@ -2399,7 +2408,7 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
     // Append the following session history synchronous navigation steps involving navigable to its traversable:
     // 1. Finalize a same-document navigation given traversable, navigable, historyEntry, entryToReplace,
     //    historyHandling, and userInvolvement.
-    page().history_executor().finalize_same_document_navigation(*this, history_entry, entry_to_replace, history_handling, user_involvement, move(previous_entry_persisted_state));
+    page().history_executor().finalize_same_document_navigation(*this, history_entry, entry_to_replace, history_handling, user_involvement, move(previous_entry_persisted_state), SameDocumentNavigationKind::Fragment);
 
     // Invoke WebDriver BiDi fragment navigated with navigable and a new WebDriver BiDi navigation status whose id is
     // navigationId, url is url, and status is "complete".
@@ -2720,11 +2729,12 @@ void LocalNavigable::reload(Optional<StorageSerializationRecord> navigation_api_
         {
             .on_complete = GC::create_function(heap(), GC::captures(reloading_entry), [](auto& reloading_entry, HistoryOperationOutcome outcome) {
                 auto const* result = outcome.get_pointer<HistoryStepResult>();
-                if (!result || *result == HistoryStepResult::Applied)
+                if (result && *result == HistoryStepResult::Applied)
                     return;
 
                 // AD-HOC: The spec leaves reload pending set when the reload does not apply, so a later history step would
-                //         reload the document anyway. The UI process clears its own.
+                //         reload the document anyway. The UI process clears its own, and ends a reload with no result
+                //         once the navigable no longer displays the document that asked for it.
                 reloading_entry->document_state()->set_reload_pending(false);
             }),
         });
@@ -2913,7 +2923,7 @@ void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_
     // 14. Append the following session history synchronous navigation steps involving navigable to traversable:
     // 1. Finalize a same-document navigation given traversable, navigable, newEntry, entryToReplace,
     //    historyHandling, and "none".
-    navigable->page().history_executor().finalize_same_document_navigation(*navigable, new_entry, entry_to_replace, history_handling, UserNavigationInvolvement::None, move(previous_entry_persisted_state));
+    navigable->page().history_executor().finalize_same_document_navigation(*navigable, new_entry, entry_to_replace, history_handling, UserNavigationInvolvement::None, move(previous_entry_persisted_state), SameDocumentNavigationKind::URLAndHistoryUpdate);
 
     // 2. Invoke WebDriver BiDi history updated with navigable.
     // NB: The browser process names the navigable and its URL, which is its active document's URL.
@@ -3174,6 +3184,17 @@ static DOM::Element* element_for_async_scroll_node_stable_id(DOM::Document& docu
     return element;
 }
 
+// INTEROP: The text of a text field scrolls in a box inside the field's shadow tree, which authors cannot listen on and
+//          whose scroll events do not leave it. Other engines fire those events at the field instead.
+static DOM::Element& scroll_event_target_for_element(DOM::Element& element)
+{
+    auto* shadow_root = as_if<DOM::ShadowRoot>(element.root());
+    auto* input = shadow_root ? as_if<HTMLInputElement>(shadow_root->host()) : nullptr;
+    if (input && input->text_control_scroll_container().ptr() == &element)
+        return *input;
+    return element;
+}
+
 bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_node_id, CSSPixelPoint scroll_offset, Painting::CompositorScrollRequest compositor_scroll_request)
 {
     auto document = active_document();
@@ -3246,7 +3267,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
         // 3. If (element, "scroll") is already in doc’s pending scroll events, abort these steps.
         // 4. Append (element, "scroll") to doc’s pending scroll events.
-        document->append_pending_scroll_event({ *element, EventNames::scroll });
+        document->append_pending_scroll_event({ scroll_event_target_for_element(*element), EventNames::scroll });
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
         break;
     }
@@ -3578,7 +3599,10 @@ static GC::Ptr<DOM::EventTarget> scroll_event_target_for_async_scroll_node(DOM::
             return {};
         return document.visual_viewport()->event_target();
     }
-    return element_for_async_scroll_node_stable_id(document, stable_node_id);
+    auto* element = element_for_async_scroll_node_stable_id(document, stable_node_id);
+    if (!element)
+        return {};
+    return scroll_event_target_for_element(*element);
 }
 
 LocalNavigable::ScrollSequence* LocalNavigable::scroll_sequence_for(Web::AsyncScrollNodeStableID stable_node_id)
@@ -4803,7 +4827,7 @@ void LocalNavigable::end_input_method_composition(Optional<Utf16View> final_text
         return;
 
     if (auto document = active_document()) {
-        Editing::queue_editing_tasks(*document, DOM::RustFFI::rust_editing_did_end_input_method_composition(document.ptr(), Editing::editing_services(*document)));
+        Editing::queue_editing_tasks(*document, DOM::RustFFI::rust_editing_did_end_input_method_composition(document.ptr(), Editing::editing_services(document.ptr())));
     }
 
     // https://w3c.github.io/uievents/#event-type-compositionend
@@ -5281,11 +5305,178 @@ bool LocalNavigable::active_document_opts_out_of_force_dark() const
     return false;
 }
 
-// Whether the active document's paint goes through the filter: The user has force-dark on, and the document hasn't
-// opted out of it.
+// The color a document shows behind its content: The canvas, unless a box covers the whole document with an opaque
+// background of its own, so that a full-page wrapper decides over the body it hides. A box covering the page only
+// translucently (a backdrop dimming it behind a dialog, e.g.) says nothing about the page's theme. Nothing, where what
+// shows has a background image painting over its color.
+static Optional<Color> visible_page_background(DOM::Document const& document, Layout::BegunRead const& read)
+{
+    Optional<Color> background = document.canvas_background_color(read);
+    auto const* viewport = document.layout_node(read);
+    if (!viewport)
+        return background;
+
+    auto viewport_rect = Painting::absolute_rect(*viewport);
+    auto document_rect = Painting::scrollable_overflow_rect(*viewport).value_or(viewport_rect).united(viewport_rect);
+    auto covers_the_document = [&](Layout::NodeWithStyle const& box) {
+        auto rect = Painting::absolute_border_box_rect(box);
+        return box.is_fixed_position() ? rect.contains(viewport_rect) : rect.contains(document_rect);
+    };
+
+    // The root's and the body's backgrounds are already in the canvas color.
+    auto const* html_element = document.html_element();
+    auto body_background_propagates = document.body_background_propagates_to_canvas(read);
+    auto is_in_the_canvas_color = [&](Layout::Node const& node) {
+        auto const* dom_node = node.dom_node();
+        return dom_node && (dom_node == html_element || (body_background_propagates && dom_node == document.body()));
+    };
+    auto has_background_image = [](Layout::NodeWithStyle const& box) {
+        return any_of(box.background_images(), [](auto const& image) { return image; });
+    };
+    auto paints_an_image_over_the_canvas = [&](DOM::Element const* element) {
+        auto const* box = element ? element->layout_node(read) : nullptr;
+        return box && is_in_the_canvas_color(*box) && has_background_image(*box);
+    };
+    if (paints_an_image_over_the_canvas(html_element) || paints_an_image_over_the_canvas(document.body()))
+        background = {};
+
+    // Of the covering boxes, the one that paints last shows. Two boxes paint in the order of the boxes that stand for
+    // them in the closest stacking context or painting group they share: by stack level, negative z-indices first,
+    // then the boxes that aren't positioned, then the positioned ones and other stacking contexts by z-index, and in
+    // order-modified document order within a level. And a box paints after the background of any group it's in.
+    auto establishes_stacking_context = [](Layout::NodeWithStyle const& box) {
+        return Layout::RustFFI::layout_row_establishes_stacking_context(box.document_host(), Layout::Node::slot_id(&box));
+    };
+    auto order_for_painting = [](Layout::NodeWithStyle const& box) {
+        return Layout::RustFFI::layout_row_order_for_painting(box.document_host(), Layout::Node::slot_id(&box));
+    };
+    struct StackLevel {
+        int tier { 0 };
+        i32 z_index { 0 };
+    };
+    auto stack_level = [&](Layout::NodeWithStyle const& box) -> StackLevel {
+        i32 z_index_value = 0;
+        Optional<i32> z_index;
+        if (Layout::RustFFI::layout_row_effective_z_index(box.document_host(), Layout::Node::slot_id(&box), &z_index_value))
+            z_index = z_index_value;
+        if (z_index.has_value() && *z_index < 0)
+            return { 0, *z_index };
+        if (!z_index.has_value() && !box.is_positioned() && !establishes_stacking_context(box))
+            return { 1, 0 };
+        return { 2, z_index.value_or(0) };
+    };
+    // https://drafts.csswg.org/css-display-3/#order-modified-document-order
+    auto comes_later_in_order_modified_document_order = [&](Layout::NodeWithStyle const& box, Layout::NodeWithStyle const& other) {
+        Vector<Layout::NodeWithStyle const*, 16> other_and_ancestors;
+        for (auto const* node = &other; node; node = node->parent())
+            other_and_ancestors.append(node);
+        Layout::NodeWithStyle const* child = nullptr;
+        for (auto const* node = &box; node; child = node, node = node->parent()) {
+            auto index = other_and_ancestors.find_first_index(node);
+            if (!index.has_value())
+                continue;
+            if (!child)
+                return false;
+            if (*index == 0)
+                return true;
+            auto const& other_child = *other_and_ancestors[*index - 1];
+            if (auto order = order_for_painting(*child), other_order = order_for_painting(other_child); order != other_order)
+                return order > other_order;
+            auto const* dom_node = child->dom_node();
+            auto const* other_dom_node = other_child.dom_node();
+            return !dom_node || !other_dom_node || other_dom_node->is_before(*dom_node);
+        }
+        return true;
+    };
+    // A positioned box that isn't a stacking context paints the boxes in flow inside it along with itself, so it stands
+    // for them, but not for the positioned boxes inside it.
+    auto box_and_painting_groups = [&](Layout::NodeWithStyle const& box) {
+        Vector<Layout::NodeWithStyle const*, 8> chain { &box };
+        for (auto const* ancestor = box.parent(); ancestor; ancestor = ancestor->parent()) {
+            auto const* innermost = chain.last();
+            auto in_flow = !innermost->is_positioned() && !establishes_stacking_context(*innermost);
+            if (establishes_stacking_context(*ancestor) || (in_flow && ancestor->is_positioned()))
+                chain.append(ancestor);
+        }
+        return chain;
+    };
+    Layout::NodeWithStyle const* covering_box = nullptr;
+    auto paints_after_covering_box = [&](Layout::NodeWithStyle const& box) {
+        if (!covering_box)
+            return true;
+        auto covering_chain = box_and_painting_groups(*covering_box);
+        auto chain = box_and_painting_groups(box);
+        if (chain.contains_slow(covering_box))
+            return true;
+        if (covering_chain.contains_slow(&box))
+            return false;
+        for (size_t i = 1; i < chain.size(); ++i) {
+            auto shared = covering_chain.find_first_index(chain[i]);
+            if (!shared.has_value())
+                continue;
+            auto const& covering_stand_in = *covering_chain[*shared - 1];
+            auto const& stand_in = *chain[i - 1];
+            auto covering_level = stack_level(covering_stand_in);
+            auto level = stack_level(stand_in);
+            if (level.tier != covering_level.tier)
+                return level.tier > covering_level.tier;
+            if (level.z_index != covering_level.z_index)
+                return level.z_index > covering_level.z_index;
+            return comes_later_in_order_modified_document_order(stand_in, covering_stand_in);
+        }
+        return true;
+    };
+
+    // Breadth-first, as a covering box can sit inside boxes that don't cover the page (a fixed one inside a collapsed
+    // wrapper or an inline, e.g.). The budget keeps a large page cheap, and a covering box comes near the root in
+    // practice, so past the budget, the covering boxes found so far decide. A translucent box can't cover the page,
+    // and neither can anything inside it. Nor can a transformed, filtered, blended, clipped, or masked box, or anything
+    // inside one, as what it paints doesn't show as its layout rect and colors would.
+    static constexpr size_t box_budget = 256;
+    size_t visited_boxes = 0;
+    Vector<Layout::Node const*, 32> queue { viewport };
+    for (size_t index = 0; index < queue.size(); ++index) {
+        for (auto const* child = queue[index]->first_child(); child; child = child->next_sibling()) {
+            if (!child->is_box() && !child->is_inline_node())
+                continue;
+            if (++visited_boxes > box_budget)
+                return background;
+            auto const& box = as<Layout::NodeWithStyle>(*child);
+            if (box.opacity() != 1 || Layout::RustFFI::layout_row_has_css_transform(box.document_host(), Layout::Node::slot_id(&box))
+                || Layout::RustFFI::layout_row_alters_what_it_paints(box.document_host(), Layout::Node::slot_id(&box)))
+                continue;
+            auto color = box.background_color();
+            if (box.is_box() && (color.alpha() == 255 || has_background_image(box)) && box.visibility() == CSS::Visibility::Visible
+                && !is_in_the_canvas_color(box) && covers_the_document(box)) {
+                if (paints_after_covering_box(box)) {
+                    background = has_background_image(box) ? Optional<Color> {} : color;
+                    covering_box = &box;
+                }
+            }
+            queue.append(&box);
+        }
+    }
+    return background;
+}
+
+// A document whose page background comes out dark has a dark theme of its own, whether or not it declares one: Filtering
+// it would only invert its light text and controls.
+bool LocalNavigable::active_document_is_already_dark() const
+{
+    auto document = active_document();
+    if (!document)
+        return false;
+    Layout::ForcedReadScope read { *document };
+
+    auto background = visible_page_background(*document, read);
+    if (!background.has_value())
+        return false;
+    return Compositing::RustFFI::ladybird_web_force_dark_canvas_is_already_dark(background->red(), background->green(), background->blue());
+}
+
 bool LocalNavigable::force_dark_applies_to_active_document() const
 {
-    return m_force_dark_enabled && !active_document_opts_out_of_force_dark();
+    return m_force_dark_enabled && !active_document_opts_out_of_force_dark() && !active_document_is_already_dark();
 }
 
 bool LocalNavigable::commit_frame(PaintConfig paint_config)
@@ -5306,7 +5497,7 @@ bool LocalNavigable::commit_frame(PaintConfig paint_config)
     Layout::ForcedReadScope read { *document };
     adopt_pending_async_scroll_offsets();
     document->update_highlight_states_if_needed(read);
-    Painting::publish_image_map_area_facts_if_needed(read, *document);
+    DOM::RustFFI::rust_html_publish_image_map_areas_if_needed(document.ptr(), document->layout_node_arena().host(), read);
     // Updating the compositor animations reads the visual context tree, which prepares the paint properties: a
     // preparation can ask for the recording decided below.
     document->update_compositor_animations(read);
@@ -5601,38 +5792,20 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     return true;
 }
 
-void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
+void LocalNavigable::render_screenshot(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
 {
-    // A screenshot that a lost Compositor process didn't take is taken once more, from the relaunched one.
-    render_screenshot_once(target, paint_config, origin, [weak_this = GC::Weak { *this }, target, paint_config, origin, callback = move(callback)](auto result) mutable {
-        if (!weak_this || weak_this->has_been_destroyed()) {
-            callback(result == Compositor::ScreenshotResult::Taken ? result : Compositor::ScreenshotResult::Failed);
-            return;
-        }
-        // NB: A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
-        if (result == Compositor::ScreenshotResult::Failed && weak_this->has_compositor_context() && !weak_this->compositor_context().has_compositor_connection())
-            weak_this->page().did_lose_compositor();
-        auto compositor_was_lost = result == Compositor::ScreenshotResult::CompositorLost || weak_this->page().is_compositor_lost();
-        if (result == Compositor::ScreenshotResult::Taken || !compositor_was_lost) {
-            callback(result);
-            return;
-        }
-        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
-            if (!weak_this || weak_this->has_been_destroyed()) {
-                callback(Compositor::ScreenshotResult::Failed);
-                return;
-            }
-            weak_this->render_screenshot_once(move(target), paint_config, origin, [callback = move(callback)](auto result) {
-                callback(result == Compositor::ScreenshotResult::CompositorLost ? Compositor::ScreenshotResult::Failed : result);
-            });
-        });
-    });
+    paint_config.records_whole_document = true;
+    render_screenshot_frame({ request_id, size, paint_config, origin }, move(callback));
 }
 
-void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame, Function<void(Compositor::ScreenshotResult)> callback)
 {
-    if (!has_compositor_context()) {
-        callback(Compositor::ScreenshotResult::Failed);
+    if (has_been_destroyed() || !has_compositor_context()) {
+        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        return;
+    }
+    if (page().is_compositor_lost()) {
+        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
         return;
     }
 
@@ -5642,20 +5815,30 @@ void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, P
         return is<RemoteNavigable>(*navigable);
     });
     if (!has_remote_descendant) {
-        render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
+        commit_screenshot_frame(frame, move(callback));
         return;
     }
-    compositor_context().prepare_remote_descendants_for_screenshot([weak_this = GC::Weak { *this }, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
-        if (!weak_this || weak_this->has_been_destroyed() || !weak_this->has_compositor_context()) {
-            callback(Compositor::ScreenshotResult::Failed);
+    compositor_context().prepare_remote_descendants_for_screenshot(frame.request_id, [weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+        if (!weak_this) {
+            if (weak_page)
+                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
             return;
         }
-        weak_this->render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
+        weak_this->commit_screenshot_frame(frame, move(callback));
     });
 }
 
-void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
 {
+    if (has_been_destroyed() || !has_compositor_context()) {
+        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        return;
+    }
+    if (page().is_compositor_lost()) {
+        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        return;
+    }
+
     // The compositor composes the display lists this process last published for the navigables of the subtree. A
     // descendant that has not painted since it changed, such as one whose document has just loaded, would be missing
     // from the screenshot, so paint it first as the rendering update would, after preparing the canvases.
@@ -5670,14 +5853,55 @@ void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bit
             navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
     }
 
-    paint_config.records_whole_document = true;
-    if (!commit_frame(paint_config)) {
-        callback(Compositor::ScreenshotResult::Failed);
+    // A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
+    auto wait_for_lost_compositor = [&] {
+        page().did_lose_compositor();
+        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+    };
+    if (!commit_frame(frame.paint_config)) {
+        if (!compositor_context().has_compositor_connection()) {
+            wait_for_lost_compositor();
+            return;
+        }
+        fail_screenshot_frame(page(), frame.request_id, move(callback));
         return;
     }
     // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
     main_thread_event_loop().take_committed_frames_in();
-    compositor_context().request_screenshot(move(target), origin, move(callback));
+    if (!compositor_context().name_screenshot_frame(frame.request_id, frame.size, frame.origin)) {
+        wait_for_lost_compositor();
+        return;
+    }
+
+    // A compositor that replaces a lost one is told of the frame again, until the Browser has the screenshot.
+    page().hold_screenshot_until_finished(frame.request_id, [weak_this = GC::Weak { *this }, frame](Page& page) {
+        if (!weak_this) {
+            fail_screenshot_frame(page, frame.request_id, {});
+            return;
+        }
+        weak_this->render_screenshot_frame(frame, {});
+    });
+    if (callback)
+        callback(Compositor::ScreenshotResult::FrameNamed);
+}
+
+void LocalNavigable::render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
+{
+    page().when_compositor_reconnects([weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+        if (!weak_this) {
+            if (weak_page)
+                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
+            return;
+        }
+        weak_this->render_screenshot_frame(frame, move(callback));
+    });
+}
+
+void LocalNavigable::fail_screenshot_frame(Page& page, Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> callback)
+{
+    page.cancel_screenshot(request_id);
+    if (callback)
+        callback(Compositor::ScreenshotResult::Failed);
 }
 
 void LocalNavigable::abort_in_flight_smooth_scrolls(Web::AsyncScrollNodeStableID stable_node_id)

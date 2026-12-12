@@ -25,7 +25,7 @@ use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::element_core::OPTION_DIRTINESS;
 use crate::dom::element_core::OPTION_SELECTEDNESS;
 use crate::dom::element_objects::PayloadClass;
@@ -104,14 +104,6 @@ pub(crate) fn option_core(option: &NodeRef) -> &OptionCore {
 #[inline(always)]
 pub(crate) fn is_option(node: NodeRef) -> bool {
     node.class_id() == NodeClassId::HTMLOptionElement
-}
-
-/// `option`, an option element, as an element, to read its attributes, for as long as `main_thread` is borrowed.
-pub(crate) fn as_element<'a>(main_thread: &'a MainThread<'_>, option: NodeRef) -> Element<'a> {
-    option
-        .read(main_thread)
-        .as_element()
-        .expect("an option element is an element")
 }
 
 #[inline(always)]
@@ -502,7 +494,6 @@ fn ask_for_a_reset(main_thread: &mut MainThread<'_>, option: NodeRef) {
 }
 
 /// A string member of HTMLOptionElement.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionMember {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-label
@@ -780,9 +771,7 @@ fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_option_set_selected(option: &NodeCell, selected: bool) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
+    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
     set_selected(&mut main_thread, option, selected);
 }
 
@@ -793,8 +782,6 @@ pub unsafe extern "C" fn rust_html_option_set_selected(option: &NodeCell, select
 pub enum OptionString {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-text
     Text,
-    /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-label
-    Label,
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-label
     IdlLabel,
     /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-value
@@ -809,12 +796,9 @@ pub enum OptionString {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_option_string(option: &NodeCell, string: OptionString) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
+    let (main_thread, option) = unsafe { main_thread_and_node(option) };
     let string = match string {
         OptionString::Text => text(&main_thread, option),
-        OptionString::Label => display_label(&main_thread, option),
         OptionString::IdlLabel => label(&main_thread, option),
         OptionString::Value => value(&main_thread, option),
     };
@@ -831,9 +815,7 @@ pub unsafe extern "C" fn rust_html_option_string(option: &NodeCell, string: Opti
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_option_set_text(option: &NodeCell, value: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
+    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
     // SAFETY: The string is live for the call.
     let value = unsafe { BorrowedString::from_raw(value) };
     // SAFETY: The list lives for the call.
@@ -849,8 +831,6 @@ pub unsafe extern "C" fn rust_html_option_set_text(option: &NodeCell, value: usi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_option_is_disabled(option: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
+    let (main_thread, option) = unsafe { main_thread_and_node(option) };
     is_disabled(&main_thread, option)
 }

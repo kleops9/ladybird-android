@@ -39,6 +39,7 @@
 #include <LibFetch/Fetch/Infrastructure/NoSniffBlocking.h>
 #include <LibFetch/Fetch/Infrastructure/PortBlocking.h>
 #include <LibFetch/Fetch/Infrastructure/PreflightCache.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFetch/MixedContent/AbstractOperations.h>
 #include <LibFetch/ReferrerPolicy/AbstractOperations.h>
@@ -51,6 +52,7 @@
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibTextCodec/Encoder.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibWebCommon/Fetch/Infrastructure/DataURL.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
@@ -422,6 +424,14 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
         request->set_response_tainting(Infrastructure::Request::ResponseTainting::Opaque);
 
         // 3. Return the result of running scheme fetch given fetchParams.
+        return scheme_fetch(fetch_params);
+    }
+
+    // INTEROP: The Hub process serves the process only those files of a WebExtension that it may load, which for a
+    //          process of web pages are those that the extension exposes to web pages. Those files are for web pages to
+    //          read, so a CORS request for one is answered as if its response allowed any origin.
+    if (request->mode() == Infrastructure::Request::Mode::CORS && URL::is_extension_scheme(request->current_url().scheme())) {
+        request->set_response_tainting(Infrastructure::Request::ResponseTainting::CORS);
         return scheme_fetch(fetch_params);
     }
 
@@ -1147,6 +1157,11 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
 
         return nonstandard_resource_loader_file_or_http_network_fetch(fetch_params);
     }
+    // AD-HOC: The Hub process serves the files of WebExtensions, and decides which of them the requesting process may
+    //         load. It fails a request for one it may not load as it fails one for a file that does not exist.
+    else if (URL::is_extension_scheme(request->current_url().scheme())) {
+        return nonstandard_resource_loader_file_or_http_network_fetch(fetch_params);
+    }
     // -> HTTP(S) scheme
     else if (Infrastructure::is_http_or_https_scheme(request->current_url().scheme())) {
         // Return the result of running HTTP fetch given fetchParams.
@@ -1544,7 +1559,9 @@ RedirectHopPreparation prepare_redirect_hop(Infrastructure::FetchParams const& f
     auto location_url = location_url_or_error.release_value().release_value();
 
     // 6. If locationURL’s scheme is not an HTTP(S) scheme, then return a network error.
-    if (!Infrastructure::is_http_or_https_scheme(location_url.scheme()))
+    // AD-HOC: A webRequest listener of a WebExtension may redirect a request to a web-accessible file of its extension.
+    //         A page may load such a file anyway, and the Hub serves the file only to a process that may load it.
+    if (!Infrastructure::is_http_or_https_scheme(location_url.scheme()) && !URL::is_extension_scheme(location_url.scheme()))
         return Infrastructure::Response::network_error("Request redirect URL must have HTTP or HTTPS scheme"_string);
 
     // 7. If request’s redirect count is 20, then return a network error.
@@ -2369,12 +2386,23 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     load_request.set_is_navigation_request(request->is_navigation_request());
     load_request.set_priority(request->priority());
     load_request.set_source_url(content_blocker_source_url_for_request(*request));
+    // INTEROP: Extensions do not see CORS preflights, as other browsers show them none by default. Their listeners
+    //          decide on the request that the preflight is for.
+    // NB: No page may set the Access-Control-Request-Method header, so only a preflight has it.
+    bool is_cors_preflight = request->method() == "OPTIONS"sv && request->header_list()->contains("Access-Control-Request-Method"sv);
+    if (!is_cors_preflight)
+        load_request.set_web_request_type(ContentBlocker::web_request_type_from_fetch_metadata(request->destination(), request->initiator_type(), request->mode()));
+    // NB: The document of a navigation is the one that started it, not the one that it navigates to.
+    if (auto const& client = request->client_snapshot())
+        load_request.set_web_request_document_url(client->content_blocker_source_url);
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
 
     if (auto const& reserved_client = request->reserved_client_snapshot())
         load_request.set_top_level_creation_url(reserved_client->environment.top_level_creation_url);
     else if (auto const& client = request->client_snapshot())
         load_request.set_top_level_creation_url(client->environment.top_level_creation_url);
+    if (auto const& client = request->client_snapshot())
+        load_request.set_client_document_id(client->document_id);
 
     if (auto const* body = request->body().get_pointer<Infrastructure::FetchBody>()) {
         if (auto const& source = body->source(); source.has_value())

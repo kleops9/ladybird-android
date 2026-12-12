@@ -22,7 +22,7 @@ use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::cpp::DomException;
 use crate::indexed_db::idb_cursor::AnyIDBCursor;
 use crate::indexed_db::idb_index::IDBIndex;
@@ -211,7 +211,7 @@ impl IDBRequest {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbrequest-error
-    pub(crate) fn error(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn error(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done.get() {
             return Err(Exception::Dom(
@@ -224,7 +224,10 @@ impl IDBRequest {
         Ok(self.error_object().map(|error| error.wrapper(cx)))
     }
 
-    pub(crate) fn source(&self, _: &mut CallContext) -> WebIdlResult<Option<IDBObjectStoreOrIDBIndexOrIDBCursor>> {
+    pub(crate) fn source(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Option<IDBObjectStoreOrIDBIndexOrIDBCursor>> {
         Ok(match self.source.get() {
             IDBRequestSource::Empty => None,
             IDBRequestSource::ObjectStore(object_store) => {
@@ -235,11 +238,11 @@ impl IDBRequest {
         })
     }
 
-    pub(crate) fn transaction(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<IDBTransaction>>> {
+    pub(crate) fn transaction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<IDBTransaction>>> {
         Ok(self.transaction.get())
     }
 
-    pub(crate) fn ready_state(&self, _: &mut CallContext) -> WebIdlResult<IDBRequestReadyState> {
+    pub(crate) fn ready_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBRequestReadyState> {
         // The readyState getter steps are to return "pending" if this's done flag is false, and "done" otherwise.
         Ok(if self.done() {
             IDBRequestReadyState::Done
@@ -270,7 +273,7 @@ impl Deref for AnyIDBRequest {
 }
 
 impl ToJs for AnyIDBRequest {
-    fn to_js(self, cx: &CallContext) -> libjs_rust::api::ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> libjs_rust::api::ThrowCompletionOr<Value> {
         match self {
             Self::IDBRequest(request) => request.to_js(cx),
             Self::IDBOpenDBRequest(request) => request.to_js(cx),

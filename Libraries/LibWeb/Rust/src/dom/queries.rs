@@ -20,6 +20,7 @@ use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::units_equal;
 use super::strings::units_equal_ascii;
+use crate::editing::algorithms::is_text;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use smallvec::SmallVec;
@@ -245,9 +246,7 @@ pub(super) fn shadow_including_root(node: NodeRef) -> NodeRef {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_shadow_including_root(node: &NodeCell) -> &NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The root is live as long as the node is.
     unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
 }
@@ -414,9 +413,7 @@ fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_containing_shadow_root(node: &NodeCell) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The shadow root is live as long as the node is.
     containing_shadow_root(node).map(|root| unsafe { &*core::ptr::from_ref(root.cell()) })
 }
@@ -498,45 +495,10 @@ pub(super) fn concatenated_data(main_thread: &MainThread<'_>, nodes: impl Iterat
     units.into_string()
 }
 
-/// Whether the node is a Text node, which a CDATASection node is too.
-#[inline(always)]
-pub(super) fn is_text(node: NodeRef) -> bool {
-    matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE)
-}
-
 /// The Text node descendants of `node`, in tree order.
 pub(super) fn text_descendants(node: NodeRef) -> impl Iterator<Item = NodeRef> {
-    let mut current = node.first_child();
-    core::iter::from_fn(move || {
-        loop {
-            let candidate = current?;
-            let candidate_is_text = is_text(candidate);
-            // NB: The walk goes down first, then to the next sibling of the nearest inclusive ancestor that has one,
-            //     and stops back at the node. A Text node has no children.
-            let first_child = match candidate_is_text {
-                true => None,
-                false => candidate.first_child(),
-            };
-            current = first_child.or_else(|| {
-                let mut up = candidate;
-                loop {
-                    if up == node {
-                        return None;
-                    }
-                    if let Some(next) = up.next_sibling() {
-                        return Some(next);
-                    }
-                    up = up.parent()?;
-                    if up == node {
-                        return None;
-                    }
-                }
-            });
-            if candidate_is_text {
-                return Some(candidate);
-            }
-        }
-    })
+    core::iter::successors(node.next_in_subtree(node), move |current| current.next_in_subtree(node))
+        .filter(|candidate| is_text(*candidate))
 }
 
 /// https://dom.spec.whatwg.org/#concept-descendant-text-content
@@ -555,9 +517,7 @@ pub(crate) fn descendant_text_content(main_thread: &MainThread<'_>, node: NodeRe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (main_thread, node) = unsafe { main_thread_and_node(node) };
     descendant_text_content(&main_thread, node).into_raw()
 }
 
@@ -570,9 +530,7 @@ pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> us
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_child_text_content(node: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (main_thread, node) = unsafe { main_thread_and_node(node) };
     child_text_content(&main_thread, node).into_raw()
 }
 
@@ -937,9 +895,7 @@ pub unsafe extern "C" fn rust_dom_locate_a_namespace(
     prefix_is_null: bool,
 ) -> LocatedNamespace {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The prefix is live for the call.
     let prefix = (!prefix_is_null).then(|| unsafe { BorrowedString::from_raw(prefix) });
     locate_a_namespace(node, prefix)

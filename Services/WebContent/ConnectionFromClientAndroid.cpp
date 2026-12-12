@@ -12,10 +12,28 @@
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
+#include <LibWebCommon/Infra/CharacterTypes.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/PageClient.h>
 
 namespace WebContent {
+
+// Whether the link names the page's web app manifest. The manifest keyword is no relationship of the link that LibWeb
+// keeps, so it is looked for in the rel attribute.
+static bool has_manifest_keyword(Web::HTML::HTMLLinkElement const& link)
+{
+    auto link_types = link.rel();
+    auto view = link_types.utf16_view();
+    size_t start = 0;
+    for (size_t i = 0; i <= view.length_in_code_units(); ++i) {
+        if (i != view.length_in_code_units() && !Web::Infra::is_ascii_whitespace(view.code_unit_at(i)))
+            continue;
+        if (i > start && view.substring_view(start, i - start).equals_ignoring_ascii_case(u"manifest"sv))
+            return true;
+        start = i + 1;
+    }
+    return false;
+}
 
 void ConnectionFromClient::get_page_content(Web::PageId page_id, u64 request_id)
 {
@@ -31,7 +49,7 @@ void ConnectionFromClient::get_page_content(Web::PageId page_id, u64 request_id)
     // The manifest is the one that the first link element in tree order with the manifest keyword names.
     Optional<URL::URL> manifest_url;
     document->for_each_in_subtree_of_type<Web::HTML::HTMLLinkElement>([&](Web::HTML::HTMLLinkElement& link) {
-        if (!link.has_manifest_keyword())
+        if (!has_manifest_keyword(link))
             return Web::TraversalDecision::Continue;
         if (auto href = link.get_attribute(Web::HTML::AttributeNames::href); href.has_value() && !href->is_empty())
             manifest_url = document->encoding_parse_url(href->utf16_view());

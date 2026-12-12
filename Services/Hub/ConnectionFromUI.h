@@ -43,6 +43,10 @@ private:
     virtual void crash_reports_changed() override;
 
     static View* find_view(u64 view_id);
+    // The view, for input and actions of the user that reach its page. A view that does not accept input, such as an
+    // extension popup that the UI has not shown yet, gets none of them. Answers to dialogs and pickers that the page
+    // opened itself still arrive, as the page waits for them.
+    static View* find_view_accepting_input(u64 view_id);
 
     // The requests that the UI has asked us to make, as it has no network of its own.
     HashMap<u64, NonnullRefPtr<Requests::Request>> m_requests;
@@ -141,6 +145,12 @@ private:
     virtual void finish_prepared_close(u64 close_id) override;
     virtual void pip_did_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void pip_did_close(u64 view_id, bool video_keeps_playing) override;
+    virtual void extension_action_clicked(u64 owner_view_id, String extension_id) override;
+    virtual void set_extension_pinned(String extension_id, bool pinned) override;
+    virtual void extension_popup_did_show(u64 view_id) override;
+    virtual void extension_popup_dismissed(u64 view_id) override;
+    virtual void install_extension_from_file(ByteString path) override;
+    virtual void answer_extension_install(u64 request_id, bool accepted) override;
     virtual void notification_shown(u64 id) override;
     virtual void notification_failed(u64 id) override;
     virtual void notification_clicked(u64 id) override;
@@ -177,6 +187,7 @@ private:
     virtual void answer_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item) override;
     virtual void answer_download_path(u64 request_id, Optional<ByteString> path) override;
     virtual void update_settings(u64 change_id, ByteString changes_json) override;
+    virtual void set_private_force_dark_for_host(String host, Optional<bool> enabled) override;
     virtual void view_answer(u64 view_id, u64 answer_id, bool answer) override;
     virtual void view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) override;
     virtual void view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) override;
@@ -256,7 +267,7 @@ private:
     virtual void view_prompt_closed(u64 view_id, Optional<Utf16String> response) override;
     virtual void view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
     virtual void view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) override;
-    virtual void view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id) override;
+    virtual void view_select_dropdown_closed(u64 view_id, u64 request_id, Optional<u32> selected_item_id) override;
     virtual void view_set_marked_text_from_input_method(u64 view_id, Utf16String text) override;
     virtual void view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void view_toggle_page_mute_state(u64 view_id) override;

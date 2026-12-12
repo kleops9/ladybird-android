@@ -19,12 +19,12 @@ use libjs_rust::api::{
 };
 
 use super::file::File;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{BufferSource, ToJs, UsvString};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_if_abi, cell_into_abi};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
-use crate::bindings::{CallContext, WebIdlResult};
 use crate::encoding::text_decoder_stream::TextDecoderStream;
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
@@ -93,7 +93,7 @@ impl Deref for AnyBlob {
 
 /// https://webidl.spec.whatwg.org/#js-interface
 impl ToJs for AnyBlob {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         match self {
             Self::Blob(blob) => blob.to_js(cx),
             Self::File(file) => file.to_js(cx),
@@ -478,7 +478,7 @@ impl Blob {
 
     // https://w3c.github.io/FileAPI/#ref-for-dom-blob-blob
     pub(crate) fn construct(
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         blob_parts: Option<MarkedVec<'_, BlobPart>>,
         options: BlobPropertyBag,
     ) -> WebIdlResult<Self> {
@@ -503,19 +503,19 @@ impl Blob {
     }
 
     // https://w3c.github.io/FileAPI/#dfn-size
-    pub(crate) fn size(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         Ok(self.raw_bytes().len() as u64)
     }
 
     // https://w3c.github.io/FileAPI/#dfn-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.r#type.clone())
     }
 
     // https://w3c.github.io/FileAPI/#dfn-slice
     pub(crate) fn slice(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         start: Option<i64>,
         end: Option<i64>,
         content_type: Option<Utf16String>,
@@ -595,7 +595,7 @@ impl Blob {
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-stream
-    pub(crate) fn stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn stream(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // The stream() method, when invoked, must return the result of calling get stream on this.
         Ok(web_blob_get_stream_of(cx.realm(), &self.raw_bytes()))
     }
@@ -629,7 +629,7 @@ impl Blob {
     }
 
     // https://w3c.github.io/FileAPI/#dom-blob-textstream
-    pub(crate) fn text_stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn text_stream(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // 1. Let stream be the result of calling get stream on this.
         let stream = self.stream(cx)?;
 
@@ -749,7 +749,7 @@ impl Blob {
 impl Serializable for Blob {
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         _for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -757,7 +757,7 @@ impl Serializable for Blob {
         Ok(())
     }
 
-    fn deserialization_steps(_: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         Self::deserialize(serialized)
     }
 }

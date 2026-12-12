@@ -54,7 +54,7 @@ void EditingHostManager::did_run_user_edit(Document& document, RustFFI::EditingC
 static RustFFI::EditingCommandResult run_user_edit_command(Document& document, RustFFI::EditingCommand command, Utf16View value, Utf16FlyString const* input_type, StaticRange* deletion_range = nullptr, DocumentFragment* pasted_fragment = nullptr)
 {
     auto value_string = Utf16String::from_utf16(value);
-    auto result = RustFFI::rust_editing_run_user_edit_command(&document, command, value_string.raw_identity(), input_type ? input_type->raw_identity() : 0, Editing::editing_services(document), deletion_range, pasted_fragment);
+    auto result = RustFFI::rust_editing_run_user_edit_command(&document, command, value_string.raw_identity(), input_type ? input_type->raw_identity() : 0, Editing::editing_services(&document), deletion_range, pasted_fragment);
     if (result == RustFFI::EditingCommandResult::NotAnHtmlDocument)
         dbgln("Editing resulted in exception: execCommand is only supported on HTML documents");
     return result;
@@ -89,7 +89,7 @@ void EditingHostManager::handle_insert_from_clipboard(Utf16FlyString const& inpu
     }
 
     auto fragment = Editing::sanitize_clipboard_html(*range, *html);
-    if (fragment.is_exception() || !fragment.value()->has_children()) {
+    if (!fragment || !fragment->has_children()) {
         handle_insert(input_type, plain_text);
         return;
     }
@@ -99,7 +99,7 @@ void EditingHostManager::handle_insert_from_clipboard(Utf16FlyString const& inpu
     // NB: insertHTML inserts the sanitized fragment itself. Serializing and reparsing it could produce a different
     //     tree from the one the sanitizer inspected.
     auto content_versions_before = content_versions(*m_document);
-    auto editing_result = run_user_edit_command(*m_document, RustFFI::EditingCommand::InsertHTML, {}, &input_type, nullptr, fragment.value().ptr());
+    auto editing_result = run_user_edit_command(*m_document, RustFFI::EditingCommand::InsertHTML, {}, &input_type, nullptr, fragment.ptr());
     did_run_user_edit(*m_document, editing_result, content_versions_before);
 }
 

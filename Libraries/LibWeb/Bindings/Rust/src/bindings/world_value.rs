@@ -32,7 +32,10 @@ use crate::bindings::generated::wrapper_of_rust_interface_object_in_realm;
 
 /// Without the generated bindings there are no wrappers of interfaces implemented in Rust.
 #[cfg(not(web_idl_bindings))]
-fn wrapper_of_rust_interface_object_in_realm(_: &CallContext, _: Gc<Object>) -> Option<Gc<Object>> {
+fn wrapper_of_rust_interface_object_in_realm(
+    _: &crate::bindings::world::BrandedCallContext<'_>,
+    _: Gc<Object>,
+) -> Option<Gc<Object>> {
     None
 }
 
@@ -41,13 +44,13 @@ fn wrapper_of_rust_interface_object_in_realm(_: &CallContext, _: Gc<Object>) -> 
 /// is a WindowProxy.
 fn same_platform_object_in_realm_of_call(cx: &CallContext, object: Gc<Object>) -> Option<Gc<Object>> {
     if let Some(window_proxy) = window_proxy_from_object(object) {
-        return Some(window_proxy_to_js(cx, window_proxy).as_object());
+        return Some(cx.with_brand(|cx| window_proxy_to_js(cx, window_proxy)).as_object());
     }
     if let Some(wrappable) = wrappable_of(&object) {
         // SAFETY: A platform object holds a live Bindings::Wrappable, and the realm of a call is a realm of LibWeb.
         return Some(unsafe { wrap_wrappable_in_realm(cx.vm(), cx.realm(), wrappable) });
     }
-    wrapper_of_rust_interface_object_in_realm(cx, object)
+    cx.with_brand(|cx| wrapper_of_rust_interface_object_in_realm(cx, object))
 }
 
 /// The value that an object stored, as script of the realm of the call may see it: the value itself if it is no object
@@ -72,11 +75,15 @@ pub(crate) fn value_for_world_of_call(cx: &CallContext, value: Value) -> Value {
     if let Some(clone) = clones.weak_map_get(value.as_cell()) {
         return clone;
     }
-    let clone = structured_serialize_with_transfer(cx, value, &[] as &[Gc<Object>]).map_or(Value::NULL, |serialized| {
-        let deserialized = structured_deserialize_with_transfer(cx, serialized);
-        TransferRecord::discard(serialized);
-        deserialized.map_or(Value::NULL, |record| record.deserialized)
-    });
+    let clone = cx
+        .with_brand(|cx| structured_serialize_with_transfer(cx, value, &[] as &[Gc<Object>]))
+        .map_or(Value::NULL, |serialized| {
+            let deserialized = cx.with_brand(|cx| {
+                structured_deserialize_with_transfer(cx, serialized).map_or(Value::NULL, |record| record.deserialized)
+            });
+            TransferRecord::discard(serialized);
+            deserialized
+        });
     // NB: Serializing the value runs the getters of its objects, which may have read the same value through here.
     if let Some(clone) = clones.weak_map_get(value.as_cell()) {
         return clone;

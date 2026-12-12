@@ -468,8 +468,8 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_ro
     return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
-// The image element that is the source, as the provider of its image.
-static Layout::ImageProvider const& image_provider_from(void* source, CanvasImageSourceKind kind)
+// The image element that is the source, which shows its image as in its image box.
+static DOM::Element const& image_element_from(void* source, CanvasImageSourceKind kind)
 {
     auto& cell = *static_cast<GC::Cell*>(source);
     if (kind == CanvasImageSourceKind::HTMLImageElement)
@@ -485,21 +485,22 @@ void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind kind, 
     switch (kind) {
     case CanvasImageSourceKind::HTMLImageElement:
     case CanvasImageSourceKind::SVGImageElement: {
-        auto const& image = image_provider_from(source, kind);
-        auto image_data = image.decoded_image_data();
+        auto const& image = image_element_from(source, kind);
+        auto image_data = shown_image_data_of(image);
         facts.is_cors_cross_origin = image_data && image_data->is_cors_cross_origin();
         // NB: The natural size of an SVG image can take a style update of its document to find.
         if (wanted == ImageSourceFactsWanted::OriginCleanliness)
             return;
-        if (auto width = image.intrinsic_width(); width.has_value()) {
+        auto natural_size = shown_image_of(image)->natural_size;
+        if (auto width = natural_size.width; width.has_value()) {
             facts.has_natural_width = true;
             facts.natural_width = width->raw_value();
         }
-        if (auto height = image.intrinsic_height(); height.has_value()) {
+        if (auto height = natural_size.height; height.has_value()) {
             facts.has_natural_height = true;
             facts.natural_height = height->raw_value();
         }
-        if (auto aspect_ratio = image.intrinsic_aspect_ratio(); aspect_ratio.has_value()) {
+        if (auto aspect_ratio = natural_size.aspect_ratio; aspect_ratio.has_value()) {
             facts.has_natural_aspect_ratio = true;
             facts.natural_aspect_ratio_numerator = aspect_ratio->numerator().raw_value();
             facts.natural_aspect_ratio_denominator = aspect_ratio->denominator().raw_value();
@@ -565,8 +566,8 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasIma
             canvas.prepare_for_compositing();
             return canvas.get_frame_from_surface();
         }
-        auto const& image = image_provider_from(source, kind);
-        auto image_data = image.decoded_image_data();
+        auto shown_image = shown_image_of(image_element_from(source, kind));
+        auto image_data = shown_image->data;
         if (!image_data)
             return {};
 
@@ -579,10 +580,9 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasIma
         }
 
         Gfx::IntSize size;
-        auto intrinsic_width = image.intrinsic_width();
-        auto intrinsic_height = image.intrinsic_height();
-        if (intrinsic_width.has_value() && intrinsic_height.has_value())
-            size = { intrinsic_width->to_int(), intrinsic_height->to_int() };
+        auto const& natural_size = shown_image->natural_size;
+        if (natural_size.width.has_value() && natural_size.height.has_value())
+            size = { natural_size.width->to_int(), natural_size.height->to_int() };
 
         return image_data->default_frame(size);
     }();

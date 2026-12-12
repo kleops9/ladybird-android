@@ -79,7 +79,7 @@ fn unique_id_of_slot(directory: &Directory, index: u32) -> i64 {
 }
 
 /// The unique ID of `node`, which takes a slot of the directory the first time it is asked for.
-fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
+pub(crate) fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
     let directory = directory(main_thread);
     let node_slot = node.node_directory_slot();
     if node_slot.get() != 0 {
@@ -132,9 +132,7 @@ fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_node_unique_id(node: &NodeCell) -> i64 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     unique_id(&mut main_thread, node)
 }
 

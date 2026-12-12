@@ -16,8 +16,9 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{ToJs, frozen_array_to_js, sequence_to_js};
 use crate::bindings::interface::{Ref, Wrappable, allocate, create_dictionary_object, realm_is_window};
 use crate::bindings::realm_data::realm_data;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::performance_timeline::entry_types::supported_entry_types;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList;
@@ -83,7 +84,7 @@ fn is_supported_entry_type(global_is_window: bool, r#type: &Utf16String) -> bool
 
 impl PerformanceObserver {
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-constructor
-    pub(crate) fn construct(cx: &mut CallContext, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
         Ok(allocate(cx.vm(), |_| Self {
             realm: cx.realm(),
             callback,
@@ -97,7 +98,7 @@ impl PerformanceObserver {
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-observe
     pub(crate) fn observe(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         options: PerformanceObserverInit,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
@@ -256,7 +257,7 @@ impl PerformanceObserver {
     }
 
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-disconnect
-    pub(crate) fn disconnect(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn disconnect(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         let vm = cx.vm();
 
         // 1. Remove this from the list of registered performance observer objects of relevant global object.
@@ -273,7 +274,7 @@ impl PerformanceObserver {
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-takerecords
     pub(crate) fn take_records<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, AnyPerformanceEntry>> {
         // The takeRecords() method must return a copy of this's observer buffer, and also empty this's observer buffer.
         let records = self.take_observer_buffer(cx.vm());
@@ -334,24 +335,25 @@ impl PerformanceObserver {
         observer_entry_list: Ref<PerformanceObserverEntryList>,
         dropped_entries_count: Option<u64>,
     ) -> ThrowCompletionOr<()> {
-        let cx = &CallContext::new(vm, this.realm);
-        let callback_options = create_dictionary_object(cx);
-        if let Some(dropped_entries_count) = dropped_entries_count {
-            callback_options.create_data_property(
-                vm,
-                &PropertyKey::from_utf8("droppedEntriesCount"),
-                dropped_entries_count.to_js(cx)?,
-                None,
-                None,
-            )?;
-        }
-        this.callback
-            .invoke_detached(
-                vm,
-                this,
-                (observer_entry_list, this, Value::from_object(callback_options)),
-            )
-            .map_err(|exception| exception.throw(cx))?;
-        Ok(())
+        with_call_context(vm, this.realm, |cx| {
+            let callback_options = create_dictionary_object(cx);
+            if let Some(dropped_entries_count) = dropped_entries_count {
+                callback_options.create_data_property(
+                    vm,
+                    &PropertyKey::from_utf8("droppedEntriesCount"),
+                    dropped_entries_count.to_js(cx)?,
+                    None,
+                    None,
+                )?;
+            }
+            this.callback
+                .invoke_detached(
+                    vm,
+                    this,
+                    (observer_entry_list, this, Value::from_object(callback_options)),
+                )
+                .map_err(|exception| exception.throw(cx))?;
+            Ok(())
+        })
     }
 }

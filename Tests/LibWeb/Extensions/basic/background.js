@@ -1,0 +1,241 @@
+// The background page answers the extension's other pages over a BroadcastChannel, with what it could do.
+const channel = new BroadcastChannel("background");
+
+// A background page has no tab or window that script can close.
+window.close();
+
+async function describe(promise) {
+    try {
+        return await promise;
+    } catch (error) {
+        return `${error.name}`;
+    }
+}
+
+function openDatabase() {
+    return new Promise((resolve, reject) => {
+        const request = indexedDB.open("background", 1);
+        request.onupgradeneeded = () => request.result.createObjectStore("values");
+        request.onsuccess = () => {
+            const transaction = request.result.transaction("values", "readwrite");
+            transaction.objectStore("values").put("stored", "key");
+            const get = transaction.objectStore("values").get("key");
+            transaction.oncomplete = () => resolve(get.result);
+            transaction.onerror = () => reject(transaction.error);
+        };
+        request.onerror = () => reject(request.error);
+    });
+}
+
+const report = (async () => ({
+    url: location.href,
+    closed: window.closed,
+    timer: await new Promise(resolve => setTimeout(() => resolve("fired"), 0)),
+    fetch: await describe(
+        fetch("/private.txt")
+            .then(response => response.text())
+            .then(text => text.trim())
+    ),
+    indexedDB: await describe(openDatabase()),
+    visibilityState: document.visibilityState,
+    // A background page has no window that one it opens could be shown next to.
+    windowOpen: String(window.open("about:blank")),
+    // Nobody answers the dialogs of a background page, so they close at once.
+    dialogs: [alert("alert"), confirm("confirm"), prompt("prompt", "default")].map(String).join(", "),
+}))();
+
+channel.onmessage = async event => {
+    if (event.data === "ping") channel.postMessage({ type: "report", report: await report });
+};
+
+report.then(() => channel.postMessage({ type: "ready" }));
+
+// The background page answers runtime.sendMessage() of the extension's other pages in each way that a listener can.
+browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    switch (message.kind) {
+        case "ping":
+            sendResponse("pong");
+            return;
+        case "echo":
+            sendResponse({ message: message.value, sender });
+            return;
+        case "promise":
+            return Promise.resolve("answered with a promise");
+        case "later":
+            setTimeout(() => sendResponse("answered later"), 0);
+            return true;
+        case "reject":
+            return Promise.reject(new Error("the listener rejected"));
+        case "function":
+            sendResponse(() => {});
+            return;
+        case "too long":
+            sendResponse("x".repeat(64 * 1024 * 1024));
+            return;
+        case "throwing then":
+            return {
+                get then() {
+                    throw new Error("then");
+                },
+            };
+        case "throwing message":
+            return Promise.reject({
+                get message() {
+                    throw new Error("message");
+                },
+            });
+        case "setSessionThenLocal":
+            return browser.storage.session
+                .set({ [message.key]: 1 })
+                .then(() => browser.storage.local.set({ [message.key]: 1 }))
+                .then(() => browser.storage.session.remove(message.key))
+                .then(() => browser.storage.local.remove(message.key));
+        case "installed":
+            sendResponse(installed);
+            return;
+        case "storageChanges":
+            sendResponse(storageChanges.get(message.page) ?? []);
+            storageChanges.delete(message.page);
+            return;
+    }
+    if (message === "plain") sendResponse("a message without an extension ID");
+});
+
+// The background page keeps the storage changes that it saw since a page last asked for them, by the ID that the keys
+// of the page start with.
+const storageChanges = new Map();
+browser.storage.onChanged.addListener((changes, areaName) => {
+    const namesByPage = new Map();
+    for (const key of Object.keys(changes)) {
+        const separator = key.indexOf(":");
+        const page = key.substring(0, separator);
+        if (!namesByPage.has(page)) namesByPage.set(page, []);
+        namesByPage.get(page).push(key.substring(separator + 1));
+    }
+    for (const [page, names] of namesByPage) {
+        if (!storageChanges.has(page)) storageChanges.set(page, []);
+        storageChanges.get(page).push(`${areaName}: ${names.join(", ")}`);
+    }
+});
+
+// The background page asks the extension's popup, and answers with what the popup answered.
+browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message.kind !== "ask the popup") return;
+    browser.runtime.sendMessage({ kind: "to the popup" }).then(sendResponse, () => sendResponse(null));
+    return true;
+});
+
+// The details of runtime.onInstalled, which fires once the background page loaded.
+let installed = null;
+browser.runtime.onInstalled.addListener(details => (installed = details));
+
+// The background page echoes what comes over the ports named "echo:", and closes such a port when it gets "bye". It
+// closes every other port at once, as it does not use them.
+browser.runtime.onConnect.addListener(port => {
+    if (!port.name.startsWith("echo:")) {
+        port.disconnect();
+        return;
+    }
+    port.onMessage.addListener((message, from) => {
+        if (message === "bye") {
+            port.disconnect();
+            return;
+        }
+        from.postMessage({
+            echo: message,
+            sameObject: from === port,
+            senderId: port.sender.id === browser.runtime.id,
+            senderUrl: port.sender.url.endsWith("/war/ports-page.html"),
+            senderTab: typeof port.sender.tab,
+        });
+    });
+});
+
+// A second listener, which answers only what the first does not.
+browser.runtime.onMessage.addListener(message => {
+    if (message.kind === "second") return Promise.resolve("answered by the second listener");
+});
+
+// The background page cancels and redirects requests to the hosts that it has the host permission for.
+browser.webRequest.onBeforeRequest.addListener(
+    details => {
+        const path = new URL(details.url).pathname;
+        if (path.endsWith("/ready") || path.includes("/blocked")) return { cancel: true };
+        if (path.endsWith("/redirected")) return { redirectUrl: details.url.replace(/redirected$/, "target") };
+    },
+    { urls: ["<all_urls>"] },
+    ["blocking"]
+);
+browser.webRequest.onBeforeRequest.addListener(
+    details => {
+        if (details.url.endsWith("/image-blocked")) return { cancel: true };
+    },
+    { urls: ["<all_urls>"], types: ["image"] },
+    ["blocking"]
+);
+// A listener that never answers keeps no cancel from deciding.
+browser.webRequest.onBeforeRequest.addListener(
+    details => {
+        if (details.url.endsWith("/blocked-while-pending")) return new Promise(() => {});
+    },
+    { urls: ["<all_urls>"] },
+    ["blocking"]
+);
+for (const type of ["main_frame", "sub_frame"]) {
+    browser.webRequest.onBeforeRequest.addListener(
+        details => {
+            if (details.url.endsWith(`/${type}-only`))
+                return { redirectUrl: details.url.replace(/[^/]*$/, "frame-target") };
+        },
+        { urls: ["<all_urls>"], types: [type] },
+        ["blocking"]
+    );
+}
+
+// The background page adds a header to requests, changes the headers of responses, and cancels and redirects requests
+// once their response headers arrived.
+browser.webRequest.onBeforeSendHeaders.addListener(
+    details => {
+        const path = new URL(details.url).pathname;
+        if (path.endsWith("/send-headers") || path.endsWith("/send-headers-cached"))
+            return { requestHeaders: [...details.requestHeaders, { name: "X-Extension", value: "added" }] };
+        const asksForChange = details.requestHeaders.some(header => header.name.toLowerCase() === "x-change");
+        if (path.endsWith("/send-headers-not-modified") && asksForChange) {
+            const conditional = [
+                { name: "If-Modified-Since", value: new Date(0).toUTCString() },
+                { name: "X-Ladybird-Respond-With-Not-Modified", value: "1" },
+            ];
+            return { requestHeaders: [...details.requestHeaders, ...conditional] };
+        }
+    },
+    { urls: ["<all_urls>"] },
+    ["blocking", "requestHeaders"]
+);
+browser.webRequest.onHeadersReceived.addListener(
+    details => {
+        const path = new URL(details.url).pathname;
+        if (path.endsWith("/headers-blocked")) return { cancel: true };
+        if (details.method === "PUT" && path.endsWith("/headers-canceled-put")) return { cancel: true };
+        if (path.endsWith("/headers-redirected")) return { redirectUrl: browser.runtime.getURL("war/exposed.txt") };
+        if (path.endsWith("/headers-to-private")) return { redirectUrl: browser.runtime.getURL("private.txt") };
+        if (path.includes("/headers-changed")) {
+            const headers = details.responseHeaders.filter(header => header.name.toLowerCase() !== "x-remove");
+            headers.push({ name: "X-Extension", value: `saw ${details.statusCode}` });
+            headers.push({
+                name: "Access-Control-Expose-Headers",
+                value: "X-Extension, X-Remove, X-Ladybird-Disk-Cache-Status",
+            });
+            return { responseHeaders: headers };
+        }
+    },
+    { urls: ["<all_urls>"] },
+    ["blocking", "responseHeaders"]
+);
+// A listener of the same page that sees other details of the event decides as well.
+browser.webRequest.onHeadersReceived.addListener(
+    details => {
+        if (details.url.endsWith("/headers-blocked-by-another-listener")) return { cancel: true };
+    },
+    { urls: ["<all_urls>"] },
+    ["blocking"]
+);

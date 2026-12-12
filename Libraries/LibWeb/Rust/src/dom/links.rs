@@ -121,10 +121,7 @@ pub(crate) fn change_associated_animation_count(node: NodeRef, delta: i32) {
     while let Some(node) = current {
         let count = node.associated_animation_count_in_subtree();
         count.set(count.get().wrapping_add_signed(delta));
-        current = match node.is_shadow_root() {
-            true => node.host(),
-            false => node.parent(),
-        };
+        current = node.parent_or_shadow_host();
     }
 }
 
@@ -197,23 +194,10 @@ fn unlink_child(parent: NodeRef, node: NodeRef, roots: SubtreeRoots) {
 /// Makes `root` the root of every node of `node`'s inclusive subtree, in tree order.
 /// https://dom.spec.whatwg.org/#concept-tree-root
 fn set_root_for_subtree(node: NodeRef, root: NodePointer) {
-    let mut current = node;
-    loop {
-        current.core().set_root(root);
-        if let Some(first_child) = current.first_child() {
-            current = first_child;
-            continue;
-        }
-        loop {
-            if current == node {
-                return;
-            }
-            if let Some(next_sibling) = current.next_sibling() {
-                current = next_sibling;
-                break;
-            }
-            current = current.parent().expect("a node below the subtree's root has a parent");
-        }
+    let mut current = Some(node);
+    while let Some(inclusive_descendant) = current {
+        inclusive_descendant.core().set_root(root);
+        current = inclusive_descendant.next_in_subtree(node);
     }
 }
 
@@ -227,9 +211,7 @@ fn set_root_for_subtree(node: NodeRef, root: NodePointer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_settle_subtree_roots(node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     set_root_for_subtree(node, node.core().root());
 }
 
@@ -278,9 +260,7 @@ pub(crate) fn append_new_text_for_parser(main_thread: &mut MainThread<'_>, paren
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_change_associated_animation_count(node: &NodeCell, delta: i32) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     change_associated_animation_count(node, delta);
 }
 
@@ -303,7 +283,7 @@ mod tests {
     }
 
     fn children(parent: NodeRef) -> Vec<NodeRef> {
-        core::iter::successors(parent.first_child(), |child| child.next_sibling()).collect()
+        parent.children().collect()
     }
 
     fn children_backwards(parent: NodeRef) -> Vec<NodeRef> {

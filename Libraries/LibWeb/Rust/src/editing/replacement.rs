@@ -14,23 +14,23 @@ use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 
 use crate::css::property_metadata::property_id;
 use crate::dom::editability::{editing_host, is_editable, is_editing_host};
-use crate::dom::hooks::{self, ElementCreation, InlineStyleRedundancy};
+use crate::dom::hooks::{self, InlineStyleRedundancy};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::range::{RangeCell, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point};
+use crate::dom::range::{RangeCell, StartOrEnd};
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
-use crate::dom::strings::{units_equal, units_equal_ascii};
+use crate::dom::strings::units_equal;
 use crate::editing::algorithms::{
     BoundaryPoint, CanonicalizeWhitespaceMode, active_range, block_node_of_node, canonicalize_whitespace,
-    child_at_index, editing_ignores_content, end_boundary_of_node, has_visible_children, index_of, is_block_node,
-    is_br, is_collapsed_block_prop, is_img, is_inline_node, is_li, is_modifiable_element,
-    is_non_list_single_line_container, is_prohibited_paragraph_child, is_text, length_of, local_name,
-    move_node_preserving_ranges, next_in_pre_order, previous_in_pre_order,
-    remove_extraneous_line_breaks_at_the_end_of_node, unwrap_node_preserving_ranges,
+    child_at_index, create_html_element, editing_ignores_content, end_boundary_of_node, has_class, has_local_name,
+    has_visible_children, index_of, is_block_node, is_br, is_collapsed_block_prop, is_img, is_inline_node, is_li,
+    is_list, is_modifiable_element, is_non_list_single_line_container, is_prohibited_paragraph_child, is_text,
+    is_void_element, length_of, local_name, move_node_preserving_ranges, next_in_pre_order, offset_u32,
+    previous_in_pre_order, remove_extraneous_line_breaks_at_the_end_of_node, unwrap_node_preserving_ranges,
 };
 use crate::editing::formatting::{
-    boundary_points_of, child_count, fix_disallowed_ancestors_of_node, set_range_boundary,
+    boundary_points_of, child_count, fix_disallowed_ancestors_of_node, is_before_in_tree_order, set_range_boundary,
 };
 use crate::editing::history;
 use crate::editing::visible_position::VisiblePosition;
@@ -39,13 +39,11 @@ use crate::selection::caret_navigation::{
 };
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
+use ak::character_types::is_ascii_space;
 
 const NO_BREAK_SPACE: u16 = 0xa0;
 
 // NB: Matches AK's is_ascii_space(), which counts U+000B LINE TABULATION as a space too.
-fn is_ascii_space(code_unit: u16) -> bool {
-    matches!(code_unit, 0x09..=0x0d | 0x20)
-}
 
 fn is_space_or_no_break_space(code_unit: u16) -> bool {
     is_ascii_space(code_unit) || code_unit == NO_BREAK_SPACE
@@ -65,57 +63,8 @@ fn data_of(main_thread: &MainThread<'_>, text: NodeRef) -> Utf16String {
     text.read(main_thread).data().to_utf16_string()
 }
 
-fn is_list(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::HTMLUListElement) || node.class_id().is_a(NodeClassId::HTMLOListElement)
-}
-
-/// Whether `node` is an element whose local name is one of `names`, in any namespace.
-fn has_local_name(node: NodeRef, names: &[&str]) -> bool {
-    local_name(&node).is_some_and(|name| names.iter().any(|candidate| units_equal_ascii(name, candidate)))
-}
-
-fn is_void_element(node: NodeRef) -> bool {
-    has_local_name(
-        node,
-        &[
-            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track",
-            "wbr",
-        ],
-    )
-}
-
-fn has_class(node: NodeRef, class_name: &str) -> bool {
-    node.element_core().is_some_and(|element| {
-        element
-            .classes()
-            .iter()
-            .any(|class| units_equal_ascii(class.units(), class_name))
-    })
-}
-
 fn attribute_count(node: NodeRef) -> usize {
     node.element_core().map_or(0, |element| element.attributes().len())
-}
-
-fn is_inclusive_ancestor_of(main_thread: &MainThread<'_>, ancestor: NodeRef, node: NodeRef) -> bool {
-    ancestor
-        .read(main_thread)
-        .is_inclusive_ancestor_of(node.read(main_thread))
-}
-
-fn is_before_in_tree_order(main_thread: &MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
-    a != b
-        && position_of_boundary_point((a.read(main_thread), 0), (b.read(main_thread), 0))
-            == RelativeBoundaryPointPosition::Before
-}
-
-fn create_html_element(main_thread: &mut MainThread<'_>, document: NodeRef, local_name: &str) -> NodeRef {
-    hooks::create_element_named(
-        main_thread,
-        document,
-        &Utf16FlyString::from_utf8(local_name),
-        ElementCreation::HtmlNamespace,
-    )
 }
 
 fn active_range_of(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<NonNull<RangeCell>> {
@@ -130,15 +79,6 @@ fn move_preserving_ranges(main_thread: &mut MainThread<'_>, node: NodeRef, new_p
 fn unwrap_preserving_ranges(main_thread: &mut MainThread<'_>, node: NodeRef) {
     let range = active_range_of(main_thread, node);
     unwrap_node_preserving_ranges(main_thread, range, node);
-}
-
-/// The block node of `node`, if it has one, as the editing specification has it.
-fn block_of(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<NodeRef> {
-    block_node_of_node(main_thread, node)
-}
-
-fn offset_u32(offset: usize) -> u32 {
-    u32::try_from(offset).expect("an offset fits in an unsigned long")
 }
 
 // A live DOM range whose boundary points also participate in editing's preserving-ranges move operation. Script ranges
@@ -511,8 +451,7 @@ impl<'a, 'l> InsertedContent<'a, 'l> {
         // INTEROP: Blink and WebKit move paragraphs with a nested replacement. If start integration folded the tracked
         //          replacement start into the paragraph which is subsequently moved for end integration, that nested
         //          replacement invalidates the old start and its boundary becomes an additional completion seam.
-        if self.start_paragraph_was_integrated
-            && is_inclusive_ancestor_of(main_thread, paragraph, self.start_boundary(main_thread).0)
+        if self.start_paragraph_was_integrated && paragraph.is_inclusive_ancestor_of(self.start_boundary(main_thread).0)
         {
             self.normalize_end_text_seam = true;
         }
@@ -881,7 +820,7 @@ fn split_inline_ancestors_at_boundary(
     containing_block: NodeRef,
 ) -> BoundaryPoint {
     assert!(
-        is_inclusive_ancestor_of(main_thread, containing_block, boundary.0),
+        containing_block.is_inclusive_ancestor_of(boundary.0),
         "the boundary is in the containing block"
     );
     let mut boundary = boundary_outside_text(main_thread, boundary);
@@ -944,7 +883,7 @@ fn prepare_inline_insertion_boundary(
     containing_block: NodeRef,
 ) -> InlineInsertionBoundary {
     assert!(
-        is_inclusive_ancestor_of(main_thread, containing_block, boundary.0),
+        containing_block.is_inclusive_ancestor_of(boundary.0),
         "the boundary is in the containing block"
     );
 
@@ -1197,7 +1136,7 @@ fn transfer_paragraph_contents(
         ParagraphTransferStyle::PreserveMarkup => {}
     }
     if options.destination_style == ParagraphTransferStyle::PreserveVisualAppearance
-        && let Some(destination_paragraph) = block_of(main_thread, destination.0)
+        && let Some(destination_paragraph) = block_node_of_node(main_thread, destination.0)
     {
         materialize_single_run_legacy_font_style(main_thread, destination_paragraph);
     }
@@ -1280,8 +1219,8 @@ fn can_merge_paragraphs(
     let source_position = source.deep_equivalent();
     let destination_position = destination.deep_equivalent();
     let (Some(source_block), Some(destination_block)) = (
-        block_of(main_thread, source_position.0),
-        block_of(main_thread, destination_position.0),
+        block_node_of_node(main_thread, source_position.0),
+        block_node_of_node(main_thread, destination_position.0),
     ) else {
         return false;
     };
@@ -1343,7 +1282,7 @@ fn should_merge_start(
         return false;
     }
 
-    if let Some(source_block) = block_of(main_thread, start_node)
+    if let Some(source_block) = block_node_of_node(main_thread, start_node)
         && start_node == source_block
         && is_non_list_single_line_container(source_block)
         && !has_visible_children(main_thread, source_block)
@@ -1441,7 +1380,7 @@ fn adjacent_text_character(
         return Some(text.read(main_thread).data().units().code_unit_at(offset - 1));
     }
 
-    let block = block_of(main_thread, text);
+    let block = block_node_of_node(main_thread, text);
     let step = |node: NodeRef| {
         if forward {
             next_in_pre_order(node, block)
@@ -1523,13 +1462,13 @@ fn coalesce_normalized_whitespace_in_integrated_end_paragraph(
         return;
     }
     let end_node = inserted_content.end_boundary(main_thread).0;
-    let integrated_end_block = block_of(main_thread, end_node);
+    let integrated_end_block = block_node_of_node(main_thread, end_node);
 
     // INTEROP: Integrating the final pasted paragraph removes a redundant whitespace wrapper in Blink and WebKit.
     //          Coalesce only that newly exposed seam; unrelated clipboard whitespace remains split.
     for index in 0..normalized_whitespace.len() {
         let text = normalized_whitespace.get(index);
-        if text.parent().is_none() || integrated_end_block != block_of(main_thread, text) {
+        if text.parent().is_none() || integrated_end_block != block_node_of_node(main_thread, text) {
             continue;
         }
         // Chromium keeps normalized clipboard whitespace as a separate replacement endpoint after a noninitial text run
@@ -1982,11 +1921,11 @@ fn canonicalize_inserted_content_end(
 
     let visible_end = VisiblePosition::create(main_thread, boundary);
     let next = visible_end.next(main_thread);
-    let end_block = block_of(main_thread, visible_end.deep_equivalent().0);
+    let end_block = block_node_of_node(main_thread, visible_end.deep_equivalent().0);
     if let Some(end_block) = end_block
         && is_li(end_block)
         && let Some(next) = next
-        && let Some(next_block) = block_of(main_thread, next.deep_equivalent().0)
+        && let Some(next_block) = block_node_of_node(main_thread, next.deep_equivalent().0)
         && is_li(next_block)
         && next_block != end_block
         && next_block.parent() == end_block.parent()
@@ -2016,7 +1955,7 @@ fn canonicalize_inserted_content_end(
         return boundary;
     }
     if !is_empty_placeholder {
-        let Some(block) = block_of(main_thread, boundary.0) else {
+        let Some(block) = block_node_of_node(main_thread, boundary.0) else {
             return boundary;
         };
         if !is_at_end_of(main_thread, boundary, block) {
@@ -2334,7 +2273,8 @@ fn replace_selection_with_inline_fragment(
         }
 
         let (range_start, _) = boundary_points_of(main_thread, range);
-        let containing_block = block_of(main_thread, range_start.0).expect("an editable node has a block node");
+        let containing_block =
+            block_node_of_node(main_thread, range_start.0).expect("an editable node has a block node");
         let insertion = prepare_inline_insertion_boundary(main_thread, range_start, containing_block);
         set_range_boundary(main_thread, range, insertion.boundary, StartOrEnd::Start);
         // SAFETY: The selection keeps its range alive.
@@ -2436,7 +2376,7 @@ pub(crate) fn replace_selection_with_fragment(main_thread: &mut MainThread<'_>, 
                 let mut inserted_content = InsertedContent::new(children, text_nodes);
 
                 let (range_start, _) = boundary_points_of(main_thread, range);
-                let destination_block = block_of(main_thread, range_start.0);
+                let destination_block = block_node_of_node(main_thread, range_start.0);
                 if replacement_fragment.contains_block_content
                     && let Some(destination_block) = destination_block
                     && Some(destination_block) != editing_host(main_thread, range_start.0)

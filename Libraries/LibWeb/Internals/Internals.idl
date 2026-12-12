@@ -131,6 +131,16 @@ interface Internals {
     [CreatesPromise] Promise<undefined> releaseActions();
     [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {}, optional unsigned short modifiers = 0);
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
+    // The labels of the items the open select picker shows, joined by " | ", with a "*" before the selected ones.
+    DOMString selectPickerItems();
+    // Closes the open select picker by choosing its item with the given label, as the user would.
+    undefined chooseSelectPickerItem(DOMString label);
+    // The ID the open select picker gives its item with the given label, or 0 if it shows no such item.
+    unsigned long selectPickerItemId(DOMString label);
+    // The ID of the request that showed the open select picker, or of the last one that showed a picker.
+    unsigned long long selectPickerRequestId();
+    // Closes a select picker as the UI does once the user chooses an item in it, reporting the given request and item.
+    undefined completeSelectPicker(unsigned long long requestId, unsigned long itemId);
     // Presses the key at the position of the named key on a US keyboard, with a layout that types the given character.
     undefined sendKeyAtPosition(HTMLElement target, DOMString positionKeyName, DOMString character, optional unsigned short modifiers = 0);
     undefined sendTextEditingCommand(HTMLElement target, DOMString commandName, optional boolean extendSelection = false);
@@ -232,6 +242,13 @@ interface Internals {
     boolean setHttpMemoryCacheEnabled(boolean enabled);
     // Whether two functions run the same compiled code, which compiles them if they did not run yet.
     [ImplementedIn=Rust] boolean functionsShareCode(any a, any b);
+    // Adds a style sheet to this window's document with the given cascade origin, which no script of the document can
+    // see, and returns the handle that removes it.
+    unsigned long long insertCSS(DOMString css, InternalsCSSOrigin origin);
+    // Removes the sheets that insertCSS() added with this text and origin, and returns whether there were any.
+    boolean removeCSS(DOMString css, InternalsCSSOrigin origin);
+    // Removes the sheet that insertCSS() returned the handle of, and returns whether there was one.
+    boolean removeCSSByHandle(unsigned long long handle);
     // Whether a classic script from the given URL is in the compiled script cache for this window's partition.
     boolean compiledScriptCacheContains(DOMString url);
     boolean setDiskCacheEnabledForNavigations(boolean enabled);
@@ -391,6 +408,29 @@ interface Internals {
     // browser's id of each), the ids closed, the pages focused by a click, and the URLs opened by a click on a
     // notification whose page was gone. "{}" outside test-web.
     DOMString notificationsStateForTesting();
+
+    // Opens the popup of the toolbar button of the extension with the ID, as a click on the button would in the tab of
+    // this page. Resolves with why the browser refused to or could not, or with the empty string once the popup's page
+    // has loaded.
+    Promise<DOMString> openExtensionPopup(DOMString extensionId);
+    // The popup of an extension that the tab of this page has open, as JSON: its URL, its size, whether it takes input,
+    // and whether it is part of the tab. "null" with none open.
+    DOMString extensionPopupState();
+    // Resolves with the state of the popup, as extensionPopupState() gives it, once the browser has changed it so that
+    // it is no longer the state given.
+    Promise<DOMString> extensionPopupStateChange(DOMString state);
+    // Loads the test extension with the name as a new extension, with an ID and a UUID of its own, as each copy of a
+    // test that runs at the same time needs. Resolves with {"id", "uuid"} as JSON once its background page has loaded,
+    // or with why it could not load.
+    Promise<DOMString> loadTestExtension(DOMString name);
+    // Unloads the extension with the ID, as disabling it would. Resolves with the empty string once it is unloaded, or
+    // with why it was not.
+    Promise<DOMString> unloadExtension(DOMString id);
+    // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with
+    // why it will not.
+    Promise<DOMString> extensionBackgroundPageLoaded(DOMString id);
+    // Resolves with "true" if a top-level page of the origin asked the browser for a prompt to unload, else "false".
+    Promise<DOMString> beforeUnloadPromptRequested(DOMString origin);
 
     // Runs a command of the WebAuthn WebDriver extension, https://w3c.github.io/webauthn/#sctn-automation, with its
     // parameters as JSON, and returns {"value": ...} or {"error": a WebDriver error code} as JSON.
@@ -628,6 +668,7 @@ enum InternalsNavigatorCompatibilityMode { "chrome", "gecko", "webkit" };
 enum SpellingMenuItem { "none", "guess", "ignore", "learn" };
 enum DisplayListDumpFormat { "text", "jsonl" };
 enum ScrollGesturePhase { "none", "ongoing", "momentum", "ended" };
+enum InternalsCSSOrigin { "author", "user" };
 enum MouseEventThroughUIProcessType { "mousedown", "mouseup", "mousemove", "mouseleave" };
 
 dictionary StyleRecordsDumpOptions {

@@ -1,0 +1,296 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/HashMap.h>
+#include <AK/NeverDestroyed.h>
+#include <LibCore/Timer.h>
+#include <LibURL/ExtensionScheme.h>
+#include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionWebRequests.h>
+#include <LibWebView/RequestServerManager.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
+
+namespace WebView::ExtensionWebRequests {
+
+using Decision = Requests::RequestControlClient::WebRequestDecision;
+
+// How long a request waits for the blocking listeners of an event, after which it goes on as they decided so far.
+static constexpr auto blocking_listener_time_limit = AK::Duration::from_seconds(5);
+
+// A document whose blocking listeners got an event, with its page and its extension.
+struct AwaitedDocument {
+    RefPtr<WebContentPage> page;
+    NonnullRefPtr<Extension> extension;
+    // How many deliveries of the event the document did not answer yet.
+    u32 unanswered_deliveries { 0 };
+};
+
+// An event of a request that waits for the blocking listeners of extensions, by the token of the event.
+struct PendingEvent {
+    AK_ALLOC_WITH_KMALLOC;
+
+    PendingEvent(StringView event_name, URL::URL url, Function<void(Decision)> on_decided)
+        : event_name(event_name)
+        , url(move(url))
+        , on_decided(move(on_decided))
+    {
+    }
+
+    StringView event_name;
+    URL::URL url;
+    Function<void(Decision)> on_decided;
+    // The documents that did not answer yet.
+    HashMap<Web::HTML::CrossProcessId, AwaitedDocument> awaited_documents;
+    // What each answer decided, in the order of the answers, with the extension of its document, so that the answers of
+    // an extension that unloads no longer count.
+    struct Answer {
+        NonnullRefPtr<Extension> extension;
+        Decision decision;
+    };
+    Vector<Answer> answers;
+    Decision decision;
+    RefPtr<Core::Timer> timer;
+
+    void decide_from_answers()
+    {
+        decision = {};
+        for (auto const& answer : answers) {
+            decision.cancel |= answer.decision.cancel;
+            // NB: When listeners of several extensions redirect the request, or replace its headers, the one that
+            //     answers first decides.
+            if (!decision.redirect_url.has_value())
+                decision.redirect_url = answer.decision.redirect_url;
+            if (!decision.headers.has_value())
+                decision.headers = answer.decision.headers;
+        }
+    }
+};
+
+static HashMap<u64, NonnullOwnPtr<PendingEvent>>& pending_events()
+{
+    static NeverDestroyed<HashMap<u64, NonnullOwnPtr<PendingEvent>>> events;
+    return *events;
+}
+
+// The longest answer of a blocking listener that the Hub reads.
+static constexpr size_t max_blocking_response_length = 4 * MiB;
+
+// NB: RequestServer asks about an event of a request only while a listener of the event exists, so that no request
+//     waits for the Hub for nothing.
+static ObservedEvents s_listened_events;
+
+ObservedEvents observed_events(IsPrivate is_private)
+{
+    // FIXME: Let extensions run in private sessions once the user can allow them to.
+    if (is_private == IsPrivate::Yes)
+        return {};
+    return s_listened_events;
+}
+
+void listeners_may_have_changed()
+{
+    ObservedEvents listened_events;
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        listened_events.before_request |= extension->has_web_request_listeners("onBeforeRequest"sv);
+        listened_events.before_send_headers |= extension->has_web_request_listeners("onBeforeSendHeaders"sv);
+        listened_events.headers_received |= extension->has_web_request_listeners("onHeadersReceived"sv);
+    }
+    if (exchange(s_listened_events, listened_events) == listened_events)
+        return;
+    RequestServerManager::the().web_request_interception_changed();
+}
+
+// NB: The process of a page names the document that a request is for, and a compromised one could name a document of
+//     an extension, whose requests the other extensions do not see. Only a process that hosts the pages of the
+//     extension, or the Hub itself, names its documents.
+// FIXME: Check that the document of a web page is one that the process hosts. Until then a compromised process can say
+//        that its request is for another web page, which can hide the request from extensions that may not see that
+//        page. Site isolation keeps such requests to the sites of the process.
+// FIXME: Take the documents of extensions that the workers of their pages name.
+Optional<URL::URL> document_url_of_request(int client_id, Optional<URL::URL> document_url)
+{
+    if (!document_url.has_value() || !URL::is_extension_scheme(document_url->scheme()))
+        return document_url;
+    if (auto instance = RequestServerManager::the().instance_for_client(client_id); instance && instance->has_navigation_client(client_id))
+        return document_url;
+    bool hosts_extension = false;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.request_server_site_bindings().has_client(client_id))
+            return IterationDecision::Continue;
+        auto extension = client.hosted_extension();
+        // NB: The URL comes from the process of the page, and may have no host.
+        hosts_extension = extension && document_url->host().has_value() && document_url->serialized_host() == extension->uuid();
+        return IterationDecision::Break;
+    });
+    if (!hosts_extension)
+        return {};
+    return document_url;
+}
+
+static void decide(u64 token)
+{
+    auto pending_event = pending_events().take(token);
+    if (!pending_event.has_value())
+        return;
+    auto& pending = **pending_event;
+    pending.timer->stop();
+    // NB: The documents that did not answer wait for nothing any more.
+    for (auto const& [document_id, awaited] : pending.awaited_documents) {
+        if (awaited.page->is_open())
+            awaited.page->async_retire_extension_event(document_id, {}, token);
+    }
+    // NB: A cancel overrides the rest.
+    if (pending.decision.cancel)
+        pending.decision = Decision { .cancel = true, .redirect_url = {}, .headers = {}, .extension_request_id = 0 };
+    pending.on_decided(move(pending.decision));
+}
+
+// Sends the event of the request to the webRequest listeners of each extension that it matches, and calls on_decided
+// with what the blocking ones decided, once they all answered, or once the time limit passed.
+static void dispatch(StringView event_name, ExtensionWebRequest const& request, Function<void(Decision)> on_decided)
+{
+    auto token = Extension::allocate_event_token();
+    auto pending = make<PendingEvent>(event_name, request.url, move(on_decided));
+    auto event_type = MUST(String::formatted("webRequest.{}", event_name));
+
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (!extension->uses_web_requests())
+            continue;
+        Vector<Web::HTML::CrossProcessId> documents;
+        HashMap<Web::HTML::CrossProcessId, NonnullRefPtr<WebContentPage>> pages;
+        WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
+            documents.append(document_id);
+            pages.set(document_id, page); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+        extension->for_each_web_request_recipient(event_name, request, documents, [&](Web::HTML::CrossProcessId document_id, bool blocking, String arguments_json) {
+            auto page = pages.get(document_id);
+            if (!page.has_value())
+                return;
+            // NB: A listener that only sees the request has nothing to answer.
+            if (blocking) {
+                auto& awaited = pending->awaited_documents.ensure(document_id, [&] { return AwaitedDocument { *page, extension, 0 }; });
+                ++awaited.unanswered_deliveries;
+            }
+            (*page)->async_deliver_extension_event(document_id, {}, blocking ? token : 0, event_type, move(arguments_json));
+        });
+    }
+    // NB: Finding the recipients forgot the listeners of the documents that went away.
+    listeners_may_have_changed();
+
+    if (pending->awaited_documents.is_empty()) {
+        pending->on_decided({});
+        return;
+    }
+    pending->timer = Core::Timer::create_single_shot(blocking_listener_time_limit, [token] {
+        decide(token);
+    });
+    pending->timer->start();
+    pending_events().set(token, move(pending));
+}
+
+// Sends the event of the request, which RequestServer asks about, and gives RequestServer the decision, with the ID that
+// extensions name the request with in each of its events. The Hub gives the request that ID when it first sees it.
+static void dispatch_for_request_server(StringView event_name, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request)
+{
+    if (request.id == 0)
+        request.id = Extension::allocate_event_token();
+    dispatch(event_name, request, [id = request.id, decide_request = move(decide_request)](Decision decision) mutable {
+        decision.extension_request_id = id;
+        decide_request(move(decision));
+    });
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRequest
+void will_start_request(RefPtr<BrowsingSession> const& session, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request)
+{
+    if (!session || !observed_events(session->is_private()).before_request) {
+        decide_request({});
+        return;
+    }
+    request.id = 0;
+    dispatch_for_request_server("onBeforeRequest"sv, move(request), move(decide_request));
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeSendHeaders
+void will_send_headers(RefPtr<BrowsingSession> const& session, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request)
+{
+    if (!session || !observed_events(session->is_private()).before_send_headers) {
+        decide_request({});
+        return;
+    }
+    dispatch_for_request_server("onBeforeSendHeaders"sv, move(request), move(decide_request));
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onHeadersReceived
+void headers_received(RefPtr<BrowsingSession> const& session, ExtensionWebRequest request, Requests::RequestControlClient::DecideWebRequest decide_request)
+{
+    if (!session || !observed_events(session->is_private()).headers_received) {
+        decide_request({});
+        return;
+    }
+    dispatch_for_request_server("onHeadersReceived"sv, move(request), move(decide_request));
+}
+
+void page_did_close(WebContentPage& page)
+{
+    Vector<u64> decided_tokens;
+    for (auto& [token, pending] : pending_events()) {
+        pending->awaited_documents.remove_all_matching([&](auto const&, auto const& awaited) { return awaited.page == &page; });
+        if (pending->awaited_documents.is_empty())
+            decided_tokens.append(token);
+    }
+    for (auto token : decided_tokens)
+        decide(token);
+}
+
+void extension_did_unload(Extension const& extension)
+{
+    Vector<u64> decided_tokens;
+    for (auto& [token, pending] : pending_events()) {
+        pending->awaited_documents.remove_all_matching([&](auto document_id, auto const& awaited) {
+            if (awaited.extension.ptr() != &extension)
+                return false;
+            if (awaited.page->is_open())
+                awaited.page->async_retire_extension_event(document_id, {}, token);
+            return true;
+        });
+        if (pending->answers.remove_all_matching([&](auto const& answer) { return answer.extension.ptr() == &extension; }))
+            pending->decide_from_answers();
+        if (pending->awaited_documents.is_empty())
+            decided_tokens.append(token);
+    }
+    for (auto token : decided_tokens)
+        decide(token);
+}
+
+// NB: A document answers each event that it got once, from the page that the event went to.
+bool did_reply_to_event(WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 token, bool has_response, Optional<String> const& response_json)
+{
+    auto it = pending_events().find(token);
+    if (it == pending_events().end())
+        return false;
+    auto& pending = *it->value;
+    auto awaited = pending.awaited_documents.find(document_id);
+    if (awaited == pending.awaited_documents.end() || awaited->value.page != &page)
+        return true;
+    auto extension = awaited->value.extension;
+    // NB: A document gets the event once for each group of its listeners that see the same details, and answers each.
+    if (--awaited->value.unanswered_deliveries == 0)
+        pending.awaited_documents.remove(awaited);
+
+    if (has_response && response_json.has_value() && response_json->bytes().size() <= max_blocking_response_length) {
+        auto response = extension->parse_blocking_response(*response_json, pending.event_name, pending.url);
+        pending.answers.append({ extension, Decision { .cancel = response.cancel, .redirect_url = move(response.redirect_url), .headers = move(response.headers), .extension_request_id = 0 } });
+        pending.decide_from_answers();
+    }
+    if (pending.decision.cancel || pending.awaited_documents.is_empty())
+        decide(token);
+    return true;
+}
+
+}

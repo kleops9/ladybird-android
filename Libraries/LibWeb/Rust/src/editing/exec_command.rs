@@ -11,9 +11,10 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 
+use crate::dom::dispatch;
 use crate::dom::editability::{editing_host, is_editable_or_editing_host, is_editing_host};
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
-use crate::dom::hooks::{self, CommandInputEvent};
+use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{
@@ -29,8 +30,8 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{equals_ignoring_ascii_case, units_equal_ascii};
 use crate::dom::tree_version::{character_data_version, dom_tree_version};
 use crate::editing::algorithms::{
-    BoundaryPoint, block_node_of_node, is_invisible_node, is_non_list_single_line_container, is_whitespace_node,
-    next_in_pre_order, remove_extraneous_line_breaks_at_the_end_of_node,
+    BoundaryPoint, ascii, block_node_of_node, is_invisible_node, is_non_list_single_line_container, is_text,
+    is_whitespace_node, next_in_pre_order, remove_extraneous_line_breaks_at_the_end_of_node,
 };
 use crate::editing::command_table::{
     EditingCommand, is_indeterminate, state as command_state, take_the_action, value as command_value,
@@ -47,6 +48,7 @@ use crate::html::focus::focused_area;
 use crate::html::input_state::{self, INPUT_FACT_HAS_SELECTABLE_TEXT};
 use crate::html::text_area;
 use crate::html::text_control::text_control_core;
+use crate::html::text_control_editing;
 use crate::selection::caret_navigation::{AdjacentContent, adjacent_content_for_editing};
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
@@ -108,10 +110,6 @@ fn is_html_document(document: NodeRef) -> bool {
     document.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0
 }
 
-fn ascii(string: &str) -> Utf16StringUnits<'_> {
-    Utf16StringUnits::Ascii(string.as_bytes())
-}
-
 fn is_clipboard_command(command: Utf16StringUnits<'_>) -> bool {
     equals_ignoring_ascii_case(command, ascii("copy")) || equals_ignoring_ascii_case(command, ascii("cut"))
 }
@@ -121,9 +119,6 @@ fn is_cut_command(command: Utf16StringUnits<'_>) -> bool {
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#properties-of-commands
-fn find_command(command: Utf16StringUnits<'_>) -> Option<EditingCommand> {
-    EditingCommand::named(command)
-}
 
 // https://w3c.github.io/editing/docs/execCommand/#dfn-map-an-edit-command-to-input-type-value
 fn mapped_value(command: EditingCommand) -> &'static str {
@@ -273,9 +268,7 @@ pub unsafe fn exec_command<E>(
     compliant_value: impl FnOnce(bool) -> Result<Utf16String, E>,
 ) -> Result<bool, ExecCommandError<E>> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let main_thread = &mut main_thread;
     let command = command.as_units();
 
@@ -341,12 +334,12 @@ pub unsafe fn exec_command<E>(
         if !query_command_enabled_steps(main_thread, document, command) {
             return Ok(false);
         }
-        if let Some(found) = find_command(command)
+        if let Some(found) = EditingCommand::named(command)
             && !matches!(found, EditingCommand::Undo | EditingCommand::Redo)
             && command_applies_to_text_control(found, control)
         {
             let _guard_recursion = EditingFlagChange::new(document, DOCUMENT_EDITING_INSIDE_EXEC_COMMAND, true);
-            hooks::edit_text_control(main_thread, control, found, &value);
+            text_control_editing::edit_text_control(main_thread, control, found, &value);
             return Ok(true);
         }
     }
@@ -355,7 +348,7 @@ pub unsafe fn exec_command<E>(
     let found = if is_clipboard_command(command) {
         None
     } else {
-        find_command(command)
+        EditingCommand::named(command)
     };
     let result = exec_command_internal(main_thread, document, found, &value, None, 0, None, None);
     // NB: A page that edits for the user in an editing host, such as from a keydown or paste handler or a toolbar
@@ -372,14 +365,50 @@ fn content_versions(document: NodeRef) -> [u64; 2] {
     [dom_tree_version(document), character_data_version(document)]
 }
 
+/// Inserts `value` as the user does where they type in an editing host of `document`, with the input type
+/// `input_type` and the editing services `services`, as C++'s EditingHostManager::handle_insert() does.
+/// https://w3c.github.io/editing/docs/execCommand/#additional-requirements
+pub(crate) fn insert_text_for_the_user(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    value: &Utf16String,
+    input_type: &Utf16FlyString,
+    services: u8,
+) {
+    // When the user instructs the user agent to insert text inside an editing host, such as by typing on the keyboard
+    // while the cursor is in an editable node, the user agent must call execCommand("inserttext", false, value) on the
+    // relevant document, with value equal to the text the user provided.
+    let content_versions_before = content_versions(document);
+    let result = exec_command_internal(
+        main_thread,
+        document,
+        Some(EditingCommand::InsertText),
+        value,
+        Some(input_type),
+        services,
+        None,
+        None,
+    );
+    match result {
+        Err(NotAnHtmlDocument) => {
+            ak::dbgln!("Editing resulted in exception: execCommand is only supported on HTML documents");
+        }
+        // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
+        // OPTIMIZATION: Only the first edit of a document that a script does not make on its own notes anything.
+        Ok(true)
+            if content_versions(document) != content_versions_before
+                && !document.document_core().had_user_edits()
+                && !has_editing_flag(document, DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) =>
+        {
+            hooks::did_make_user_edit(main_thread, document);
+        }
+        Ok(_) => {}
+    }
+}
+
 /// An "InvalidStateError" DOMException: the document is not an HTML document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotAnHtmlDocument;
-
-/// Whether `node` is a Text node.
-fn is_text(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::Text)
-}
 
 /// Whether an element that is a descendant of `fragment` has the class `class_name`, as getElementsByClassName() on
 /// `fragment` would find it.
@@ -408,11 +437,6 @@ fn contains_ascii(value: &Utf16String, needle: &str) -> bool {
     let value = value.to_utf16();
     let needle: Vec<u16> = needle.bytes().map(u16::from).collect();
     value.windows(needle.len()).any(|window| window == needle.as_slice())
-}
-
-/// Whether `ancestor` is an ancestor of `node`.
-fn is_ancestor_of(ancestor: NodeRef, node: NodeRef) -> bool {
-    core::iter::successors(node.parent(), |current| current.parent()).any(|current| current == ancestor)
 }
 
 /// The steps of execCommand() from the check whether the document is an HTML document on, for `command`, or none where
@@ -489,7 +513,7 @@ fn exec_command_internal(
             editing_host(main_thread, start.0).expect("the start node of the active range has an editing host");
         let end_node_editing_host =
             editing_host(main_thread, end.0).expect("the end node of the active range has an editing host");
-        affected_editing_host = Some(if is_ancestor_of(start_node_editing_host, end_node_editing_host) {
+        affected_editing_host = Some(if start_node_editing_host.is_ancestor_of(end_node_editing_host) {
             end_node_editing_host
         } else {
             start_node_editing_host
@@ -807,19 +831,29 @@ fn run_command(
         let data = (units_equal_ascii(input_type.as_units(), "insertText")
             || units_equal_ascii(input_type.as_units(), "insertCompositionText"))
         .then_some(value);
-        input_event = Some(CommandInputEvent { input_type, data });
+        input_event = Some((input_type, data));
     }
 
     // AD-HOC: Scroll the cursor into view after executing a command.
-    // NB: One hook queues the tasks of the user edit, fires the input event, and then scrolls. Replacing the data of a node with
-    //     the same data keeps the offsets of the selection while the input event fires, as only the event can do so.
+    // NB: The tasks of the user edit are queued before the input event fires, and the scroll comes after it. Replacing
+    //     the data of a node with the same data keeps the offsets of the selection while the input event fires, as
+    //     only the event can do so.
     let core = document.document_core();
     let preserves_selection_offsets =
         input_event.is_some() && core.flags() & DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT == 0;
     if preserves_selection_offsets {
         core.add_flags(DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT);
     }
-    hooks::finish_editing_command(main_thread, document, affected_editing_host, tasks, input_event);
+    match (input_event, affected_editing_host) {
+        (Some((input_type, data)), Some(editing_host)) => {
+            hooks::queue_user_edit_tasks(main_thread, document, tasks);
+            // NB: The input event is a trusted event named "input" that bubbles, using InputEvent, whose isComposing
+            //     attribute says whether an input method is composing in the document.
+            dispatch::fire_input_event(main_thread, editing_host, input_type.raw_identity(), data);
+            hooks::finish_editing_command(main_thread, document, 0);
+        }
+        _ => hooks::finish_editing_command(main_thread, document, tasks),
+    }
     if preserves_selection_offsets {
         document
             .document_core()
@@ -840,7 +874,7 @@ fn query_command_enabled_steps(
     if is_clipboard_command(command) {
         return clipboard_command_is_enabled(main_thread, document, is_cut_command(command));
     }
-    let Some(command) = find_command(command) else {
+    let Some(command) = EditingCommand::named(command) else {
         return false;
     };
 
@@ -906,7 +940,7 @@ fn command_is_enabled(main_thread: &mut MainThread<'_>, document: NodeRef, comma
     // and there is some editing host that is an inclusive ancestor of both its start node and its end node.
     let Some(inclusive_ancestor_editing_host) =
         core::iter::successors(Some(start_node), |node| node.parent()).find(|&ancestor| {
-            is_editing_host(main_thread, ancestor) && (ancestor == end_node || is_ancestor_of(ancestor, end_node))
+            is_editing_host(main_thread, ancestor) && (ancestor == end_node || ancestor.is_ancestor_of(end_node))
         })
     else {
         return false;
@@ -976,9 +1010,7 @@ pub unsafe fn query_command(
     command: &Utf16String,
 ) -> Result<bool, NotAnHtmlDocument> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let main_thread = &mut main_thread;
     let command = command.as_units();
 
@@ -992,21 +1024,21 @@ pub unsafe fn query_command(
         QueryCommand::Indeterm => {
             // 1. If command is not supported or has no indeterminacy, return false.
             // 2. Return true if command is indeterminate, otherwise false.
-            find_command(command).is_some_and(|command| is_indeterminate(main_thread, document, command))
+            EditingCommand::named(command).is_some_and(|command| is_indeterminate(main_thread, document, command))
         }
         QueryCommand::State => {
             // 1. If command is not supported or has no state, return false.
             // 2. If the state override for command is set, return it.
             // 3. Return true if command's state is true, otherwise false.
             // NB: Only the inline formatting commands have state overrides, which their state takes into account.
-            find_command(command).is_some_and(|command| command_state(main_thread, document, command))
+            EditingCommand::named(command).is_some_and(|command| command_state(main_thread, document, command))
         }
         QueryCommand::Supported => {
             // When the queryCommandSupported(command) method on the Document interface is invoked, the user agent must
             // return true if command is supported and available within the current script on the current site, and
             // false otherwise.
             // NB: The copy and cut commands are defined by the clipboard API, and execCommand() triggers their actions.
-            find_command(command).is_some() || is_clipboard_command(command)
+            EditingCommand::named(command).is_some() || is_clipboard_command(command)
         }
     })
 }
@@ -1021,9 +1053,7 @@ pub unsafe fn query_command_value(
     command: &Utf16String,
 ) -> Result<Utf16String, NotAnHtmlDocument> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
 
     // AD-HOC: This is not directly mentioned in the spec, but all major browsers limit editing API calls to HTML documents
     if !is_html_document(document) {
@@ -1032,7 +1062,7 @@ pub unsafe fn query_command_value(
 
     // 1. If command is not supported or has no value, return the empty string.
     // NB: A command without a value has the empty string as its value.
-    let Some(command) = find_command(command.as_units()) else {
+    let Some(command) = EditingCommand::named(command.as_units()) else {
         return Ok(Utf16String::default());
     };
 

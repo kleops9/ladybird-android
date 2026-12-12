@@ -1900,13 +1900,8 @@ impl Generator<'_> {
                 self.bind_target(NodeId(tree.node_a(item)), row, element_value, mode)?;
                 break;
             }
-            let have_value = self.new_label();
-            if index != 0 {
-                let undefined = self.context.constants.add_undefined();
-                self.emit_mov(element_value, undefined);
-                self.jump_if(done, have_value);
-            }
             self.set_handler(outer_handler);
+            // OPTIMIZATION: IteratorNextUnpack checks [[Done]] and produces undefined for an exhausted iterator.
             self.put(op::IteratorNextUnpack {
                 dst_value: element_value,
                 iterator_object: object,
@@ -1914,7 +1909,6 @@ impl Generator<'_> {
                 iterator_done: done,
             });
             self.set_handler(element_handler);
-            self.bind_label(have_value);
             self.bind_pattern_element(item, row, element_value, mode)?;
             self.release_temporaries_from(first_temporary);
             row = item.index() + 1;

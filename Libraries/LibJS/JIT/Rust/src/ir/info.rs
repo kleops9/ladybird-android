@@ -363,12 +363,23 @@ impl Op<'_> {
             Op::TypedArrayDataAddress => OpInfo::pure(I::POINTER),
             Op::CheckTypedArrayStorage => OpInfo::check(ExitKind::OutOfBounds, I::POINTER),
             Op::CheckBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_2),
-            Op::LoadElementAt { .. } => OpInfo::pure(I::POINTER_INT32).with_properties(P::reading(Locations::ELEMENTS)),
+            // NB: Typed array accesses take the address of the typed array last, which keeps it alive.
+            Op::LoadElementAt { kind } => {
+                let inputs = match kind {
+                    ElementsKind::TypedArray(_) => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
+                    _ => I::POINTER_INT32,
+                };
+                OpInfo::pure(inputs).with_properties(P::reading(Locations::ELEMENTS))
+            }
             // NB: Stores within the bounds change no element count.
             Op::StoreElementAt { kind } => {
-                let inputs = match kind.stored_repr() {
-                    Repr::Float64 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64]),
-                    Repr::Int32 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32]),
+                let inputs = match (kind, kind.stored_repr()) {
+                    (ElementsKind::TypedArray(_), Repr::Float64) => {
+                        I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Pointer])
+                    }
+                    (ElementsKind::TypedArray(_), _) => {
+                        I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer])
+                    }
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
                 };
                 OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
@@ -597,6 +608,7 @@ impl Op<'_> {
                 OpInfo::pure(I::POINTER_INT32).with_properties(P::writing(Locations::ITERATORS))
             }
             Op::FinishArrayIterator => OpInfo::pure(I::POINTER).with_properties(P::writing(Locations::ITERATORS)),
+            Op::OpenPropertyIteration => OpInfo::pure(I::TAGGED).with_properties(P::reading(Locations::ALL)),
             // NB: The keys of a cache never change.
             Op::LoadPropertyIteratorKeyCount => OpInfo::pure(I::TAGGED),
             Op::LoadPropertyIteratorKey => OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32])),
@@ -672,6 +684,7 @@ impl BranchCondition {
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible
+            | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator
             | BranchCondition::GeneratorObject
@@ -684,9 +697,9 @@ impl BranchCondition {
             | BranchCondition::NextBindingOfShape { .. } => &[Repr::Pointer],
             BranchCondition::Shape(_) => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
-            BranchCondition::TaggedEquals { .. } | BranchCondition::PropertyIteratorCacheValid => {
-                &[Repr::Tagged, Repr::Tagged]
-            }
+            BranchCondition::TaggedEquals { .. }
+            | BranchCondition::IdentityComparable
+            | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Tagged],
         }
     }
 }

@@ -12,6 +12,9 @@
 //! focus algorithms reach, the focus events they fire, and the style engine that hears about focus moving are C++ too,
 //! and reached through hooks.
 
+use crate::dom::cssom_view::document_element;
+use crate::dom::dispatch::{self, FocusEventAt, FocusEventType};
+use crate::dom::element::as_element;
 use crate::dom::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
 use crate::dom::element_core::ELEMENT_IS_INERT;
 use crate::dom::element_core::{
@@ -33,6 +36,7 @@ use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::top_layer;
+use crate::html::date_time_fields;
 use crate::html::dialog;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::hyperlink;
@@ -78,16 +82,13 @@ pub enum RequestedFocusVisibility {
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-direction
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum SequentialFocusDirection {
+pub(crate) enum SequentialFocusDirection {
     Forward,
     Backward,
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#selection-mechanism
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionMechanism {
     Dom,
@@ -96,7 +97,7 @@ pub enum SelectionMechanism {
 
 /// Whether `element`, an element, has an attribute whose qualified name is `name`.
 fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: &str) -> bool {
-    let element = element.read(main_thread).as_element().expect("the node is an element");
+    let element = as_element(main_thread, element);
     attribute(element, name).is_some()
 }
 
@@ -314,11 +315,6 @@ pub(crate) fn focus_delegate(
 
     // 7. Return null.
     None
-}
-
-/// The document element of `document`.
-fn document_element(document: NodeRef) -> Option<NodeRef> {
-    core::iter::successors(document.first_child(), |child| child.next_sibling()).find(|child| child.is_element())
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
@@ -649,7 +645,7 @@ fn is_sequential_focus_navigation_focusable_area(main_thread: &mut MainThread<'_
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#tabindex-value
 fn tabindex_value(main_thread: &MainThread<'_>, element: NodeRef) -> Option<i32> {
-    let element = element.read(main_thread).as_element().expect("the node is an element");
+    let element = as_element(main_thread, element);
     parse_integer_units(attribute(element, "tabindex")?.units())
 }
 
@@ -828,7 +824,10 @@ pub(crate) fn radio_button_group_neighbor(
 
 /// Calls `callback` with each shadow-including inclusive descendant of `node`, in shadow-including tree order, until it
 /// answers true, and answers whether it did.
-fn shadow_including_inclusive_descendants_until(node: NodeRef, callback: &mut impl FnMut(NodeRef) -> bool) -> bool {
+pub(crate) fn shadow_including_inclusive_descendants_until(
+    node: NodeRef,
+    callback: &mut impl FnMut(NodeRef) -> bool,
+) -> bool {
     if callback(node) {
         return true;
     }
@@ -1014,26 +1013,26 @@ fn fire_a_focus_event(
     main_thread: &mut MainThread<'_>,
     target: FocusEventTarget,
     related_target: Option<NodeRef>,
-    event: FocusAction,
+    event: FocusEventType,
 ) {
     // To fire a focus event named e at an element or a Window object target given a related target relatedTarget:
     // 1. Let view be target if target is a Window object; otherwise target's node document's relevant global object.
     // 2. Fire an event named e at target, using FocusEvent, with the relatedTarget attribute initialized to
     //    relatedTarget, the view attribute initialized to view, and the composed flag set.
-    // NB: C++ creates the event in the realm of view, and dispatches it.
-    let (node, at_window) = match target {
-        FocusEventTarget::Element(element) => (element, false),
-        FocusEventTarget::WindowOf(document) => (document, true),
+    // NB: The Rust bindings create the event in the realm of view.
+    let (node, at) = match target {
+        FocusEventTarget::Element(element) => (element, FocusEventAt::Node),
+        FocusEventTarget::WindowOf(document) => (document, FocusEventAt::RelevantGlobalObject),
     };
-    hooks::focus_action(main_thread, node, event, related_target, u8::from(at_window));
+    dispatch::fire_focus_event(main_thread, node, at, event, related_target);
 }
 
 /// Fires the focus and focusin events, or the blur and focusout events, at the focused element of `document`, and at
 /// its relevant global object, as the page of `document` gains or loses system focus.
 pub(crate) fn dispatch_system_focus_events(main_thread: &mut MainThread<'_>, document: NodeRef, has_focus: bool) {
     let (event_type, bubbling_event_type) = match has_focus {
-        true => (FocusAction::FireFocusEvent, FocusAction::FireFocusinEvent),
-        false => (FocusAction::FireBlurEvent, FocusAction::FireFocusoutEvent),
+        true => (FocusEventType::Focus, FocusEventType::Focusin),
+        false => (FocusEventType::Blur, FocusEventType::Focusout),
     };
 
     with_rooted_nodes(main_thread, |main_thread, pins| {
@@ -1281,7 +1280,7 @@ fn dispatch_explicit_container_focus_events(
         main_thread,
         FocusEventTarget::Element(container),
         related_focus_target,
-        FocusAction::FireFocusEvent,
+        FocusEventType::Focus,
     );
 
     if !can_dispatch(main_thread) {
@@ -1292,7 +1291,7 @@ fn dispatch_explicit_container_focus_events(
         main_thread,
         FocusEventTarget::Element(container),
         related_focus_target,
-        FocusAction::FireFocusinEvent,
+        FocusEventType::Focusin,
     );
 }
 
@@ -1352,7 +1351,7 @@ pub(crate) fn run_focus_update_steps(
                 //     1. Set entry's user validity to true.
                 //     2. Fire an event named change at the element, with the bubbles attribute initialized to true.
                 if entry.class_id() == NodeClassId::HTMLInputElement {
-                    hooks::focus_action(main_thread, entry, FocusAction::CommitUncommittedChanges, None, 0);
+                    crate::html::input_interaction::focus_update_steps_commit_changes(main_thread, entry);
                 }
 
                 // 2. If entry is an element, let blur event target be entry.
@@ -1426,7 +1425,7 @@ pub(crate) fn run_focus_update_steps(
                         main_thread,
                         blur_event_target,
                         related_blur_target,
-                        FocusAction::FireBlurEvent,
+                        FocusEventType::Blur,
                     );
 
                     // AD-HOC: dispatch focusout
@@ -1434,7 +1433,7 @@ pub(crate) fn run_focus_update_steps(
                         main_thread,
                         blur_event_target,
                         related_blur_target,
-                        FocusAction::FireFocusoutEvent,
+                        FocusEventType::Focusout,
                     );
 
                     // AD-HOC: A handler moved focus; the nested update owns the designation. See above.
@@ -1562,7 +1561,7 @@ pub(crate) fn run_focus_update_steps(
                     main_thread,
                     focus_event_target,
                     related_focus_target,
-                    FocusAction::FireFocusEvent,
+                    FocusEventType::Focus,
                 );
 
                 // AD-HOC: A focus handler moved focus; the nested update owns the designation and has fired the
@@ -1586,7 +1585,7 @@ pub(crate) fn run_focus_update_steps(
                     main_thread,
                     focus_event_target,
                     related_focus_target,
-                    FocusAction::FireFocusinEvent,
+                    FocusEventType::Focusin,
                 );
 
                 // AD-HOC: A handler moved focus; the nested update owns the designation. See above.
@@ -1979,9 +1978,7 @@ pub(crate) fn run_unfocusing_steps(main_thread: &mut MainThread<'_>, old_focus_t
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_focusable_area(node: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     is_focusable_area(&mut main_thread, node)
 }
 
@@ -2010,9 +2007,7 @@ fn focus_candidate_inclusive_ancestor(main_thread: &mut MainThread<'_>, node: No
         {
             return Some(node);
         }
-        candidate = node
-            .parent()
-            .or_else(|| node.is_shadow_root().then(|| node.host()).flatten());
+        candidate = node.parent_or_shadow_host();
     }
     None
 }
@@ -2025,16 +2020,14 @@ fn focus_candidate_inclusive_ancestor(main_thread: &mut MainThread<'_>, node: No
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_focus_candidate_inclusive_ancestor(node: &NodeCell) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     focus_candidate_inclusive_ancestor(&mut main_thread, node)
         .map_or(core::ptr::null(), |candidate| core::ptr::from_ref(candidate.cell()))
 }
 
 /// The element that a press of Space, or of Enter where `key_is_space` is false, activates as its key events are
 /// dispatched at `target`, or none.
-fn keyboard_activation_target(
+pub(crate) fn keyboard_activation_target(
     main_thread: &mut MainThread<'_>,
     target: NodeRef,
     key_is_space: bool,
@@ -2084,24 +2077,6 @@ fn keyboard_activation_target(
     None
 }
 
-/// See keyboard_activation_target().
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_keyboard_activation_target(
-    target: &NodeCell,
-    key_is_space: bool,
-) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
-    keyboard_activation_target(&mut main_thread, target, key_is_space)
-        .map_or(core::ptr::null(), |element| core::ptr::from_ref(element.cell()))
-}
-
 /// Moves the focus sequentially, as the user requests the next control, or the previous one where `direction` is
 /// Backward, from the currently focused area of `document`, the active document of a top-level traversable. Answers
 /// whether a control was focused.
@@ -2127,7 +2102,7 @@ pub(crate) fn navigate_focus_sequentially(
             if candidate.class_id().is_a(NodeClassId::HTMLInputElement)
                 && focused_area(main_thread, document) == Some(candidate)
             {
-                hooks::focus_action(main_thread, candidate, FocusAction::ActivateLastDateTimeField, None, 0);
+                date_time_fields::activate_last_field(main_thread, candidate);
             }
         };
 
@@ -2221,38 +2196,6 @@ pub(crate) fn navigate_focus_sequentially(
     })
 }
 
-/// See navigate_focus_sequentially().
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_navigate_focus_sequentially(
-    document: &NodeCell,
-    direction: SequentialFocusDirection,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    navigate_focus_sequentially(&mut main_thread, document, direction)
-}
-
-/// The member of the radio button group of `input` that the arrow keys move the focus to, or null, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_radio_button_group_neighbor(input: &NodeCell, forward: bool) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    radio_button_group_neighbor(&mut main_thread, input, forward)
-        .map_or(core::ptr::null(), |neighbor| neighbor.cell() as *const NodeCell)
-}
-
 /// Runs the focusing steps for `new_focus_target`, or for `fallback_target` where it gives no focusable area.
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 ///
@@ -2292,9 +2235,7 @@ pub unsafe extern "C" fn rust_html_run_focusing_steps(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_run_unfocusing_steps(old_focus_target: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let old_focus_target = unsafe { NodeRef::from_cell(old_focus_target, &main_thread) };
+    let (mut main_thread, old_focus_target) = unsafe { main_thread_and_node(old_focus_target) };
     run_unfocusing_steps(&mut main_thread, old_focus_target);
 }
 
@@ -2307,9 +2248,7 @@ pub unsafe extern "C" fn rust_html_run_unfocusing_steps(old_focus_target: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_dispatch_system_focus_events(document: &NodeCell, has_focus: bool) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     dispatch_system_focus_events(&mut main_thread, document, has_focus);
 }
 
@@ -2356,9 +2295,7 @@ pub unsafe extern "C" fn rust_html_focus_fixup_rule_may_apply(focused_area: Opti
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_focus_fixup_rule_applies(document: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     focus_fixup_rule_applies(&mut main_thread, document)
 }
 
@@ -2372,8 +2309,35 @@ pub unsafe extern "C" fn rust_html_focus_fixup_rule_applies(document: &NodeCell)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_run_focus_fixup_rule(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     run_focus_fixup_rule(&mut main_thread, document);
+}
+
+/// Publishes whether the rows built for `node`, a node of the user agent shadow tree of a text control, sit in the
+/// focused text control, which is what a caret is painted inside. The overflow pass reserves a pixel for the caret, so
+/// it reads the published answer rather than asking the document who has focus.
+///
+/// The answer moves only when the focused area does, or when a node arrives in the focused control's shadow tree, and a
+/// node in no user agent shadow tree never holds it, so the published set holds one control's shadow tree at a time.
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_publish_is_in_focused_text_control(
+    node: &NodeCell,
+    is_in_focused_text_control: bool,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, node) = unsafe { main_thread_and_node(node) };
+    let read = node.read(&main_thread);
+    let (Some(style_node), Some(host)) = (read.core().style_node_id(), read.document_core().style_engine_host()) else {
+        return;
+    };
+    // A node that is not in the focused text control is published as such only once a layout tree exists, before which
+    // nothing has published that it is.
+    if !is_in_focused_text_control && !host.host_tables().has_layout_arena() {
+        return;
+    }
+    crate::layout::layout_changes::set_identity_in_focused_text_control(host, style_node, is_in_focused_text_control);
 }

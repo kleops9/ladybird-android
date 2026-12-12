@@ -4,19 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Array.h>
-#include <AK/Format.h>
 #include <AK/ScopeGuard.h>
-#include <AK/StringBuilder.h>
-#include <AK/Vector.h>
 #include <LibGfx/FontCascadeList.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeIdentity.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -55,6 +49,8 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
                 .suppresses_viewport_scrolling = document_is_active && navigable->container_suppresses_viewport_scrolling(),
                 .viewport_inline_size_raw = viewport_rect.width().raw_value(),
                 .viewport_block_size_raw = viewport_rect.height().raw_value(),
+                // NB: The popup of an extension is as big as its content, which its layout measures.
+                .measures_max_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
                 .document_style_node = document.style_node_id().value(),
                 .has_stale_list_item_counters = !document.m_list_owners_with_stale_item_counters.is_empty(),
             }; },
@@ -95,14 +91,16 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
             auto& document = *static_cast<Document*>(context);
             if (Layout::attach_owed_style_resources(*read, document, slot, owns_content_replacement_image, images))
                 document.m_owed_image_provider_arrived_with_image = true; },
-        .attach_generated_image = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, u32 element_style_node, Layout::RustFFI::FfiPseudoElement pseudo_element, Layout::RustFFI::FfiGeneratedImage image, Layout::RustFFI::FfiStyleImageFacts images) {
+        .attach_generated_image = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, u32 element_style_node, u8 generated_for, Layout::RustFFI::FfiGeneratedImage image, Layout::RustFFI::FfiStyleImageFacts images) {
             auto& document = *static_cast<Document*>(context);
-            if (Layout::attach_owed_generated_image(*read, document, slot, element_style_node, pseudo_element, image, images))
+            if (Layout::attach_owed_generated_image(*read, document, slot, element_style_node, generated_for, image, images))
                 document.m_owed_image_provider_arrived_with_image = true; },
-        .node_has_image_map = [](void* context, Layout::BegunRead const*, u32 style_node) {
+        .image_with_usemap = [](void* context, Layout::BegunRead const*, u32 style_node) -> DOM::Node const* {
             auto& document = *static_cast<Document*>(context);
             auto* image_element = as_if<HTML::HTMLImageElement>(DOM::NodeIdentity::of_style_node(CSS::StyleNodeID { style_node }).resolve(document).ptr());
-            return image_element && image_element->associated_map_element(); },
+            if (!image_element || !image_element->has_attribute(HTML::AttributeNames::usemap))
+                return nullptr;
+            return image_element; },
     };
 }
 
@@ -181,6 +179,7 @@ bool Document::let_layout_fly(Layout::RustFFI::FfiFlightBlocker blocker)
         return false;
     Layout::ForcedReadScope read { *this };
     update_highlight_states_if_needed(read);
+    Layout::RustFFI::render_state_relayout_position_options_after_scroll(m_layout_node_arena->host());
     auto inputs = first_layout_round_inputs();
     if (!Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker))
         return false;
@@ -266,6 +265,7 @@ void Document::update_style_and_layout_once(Layout::BegunRead const& read, Updat
         style_computer().end_style_record_view_epoch();
     };
 
+    Layout::RustFFI::render_state_relayout_position_options_after_scroll(arena.host());
     Layout::RustFFI::FfiLayoutUpdateInputs inputs {
         .reason_is_inspect_devtools_layout_data = reason == UpdateLayoutReason::InspectDevToolsLayoutData,
         .is_template_contents_document = m_created_for_appropriate_template_contents,

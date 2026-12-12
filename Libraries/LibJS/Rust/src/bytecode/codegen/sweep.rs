@@ -17,6 +17,7 @@ use crate::ast::AssignmentOp;
 use crate::ast::BinaryOp;
 use crate::ast::DeclarationKind;
 use crate::ast::LocalType;
+use crate::ast::LogicalOp;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
 use crate::ast::UnaryOp;
@@ -124,6 +125,7 @@ impl Generator<'_> {
         let mut declared_ident = None;
         let mut declared_resource = None;
 
+        let mut pending_logical = None;
         let mut row = first_row;
         while row < end_row {
             // SAFETY: All columns have a row for every node of the tree, and `end_row` is at most one past the last.
@@ -356,9 +358,11 @@ impl Generator<'_> {
                     self.update(tree.update_operator(node), row_tag == tag::PREFIX_UPDATE, value_is_used);
                 }
                 tag::CONDITIONAL => self.conditional_end(),
-                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(),
+                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(pending_logical.take()),
                 tag::MARK_CONDITIONAL_ELSE => self.conditional_after_consequent(),
-                tag::MARK_LOGICAL => self.logical_after_left(logical_operator_of_mark(a)),
+                tag::MARK_LOGICAL => {
+                    self.logical_after_left(logical_operator_of_mark(a), pending_logical.take().is_some());
+                }
                 tag::SEQUENCE => self.sequence(tree.node_list(a).len()),
                 tag::ARRAY => self.array(tree.node_list(a).len()),
                 tag::MARK_OBJECT => self.object_begin(a != 0),
@@ -447,7 +451,7 @@ impl Generator<'_> {
                 tag::VAR | tag::LET | tag::CONST | tag::USING | tag::AWAIT_USING | tag::EMPTY => {}
                 tag::MARK_IF_TEST => {
                     self.reset_completion();
-                    self.if_after_test();
+                    self.if_after_test(pending_logical.take());
                 }
                 tag::MARK_ELSE => self.if_else(),
                 tag::IF => self.if_end(),
@@ -513,6 +517,21 @@ impl Generator<'_> {
                             self.private_name_in(Name(tree.node_a(NodeId(a))));
                         }
                         BinaryOrLogical::Binary(operator) => self.binary(operator),
+                        // A chain of the same operator can share one short-circuit target. A test
+                        // can consume that branch too, unless it has to reset statement completion.
+                        BinaryOrLogical::Logical(operator)
+                            if row + 1 < end_row
+                                && match tags[row + 1] {
+                                    tag::MARK_LOGICAL => a_column[row + 1] == u32::from(other),
+                                    tag::MARK_CONDITIONAL_TEST => !matches!(operator, LogicalOp::NullishCoalescing),
+                                    tag::MARK_IF_TEST => {
+                                        !self.tracks_completion() && !matches!(operator, LogicalOp::NullishCoalescing)
+                                    }
+                                    _ => false,
+                                } =>
+                        {
+                            pending_logical = Some(operator);
+                        }
                         BinaryOrLogical::Logical(_) => self.logical_end(),
                     }
                 }
@@ -719,14 +738,14 @@ pub(super) fn is_anonymous_function_definition(tree: &SyntaxTree<'_>, expression
 }
 
 /// The operator of a logical assignment, by the token that it is.
-fn logical_operator_of_assignment(token: u8) -> crate::ast::LogicalOp {
+fn logical_operator_of_assignment(token: u8) -> LogicalOp {
     use libjs_parser::token::T;
     if token == T::LogAndAssign as u8 {
-        crate::ast::LogicalOp::And
+        LogicalOp::And
     } else if token == T::LogOrAssign as u8 {
-        crate::ast::LogicalOp::Or
+        LogicalOp::Or
     } else {
-        crate::ast::LogicalOp::NullishCoalescing
+        LogicalOp::NullishCoalescing
     }
 }
 
@@ -763,7 +782,7 @@ pub(super) fn resource_of_mark(kind: u32) -> Option<bool> {
     }
 }
 
-fn logical_operator_of_mark(operator_tag: u32) -> crate::ast::LogicalOp {
+fn logical_operator_of_mark(operator_tag: u32) -> LogicalOp {
     match crate::ast::SyntaxTree::binary_operator(operator_tag as u8) {
         BinaryOrLogical::Logical(operator) => operator,
         BinaryOrLogical::Binary(_) => unreachable!("the parser marks logical operators"),

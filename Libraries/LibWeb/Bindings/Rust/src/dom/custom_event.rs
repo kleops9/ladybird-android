@@ -15,6 +15,7 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Object, Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
@@ -22,7 +23,6 @@ use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::wrapper::wrap_rust_interface_object;
-use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::event::EventInit;
 
 /// The dictionary CustomEventInit of DOM/CustomEvent.idl.
@@ -68,7 +68,7 @@ impl CustomEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: CustomEventInit,
     ) -> WebIdlResult<Ref<CustomEvent>> {
@@ -142,11 +142,7 @@ pub(crate) fn create_trusted_custom_event(
     detail: Value,
 ) -> *mut c_void {
     let event_init = CustomEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         detail: detail.into(),
     };
     let event = CustomEvent::create(vm, time_stamp, r#type, event_init);
@@ -154,15 +150,9 @@ pub(crate) fn create_trusted_custom_event(
 }
 
 /// The Event of a new CustomEvent whose type is the empty string, for createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_custom_event_create_for_create_event(time_stamp: f64) -> *mut c_void {
-    let vm = Vm::of_this_thread();
+pub(crate) fn create_custom_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
     let event_init = CustomEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         detail: StoredValue::NULL,
     };
     CustomEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), event_init)

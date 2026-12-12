@@ -37,7 +37,6 @@ enum class ContentEditableState : u8 {
 //     Rust/src/dom/element_objects.rs. Its subclasses with members of their own C++ allocates.
 class WEB_API AK_COMPACT_EMPTY_BASES HTMLElement
     : public DOM::Element
-    , public HTML::GlobalEventHandlers
     , public HTML::HTMLOrSVGOrMathMLElement<HTMLElement>
     , public FormAssociatedElement {
     WEB_WRAPPABLE(HTMLElement, DOM::Element);
@@ -85,12 +84,6 @@ public:
 
     // https://html.spec.whatwg.org/multipage/forms.html#category-submit
     bool is_submittable() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_SUBMITTABLE) || is_form_associated_custom_element(); }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    bool is_resettable() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_RESETTABLE) || is_form_associated_custom_element(); }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    bool is_autocapitalize_and_autocorrect_inheriting() const { return has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_AUTOCAPITALIZE_AND_AUTOCORRECT_INHERITING); }
 
     // https://html.spec.whatwg.org/multipage/forms.html#category-label
     bool is_labelable() const
@@ -169,10 +162,6 @@ public:
     static void rust_rendered_text_box(void const* read, DOM::Node*, DOM::RustFFI::RenderedTextBox*);
     static u8 rust_aria_step(DOM::Node*, DOM::RustFFI::AriaStep);
     static bool rust_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
-
-    // The event target whose event handler of the name the event handler IDL attributes of HTML::GlobalEventHandlers
-    // get and set on the element.
-    GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name);
 
     static void update_inertness_after_modal_blocking_change(HTMLElement& dialog);
     static HTMLElement const* blocking_modal_dialog(DOM::Document const&);

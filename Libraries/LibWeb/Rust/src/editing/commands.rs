@@ -12,7 +12,7 @@
 use hashbrown::HashSet;
 
 use crate::dom::editability::{is_editable, is_editable_or_editing_host, is_editing_host};
-use crate::dom::hooks::{self, ElementCreation};
+use crate::dom::element::as_element;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_EDITING_CSS_STYLING_FLAG, DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P};
@@ -21,10 +21,10 @@ use crate::dom::range::{RangeCell, StartOrEnd, range_boundary_points};
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::units_equal_ascii;
 use crate::editing::algorithms::{
-    BoundaryPoint, EffectivelyContainedFilter, active_range, child_at_index,
+    BoundaryPoint, EffectivelyContainedFilter, active_range, child_at_index, create_html_element,
     for_each_formattable_node_effectively_contained, for_each_node_effectively_contained, index_of, is_block_node,
     is_br, is_in_same_editing_host, is_remove_format_candidate, legacy_font_size_for, length_of,
-    move_node_preserving_ranges, split_the_parent_of_nodes,
+    move_node_preserving_ranges, split_the_parent_of_nodes, string,
 };
 use crate::editing::command_values::{
     Command, effective_command_value, standard_inline_indeterminate, standard_inline_value,
@@ -58,10 +58,6 @@ pub(crate) enum OverrideValue {
 pub(crate) struct RecordedOverride {
     pub(crate) command: Command,
     pub(crate) value: OverrideValue,
-}
-
-fn string(ascii: &str) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(ascii.as_bytes())
 }
 
 fn is_one_of(value: &ak::Utf16String, candidates: &[&str]) -> bool {
@@ -336,11 +332,7 @@ fn create_link_action(main_thread: &mut MainThread<'_>, document: NodeRef, value
             let anchor = anchors.get(index);
             if anchor.class_id().is_a(NodeClassId::HTMLAnchorElement)
                 && crate::dom::editability::is_editable(main_thread, anchor)
-                && crate::html::presentational_hints::attribute(
-                    anchor.read(main_thread).as_element().expect("an anchor is an element"),
-                    "href",
-                )
-                .is_some()
+                && crate::html::presentational_hints::attribute(as_element(main_thread, anchor), "href").is_some()
             {
                 history::set_attribute_value(main_thread, anchor, &href, value.clone());
             }
@@ -475,11 +467,7 @@ fn font_size_action(main_thread: &mut MainThread<'_>, document: NodeRef, value: 
 fn unlink_action(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     let is_hyperlink = |main_thread: &MainThread<'_>, node: NodeRef| {
         node.class_id().is_a(NodeClassId::HTMLAnchorElement)
-            && crate::html::presentational_hints::attribute(
-                node.read(main_thread).as_element().expect("an anchor is an element"),
-                "href",
-            )
-            .is_some()
+            && crate::html::presentational_hints::attribute(as_element(main_thread, node), "href").is_some()
     };
     crate::dom::rooted_nodes::with_rooted_nodes(main_thread, |main_thread, hyperlinks| {
         // 1. Let hyperlinks be a list of every a element that has an href attribute and is contained in the active
@@ -841,19 +829,6 @@ pub(crate) fn css_styling_flag(document: NodeRef) -> bool {
         .has_editing_flag(DOCUMENT_EDITING_CSS_STYLING_FLAG)
 }
 
-/// Runs `steps` with the main thread token and the node `node` is.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-unsafe fn with_node<R>(node: &NodeCell, steps: impl FnOnce(&mut MainThread<'_>, NodeRef) -> R) -> R {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    steps(&mut main_thread, node)
-}
-
 /// How to restore the overrides that a command preserved, as "restore states and values" does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreOverrides {
@@ -905,7 +880,8 @@ pub(crate) fn restore_recorded_overrides(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_reset_command_overrides(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(document, |_, document| history::reset_overrides(document)) }
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    history::reset_overrides(document);
 }
 
 /// INTEROP: Chromium canonicalizes caret positions for editing into the nearest equivalent text position. An
@@ -931,30 +907,16 @@ pub(crate) fn canonicalize_collapsed_selection_for_editing(main_thread: &mut Mai
     //     deleted content.
     let overrides = record_current_overrides(document);
     let offset = u32::try_from(offset).expect("an offset fits in an unsigned long");
-    collapse_selection(main_thread, document, (node, offset));
+    selection_core::collapse_selection(main_thread, document, (node, offset));
     restore_overrides_that_add_formatting(document, &overrides);
 }
 
-/// Calls collapse(`point`) on the selection of `document`, and answers false where it throws.
-fn collapse_selection(main_thread: &mut MainThread<'_>, document: NodeRef, point: BoundaryPoint) -> bool {
-    selection_core::collapse_selection(main_thread, document, point)
-}
-
 /// Collapses the selection of `document` after `node`, at its parent and one plus its index.
-fn collapse_selection_after(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) {
+pub(crate) fn collapse_selection_after(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) {
     if let Some(parent) = node.parent() {
         let index = index_of(main_thread, node);
-        collapse_selection(main_thread, document, (parent, index + 1));
+        selection_core::collapse_selection(main_thread, document, (parent, index + 1));
     }
-}
-
-fn create_html_element(main_thread: &mut MainThread<'_>, document: NodeRef, name: &str) -> NodeRef {
-    hooks::create_element_named(
-        main_thread,
-        document,
-        &ak::Utf16FlyString::from_utf8(name),
-        ElementCreation::HtmlNamespace,
-    )
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#the-inserthorizontalrule-command
@@ -984,7 +946,7 @@ pub(crate) fn insert_horizontal_rule_action(main_thread: &mut MainThread<'_>, do
     // 4. Call collapse(start node, start offset) on the context object's selection.
     // NB: Collapsing can run script, which can change the nodes so that a boundary point is no longer valid. Nothing
     //     is deleted then, so the command fails.
-    if !collapse_selection(main_thread, document, start) {
+    if !selection_core::collapse_selection(main_thread, document, start) {
         return false;
     }
 
@@ -1012,7 +974,7 @@ pub(crate) fn insert_horizontal_rule_action(main_thread: &mut MainThread<'_>, do
         && let Some(parent) = start.0.parent()
     {
         let index = index_of(main_thread, start.0);
-        collapse_selection(main_thread, document, (parent, index));
+        selection_core::collapse_selection(main_thread, document, (parent, index));
     }
 
     // 9. If the active range's start node is a Text node and its start offset is the length of its start node, call

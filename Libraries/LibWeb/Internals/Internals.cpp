@@ -89,6 +89,7 @@
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/ConsoleInputCompletion.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ScriptCompilation.h>
@@ -101,9 +102,9 @@
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Internals/InternalGamepad.h>
 #include <LibWeb/Internals/Internals.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
@@ -468,7 +469,7 @@ String Internals::decoded_image_frame_size(DOM::Element& element)
     auto* image = as_if<HTML::HTMLImageElement>(element);
     if (!image)
         return {};
-    auto frame = image->current_image_frame();
+    auto frame = HTML::shown_image_of(*image)->current_frame();
     if (!frame.has_value())
         return {};
     return MUST(String::formatted("{}x{}", frame->width(), frame->height()));
@@ -947,6 +948,63 @@ void Internals::send_key(HTML::HTMLElement& target, Utf16String const& key_name,
     for (u32 press = 0; press < repeat_count; ++press)
         page().handle_keydown(key_code, modifiers, 0, press > 0, false);
     page().handle_keyup(key_code, modifiers, 0, false);
+}
+
+static void for_each_select_picker_option(Vector<HTML::SelectItem> const& items, auto callback)
+{
+    for (auto const& item : items) {
+        item.visit(
+            [&](HTML::SelectItemOption const& option) { callback(option); },
+            [&](HTML::SelectItemOptionGroup const& group) {
+                for (auto const& option : group.items)
+                    callback(option);
+            },
+            [](HTML::SelectItemSeparator const&) { });
+    }
+}
+
+String Internals::select_picker_items()
+{
+    StringBuilder builder;
+    bool first = true;
+    for_each_select_picker_option(page().select_dropdown_items(), [&](HTML::SelectItemOption const& option) {
+        if (!exchange(first, false))
+            builder.append(" | "sv);
+        if (option.selected)
+            builder.append('*');
+        builder.append(option.label);
+    });
+    return builder.to_string_without_validation();
+}
+
+void Internals::choose_select_picker_item(Utf16String const& label)
+{
+    Optional<u32> chosen_item_id;
+    for_each_select_picker_option(page().select_dropdown_items(), [&](HTML::SelectItemOption const& option) {
+        if (!chosen_item_id.has_value() && !option.disabled && option.label == label)
+            chosen_item_id = option.id;
+    });
+    page().select_dropdown_closed(page().select_dropdown_request_id(), chosen_item_id);
+}
+
+WebIDL::UnsignedLong Internals::select_picker_item_id(Utf16String const& label)
+{
+    WebIDL::UnsignedLong item_id = 0;
+    for_each_select_picker_option(page().select_dropdown_items(), [&](HTML::SelectItemOption const& option) {
+        if (!item_id && option.label == label)
+            item_id = option.id;
+    });
+    return item_id;
+}
+
+WebIDL::UnsignedLongLong Internals::select_picker_request_id()
+{
+    return page().select_dropdown_request_id();
+}
+
+void Internals::complete_select_picker(WebIDL::UnsignedLongLong request_id, WebIDL::UnsignedLong item_id)
+{
+    page().select_dropdown_closed(request_id, item_id);
 }
 
 void Internals::send_key_at_position(HTML::HTMLElement& target, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers)
@@ -1445,6 +1503,26 @@ bool Internals::set_http_memory_cache_enabled(bool enabled)
     return was_enabled;
 }
 
+static CSS::CascadeOrigin cascade_origin_from_internals(Bindings::InternalsCSSOrigin origin)
+{
+    return origin == Bindings::InternalsCSSOrigin::User ? CSS::CascadeOrigin::User : CSS::CascadeOrigin::Author;
+}
+
+WebIDL::UnsignedLongLong Internals::insert_css(Utf16String const& css, Bindings::InternalsCSSOrigin origin)
+{
+    return window().associated_document().style_scope().add_injected_style_sheet(css, cascade_origin_from_internals(origin));
+}
+
+bool Internals::remove_css(Utf16String const& css, Bindings::InternalsCSSOrigin origin)
+{
+    return window().associated_document().style_scope().remove_injected_style_sheets(css, cascade_origin_from_internals(origin));
+}
+
+bool Internals::remove_css_by_handle(WebIDL::UnsignedLongLong handle)
+{
+    return window().associated_document().style_scope().remove_injected_style_sheet(handle);
+}
+
 bool Internals::compiled_script_cache_contains(Utf16String const& url)
 {
     auto parsed_url = DOMURL::parse(url);
@@ -1579,8 +1657,8 @@ void Internals::begin_layout_trace(Bindings::LayoutTraceOptions const& options)
     // A script reads the render state, which waits for a frame in flight.
     Layout::ForcedReadScope read { window().associated_document() };
     Layout::RustFFI::render_state_begin_layout_trace(window().associated_document().layout_node_arena().host(), [](Layout::RustFFI::DocumentHost const* host, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, void* sink, void (*append)(void*, u8 const*, size_t)) {
-            auto description = static_cast<Layout::Node const*>(Layout::RustFFI::render_state_node_shell_if_live(host, read, slot))->debug_description();
-            append(sink, description.bytes().data(), description.bytes().size()); }, options.tree_builds);
+            auto const& node = *static_cast<Layout::Node const*>(Layout::RustFFI::render_state_node_shell_if_live(host, read, slot));
+            DOM::RustFFI::rust_layout_row_describe(&node.document(), host, read, slot, sink, append); }, options.tree_builds);
 }
 
 void Internals::update_layout_for_testing()
@@ -2816,6 +2894,65 @@ String Internals::virtual_authenticator_command_for_testing(Utf16String const& c
 String Internals::notifications_state_for_testing()
 {
     return page().client().page_did_request_notifications_state_for_testing();
+}
+
+// A promise that the answer of the browser resolves.
+static GC::Ref<WebIDL::Promise> promise_for_extension_popup_answer(HTML::Window& window, Function<void(GC::Ref<GC::Function<void(String)>>)> ask)
+{
+    auto promise = WebIDL::create_promise_for(window);
+    auto& settings = window.relevant_settings_object();
+    ask(GC::create_function(window.heap(), GC::captures(settings, promise), [](auto& settings, auto& promise, String answer) {
+        HTML::TemporaryExecutionContext execution_context { settings };
+        WebIDL::resolve_promise(promise, Utf16String::from_utf8(answer));
+    }));
+    return promise;
+}
+
+GC::Ref<WebIDL::Promise> Internals::load_test_extension(Utf16String const& name)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("load"_string, name.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::unload_extension(Utf16String const& id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("unload"_string, id.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::extension_background_page_loaded(Utf16String const& id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("wait"_string, id.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::before_unload_prompt_requested(Utf16String const& origin)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("beforeunload-prompted"_string, origin.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::open_extension_popup(Utf16String const& extension_id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_open_extension_popup_for_testing(extension_id.to_utf8(), on_answer);
+    });
+}
+
+String Internals::extension_popup_state()
+{
+    return page().client().page_did_request_extension_popup_state_for_testing();
+}
+
+GC::Ref<WebIDL::Promise> Internals::extension_popup_state_change(Utf16String const& state)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_popup_state_change_for_testing(state.to_utf8(), on_answer);
+    });
 }
 
 void Internals::click_notification_for_testing(NotificationsAPI::Notification& notification)
@@ -4357,6 +4494,7 @@ void web_internals_set_devtools_objects(Internals&, GC::ForeignCell&);
 FlatPtr web_internals_json_text(void* context, WebDriver::JSONCloneSteps);
 FlatPtr web_internals_devtools_properties_text(void* context, DevToolsPropertiesSteps, bool with_prototype);
 GC::Cell* web_internals_world_realm_execution_context(Internals&, FlatPtr world_name);
+GC::Cell* web_internals_create_world_script(HTML::EnvironmentSettingsObject&, GC::Cell& world_realm, FlatPtr source);
 bool web_internals_has_pending_activity(Bindings::Wrappable&, DOM::Document*, Bindings::Wrappable& relevant_global);
 HTML::Window* web_internals_window_of(HTML::WindowProxy*, Bindings::Wrappable*);
 bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
@@ -4367,6 +4505,13 @@ size_t web_internals_active_timer_ids(Internals&, HTML::Window&, i32* ids, size_
 GC::Cell* web_internals_world_realm_execution_context(Internals& internals, FlatPtr world_name)
 {
     return internals.world_realm_execution_context(Utf16String::from_raw(world_name)).ptr();
+}
+
+// A classic script of the source, which the caller gives up, of the realm that the global object of the settings object
+// has in a wrapper world other than the main one, as the content script of an extension is.
+GC::Cell* web_internals_create_world_script(HTML::EnvironmentSettingsObject& settings, GC::Cell& world_realm, FlatPtr source)
+{
+    return HTML::ClassicScript::create({}, Utf16String::adopt_raw(source), settings, settings.api_base_url(), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm).ptr();
 }
 
 bool web_internals_has_pending_activity(Bindings::Wrappable& wrappable, DOM::Document* document, Bindings::Wrappable& relevant_global)

@@ -21,7 +21,6 @@
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGScriptElement.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 // NB: The engine functions that the Rust bindings of the members of Document that read or change the state of the
@@ -92,11 +91,10 @@ void* web_dom_document_object(Document*, DocumentObject);
 HTML::WindowProxy* web_dom_document_default_view(Document*);
 bool web_dom_document_create_element(RustFFI::HookException*, Document*, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result);
 bool web_dom_document_import_node(RustFFI::HookException*, Document*, Node*, bool self_only, HTML::CustomElementRegistry* registry, Node** result);
-bool web_dom_document_create_event(RustFFI::HookException*, Document*, FlatPtr interface, Event** result);
 bool web_dom_document_open(RustFFI::HookException*, Document*);
 bool web_dom_document_open_window(RustFFI::HookException*, Document*, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result);
 bool web_dom_document_close(RustFFI::HookException*, Document*);
-bool web_dom_document_write(RustFFI::HookException*, Document*, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count);
+bool web_dom_document_write(RustFFI::HookException*, Document*, bool is_writeln, FlatPtr string);
 void web_dom_document_run(Document*, DocumentSteps);
 void web_dom_document_exit_fullscreen(Document*, WebIDL::Promise*);
 void web_dom_document_exit_picture_in_picture(Document*, WebIDL::Promise*);
@@ -253,16 +251,6 @@ bool web_dom_document_import_node(RustFFI::HookException* exception, Document* d
     return true;
 }
 
-bool web_dom_document_create_event(RustFFI::HookException* exception, Document* document, FlatPtr interface, Event** result)
-{
-    *result = nullptr;
-    auto event = document->create_event(Utf16FlyString { Utf16String::from_raw(interface) });
-    if (!completed_normally(*exception, event))
-        return false;
-    *result = event.release_value().ptr();
-    return true;
-}
-
 bool web_dom_document_open(RustFFI::HookException* exception, Document* document)
 {
     auto result = document->open();
@@ -285,15 +273,11 @@ bool web_dom_document_close(RustFFI::HookException* exception, Document* documen
     return completed_normally(*exception, result);
 }
 
-bool web_dom_document_write(RustFFI::HookException* exception, Document* document, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count)
+// NB: string is the result of steps 1 to 4 of the document write steps, which the Rust bindings run.
+bool web_dom_document_write(RustFFI::HookException* exception, Document* document, bool is_writeln, FlatPtr raw_string)
 {
-    // NB: The TrustedHTML objects are arguments of the running function, which keeps them alive.
-    ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html_span { trusted_html, count };
-    Vector<Utf16String> text;
-    text.ensure_capacity(count);
-    for (size_t i = 0; i < count; ++i)
-        text.unchecked_append(trusted_html[i] ? Utf16String {} : Utf16String::from_raw(strings[i]));
-    auto result = is_writeln ? Bindings::writeln(*document, trusted_html_span, text) : Bindings::write(*document, trusted_html_span, text);
+    auto string = Utf16String::from_raw(raw_string);
+    auto result = is_writeln ? document->writeln(string.utf16_view()) : document->write(string.utf16_view());
     return completed_normally(*exception, result);
 }
 

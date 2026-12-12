@@ -21,6 +21,7 @@ use crate::css::style_compute::{absolute_size_font_mapping, font_family_is_monos
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::editability;
+use crate::dom::element::as_element;
 use crate::dom::hooks::{self, CreatedElementName, DIRECTIONALITY_LTR, ResolvedDisplay};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -60,7 +61,7 @@ pub(crate) fn is_html_element(node: NodeRef) -> bool {
 }
 
 pub(crate) fn child_at_index(node: NodeRef, index: usize) -> Option<NodeRef> {
-    core::iter::successors(node.first_child(), |child| child.next_sibling()).nth(index)
+    node.children().nth(index)
 }
 
 /// The node after `node` in tree order, within the inclusive descendants of `stay_within` where one is given.
@@ -91,24 +92,72 @@ pub(crate) fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
     Some(current)
 }
 
-/// Whether `node` is a descendant of `ancestor`.
-fn is_descendant_of(node: NodeRef, ancestor: NodeRef) -> bool {
-    core::iter::successors(node.parent(), |parent| parent.parent()).any(|parent| parent == ancestor)
-}
-
-/// Whether `ancestor` is an inclusive ancestor of `node`.
-fn is_inclusive_ancestor_of(ancestor: NodeRef, node: NodeRef) -> bool {
-    node == ancestor || is_descendant_of(node, ancestor)
-}
-
 /// The local name of `node`, if it is an element.
 pub(crate) fn local_name(node: &NodeRef) -> Option<Utf16StringUnits<'_>> {
     node.element_core()
         .map(|element| element.qualified_name().parts().local_name().units())
 }
 
-fn is_one_of(name: Utf16StringUnits<'_>, names: &[&str]) -> bool {
+pub(crate) fn is_one_of(name: Utf16StringUnits<'_>, names: &[&str]) -> bool {
     names.iter().any(|candidate| units_equal_ascii(name, candidate))
+}
+
+/// Whether `node` is an element whose local name is one of `names`, in any namespace.
+pub(crate) fn has_local_name(node: NodeRef, names: &[&str]) -> bool {
+    local_name(&node).is_some_and(|name| is_one_of(name, names))
+}
+
+pub(crate) fn is_void_element(node: NodeRef) -> bool {
+    has_local_name(
+        node,
+        &[
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track",
+            "wbr",
+        ],
+    )
+}
+
+pub(crate) fn is_li_dt_or_dd(node: NodeRef) -> bool {
+    has_local_name(node, &["li", "dt", "dd"])
+}
+
+pub(crate) fn has_class(node: NodeRef, class_name: &str) -> bool {
+    node.element_core().is_some_and(|element| {
+        element
+            .classes()
+            .iter()
+            .any(|class| units_equal_ascii(class.units(), class_name))
+    })
+}
+
+pub(crate) fn is_character_data(node: NodeRef) -> bool {
+    node.class_id().is_a(NodeClassId::CharacterData)
+}
+
+/// Whether some ancestor of `node` is an a element.
+pub(crate) fn has_anchor_ancestor(node: NodeRef) -> bool {
+    core::iter::successors(node.parent(), |ancestor| ancestor.parent()).any(is_anchor)
+}
+
+pub(crate) fn create_html_element(main_thread: &mut MainThread<'_>, document: NodeRef, local_name: &str) -> NodeRef {
+    hooks::create_element_named(
+        main_thread,
+        document,
+        &ak::Utf16FlyString::from_utf8(local_name),
+        hooks::ElementCreation::HtmlNamespace,
+    )
+}
+
+pub(crate) fn string(ascii: &str) -> ak::Utf16String {
+    ak::Utf16String::from_ascii(ascii.as_bytes())
+}
+
+pub(crate) fn ascii(string: &str) -> Utf16StringUnits<'_> {
+    Utf16StringUnits::Ascii(string.as_bytes())
+}
+
+pub(crate) fn offset_u32(offset: usize) -> u32 {
+    u32::try_from(offset).expect("an offset fits in an unsigned long")
 }
 
 /// Whether `node` is an HTML element whose local name is one of `names`.
@@ -358,7 +407,7 @@ pub(crate) fn is_collapsed_whitespace_node(main_thread: &mut MainThread<'_>, nod
     let mut reference = node;
 
     // 8. While reference is a descendant of ancestor:
-    while is_descendant_of(reference, ancestor) {
+    while ancestor.is_ancestor_of(reference) {
         // 1. Let reference be the node before it in tree order.
         reference = previous_in_pre_order(reference).expect("a descendant has a node before it");
 
@@ -378,7 +427,7 @@ pub(crate) fn is_collapsed_whitespace_node(main_thread: &mut MainThread<'_>, nod
     let mut reference = node;
 
     // 10. While reference is a descendant of ancestor:
-    while is_descendant_of(reference, ancestor) {
+    while ancestor.is_ancestor_of(reference) {
         // 1. Let reference be the node after it in tree order, or null if there is no such node.
         // NOTE: Both steps below and the loop condition require a reference, so break if it's null.
         let Some(next) = next_in_pre_order(reference, None) else {
@@ -525,7 +574,7 @@ pub(crate) fn is_collapsed_line_break(main_thread: &mut MainThread<'_>, node: No
     //         The line box ends at the end of an inline editing host.
     let mut block = block_node_of_node(main_thread, node);
     if let Some(editing_host) = editability::editing_host(main_thread, node)
-        && block.is_none_or(|block| is_inclusive_ancestor_of(block, editing_host))
+        && block.is_none_or(|block| block.is_inclusive_ancestor_of(editing_host))
     {
         block = Some(editing_host);
     }
@@ -803,10 +852,7 @@ pub(crate) fn is_modifiable_element(main_thread: &MainThread<'_>, node: NodeRef)
     if !is_html_element(node) {
         return false;
     }
-    let element = node
-        .read(main_thread)
-        .as_element()
-        .expect("an HTML element is an element");
+    let element = as_element(main_thread, node);
 
     // A modifiable element is a b, em, i, s, span, strike, strong, sub, sup, or u element with no attributes except
     // possibly style;
@@ -1515,7 +1561,7 @@ fn length_of_usize(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
     node.read(main_thread).length()
 }
 
-fn is_anchor(node: NodeRef) -> bool {
+pub(crate) fn is_anchor(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLAnchorElement)
 }
 
@@ -1542,7 +1588,6 @@ pub(crate) fn text_preserves_spaces(main_thread: &mut MainThread<'_>, text: Node
 }
 
 /// How the whitespace around a boundary point is canonicalized.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalizeWhitespaceMode {
     /// As the specification has it, where fix collapsed space is true.
@@ -1966,7 +2011,7 @@ fn follows_collapsible_space(main_thread: &mut MainThread<'_>, text: NodeRef) ->
         && Some(current) != block
     {
         node = previous_in_pre_order(current);
-        if is_inclusive_ancestor_of(current, text) {
+        if current.is_inclusive_ancestor_of(text) {
             continue;
         }
         if is_text(current) {
@@ -2069,7 +2114,6 @@ pub(crate) fn rebalance_whitespace_in_text_node(main_thread: &mut MainThread<'_>
 }
 
 /// The alignment of a block, as the justify commands have it.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JustifyAlignment {
     Center,
@@ -2234,13 +2278,13 @@ pub(crate) fn is_effectively_contained_in_range(
     // OPTIMIZATION: The two conditions below are tested before the children, so that a node whose edge cuts a Text node
     //               is rejected without descending into its subtree.
     // and either range's start node is not a descendant of node or is not a Text node or range's start offset is zero;
-    if is_descendant_of(start_node, node) && is_text(start_node) && start_offset != 0 {
+    if node.is_ancestor_of(start_node) && is_text(start_node) && start_offset != 0 {
         return false;
     }
 
     // and either range's end node is not a descendant of node or is not a Text node or range's end offset is its end
     // node's length.
-    if is_descendant_of(end_node, node) && is_text(end_node) && end_offset != length_of(main_thread, end_node) {
+    if node.is_ancestor_of(end_node) && is_text(end_node) && end_offset != length_of(main_thread, end_node) {
         return false;
     }
 
@@ -2249,7 +2293,6 @@ pub(crate) fn is_effectively_contained_in_range(
 }
 
 /// The kind of node effectively contained in a range that C++ asks for.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectivelyContainedFilter {
     Any,
@@ -2875,7 +2918,7 @@ pub(crate) fn normalize_sublists_in_node(
         let mut new_item: Option<NodeRef> = None;
 
         // 3. While item has an ol or ul child:
-        while core::iter::successors(item.first_child(), |child| child.next_sibling()).any(is_list) {
+        while item.children().any(is_list) {
             // 1. Let child be the last child of item.
             let child = item.last_child().expect("item has an ol or ul child");
 
@@ -2915,19 +2958,6 @@ pub(crate) fn normalize_sublists_in_node(
 
 // The exports below answer for the editing algorithms that are still in C++.
 
-/// Runs `steps` with the main thread token and `node`.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread from an FFI entry point.
-unsafe fn with_node<R>(node: &NodeCell, steps: impl FnOnce(&mut MainThread<'_>, NodeRef) -> R) -> R {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    steps(&mut main_thread, node)
-}
-
 /// A boundary point as C++ receives it. It holds a GC::Ptr, so it crosses to C++ only by pointer.
 #[repr(C)]
 pub struct EditingBoundaryPoint {
@@ -2957,12 +2987,9 @@ fn create_range(main_thread: &mut MainThread<'_>, start: BoundaryPoint, end: Bou
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_paragraph_range_containing(text: &NodeCell, offset: u32) -> NonNull<RangeCell> {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(text, |main_thread, text| {
-            let (start, end) = paragraph_bounds_containing(main_thread, text, offset);
-            create_range(main_thread, start, end)
-        })
-    }
+    let (mut main_thread, text) = unsafe { main_thread_and_node(text) };
+    let (start, end) = paragraph_bounds_containing(&mut main_thread, text, offset);
+    create_range(&mut main_thread, start, end)
 }
 
 /// The index of the size attribute of a font element whose font size is the pixel size of `quantity`, for the medium

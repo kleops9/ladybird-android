@@ -30,7 +30,6 @@
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/ElementInternals.h>
-#include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
@@ -58,8 +57,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/TextNode.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -194,9 +192,7 @@ bool HTMLElement::is_focusable() const
         // not inert.
         // NB: Area elements are never rendered themselves, so the rendering and inertness requirements apply to an
         //     associated image element instead.
-        return HTMLImageElement::first_associated_with_area(*this, [](HTMLImageElement& image_element) {
-            return image_element.meets_focusable_area_rendering_requirements() && !image_element.is_inert();
-        }) != nullptr;
+        return DOM::RustFFI::rust_html_area_has_rendered_associated_image(this);
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
@@ -243,7 +239,7 @@ static bool is_followed_by_table_cell_box(Layout::Node const& cell)
         auto const* box = as_if<Layout::NodeWithStyle>(*sibling);
         // AD-HOC: The cells that complete a row shorter than its table hold no content, so they do not count, matching
         //         other engines.
-        if (box && box->display().is_table_cell() && !box->is_missing_table_cell())
+        if (box && box->display().is_table_cell() && !(Layout::RustFFI::layout_row_flags(box->document_host(), Layout::Node::slot_id(box)) & static_cast<u32>(Layout::RustFFI::NodeFlag::IsMissingTableCell)))
             return true;
     }
     return false;
@@ -290,11 +286,11 @@ void HTMLElement::rust_rendered_text_box(void const* read, DOM::Node* node, DOM:
     };
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_VISIBLE, style_node.visibility() == CSS::Visibility::Visible);
     set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN, style_node.content_visibility() == CSS::ContentVisibility::Hidden);
-    set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_ATOMIC_INLINE, layout_node->is_atomic_inline());
-    if (auto const* layout_text_node = as_if<Layout::TextNode>(layout_node)) {
+    set_flag(DOM::RustFFI::RENDERED_TEXT_BOX_ATOMIC_INLINE, Layout::RustFFI::layout_row_is_atomic_inline(layout_node->document_host(), Layout::Node::slot_id(layout_node)));
+    if (layout_node->is_text_node()) {
         rendered_box->flags |= DOM::RustFFI::RENDERED_TEXT_BOX_TEXT;
         if (style_node.visibility() == CSS::Visibility::Visible && style_node.content_visibility() != CSS::ContentVisibility::Hidden) {
-            rendered_box->text = layout_text_node->rendered_text_for_dom().into_raw();
+            rendered_box->text = Layout::RustFFI::layout_script_rendered_text(layout_node->document_host(), Layout::Node::slot_id(layout_node));
             rendered_box->white_space_collapse = to_underlying(CSS::white_space_collapse_from_inherited_bits(style_node.inherited_set_values().bits));
         }
         return;
@@ -412,9 +408,9 @@ bool HTMLElement::rust_offset_parent_step(void const* read, DOM::Node* node, DOM
         return style->position() == CSS::Positioning::Static;
     }
     case DOM::RustFFI::OffsetParentStep::EstablishesAFixedPositioningContainingBlock:
-        return layout_node && layout_node->establishes_a_fixed_positioning_containing_block();
+        return layout_node && Layout::RustFFI::layout_row_establishes_a_fixed_positioning_containing_block(layout_node->document_host(), Layout::Node::slot_id(layout_node));
     case DOM::RustFFI::OffsetParentStep::IsPositionedOrEstablishesAnAbsolutePositioningContainingBlock:
-        return layout_node && (layout_node->is_positioned() || layout_node->establishes_an_absolute_positioning_containing_block());
+        return layout_node && (layout_node->is_positioned() || Layout::RustFFI::layout_row_establishes_an_absolute_positioning_containing_block(layout_node->document_host(), Layout::Node::slot_id(layout_node)));
     }
     VERIFY_NOT_REACHED();
 }
@@ -457,15 +453,8 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
     }
 
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then return.
-    if (!namespace_.has_value() && name.view().starts_with(u"on"sv)) {
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)               \
-    if (name == HTML::AttributeNames::attribute_name) {       \
-        element_event_handler_attribute_changed(name, value); \
-    }
-        ENUMERATE_GLOBAL_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-    }
+    if (!namespace_.has_value() && name.view().starts_with(u"on"sv))
+        element_event_handler_attribute_changed(name, value);
 
     [&]() {
         // https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute:concept-element-attributes-change-ext
@@ -1198,17 +1187,6 @@ void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
         slider_track.set_inline_style(nullptr);
     else
         set_own_inline_style(slider_track, slider_track_style_without_native_appearance());
-}
-
-GC::Ptr<DOM::EventTarget> HTMLElement::global_event_handlers_to_event_target(Utf16FlyString const& event_name)
-{
-    // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset element,
-    //     the one that document.body returns, are those of the window of its node document.
-    // AD-HOC: This is the window of the node document even where that document is not active, which determining the
-    //         target of an event handler has no target for.
-    if ((is<HTMLBodyElement>(*this) || is<HTMLFrameSetElement>(*this)) && DOM::is_window_reflecting_body_element_event_handler(event_name))
-        return document().window();
-    return *this;
 }
 
 void assign_slottables_if_needed(HTMLSlotElement const& slot)

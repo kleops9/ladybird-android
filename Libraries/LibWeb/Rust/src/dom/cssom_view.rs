@@ -29,6 +29,7 @@ use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportMapping
 use crate::painting::{client_rects, paintable_geometry, style_queries};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
 use crate::stage::MainThread;
+use core::ptr::NonNull;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -93,8 +94,8 @@ fn committed_box(facts: &GeometryReadFacts) -> Option<NodeSlotId> {
 }
 
 /// https://dom.spec.whatwg.org/#document-element
-fn document_element(document: NodeRef) -> Option<NodeRef> {
-    core::iter::successors(document.first_child(), |child| child.next_sibling()).find(|child| child.is_element())
+pub(crate) fn document_element(document: NodeRef) -> Option<NodeRef> {
+    document.children().find(|child| child.is_element())
 }
 
 /// The host of the render state of the document of `element`, if a style engine tracks it.
@@ -148,6 +149,7 @@ fn root_and_body(element: NodeRef) -> (bool, bool) {
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
 fn scroll_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: LayoutMetric) -> f64 {
+    let element = element_for_scrolling(main_thread, element);
     let is_top = metric == LayoutMetric::ScrollTop;
 
     // 1. Let document be the element’s node document.
@@ -353,7 +355,7 @@ fn client_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
 
 /// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth
 /// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight
-fn offset_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: LayoutMetric) -> i32 {
+pub(crate) fn offset_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: LayoutMetric) -> i32 {
     let is_width = metric == LayoutMetric::OffsetWidth;
 
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
@@ -398,6 +400,11 @@ fn offset_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
 fn offset_parent(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<NodeRef> {
     // NOTE: We have to ensure that the layout is up-to-date before querying the layout tree.
     hooks::prepare_geometry_read(main_thread, element, GeometryRead::OffsetParent);
+    offset_parent_in_up_to_date_layout(main_thread, element)
+}
+
+/// The offsetParent of `element`, found without updating layout.
+fn offset_parent_in_up_to_date_layout(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<NodeRef> {
     let host = host_of(main_thread, element)?;
     let read = core::ptr::from_ref(host.begun_read_of_script_call(forced_read())).cast();
     crate::html::offset_parent::offset_parent(main_thread, read, element)
@@ -438,7 +445,8 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
     // 2. If the offsetParent of the element is null return the y-coordinate of the top border edge of the first CSS
     //    layout box associated with the element, relative to the initial containing block origin, ignoring any
     //    transforms that apply to the element and its ancestors, and terminate this algorithm.
-    let offset_parent = offset_parent(main_thread, element);
+    // NB: Another layout update here could remove the box found above.
+    let offset_parent = offset_parent_in_up_to_date_layout(main_thread, element);
     let Some(host) = host_of(main_thread, element) else {
         return 0;
     };
@@ -557,6 +565,27 @@ fn scroll_window(
     hooks::scroll_step(main_thread, element, ScrollStep::ScrollWindow, &arguments, promise);
 }
 
+unsafe extern "C" {
+    fn web_html_input_element_scrolling_box_element(element: NonNull<NodeCell>) -> Option<NonNull<NodeCell>>;
+}
+
+/// The element whose box scrolls for the scrolling members of `element`.
+/// INTEROP: The text of a text field scrolls in a box inside the field, which other engines scroll for the field's
+///          scrollTop, scrollLeft, scroll(), scrollTo() and scrollBy().
+fn element_for_scrolling(main_thread: &mut MainThread<'_>, element: NodeRef) -> NodeRef {
+    if element.class_id() != NodeClassId::HTMLInputElement {
+        return element;
+    }
+    // NB: A field makes the box its text is in as layout is brought up to date for it.
+    hooks::prepare_geometry_read(main_thread, element, GeometryRead::ScrollLeft);
+    // SAFETY: The element is a live input element, and the call is made on the main thread.
+    let inner = unsafe { web_html_input_element_scrolling_box_element(NonNull::from(element.cell())) };
+    // SAFETY: The input element keeps its inner text element alive.
+    inner.map_or(element, |inner| unsafe {
+        NodeRef::from_cell(inner.as_ref(), main_thread)
+    })
+}
+
 /// The host and row of the scrolling box of `element`, its effective zoom and whether it has a committed box, or none if
 /// the element does not have an associated box, or the box is not a scroll container.
 fn scroll_container_of<'a>(
@@ -587,6 +616,7 @@ fn scrolling_box_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<(C
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
 fn set_scroll_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: LayoutMetric, value: f64) {
+    let element = element_for_scrolling(main_thread, element);
     let is_top = metric == LayoutMetric::ScrollTop;
 
     // 1. Let y be the given value.
@@ -707,6 +737,7 @@ fn scroll(
     promise: *mut core::ffi::c_void,
     relative_displacement: Option<CssPixelPoint>,
 ) {
+    let element = element_for_scrolling(main_thread, element);
     // 1. If invoked with one argument, follow these substeps:
     //     1. Let options be the argument.
     //     2. Normalize non-finite values for left and top dictionary members of options, if present.
@@ -822,6 +853,7 @@ fn scroll_by(
     options: ScrollToOptions,
     promise: *mut core::ffi::c_void,
 ) {
+    let element = element_for_scrolling(main_thread, element);
     // 1. If invoked with one argument, follow these substeps:
     //    1. Let options be the argument.
     //    2. Normalize non-finite values for left and top dictionary members of options, if present.
@@ -867,9 +899,7 @@ pub unsafe fn element_scroll(
     promise: *mut core::ffi::c_void,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     match method {
         ElementScroll::Scroll => scroll(&mut main_thread, element, options, promise, None),
         ElementScroll::ScrollBy => scroll_by(&mut main_thread, element, options, promise),
@@ -886,9 +916,7 @@ pub unsafe fn element_scroll(
 pub unsafe fn element_set_scroll_position(element: &NodeCell, metric: LayoutMetric, value: f64) {
     assert!(matches!(metric, LayoutMetric::ScrollTop | LayoutMetric::ScrollLeft));
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     set_scroll_position(&mut main_thread, element, metric, value);
 }
 
@@ -910,9 +938,7 @@ pub unsafe extern "C" fn rust_dom_element_set_scroll_position(element: &NodeCell
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_layout_metric(element: &NodeCell, metric: LayoutMetric) -> f64 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     match metric {
         LayoutMetric::ScrollTop | LayoutMetric::ScrollLeft => scroll_position(&mut main_thread, element, metric),
         LayoutMetric::ScrollWidth | LayoutMetric::ScrollHeight => {
@@ -938,9 +964,7 @@ pub unsafe fn element_layout_metric(element: &NodeCell, metric: LayoutMetric) ->
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn html_element_offset_parent(element: &NodeCell) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element_ref = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element_ref) = unsafe { main_thread_and_node(element) };
     offset_parent(&mut main_thread, element_ref)
         // SAFETY: The offset parent is a flat tree ancestor of the element, which keeps it alive.
         .map(|offset_parent| unsafe { &*core::ptr::from_ref(offset_parent.cell()) })
@@ -1042,9 +1066,7 @@ fn bounding_client_rect_of(main_thread: &mut MainThread<'_>, element: NodeRef) -
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_client_rects(element: &NodeCell) -> Vec<CssPixelRect> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     client_rects_of(&mut main_thread, element)
 }
 
@@ -1056,9 +1078,7 @@ pub unsafe fn element_client_rects(element: &NodeCell) -> Vec<CssPixelRect> {
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_bounding_client_rect(element: &NodeCell) -> CssPixelRect {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     bounding_client_rect_of(&mut main_thread, element)
 }
 
@@ -1165,18 +1185,18 @@ impl ClientRect {
 }
 
 /// The node after `node` and its descendants in tree order.
-fn next_after_subtree(node: NodeRef) -> Option<NodeRef> {
+pub(crate) fn next_after_subtree(node: NodeRef) -> Option<NodeRef> {
     core::iter::successors(Some(node), |node| node.parent()).find_map(|node| node.next_sibling())
 }
 
 /// The node after `node` in tree order.
-fn next_in_pre_order(node: NodeRef) -> Option<NodeRef> {
+pub(crate) fn next_in_pre_order(node: NodeRef) -> Option<NodeRef> {
     node.first_child().or_else(|| next_after_subtree(node))
 }
 
 /// The child of `node` at `index`, if it has one.
 fn child_at_index(node: NodeRef, index: u32) -> Option<NodeRef> {
-    core::iter::successors(node.first_child(), |child| child.next_sibling()).nth(index as usize)
+    node.children().nth(index as usize)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-range-getclientrects

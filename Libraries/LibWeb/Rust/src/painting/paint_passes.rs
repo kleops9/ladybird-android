@@ -379,13 +379,26 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
 
     settle_scrollable_overflow_and_root_background(main_thread, host, read, &callbacks);
 
+    // Whether force dark applies can change with no box's visual context changing: when the page background turns
+    // dark, e.g.
+    let viewport = callbacks.viewport(main_thread);
+    let force_dark_changed = run(read, host, PassEffect::KeepsPaintPreparation, |arena| {
+        arena
+            .paint_state()
+            .visual_context
+            .last_tree_inputs
+            .is_some_and(|last| last.force_dark != viewport.visual_context_tree_inputs.force_dark)
+    });
+    if force_dark_changed {
+        notes.visual_contexts_need_update.set(true);
+    }
+
     if notes.visual_contexts_need_update.replace(false) {
         update_visual_contexts(main_thread, host, read, &callbacks);
     }
 
     // Scroll nodes are (re)created by the visual context tree build above, so scroll offsets and the snapshot must be
     // derived only after structure work is done.
-    let viewport = callbacks.viewport(main_thread);
     let refreshed = run(read, host, PassEffect::RewritesRows, |arena| {
         committed_viewport(arena)?;
         Some(refresh_scroll_state(
@@ -708,7 +721,9 @@ pub(crate) fn update_accumulated_visual_contexts(
         arena.note_everything_paints_anew();
     }
     if state.last_tree_inputs.is_some_and(|last| {
-        last.device_pixels_per_css_pixel != inputs.device_pixels_per_css_pixel || viewport_overflow_changed
+        last.device_pixels_per_css_pixel != inputs.device_pixels_per_css_pixel
+            || last.force_dark != inputs.force_dark
+            || viewport_overflow_changed
     }) {
         scope = scope.max(VisualContextUpdateScope::EveryBox);
     }
@@ -720,8 +735,7 @@ pub(crate) fn update_accumulated_visual_contexts(
     while scope != VisualContextUpdateScope::FreshTree {
         let result = update_visual_context_tree(&mut arena.paintable_rows_mut(), viewport, inputs, scope, &mut state);
         match result {
-            IncrementalUpdateResult::Applied(mut outcome) => {
-                super::ffi::apply_walk_assignments(arena, &mut outcome);
+            IncrementalUpdateResult::Applied(delta) => {
                 arena.resort_stacking_context_entries_flagged_for_resort();
                 crate::painting::fragment_ownership::assign_fragment_ownership_for_pending_line_roots(arena);
                 let performed_full_build = scope == VisualContextUpdateScope::EveryBox;
@@ -735,14 +749,14 @@ pub(crate) fn update_accumulated_visual_contexts(
                 state.dirty_boxes.clear();
                 state.last_tree_inputs = Some(inputs);
                 if let (Some(trace), Some(header)) = (state.trace.as_mut(), trace_header) {
-                    trace.finish_update(header, asked_scope, scope, &outcome.delta, |slot| {
+                    trace.finish_update(header, asked_scope, scope, &delta, |slot| {
                         (arena.node_style_node(slot), slot == viewport)
                     });
                 }
                 let outcome = VisualContextUpdateOutcome {
                     performed_full_build,
-                    structural_epoch_changed: outcome.delta.structural_epoch_changed,
-                    requires_display_list_recording: outcome.delta.requires_display_list_recording,
+                    structural_epoch_changed: delta.structural_epoch_changed,
+                    requires_display_list_recording: delta.requires_display_list_recording,
                     values_may_have_changed,
                 };
                 arena.paint_state_mut().visual_context = state;
@@ -790,20 +804,19 @@ fn fresh_visual_context_tree_build(
     }
     state.tree = Some(std::sync::Arc::new(fresh_tree.tree));
     state.dirty_boxes.clear();
-    let mut outcome = match update_visual_context_tree(
+    match update_visual_context_tree(
         &mut arena.paintable_rows_mut(),
         viewport,
         inputs,
         VisualContextUpdateScope::FreshTree,
         state,
     ) {
-        IncrementalUpdateResult::Applied(outcome) => *outcome,
+        IncrementalUpdateResult::Applied(_) => {}
         IncrementalUpdateResult::NeedsFullBuild(_) => {
             unreachable!("a fresh tree walk has a tree and a viewport record")
         }
     };
     arena.note_everything_paints_anew();
-    super::ffi::apply_walk_assignments(arena, &mut outcome);
     arena.rebuild_all_stacking_context_entries_from_records(viewport);
     arena.take_line_roots_needing_fragment_ownership();
     crate::painting::fragment_ownership::assign_fragment_ownership(&mut arena.paintable_rows_mut(), viewport);

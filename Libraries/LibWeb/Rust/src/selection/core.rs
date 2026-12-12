@@ -181,9 +181,7 @@ impl SelectionCore {
     /// The core of a new, empty selection of `document`.
     pub fn new(document: &NodeCell) -> Self {
         // SAFETY: The caller passes a live document, on the main thread.
-        let main_thread = unsafe { main_thread() };
-        // SAFETY: Guaranteed by the caller.
-        let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+        let (_, document) = unsafe { main_thread_and_node(document) };
         Self {
             range: WrappableMember::null(),
             document: NodeMember::new(document.pointer()),
@@ -536,7 +534,7 @@ impl SelectionCore {
         }
 
         // 3. Let newRange be a new range and childCount be the number of children of node.
-        let child_count = core::iter::successors(node.first_child(), |child| child.next_sibling()).count();
+        let child_count = node.children().count();
 
         // 4. Set newRange's start to (node, 0).
         // 5. Set newRange's end to (node, childCount).

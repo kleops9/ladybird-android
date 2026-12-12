@@ -336,7 +336,7 @@ void RemoteViewAndroid::prompt_closed(Optional<Utf16String> response)
 
 void RemoteViewAndroid::select_dropdown_closed(Optional<u32> item_id)
 {
-    HubConnection::the().async_view_select_dropdown_closed(m_view_id, item_id);
+    HubConnection::the().async_view_select_dropdown_closed(m_view_id, m_select_dropdown_request_id, item_id);
 }
 
 void RemoteViewAndroid::file_picker_closed(Vector<Web::HTML::SelectedFile> files)
@@ -960,8 +960,10 @@ void RemoteViewAndroid::did_request_prompt(Utf16String const& message, Utf16Stri
     env.get()->DeleteLocalRef(jdefault);
 }
 
-void RemoteViewAndroid::did_request_select_dropdown(Vector<Web::HTML::SelectItem> const& items)
+void RemoteViewAndroid::did_request_select_dropdown(u64 request_id, Vector<Web::HTML::SelectItem> const& items)
 {
+    // The Hub tells a closed dropdown by its request, and the activity shows one dropdown at a time.
+    m_select_dropdown_request_id = request_id;
     // Option groups are flattened into one list, where group labels become disabled entries.
     Vector<String> labels;
     Vector<jint> ids;

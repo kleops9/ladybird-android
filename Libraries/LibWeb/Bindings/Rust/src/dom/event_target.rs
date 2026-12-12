@@ -11,14 +11,15 @@ use core::ffi::c_void;
 use ak::{Utf16FlyString, Utf16String};
 use libweb_rust::dom::bindings::{self as dom_bindings, DispatchEventError, EventTargetCell};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::{CallbackInterfaceObject, create_callback_type};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_event::DomEvent;
+use crate::bindings::dom_event::is_mouse_event;
 use crate::bindings::dom_event_target::DomEventTarget;
 use crate::bindings::dom_node::dom_exception;
-use crate::bindings::event_target::web_bindings_dispatch_event;
 use crate::bindings::interface::{ConstructedCppCell, Ref, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::abort_signal::AbortSignal;
 use crate::html::environments::incumbent_settings_object;
 
@@ -114,7 +115,7 @@ fn flatten_more(options: AddEventListenerOptionsOrBoolean) -> FlattenedOptions {
 #[inline(always)]
 pub(crate) fn add_event_listener(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     type_: Utf16String,
     callback: Option<CallbackInterfaceObject>,
     options: AddEventListenerOptionsOrBoolean,
@@ -184,7 +185,7 @@ pub(crate) fn add_event_listener(
 #[inline(always)]
 pub(crate) fn remove_event_listener(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    _: &BrandedCallContext<'_>,
     type_: Utf16String,
     callback: Option<CallbackInterfaceObject>,
     options: EventListenerOptionsOrBoolean,
@@ -202,8 +203,13 @@ pub(crate) fn remove_event_listener(
 }
 
 /// https://dom.spec.whatwg.org/#dom-eventtarget-dispatchevent
-pub(crate) fn dispatch_event(this: &DomEventTarget, _: &mut CallContext, event: CppInterface) -> WebIdlResult<bool> {
-    let event = DomEvent::of_wrapper(&event).expect("a wrapper of an Event wraps one");
+pub(crate) fn dispatch_event(
+    this: &DomEventTarget,
+    _: &BrandedCallContext<'_>,
+    event: CppInterface,
+) -> WebIdlResult<bool> {
+    let event_wrapper = event;
+    let event = DomEvent::of_wrapper(&event_wrapper).expect("a wrapper of an Event wraps one");
 
     // 1. If event's dispatch flag is set, or if its initialized flag is not set, then throw an "InvalidStateError"
     //    DOMException.
@@ -226,12 +232,15 @@ pub(crate) fn dispatch_event(this: &DomEventTarget, _: &mut CallContext, event: 
     }
 
     // 3. Return the result of dispatching event to this.
-    // SAFETY: The event target and the event are live, and the bindings run on the main thread.
-    Ok(unsafe { web_bindings_dispatch_event(core::ptr::from_ref(this.cell()).cast_mut().cast(), event.as_ptr()) })
+    // NB: The event is not trusted, so EventTarget::dispatch_event() has no activation notification steps to run
+    //     before it dispatches it, and libweb_rust dispatches it without C++.
+    // SAFETY: The event target and the event are live, which this call's arguments keep them, and the bindings run on
+    //         the main thread.
+    Ok(unsafe { dom_bindings::dispatch_untrusted_event(event.cell(), this.cell(), || is_mouse_event(&event_wrapper)) })
 }
 
 /// https://dom.spec.whatwg.org/#dom-eventtarget-eventtarget
-pub(crate) fn construct(_: &mut CallContext) -> WebIdlResult<ConstructedCppCell> {
+pub(crate) fn construct(_: &BrandedCallContext<'_>) -> WebIdlResult<ConstructedCppCell> {
     // The new EventTarget() constructor steps are to do nothing.
     // SAFETY: LibWeb creates a new EventTarget.
     let target = unsafe { web_dom_event_target_create_for_constructor() };

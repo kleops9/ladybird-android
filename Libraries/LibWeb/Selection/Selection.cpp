@@ -14,7 +14,7 @@
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Selection/Selection.h>
 
@@ -51,11 +51,8 @@ u32 web_selection_anchor_offset(Selection const*);
 void* web_selection_focus_node(Selection const*);
 u32 web_selection_focus_offset(Selection const*);
 bool web_selection_is_collapsed(Selection const*);
-void web_selection_add_range(Selection*, void* range);
 void web_selection_remove_all_ranges(Selection*);
 SelectionOutcome web_selection_collapse(Selection*, void* node, u32 offset);
-SelectionOutcome web_selection_collapse_to(Selection*, bool to_start);
-SelectionOutcome web_selection_extend(Selection*, void* node, u32 offset);
 SelectionOutcome web_selection_set_base_and_extent(Selection*, void* anchor_node, u32 anchor_offset, void* focus_node, u32 focus_offset);
 SelectionOutcome web_selection_select_all_children(Selection*, void* node);
 bool web_selection_contains_node(Selection const*, void* node, bool allow_partial_containment);
@@ -255,12 +252,8 @@ unsigned Selection::anchor_offset() const { return web_selection_anchor_offset(t
 GC::Ptr<DOM::Node> Selection::focus_node() const { return node_from_abi(web_selection_focus_node(this)); }
 unsigned Selection::focus_offset() const { return web_selection_focus_offset(this); }
 bool Selection::is_collapsed() const { return web_selection_is_collapsed(this); }
-void Selection::add_range(GC::Ref<DOM::Range> range) { web_selection_add_range(this, static_cast<GC::Cell*>(range.ptr())); }
 void Selection::remove_all_ranges() { web_selection_remove_all_ranges(this); }
 WebIDL::ExceptionOr<void> Selection::collapse(GC::Ptr<DOM::Node> node, unsigned offset) { return throw_selection_exception(web_selection_collapse(this, node ? to_abi(*node) : nullptr, offset)); }
-WebIDL::ExceptionOr<void> Selection::collapse_to_start() { return throw_selection_exception(web_selection_collapse_to(this, true)); }
-WebIDL::ExceptionOr<void> Selection::collapse_to_end() { return throw_selection_exception(web_selection_collapse_to(this, false)); }
-WebIDL::ExceptionOr<void> Selection::extend(GC::Ref<DOM::Node> node, unsigned offset) { return throw_selection_exception(web_selection_extend(this, to_abi(*node), offset)); }
 WebIDL::ExceptionOr<void> Selection::select_all_children(GC::Ref<DOM::Node> node) { return throw_selection_exception(web_selection_select_all_children(this, to_abi(*node))); }
 bool Selection::contains_node(GC::Ref<DOM::Node> node, bool allow_partial_containment) const { return web_selection_contains_node(this, to_abi(*node), allow_partial_containment); }
 Utf16String Selection::to_string() const { return Utf16String::adopt_raw(web_selection_to_string(this)); }

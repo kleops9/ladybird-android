@@ -57,7 +57,6 @@ use super::qualified_name::LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES;
 use super::qualified_name::LOCAL_NAME_HAS_BASE_STEPS;
 use super::qualified_name::LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE;
 use super::qualified_name::LOCAL_NAME_HAS_HTML_ELEMENT_STEPS;
-use super::qualified_name::LOCAL_NAME_IS_CHECKED_OR_VALUE;
 use super::qualified_name::LOCAL_NAME_IS_CLASS;
 use super::qualified_name::LOCAL_NAME_IS_ID;
 use super::qualified_name::LOCAL_NAME_IS_NAME;
@@ -79,10 +78,9 @@ use super::tree_version::bump_dom_tree_version;
 use super::tree_version::dom_tree_version;
 use crate::css::declaration_block::DeclarationBlock;
 use crate::css::style::dom_inputs;
+use crate::dom::element::as_element;
 use crate::editing::history;
 use crate::html::reflected_token_lists;
-use crate::html::text_control::INPUT_PARSER_IS_APPENDING_ATTRIBUTES;
-use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use crate::svg::reflected_objects;
 use ak::Utf16StringUnits;
@@ -596,10 +594,7 @@ fn handle_attribute_changes_of(
         if style_engine_hears {
             let new_id = element.element_core().expect("only an element has an ID").id();
             if old_id.as_ref().map(ak::Utf16FlyString::raw_identity) != new_id.map(FlyStringField::raw_identity) {
-                let element_read = element
-                    .read(main_thread)
-                    .as_element()
-                    .expect("only an element has an ID");
+                let element_read = as_element(main_thread, element);
                 if dom_inputs::record_element_id_change(element_read) {
                     hooks::style_engine_staged_first_input(main_thread, element.document());
                 }
@@ -614,10 +609,7 @@ fn handle_attribute_changes_of(
             // SAFETY: Nothing borrows the element's classes across the change.
             let old_classes = unsafe { core.class_names().take() };
             set_classes(main_thread, element, new_value);
-            let element_read = element
-                .read(main_thread)
-                .as_element()
-                .expect("only an element has classes");
+            let element_read = as_element(main_thread, element);
             let staged_first_input = dom_inputs::record_element_class_change(element_read, old_classes.as_slice());
             old_classes.release(main_thread);
             if staged_first_input {
@@ -628,9 +620,7 @@ fn handle_attribute_changes_of(
         }
     }
     let class_has_steps = element.class_id().steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0;
-    let has_own_steps = class_has_steps
-        && has_own_cxx_attribute_change_steps(element, parts)
-        && !(changed_element != ChangedElement::Any && input_steps_are_left_to_reset(element, name_facts));
+    let has_own_steps = class_has_steps && has_own_cxx_attribute_change_steps(element, parts);
     if !style_engine_hears && !has_own_steps && run_core_attribute_change_steps(element, name_facts) {
         // NB: These were all the attribute change steps for the change.
     } else if has_attribute_change_steps(
@@ -643,6 +633,17 @@ fn handle_attribute_changes_of(
         steps |= ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS;
     } else if value_changed && style_engine_hears {
         steps |= ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
+    }
+    // SAFETY: The caller holds a reference to the old value.
+    let borrowed_old_value = old_value.map(|old_value| unsafe { BorrowedString::from_raw(old_value) });
+    if class_has_steps {
+        element_steps::run_attribute_change_steps_before_cxx(
+            main_thread,
+            element,
+            parts,
+            borrowed_old_value,
+            value_changed,
+        );
     }
     if steps & ATTRIBUTE_CHANGE_STEPS != 0 {
         if !value_changed {
@@ -660,9 +661,7 @@ fn handle_attribute_changes_of(
     // OPTIMIZATION: Only a class with attribute change steps of its own can have some in Rust, as every form-associated
     //               class does, and a form-associated custom element.
     if class_has_steps || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0 {
-        // SAFETY: The caller holds a reference to the old value.
-        let old_value = old_value.map(|old_value| unsafe { BorrowedString::from_raw(old_value) });
-        element_steps::run_attribute_change_steps(main_thread, element, parts, old_value, value_changed);
+        element_steps::run_attribute_change_steps(main_thread, element, parts, borrowed_old_value, value_changed);
     }
     // NB: The DOMTokenLists of the reflected IDL attributes of an element that keeps them in its rarer extras follow
     //     the changes to the content attributes they reflect.
@@ -708,21 +707,6 @@ fn handle_attribute_changes_of(
             bump_dom_tree_version_for_attribute_change(main_thread, element);
         }
     }
-}
-
-/// Answers whether `element`, a new element from the fragment parser, is an input element whose C++ attribute change
-/// steps for a change to its attribute without a namespace whose local name is the ASCII `local_name` do nothing, as it
-/// leaves them to the reset algorithm that the parser runs once it appended all of its attributes.
-///
-/// NB: While the parser appends the attributes of an input element, HTMLInputElement::attribute_changed() returns early
-///     for the checked and value attributes, and the attribute change steps of HTMLElement and DOM::Element act on
-///     neither name. The rest of DOM::Element::run_attribute_change_steps() tells the style engine of the change, which
-///     can do nothing for an element without a parent or a style node.
-#[inline(always)]
-fn input_steps_are_left_to_reset(element: NodeRef, name_facts: u16) -> bool {
-    name_facts & LOCAL_NAME_IS_CHECKED_OR_VALUE != 0
-        && element.class_id() == NodeClassId::HTMLInputElement
-        && text_control_core(&element).has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES)
 }
 
 /// Answers whether the attribute change steps of every element for a change to its attribute without a namespace whose
@@ -780,10 +764,7 @@ fn set_classes(main_thread: &mut MainThread<'_>, element: NodeRef, value: Option
 
     // OPTIMIZATION: Markup often gives an element an empty class attribute value, which has no classes, and needs
     //               neither splitting nor a look at the classes of the last values.
-    let length = match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-        Utf16StringUnits::Utf16(units) => units.len(),
-    };
+    let length = units.len();
     if length == 0 {
         return;
     }
@@ -987,9 +968,7 @@ fn has_base_attribute_change_steps(name_facts: u16, is_html_element: bool, value
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_get_an_attribute_by_name(element: &NodeCell, qualified_name: usize) -> isize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The string is live for the call.
     let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     get_an_attribute_by_name(&mut main_thread, element, qualified_name).map_or(-1, |index| index as isize)
@@ -1009,9 +988,7 @@ pub unsafe extern "C" fn rust_dom_get_an_attribute_by_namespace_and_local_name(
     local_name: usize,
 ) -> isize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The strings are live for the call.
     let (namespace_uri, local_name) = unsafe {
         (
@@ -1114,9 +1091,7 @@ pub unsafe extern "C" fn rust_dom_set_an_attribute_value(
     namespace_uri: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The caller passes its reference to the value.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     set_an_attribute_value(&mut main_thread, element, local_name, value, prefix, namespace_uri);
@@ -1151,9 +1126,7 @@ pub(crate) fn remove_an_attribute_by_name(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_name(element: &NodeCell, qualified_name: usize) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The string is live for the call.
     let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     remove_an_attribute_by_name(&mut main_thread, element, qualified_name)
@@ -1194,9 +1167,7 @@ pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_namespace_and_local_nam
     local_name: usize,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The strings are live for the call.
     let (namespace_uri, local_name) = unsafe {
         (
@@ -1269,9 +1240,7 @@ pub unsafe extern "C" fn rust_dom_append_an_attribute(
     value: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The caller passes its reference to the value.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     // NB: The name is held for the steps, which can run script that drops the caller's.
@@ -1685,21 +1654,6 @@ fn units_key_hash(units: Utf16StringUnits<'_>) -> u64 {
     }
 }
 
-/// Makes room in `element`'s attribute list for `capacity` attributes, for the C++ that creates elements with as many.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_reserve_attributes(element: &NodeCell, capacity: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    let list = element.element_core().expect("only an element has attributes").data();
-    list.reserve(capacity.saturating_sub(list.as_slice().len()));
-}
-
 /// Makes `declarations`, a block whose ownership passes to the call, or null, the declarations of `element`'s style
 /// attribute, which its data keeps, and drops those it had. `are_shareable` says whether every element of the
 /// element's node document whose style attribute has the value the element's has gets the same block from it.
@@ -1715,9 +1669,7 @@ pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
     are_shareable: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     let data = element
         .element_core()
         .expect("only an element has a style attribute")
@@ -1735,9 +1687,7 @@ pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_take_inline_declarations(element: &NodeCell) -> *mut DeclarationBlock {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     element
         .element_core()
         .expect("only an element has a style attribute")
@@ -1755,9 +1705,7 @@ pub unsafe extern "C" fn rust_dom_element_take_inline_declarations(element: &Nod
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_replace_inline_declarations(element: &NodeCell, source: &DeclarationBlock) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     let data = element
         .element_core()
         .expect("only an element has a style attribute")
@@ -1782,9 +1730,7 @@ pub unsafe extern "C" fn rust_dom_write_attribute_value_without_change_steps(
     value: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The caller passes its reference to the value.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     let core = element.element_core().expect("only an element has attributes");
@@ -1811,9 +1757,7 @@ pub unsafe extern "C" fn rust_dom_write_attribute_value_without_change_steps(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_bump_dom_tree_version_for_attribute_change(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     bump_dom_tree_version_for_attribute_change(&mut main_thread, element);
 }
 
@@ -1827,9 +1771,7 @@ pub unsafe extern "C" fn rust_dom_bump_dom_tree_version_for_attribute_change(ele
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_local_name(element: &NodeCell) -> ak::Utf16FlyString {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     element
         .element_core()
         .expect("the node is an element")
@@ -1851,9 +1793,7 @@ pub unsafe fn element_get_attribute_ns(
     local_name: &ak::Utf16FlyString,
 ) -> Option<ak::Utf16String> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The caller lends the strings for the call.
     let (namespace_uri, local_name) = unsafe {
         (
@@ -1896,9 +1836,7 @@ pub unsafe fn element_get_attribute_by_fly_name(
 
 unsafe fn element_get_attribute_by_raw_name(element: &NodeCell, qualified_name: usize) -> Option<ak::Utf16String> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The caller lends the string for the call.
     let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     // 1. Let attr be the result of getting an attribute given qualifiedName and this.
@@ -1909,6 +1847,7 @@ unsafe fn element_get_attribute_by_raw_name(element: &NodeCell, qualified_name: 
 }
 
 /// The value of the attribute at `index` in the element's attribute list.
+#[inline(always)]
 pub(crate) fn attribute_value_at(element: NodeRef, index: usize) -> ak::Utf16String {
     element
         .element_core()
@@ -1972,9 +1911,7 @@ pub unsafe fn element_remove_attribute(element: &NodeCell, qualified_name: &ak::
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_attributes(element: &NodeCell) -> Vec<(ak::Utf16FlyString, ak::Utf16String)> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     synchronize_attribute(&mut main_thread, element, || true);
     element
         .element_core()

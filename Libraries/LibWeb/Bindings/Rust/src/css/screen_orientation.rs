@@ -16,7 +16,7 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 
 /// The enumeration OrientationType of CSS/ScreenOrientation.idl.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -87,19 +87,19 @@ impl ScreenOrientation {
     }
 
     // https://w3c.github.io/screen-orientation/#unlock-method
-    pub(crate) fn unlock(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn unlock(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // FIXME: Implement this.
         Ok(())
     }
 
     // https://w3c.github.io/screen-orientation/#type-attribute
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<OrientationType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<OrientationType> {
         // FIXME: Implement this.
         Ok(OrientationType::LandscapePrimary)
     }
 
     // https://w3c.github.io/screen-orientation/#angle-attribute
-    pub(crate) fn angle(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn angle(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // FIXME: Implement this.
         Ok(0)
     }

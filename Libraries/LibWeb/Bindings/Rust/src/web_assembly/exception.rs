@@ -11,8 +11,9 @@ use libjs_rust::api::{CompactTraceback, Error, Gc, MarkedVec, Realm, Trace, Valu
 use libwasm_engine::runtime::{MarkedValues, TagInstance};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
-use crate::bindings::{CallContext, Exception as WebIdlException, WebIdlResult};
+use crate::bindings::{Exception as WebIdlException, WebIdlResult};
 use crate::web_assembly::tag::Tag;
 use crate::web_assembly::values::{to_js_value, to_webassembly_value};
 use crate::web_assembly::{Agent, CellReference, EntityRef, host_object, implementation_of_value, set_host_object};
@@ -138,7 +139,7 @@ impl Exception {
         // 3. Let exn be a new Exception.
         // 4. Initialize exn from exnAddr.
         let object = host_object(exception as *mut u8).unwrap_or_else(|| Self::initialize(vm, exception, None));
-        Value::from_object(wrap(&CallContext::new(vm, realm), object))
+        Value::from_object(with_call_context(vm, realm, |cx| wrap(cx, object)))
     }
 
     /// The [[Address]] of the Exception object that the value is, if it is the wrapper of one.
@@ -184,7 +185,7 @@ impl Exception {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-exception-is
-    pub(crate) fn is(&self, _: &mut CallContext, exception_tag: Ref<Tag>) -> WebIdlResult<bool> {
+    pub(crate) fn is(&self, _: &BrandedCallContext<'_>, exception_tag: Ref<Tag>) -> WebIdlResult<bool> {
         // 1. If this.[[Type]] is not equal to exceptionTag.[[Address]],
         //     1. Return false.
         // 2. Return true.
@@ -192,7 +193,7 @@ impl Exception {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-exception-stack
-    pub(crate) fn stack(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn stack(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         // 1. Return this.[[Stack]].
         Ok(self.stack.clone())
     }

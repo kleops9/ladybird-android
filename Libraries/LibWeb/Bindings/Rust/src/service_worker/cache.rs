@@ -23,8 +23,10 @@ use crate::bindings::interface::{
     Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{deferred_invoke, get_promise_for_wait_for_all};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::fetch::headers::Guard;
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
@@ -135,28 +137,30 @@ fn body_stream(response: &CppResponseView) -> Option<Ref<ReadableStream>> {
 
 /// Resolves the promise with an array of new Response objects for the responses, whose headers are immutable.
 fn resolve_cache_response_list(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, responses: &[CppResponseView]) {
-    let cx = CallContext::new(vm, realm);
-    let response_list = MarkedVec::with_capacity(vm, responses.len());
-    for response in responses {
-        let response_object = Response::create(vm, response.clone(), Guard::Immutable);
-        response_list.push(Value::from_object(wrap(&cx, response_object)));
-    }
-    // AD-HOC: The arrays that matchAll() and keys() resolve with are not frozen, matching other engines.
-    //         https://github.com/w3c/ServiceWorker/issues/1722
-    let array = Array::create_from_list(vm, realm, &response_list);
-    promise.resolve(vm, Value::from_object(array.upcast::<Object>()));
+    with_call_context(vm, realm, |cx| {
+        let response_list = MarkedVec::with_capacity(vm, responses.len());
+        for response in responses {
+            let response_object = Response::create(vm, response.clone(), Guard::Immutable);
+            response_list.push(Value::from_object(wrap(cx, response_object)));
+        }
+        // AD-HOC: The arrays that matchAll() and keys() resolve with are not frozen, matching other engines.
+        //         https://github.com/w3c/ServiceWorker/issues/1722
+        let array = Array::create_from_list(vm, realm, &response_list);
+        promise.resolve(vm, Value::from_object(array.upcast::<Object>()));
+    });
 }
 
 /// Resolves the promise with an array of new Request objects for the requests, whose headers are immutable.
 fn resolve_cache_request_list(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, requests: &[CppRequest]) {
-    let cx = CallContext::new(vm, realm);
-    let request_list = MarkedVec::with_capacity(vm, requests.len());
-    for request in requests {
-        let request_object = Request::create(vm, request.clone(), Guard::Immutable, AbortSignal::create(vm));
-        request_list.push(Value::from_object(wrap(&cx, request_object)));
-    }
-    let array = Array::create_from_list(vm, realm, &request_list);
-    promise.resolve(vm, Value::from_object(array.upcast::<Object>()));
+    with_call_context(vm, realm, |cx| {
+        let request_list = MarkedVec::with_capacity(vm, requests.len());
+        for request in requests {
+            let request_object = Request::create(vm, request.clone(), Guard::Immutable, AbortSignal::create(vm));
+            request_list.push(Value::from_object(wrap(cx, request_object)));
+        }
+        let array = Array::create_from_list(vm, realm, &request_list);
+        promise.resolve(vm, Value::from_object(array.upcast::<Object>()));
+    });
 }
 
 fn empty_array(vm: &Vm, realm: Gc<Realm>) -> Value {
@@ -225,7 +229,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-match
     pub(crate) fn r#match(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         request: RequestInfo,
         options: CacheQueryOptions,
@@ -299,7 +303,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-matchall
     pub(crate) fn match_all(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         request: Option<RequestInfo>,
         options: CacheQueryOptions,
@@ -374,7 +378,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-add
     pub(crate) fn add(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         request: RequestInfo,
     ) -> WebIdlResult<()> {
@@ -407,7 +411,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-addAll
     pub(crate) fn add_all(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         requests: MarkedVec<'_, RequestInfo>,
     ) -> WebIdlResult<()> {
@@ -600,7 +604,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-put
     pub(crate) fn put(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         request: RequestInfo,
         response: Ref<Response>,
@@ -726,7 +730,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-delete
     pub(crate) fn delete(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         request: RequestInfo,
         options: CacheQueryOptions,
@@ -793,7 +797,7 @@ impl Cache {
     // https://w3c.github.io/ServiceWorker/#cache-keys
     pub(crate) fn keys(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         request: Option<RequestInfo>,
         options: CacheQueryOptions,
@@ -1158,8 +1162,9 @@ pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_cache(
         // https://w3c.github.io/ServiceWorker/#cache-storage-open
         // 2.4. Resolve promise with a new Cache object that represents cache.
         let cache_object = allocate(vm, |_| Cache::new(cache_id, object_id));
-        let cx = CallContext::new(vm, realm);
-        request.promise.resolve(vm, Value::from_object(wrap(&cx, cache_object)));
+        with_call_context(vm, realm, |cx| {
+            request.promise.resolve(vm, Value::from_object(wrap(cx, cache_object)));
+        });
     });
 }
 
@@ -1250,9 +1255,10 @@ pub extern "C" fn web_rust_service_worker_cache_operation_finished_with_items(
         ServiceWorkerRequestKind::CacheKeys => resolve_cache_request_list(vm, realm, promise, &requests),
         ServiceWorkerRequestKind::CacheStorageMatch => match responses.first() {
             Some(response) => {
-                let cx = CallContext::new(vm, realm);
-                let response_object = Response::create(vm, response.clone(), Guard::Immutable);
-                promise.resolve(vm, Value::from_object(wrap(&cx, response_object)));
+                with_call_context(vm, realm, |cx| {
+                    let response_object = Response::create(vm, response.clone(), Guard::Immutable);
+                    promise.resolve(vm, Value::from_object(wrap(cx, response_object)));
+                });
             }
             None => promise.resolve(vm, world::Value::UNDEFINED),
         },

@@ -62,6 +62,8 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal, units_slice};
 use crate::dom::trace::WrappableMember;
 use crate::editing::command_values::Command;
+use crate::editing::formatting::attribute_value;
+use crate::html::text_area;
 use crate::html::text_control::{self, SelectionMode, SelectionSource};
 use crate::selection::caret_navigation::deep_equivalent_for_editing;
 use crate::selection::core as selection_core;
@@ -74,7 +76,6 @@ const MAXIMUM_UNDO_STACK_DEPTH: usize = 1000;
 
 /// The kind of user action that created (or was merged into) an undo step, used to decide which subsequent actions may
 /// coalesce into it.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoStepCategory {
     Insertion,
@@ -548,7 +549,7 @@ fn replay_replace_data(
     assert!(replaced.is_ok(), "the replaced range is ordered");
     // NB: History edits also create a pending change, while its input event is dispatched once by the history.
     if control.class_id().is_a(NodeClassId::HTMLTextAreaElement) {
-        hooks::text_area_record_user_edit(main_thread, control, &current_data);
+        text_area::record_user_edit(control, &current_data);
     }
     true
 }
@@ -1517,18 +1518,6 @@ pub(crate) fn remove_attribute(main_thread: &mut MainThread<'_>, element: NodeRe
     }
 }
 
-/// The value of the attribute of `element` whose qualified name is `name`, if it has one.
-fn attribute_value(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    name: &ak::Utf16FlyString,
-) -> Option<ak::Utf16String> {
-    // SAFETY: The name lives for the call.
-    let qualified_name = unsafe { BorrowedString::from_raw(name.raw_identity()) };
-    let index = crate::dom::attributes::get_an_attribute_by_name(main_thread, element, qualified_name)?;
-    Some(crate::dom::attributes::attribute_value_at(element, index))
-}
-
 /// Removes the attribute `name` of `element`, a clone that is not in the tree yet, as staging content: the eventual
 /// insertion of the completed clone records its state whole.
 pub(crate) fn remove_staging_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: &ak::Utf16FlyString) {
@@ -1651,7 +1640,7 @@ pub(crate) fn insert_node_into_range(main_thread: &mut MainThread<'_>, range: &R
     let mut reference_node = if is_text {
         Some(start_container)
     } else {
-        core::iter::successors(start_container.first_child(), |child| child.next_sibling()).nth(start_offset as usize)
+        start_container.children().nth(start_offset as usize)
     };
 
     // 5. Let parent be range's start node if referenceNode is null, and referenceNode's parent otherwise.
@@ -1845,19 +1834,6 @@ pub(crate) fn selection_changed(main_thread: &mut MainThread<'_>, document: Node
     }
 }
 
-/// Runs `steps` with the main thread token and the node `node` is.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-unsafe fn with_node<R>(node: &NodeCell, steps: impl FnOnce(&mut MainThread<'_>, NodeRef) -> R) -> R {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    steps(&mut main_thread, node)
-}
-
 /// Starts recording a user editing action at `editing_host` onto the editing history of `document`, the document whose
 /// execCommand() runs, which the editing host need not be in.
 pub(crate) fn begin_recording(
@@ -1885,17 +1861,14 @@ pub(crate) fn end_recording(main_thread: &mut MainThread<'_>, document: NodeRef)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_proxy_mutation_scope(document: &NodeCell, enter: bool) {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(document, |_, document| {
-            if let Some(history) = history_of(&document) {
-                let mut state = history.state.borrow_mut();
-                if enter {
-                    state.proxy_mutation_depth += 1;
-                } else {
-                    state.proxy_mutation_depth -= 1;
-                }
-            }
-        });
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    if let Some(history) = history_of(&document) {
+        let mut state = history.state.borrow_mut();
+        if enter {
+            state.proxy_mutation_depth += 1;
+        } else {
+            state.proxy_mutation_depth -= 1;
+        }
     }
 }
 
@@ -1907,7 +1880,8 @@ pub unsafe extern "C" fn rust_editing_history_proxy_mutation_scope(document: &No
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_selection_changed(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(document, selection_changed) }
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    selection_changed(&mut main_thread, document);
 }
 
 /// Tells the editing history of `document` that the DOM changed, see EditingHistory::notify_dom_mutation().
@@ -1918,7 +1892,8 @@ pub unsafe extern "C" fn rust_editing_history_selection_changed(document: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_notify_dom_mutation(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(document, |_, document| notify_dom_mutation(document)) }
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    notify_dom_mutation(document);
 }
 
 /// Whether the editing history of `document` has a step to undo, or to redo.
@@ -1951,20 +1926,23 @@ pub(crate) fn apply_history_action(main_thread: &mut MainThread<'_>, document: N
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_perform_history_action(document: &NodeCell, action: HistoryAction) {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(document, |main_thread, document| {
-            let Some(history) = history_of(&document) else {
-                return;
-            };
-            let Some(editing_host) = history.next_step_editing_host(action) else {
-                return;
-            };
-            if !hooks::dispatch_history_input_event(main_thread, editing_host, action, true) {
-                return;
-            }
-            history.apply(main_thread, document, action);
-        });
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    perform_history_action(&mut main_thread, document, action);
+}
+
+/// Undoes or redoes the next step of the editing history of `document`, as the user does, firing the beforeinput event
+/// that lets the page cancel it. Runs script.
+pub(crate) fn perform_history_action(main_thread: &mut MainThread<'_>, document: NodeRef, action: HistoryAction) {
+    let Some(history) = history_of(&document) else {
+        return;
+    };
+    let Some(editing_host) = history.next_step_editing_host(action) else {
+        return;
+    };
+    if !hooks::dispatch_history_input_event(main_thread, editing_host, action, true) {
+        return;
     }
+    history.apply(main_thread, document, action);
 }
 
 /// Forgets the undo and redo steps of `editing_host`, e.g. when a script sets the value of a text control.
@@ -1975,78 +1953,60 @@ pub unsafe extern "C" fn rust_editing_perform_history_action(document: &NodeCell
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_forget_steps_for(editing_host: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(editing_host, |main_thread, editing_host| {
-            if let Some(history) = history_of(&editing_host.document()) {
-                history.forget_steps_for(main_thread, editing_host);
-            }
-        });
+    let (mut main_thread, editing_host) = unsafe { main_thread_and_node(editing_host) };
+    if let Some(history) = history_of(&editing_host.document()) {
+        history.forget_steps_for(&mut main_thread, editing_host);
     }
 }
 
-/// Replaces the code units from `start` to `end` of the relevant value of `text_control` with the string whose raw word
-/// is `replacement`, as a user edit, and records the edit on the editing history of its document, so the user can undo
-/// it. Where `closes_after_next_merge` is set, the next action that merges into the undo step closes it.
-///
-/// # Safety
-///
-/// The node must be a live input or textarea element with a text node, `replacement` the raw word of a live string,
-/// and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_replace_text_control_range(
-    text_control: &NodeCell,
-    replacement: usize,
+/// Replaces the code units from `start` to `end` of the relevant value of `text_control`, an input or textarea element
+/// with a text node, with `replacement`, as a user edit, and records the edit on the editing history of its document,
+/// so the user can undo it. Where `closes_after_next_merge` is set, the next action that merges into the undo step
+/// closes it.
+pub(crate) fn replace_text_control_range(
+    main_thread: &mut MainThread<'_>,
+    text_control: NodeRef,
+    replacement: &ak::Utf16String,
     start: u32,
     end: u32,
     category: UndoStepCategory,
     closes_after_next_merge: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let replacement = unsafe { ak::Utf16String::from_raw_borrowed(replacement) };
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(text_control, |main_thread, text_control| {
-            let document = text_control.document();
-            let history = ensure_history(&document);
-            history.begin_recording(main_thread, text_control, category);
-            let old_value = text_control::relevant_value(main_thread, text_control);
-            let old_length = old_value.length_in_code_units();
-            let clamped_start = (start as usize).min(old_length);
-            let clamped_end = (end as usize).min(old_length);
-            let removed_data = ak::Utf16String::from_units_concatenation([units_slice(
-                old_value.as_units(),
-                clamped_start,
-                clamped_end,
-            )]);
-            {
-                let _proxy_scope = ProxyMutationScope::new(&document);
-                let replaced = text_control::set_range_text(
-                    main_thread,
-                    text_control,
-                    &replacement,
-                    start,
-                    end,
-                    SelectionMode::End,
-                    SelectionSource::ValueChange,
-                );
-                assert!(replaced.is_ok(), "the selection is ordered");
-            }
-            let text_node = text_control::text_node(&text_control).expect("the text control has a text node");
-            if !units_equal(removed_data.as_units(), replacement.as_units()) {
-                history.record(EditStep::ReplaceData {
-                    node: HeldNode::new(Some(text_node)),
-                    offset: clamped_start,
-                    removed_data,
-                    inserted_data: replacement.clone(),
-                });
-            }
-            if closes_after_next_merge && let Some(step) = history.state.borrow_mut().undo_step_being_recorded.as_mut()
-            {
-                step.closes_after_next_merge = true;
-            }
-            history.end_recording(main_thread);
+    let document = text_control.document();
+    let history = ensure_history(&document);
+    history.begin_recording(main_thread, text_control, category);
+    let old_value = text_control::relevant_value(main_thread, text_control);
+    let old_length = old_value.length_in_code_units();
+    let clamped_start = (start as usize).min(old_length);
+    let clamped_end = (end as usize).min(old_length);
+    let removed_data =
+        ak::Utf16String::from_units_concatenation([units_slice(old_value.as_units(), clamped_start, clamped_end)]);
+    {
+        let _proxy_scope = ProxyMutationScope::new(&document);
+        let replaced = text_control::set_range_text(
+            main_thread,
+            text_control,
+            replacement,
+            start,
+            end,
+            SelectionMode::End,
+            SelectionSource::ValueChange,
+        );
+        assert!(replaced.is_ok(), "the selection is ordered");
+    }
+    let text_node = text_control::text_node(&text_control).expect("the text control has a text node");
+    if !units_equal(removed_data.as_units(), replacement.as_units()) {
+        history.record(EditStep::ReplaceData {
+            node: HeldNode::new(Some(text_node)),
+            offset: clamped_start,
+            removed_data,
+            inserted_data: replacement.clone(),
         });
     }
+    if closes_after_next_merge && let Some(step) = history.state.borrow_mut().undo_step_being_recorded.as_mut() {
+        step.closes_after_next_merge = true;
+    }
+    history.end_recording(main_thread);
 }
 
 /// Registers `range` as a mutation-tracked range of `document`, whose node moves preserving ranges preserve it as they

@@ -1,0 +1,1226 @@
+// The API surface script of WebExtensions. It runs in each extension page before any script of the extension, and
+// builds the `browser` and `chrome` objects. See ExtensionAPI.h for the native functions that it gets, which it keeps
+// to itself.
+//
+// It runs in the same realm as the extension's own scripts, which can therefore change what it builds. That breaks
+// only the extension itself, as the Hub checks everything that the page sends it. It keeps the built-in functions that
+// it uses from before they can change, so that an extension that changes them for its own reasons still works. For the
+// same reason, it uses no iterators, spread or destructuring of arrays, and no regular expressions.
+// It gets the global object itself, as globalThis can be the WindowProxy of the document before this one while the
+// document is created.
+//
+// For content scripts, it runs in the realm of the extension's wrapper world instead, and builds only the API of
+// content scripts.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#webextension_apis
+(function (send, reply, setHandler, bootstrapJSON, globalObject, isContentScript) {
+    "use strict";
+
+    const ArrayIsArray = Array.isArray;
+    const ErrorConstructor = Error;
+    const JSONParse = JSON.parse;
+    const JSONStringify = JSON.stringify;
+    const MapConstructor = Map;
+    const MapPrototypeDelete = Map.prototype.delete;
+    const MapPrototypeForEach = Map.prototype.forEach;
+    const MapPrototypeGet = Map.prototype.get;
+    const MapPrototypeGetSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+    const MapPrototypeHas = Map.prototype.has;
+    const MapPrototypeSet = Map.prototype.set;
+    const ObjectCreate = Object.create;
+    const ObjectDefineProperty = Object.defineProperty;
+    const ObjectEntries = Object.entries;
+    const ObjectFreeze = Object.freeze;
+    const ObjectKeys = Object.keys;
+    const PromiseConstructor = Promise;
+    const PromisePrototypeThen = Promise.prototype.then;
+    const ReflectApply = Reflect.apply;
+    const StringConstructor = String;
+    const StringPrototypeEndsWith = String.prototype.endsWith;
+    const StringPrototypeSlice = String.prototype.slice;
+    const StringPrototypeStartsWith = String.prototype.startsWith;
+    const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+    const StringPrototypeToUpperCase = String.prototype.toUpperCase;
+    const TypeErrorConstructor = TypeError;
+    const URLConstructor = URL;
+    const consoleError = console.error;
+    const reportError = globalObject.reportError;
+
+    function call(func, thisValue, ...args) {
+        return ReflectApply(func, thisValue, args);
+    }
+
+    function report(error) {
+        try {
+            call(reportError, globalObject, error);
+        } catch {}
+    }
+
+    const bootstrap = JSONParse(bootstrapJSON);
+    const manifestJSON = JSONStringify(bootstrap.manifest);
+    const messages = new MapConstructor(ObjectEntries(bootstrap.messages));
+
+    // Values cross to the Hub as JSON. A value that JSON cannot carry faithfully, such as a function, makes the
+    // whole request fail, rather than arriving as something else. As in JSON, a property that is undefined is left
+    // out, and an undefined item of an array becomes null.
+    function serialize(value) {
+        const json = JSONStringify(value, (key, item) => {
+            const type = typeof item;
+            if (type === "function" || type === "symbol") throw new TypeErrorConstructor(`A ${type} cannot be sent`);
+            return item;
+        });
+        return json === undefined ? "null" : json;
+    }
+
+    // Requests that wait for their response, by ID.
+    const pendingRequests = new MapConstructor();
+
+    function request(namespaceName, functionName, args) {
+        return new PromiseConstructor((resolve, reject) => {
+            const requestId = send(namespaceName, functionName, serialize(args));
+            call(MapPrototypeSet, pendingRequests, requestId, { resolve, reject });
+        });
+    }
+
+    function settleRequest(requestId, error, resultJSON) {
+        const pendingRequest = call(MapPrototypeGet, pendingRequests, requestId);
+        if (pendingRequest === undefined) return;
+        call(MapPrototypeDelete, pendingRequests, requestId);
+        if (error !== null) pendingRequest.reject(new ErrorConstructor(error));
+        else pendingRequest.resolve(resultJSON === null ? undefined : JSONParse(resultJSON));
+    }
+
+    // An event of the API, whose listeners run in the order they were added.
+    // NB: The listeners are the keys of a Map, as arrays use built-ins that the page can change, such as their iterator.
+    function makeEvent() {
+        const listeners = new MapConstructor();
+        return {
+            // The listeners as they are now, in their order, which listeners that are added or removed later keep.
+            snapshot() {
+                const snapshot = new MapConstructor();
+                call(MapPrototypeForEach, listeners, (value, listener) =>
+                    call(MapPrototypeSet, snapshot, listener, true)
+                );
+                return snapshot;
+            },
+            event: {
+                addListener(listener) {
+                    if (typeof listener !== "function")
+                        throw new TypeErrorConstructor("The listener must be a function");
+                    call(MapPrototypeSet, listeners, listener, true);
+                },
+                removeListener(listener) {
+                    call(MapPrototypeDelete, listeners, listener);
+                },
+                hasListener(listener) {
+                    return call(MapPrototypeHas, listeners, listener);
+                },
+                hasListeners() {
+                    return call(MapPrototypeGetSize, listeners) > 0;
+                },
+            },
+        };
+    }
+
+    const onMessage = makeEvent();
+    const onConnect = makeEvent();
+    const onInstalled = makeEvent();
+    const onStorageChanged = makeEvent();
+    const onAlarm = makeEvent();
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs
+    // The Hub sends the events of tabs only to the documents that listen to them.
+    const tabsEventNames = ["onCreated", "onUpdated", "onRemoved", "onActivated"];
+    const tabsEvents = new MapConstructor();
+    for (let i = 0; i < tabsEventNames.length; ++i) {
+        const eventName = tabsEventNames[i];
+        const tabsEvent = makeEvent();
+        const event = tabsEvent.event;
+        const tellHub = functionName =>
+            call(PromisePrototypeThen, request("tabs", functionName, [eventName]), undefined, error =>
+                call(consoleError, console, `tabs.${eventName}.${functionName}(): ${errorMessage(error)}`)
+            );
+        const addListener = event.addListener;
+        const removeListener = event.removeListener;
+        const hasListeners = event.hasListeners;
+        event.addListener = listener => {
+            const hadListeners = call(hasListeners, event);
+            call(addListener, event, listener);
+            if (!hadListeners && call(hasListeners, event)) tellHub("addListener");
+        };
+        event.removeListener = listener => {
+            const hadListeners = call(hasListeners, event);
+            call(removeListener, event, listener);
+            if (hadListeners && !call(hasListeners, event)) tellHub("removeListener");
+        };
+        call(MapPrototypeSet, tabsEvents, eventName, tabsEvent);
+    }
+
+    // Calls each listener of the event, made by makeEvent(), with the arguments, a list.
+    function dispatchEvent(event, args) {
+        call(MapPrototypeForEach, event.snapshot(), (value, listener) => {
+            try {
+                ReflectApply(listener, undefined, args);
+            } catch (exception) {
+                report(exception);
+            }
+        });
+    }
+
+    // The listeners of an event whose filters the Hub keeps, each by an ID that this page gives it. The Hub sends the
+    // event with the IDs of the listeners that see it, which are found in listenersById.
+    let nextHubListenerId = 1;
+    function makeHubListeners(namespaceName, eventName, listenersById) {
+        const ids = new MapConstructor();
+        return {
+            // The arguments of the request to the Hub are those that argumentsOf() gives for the ID of the listener.
+            add(listener, argumentsOf) {
+                if (call(MapPrototypeHas, ids, listener)) return;
+                const id = nextHubListenerId++;
+                call(MapPrototypeSet, ids, listener, id);
+                call(MapPrototypeSet, listenersById, id, listener);
+                call(PromisePrototypeThen, request(namespaceName, "addListener", argumentsOf(id)), undefined, error => {
+                    // NB: The listener is not added, unless it was removed and added again since.
+                    if (call(MapPrototypeGet, ids, listener) === id) {
+                        call(MapPrototypeDelete, ids, listener);
+                        call(MapPrototypeDelete, listenersById, id);
+                    }
+                    call(consoleError, console, `${namespaceName}.${eventName}.addListener(): ${errorMessage(error)}`);
+                });
+            },
+            remove(listener) {
+                const id = call(MapPrototypeGet, ids, listener);
+                if (id === undefined) return;
+                call(MapPrototypeDelete, ids, listener);
+                call(MapPrototypeDelete, listenersById, id);
+                call(PromisePrototypeThen, request(namespaceName, "removeListener", [id]), undefined, () => {});
+            },
+            has(listener) {
+                return call(MapPrototypeHas, ids, listener);
+            },
+            size() {
+                return call(MapPrototypeGetSize, ids);
+            },
+        };
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest
+    // The Hub keeps the filter of each listener, and sends the event of a request with the IDs of the listeners that
+    // see it.
+    const webRequestListeners = new MapConstructor();
+
+    function makeWebRequestEvent(eventName) {
+        const listeners = makeHubListeners("webRequest", eventName, webRequestListeners);
+        return {
+            addListener(listener, filter, extraInfoSpec) {
+                if (typeof listener !== "function") throw new TypeErrorConstructor("The listener must be a function");
+                if (filter === null || typeof filter !== "object")
+                    throw new TypeErrorConstructor("The filter must be an object");
+                // NB: The Hub checks the filter and the options. What it can check here, it does at once, as other
+                //     browsers check them all at once.
+                if (!ArrayIsArray(filter.urls)) throw new TypeErrorConstructor("The filter must have a list of URLs");
+                if (extraInfoSpec !== undefined && extraInfoSpec !== null && !ArrayIsArray(extraInfoSpec))
+                    throw new TypeErrorConstructor("The options of the listener must be a list");
+                const options = extraInfoSpec === undefined ? null : extraInfoSpec;
+                listeners.add(listener, id => [eventName, id, filter, options]);
+            },
+            removeListener(listener) {
+                listeners.remove(listener);
+            },
+            hasListener(listener) {
+                return listeners.has(listener);
+            },
+            hasListeners() {
+                return listeners.size() > 0;
+            },
+        };
+    }
+
+    const onBeforeRequest = makeWebRequestEvent("onBeforeRequest");
+    const onBeforeSendHeaders = makeWebRequestEvent("onBeforeSendHeaders");
+    const onHeadersReceived = makeWebRequestEvent("onHeadersReceived");
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation
+    // The Hub keeps the URL filters of each listener, and sends the event of a navigation with the IDs of the listeners
+    // that see it.
+    const webNavigationEventNames = [
+        "onBeforeNavigate",
+        "onCommitted",
+        "onDOMContentLoaded",
+        "onCompleted",
+        "onErrorOccurred",
+        "onCreatedNavigationTarget",
+        "onReferenceFragmentUpdated",
+        "onTabReplaced",
+        "onHistoryStateUpdated",
+    ];
+    const webNavigationListeners = new MapConstructor();
+
+    function makeWebNavigationEvent(eventName) {
+        const listeners = makeHubListeners("webNavigation", eventName, webNavigationListeners);
+        return {
+            addListener(listener, filter) {
+                if (typeof listener !== "function") throw new TypeErrorConstructor("The listener must be a function");
+                if (filter !== undefined && (filter === null || typeof filter !== "object"))
+                    throw new TypeErrorConstructor("The filter must be an object");
+                const urlFilter = filter === undefined ? null : filter;
+                listeners.add(listener, id => [eventName, id, urlFilter]);
+            },
+            removeListener(listener) {
+                listeners.remove(listener);
+            },
+            hasListener(listener) {
+                return listeners.has(listener);
+            },
+            hasListeners() {
+                return listeners.size() > 0;
+            },
+        };
+    }
+
+    // Calls each listener with the ID, of those that see the event, with its details.
+    function dispatchWebNavigationEvent(ids, details) {
+        for (let i = 0; i < ids.length; ++i) {
+            const listener = call(MapPrototypeGet, webNavigationListeners, ids[i]);
+            if (listener === undefined) continue;
+            try {
+                call(listener, undefined, details);
+            } catch (exception) {
+                report(exception);
+            }
+        }
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/BlockingResponse
+    // A blocking listener answers with what to do with the request, or with a promise of it. The first answer that
+    // cancels the request decides, or else the first that redirects it, and the first that replaces its headers. An
+    // event without a token wants no answer.
+    const blockingResponseParts = ["redirectUrl", "requestHeaders", "responseHeaders"];
+    function dispatchWebRequestEvent(token, ids, details) {
+        // NB: The answers are kept by the position of their listener, in a Map, as arrays use built-ins that the page
+        //     can change.
+        const results = new MapConstructor();
+        let pending = 0;
+        let isDispatched = false;
+        let isAnswered = false;
+        // NB: The JSON is made of strings only, so that nothing of the page runs while it is made.
+        const answer = json => {
+            if (token === 0 || isAnswered) return;
+            isAnswered = true;
+            reply(token, true, json !== null, json, null);
+        };
+        // The answer of each listener, as the JSON of each part that it gives.
+        const decide = () => {
+            if (!isDispatched || pending > 0) return;
+            let json = "";
+            for (let n = 0; n < blockingResponseParts.length; ++n) {
+                const name = blockingResponseParts[n];
+                for (let i = 0; i < ids.length; ++i) {
+                    const parts = call(MapPrototypeGet, results, i);
+                    const part = parts === undefined ? undefined : parts[name];
+                    if (part === undefined) continue;
+                    json = `${json}${json === "" ? "{" : ","}"${name}":${part}`;
+                    break;
+                }
+            }
+            answer(json === "" ? null : `${json}}`);
+        };
+        // A cancel decides at once, as nothing that other listeners answer changes it.
+        const settle = (i, result) => {
+            --pending;
+            if (result !== null && typeof result === "object") {
+                const parts = ObjectCreate(null);
+                // NB: The answer comes from the page, whose getters can throw, and whose values may have no JSON. Only
+                //     the part that fails is left out.
+                const read = (name, isValid) => {
+                    try {
+                        const value = result[name];
+                        if (value === undefined || !isValid(value)) return;
+                        const json = JSONStringify(value);
+                        if (typeof json === "string") parts[name] = json;
+                    } catch (exception) {
+                        report(exception);
+                    }
+                };
+                let cancel = false;
+                try {
+                    cancel = result.cancel === true;
+                } catch (exception) {
+                    report(exception);
+                }
+                if (cancel) {
+                    answer(`{"cancel":true}`);
+                    return;
+                }
+                read("redirectUrl", value => typeof value === "string");
+                read("requestHeaders", () => true);
+                read("responseHeaders", () => true);
+                call(MapPrototypeSet, results, i, parts);
+            }
+            decide();
+        };
+        for (let i = 0; i < ids.length; ++i) {
+            const listener = call(MapPrototypeGet, webRequestListeners, ids[i]);
+            if (listener === undefined) continue;
+            let response;
+            try {
+                response = call(listener, undefined, details);
+            } catch (exception) {
+                report(exception);
+                continue;
+            }
+            ++pending;
+            // NB: Resolving with the response reads its "then" in a job, where a getter that throws rejects.
+            const promise = new PromiseConstructor(resolve => resolve(response));
+            call(
+                PromisePrototypeThen,
+                promise,
+                result => settle(i, result),
+                error => {
+                    report(error);
+                    settle(i, undefined);
+                }
+            );
+        }
+        isDispatched = true;
+        decide();
+    }
+    const storageAreaNames = ["local", "sync", "session"];
+    const onStorageAreaChanged = new MapConstructor();
+    for (let i = 0; i < storageAreaNames.length; ++i)
+        call(MapPrototypeSet, onStorageAreaChanged, storageAreaNames[i], makeEvent());
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/onChanged
+    function dispatchStorageChange(changes, areaName) {
+        const areaEvent = call(MapPrototypeGet, onStorageAreaChanged, areaName);
+        // NB: The listeners are those that there are as the dispatch starts.
+        const listeners = onStorageChanged.snapshot();
+        const areaListeners = areaEvent === undefined ? new MapConstructor() : areaEvent.snapshot();
+        const run = (listener, args) => {
+            try {
+                ReflectApply(listener, undefined, args);
+            } catch (exception) {
+                report(exception);
+            }
+        };
+        call(MapPrototypeForEach, listeners, (value, listener) => run(listener, [changes, areaName]));
+        call(MapPrototypeForEach, areaListeners, (value, listener) => run(listener, [changes]));
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/Port
+    // The open ports of the document, by the ID that the Hub gave each. The Hub passes on only what the documents at
+    // the ends of a port post on it.
+    const ports = new MapConstructor();
+    // NB: A port that runtime.connect() opens learns its ID from the Hub, and keeps what it posts until then, but only
+    //     so much.
+    const maxMessagesBeforePortOpens = 1024;
+
+    // Sends a request whose arguments are JSON already, and whose answer nothing waits for.
+    function requestWithoutAnswer(functionName, argumentsJSON) {
+        const promise = new PromiseConstructor((resolve, reject) => {
+            const requestId = send("runtime", functionName, argumentsJSON);
+            call(MapPrototypeSet, pendingRequests, requestId, { resolve, reject });
+        });
+        call(PromisePrototypeThen, promise, undefined, () => {});
+    }
+
+    function makePort(name, sender) {
+        const onPortMessage = makeEvent();
+        const onPortDisconnect = makeEvent();
+        const state = {
+            id: null,
+            isOpen: true,
+            queuedMessages: new MapConstructor(),
+            onMessage: onPortMessage,
+            onDisconnect: onPortDisconnect,
+        };
+        const port = {
+            name,
+            error: null,
+            onMessage: onPortMessage.event,
+            onDisconnect: onPortDisconnect.event,
+            postMessage(message) {
+                if (!state.isOpen) throw new ErrorConstructor("Attempt to postMessage on disconnected port");
+                const messageJSON = serialize(message);
+                if (state.id === null) {
+                    const count = call(MapPrototypeGetSize, state.queuedMessages);
+                    if (count >= maxMessagesBeforePortOpens)
+                        throw new ErrorConstructor("Too many messages wait for the port to open");
+                    call(MapPrototypeSet, state.queuedMessages, count, messageJSON);
+                    return;
+                }
+                requestWithoutAnswer("postPortMessage", `[${state.id},${messageJSON}]`);
+            },
+            disconnect() {
+                if (!state.isOpen) return;
+                state.isOpen = false;
+                if (state.id === null) return;
+                call(MapPrototypeDelete, ports, state.id);
+                requestWithoutAnswer("disconnectPort", `[${state.id}]`);
+            },
+        };
+        if (sender !== undefined) port.sender = sender;
+        state.port = port;
+        return state;
+    }
+
+    // The port learns its ID, and posts what it kept until then, then closes at once if it was closed meanwhile.
+    function didOpenPort(state, id) {
+        state.id = id;
+        call(MapPrototypeForEach, state.queuedMessages, messageJSON =>
+            requestWithoutAnswer("postPortMessage", `[${id},${messageJSON}]`)
+        );
+        state.queuedMessages = new MapConstructor();
+        if (!state.isOpen) {
+            requestWithoutAnswer("disconnectPort", `[${id}]`);
+            return;
+        }
+        call(MapPrototypeSet, ports, id, state);
+    }
+
+    function didClosePort(state, error) {
+        if (!state.isOpen) return;
+        state.isOpen = false;
+        if (error !== null) state.port.error = ObjectFreeze({ message: error });
+        dispatchEvent(state.onDisconnect, [state.port]);
+    }
+
+    // runtime.connect() and tabs.connect(), whose arguments the Hub checks.
+    function connect(namespaceName, args, name) {
+        if (name !== undefined && typeof name !== "string")
+            throw new TypeErrorConstructor("The name of the port is not a string");
+        const state = makePort(name === undefined ? "" : name, undefined);
+        const promise = request(namespaceName, "connect", args);
+        call(
+            PromisePrototypeThen,
+            promise,
+            id => didOpenPort(state, id),
+            error => didClosePort(state, errorMessage(error))
+        );
+        return state.port;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/connect
+    // The arguments are ([extensionId,] [connectInfo]).
+    function connectToExtension(...args) {
+        let extensionId = null;
+        let connectInfo = null;
+        if (typeof args[0] === "string") {
+            extensionId = args[0];
+            connectInfo = args[1] ?? null;
+        } else {
+            connectInfo = args[0] ?? null;
+        }
+        const name = connectInfo === null ? undefined : connectInfo.name;
+        return connect("runtime", [extensionId, name === undefined ? null : { name }], name);
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/connect
+    function connectToTab(tabId, connectInfo) {
+        const info = connectInfo ?? null;
+        const name = info === null ? undefined : info.name;
+        const frameId = info === null ? undefined : info.frameId;
+        return connect("tabs", [tabId, { name, frameId }], name);
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onConnect
+    // NB: The document tells the Hub whether it has listeners, as the opener learns that nothing listens.
+    function dispatchConnect(token, id, name, sender) {
+        if (call(MapPrototypeGetSize, onConnect.snapshot()) === 0) {
+            reply(token, false, false, null, null);
+            return;
+        }
+        const state = makePort(name, sender);
+        state.id = id;
+        call(MapPrototypeSet, ports, id, state);
+        reply(token, true, false, null, null);
+        dispatchEvent(onConnect, [state.port]);
+    }
+
+    // NB: The error may come from the page, whose getters can throw.
+    function errorMessage(error) {
+        try {
+            if (error !== null && typeof error === "object") {
+                const message = error.message;
+                if (typeof message === "string") return message;
+            }
+        } catch {}
+        return "An unexpected error occurred";
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onMessage
+    // The first listener that answers decides the answer: with sendResponse(), with a promise that it returns, or with
+    // a later sendResponse() after it returned true.
+    function dispatchMessage(token, message, sender) {
+        const listeners = onMessage.snapshot();
+        let isAnswered = false;
+        const answer = (responseJSON, error) => {
+            if (isAnswered) return;
+            isAnswered = true;
+            try {
+                reply(token, true, true, responseJSON, error);
+            } catch (exception) {
+                // NB: The native function refuses a response that is too long, which the sender learns as an error.
+                reply(token, true, true, null, errorMessage(exception));
+            }
+        };
+        const sendResponse = response => {
+            let responseJSON;
+            try {
+                responseJSON = response === undefined ? null : serialize(response);
+            } catch (error) {
+                answer(null, errorMessage(error));
+                return;
+            }
+            answer(responseJSON, null);
+        };
+        let willAnswer = false;
+        call(MapPrototypeForEach, listeners, (value, listener) => {
+            let result;
+            let then;
+            try {
+                result = call(listener, undefined, message, sender, sendResponse);
+                if (result !== null && typeof result === "object") then = result.then;
+            } catch (exception) {
+                report(exception);
+                return;
+            }
+            if (result === true) {
+                willAnswer = true;
+            } else if (typeof then === "function") {
+                willAnswer = true;
+                // NB: Resolving with the result reads its "then" in a job, where a getter that throws rejects.
+                const promise = new PromiseConstructor(resolve => resolve(result));
+                call(PromisePrototypeThen, promise, sendResponse, error => answer(null, errorMessage(error)));
+            }
+        });
+        if (!willAnswer && !isAnswered) {
+            isAnswered = true;
+            reply(token, call(MapPrototypeGetSize, listeners) > 0, false, null, null);
+        }
+    }
+
+    setHandler((kind, id, text, json) => {
+        if (kind === "response") {
+            settleRequest(id, text, json);
+            return;
+        }
+        if (kind !== "event") return;
+        if (call(StringPrototypeStartsWith, text, "webRequest.")) {
+            const idsAndDetails = JSONParse(json);
+            dispatchWebRequestEvent(id, idsAndDetails[0], idsAndDetails[1]);
+            return;
+        }
+        if (call(StringPrototypeStartsWith, text, "webNavigation.")) {
+            const idsAndDetails = JSONParse(json);
+            dispatchWebNavigationEvent(idsAndDetails[0], idsAndDetails[1]);
+            return;
+        }
+        if (text === "runtime.onConnect") {
+            const portAndSender = JSONParse(json);
+            dispatchConnect(id, portAndSender[0], portAndSender[1], portAndSender[2]);
+            return;
+        }
+        if (text === "runtime.onPortMessage") {
+            const portAndMessage = JSONParse(json);
+            const state = call(MapPrototypeGet, ports, portAndMessage[0]);
+            if (state !== undefined && state.isOpen) dispatchEvent(state.onMessage, [portAndMessage[1], state.port]);
+            return;
+        }
+        if (text === "runtime.onPortDisconnect") {
+            const portAndError = JSONParse(json);
+            const state = call(MapPrototypeGet, ports, portAndError[0]);
+            if (state === undefined) return;
+            call(MapPrototypeDelete, ports, portAndError[0]);
+            didClosePort(state, portAndError[1]);
+            return;
+        }
+        if (text === "runtime.onInstalled") {
+            dispatchEvent(onInstalled, JSONParse(json));
+            return;
+        }
+        if (text === "alarms.onAlarm") {
+            dispatchEvent(onAlarm, JSONParse(json));
+            return;
+        }
+        if (text === "storage.onChanged") {
+            const changesAndAreaName = JSONParse(json);
+            dispatchStorageChange(changesAndAreaName[0], changesAndAreaName[1]);
+            return;
+        }
+        if (call(StringPrototypeStartsWith, text, "tabs.")) {
+            const tabsEvent = call(MapPrototypeGet, tabsEvents, call(StringPrototypeSlice, text, 5));
+            if (tabsEvent !== undefined) dispatchEvent(tabsEvent, JSONParse(json));
+            return;
+        }
+        if (text !== "runtime.onMessage") {
+            reply(id, false, false, null, null);
+            return;
+        }
+        const messageAndSender = JSONParse(json);
+        dispatchMessage(id, messageAndSender[0], messageAndSender[1]);
+    });
+
+    // runtime.lastError is set while a callback of the chrome namespace runs for a call that failed.
+    let lastError = null;
+    let lastErrorWasChecked = false;
+
+    function callWithLastError(callback, error, args) {
+        lastError = error === null ? null : ObjectFreeze({ message: error.message });
+        lastErrorWasChecked = false;
+        try {
+            ReflectApply(callback, undefined, args);
+        } catch (exception) {
+            report(exception);
+        } finally {
+            if (lastError !== null && !lastErrorWasChecked)
+                call(consoleError, console, `Unchecked runtime.lastError: ${lastError.message}`);
+            lastError = null;
+        }
+    }
+
+    // A function that returns the promise that makePromise() makes of its arguments. Functions of the chrome namespace
+    // take a callback as their last argument instead, and return nothing.
+    function promiseFunction(takesCallback, makePromise) {
+        return function (...args) {
+            let callback = null;
+            if (takesCallback && args.length > 0 && typeof args[args.length - 1] === "function") {
+                callback = args[args.length - 1];
+                args.length -= 1;
+            }
+            const promise = makePromise(args);
+            if (callback === null) return promise;
+            call(
+                PromisePrototypeThen,
+                promise,
+                result => callWithLastError(callback, null, [result]),
+                error => callWithLastError(callback, error, [])
+            );
+        };
+    }
+
+    // A function that the Hub runs.
+    function asyncFunction(
+        namespaceName,
+        functionName,
+        takesCallback,
+        normalizeArguments = args => args,
+        normalizeResult = null
+    ) {
+        return promiseFunction(takesCallback, args => {
+            const promise = request(namespaceName, functionName, normalizeArguments(args));
+            return normalizeResult === null ? promise : call(PromisePrototypeThen, promise, normalizeResult);
+        });
+    }
+
+    // A function of a stub, which does nothing in the Hub: its promise settles at once with what the implementation
+    // returns for the arguments, or rejects with what it throws.
+    function stubFunction(takesCallback, implementation) {
+        return promiseFunction(takesCallback, args => new PromiseConstructor(resolve => resolve(implementation(args))));
+    }
+
+    // Whether the value can be the options of runtime.sendMessage(): null, undefined, or an object with no other
+    // properties than the options.
+    function isSendMessageOptions(value) {
+        if (value === undefined || value === null) return true;
+        if (typeof value !== "object" || ArrayIsArray(value)) return false;
+        const keys = ObjectKeys(value);
+        for (let i = 0; i < keys.length; ++i) {
+            if (keys[i] !== "includeTlsChannelId") return false;
+        }
+        return true;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/sendMessage
+    // The arguments are ([extensionId,] message [, options]).
+    // INTEROP: Of two arguments, the second is the options if it can be, and the first is then the message, as sending
+    //          a message to the extension itself is more common than sending options to another one.
+    function normalizeSendMessageArguments(args) {
+        if (args.length === 1) return [null, args[0], null];
+        if (args.length === 2) {
+            if (isSendMessageOptions(args[1])) return [null, args[0], args[1]];
+            return [args[0], args[1], null];
+        }
+        if (args.length === 3) return args;
+        throw new TypeErrorConstructor("runtime.sendMessage() takes one to three arguments");
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/update
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/reload
+    // The arguments are ([tabId,] properties), where the tab is the current one without an ID.
+    function normalizeTabArguments(args) {
+        if (args.length >= 2 || typeof args[0] === "number") return [args[0] ?? null, args[1] ?? null];
+        return [null, args[0] ?? null];
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/alarms/create
+    // The arguments are ([name,] alarmInfo).
+    function normalizeAlarmCreateArguments(args) {
+        if (args.length === 1 || (typeof args[0] === "object" && args[0] !== null)) return [null, args[0] ?? null];
+        return [args[0] ?? null, args[1] ?? null];
+    }
+
+    // The Hub answers null for nothing, which these functions resolve with as undefined.
+    function undefinedForNull(result) {
+        return result === null ? undefined : result;
+    }
+
+    function buildAlarms(takesCallbacks) {
+        const nameArgument = args => [args[0] ?? null];
+        return {
+            create: asyncFunction("alarms", "create", takesCallbacks, normalizeAlarmCreateArguments, undefinedForNull),
+            get: asyncFunction("alarms", "get", takesCallbacks, nameArgument, undefinedForNull),
+            getAll: asyncFunction("alarms", "getAll", takesCallbacks, () => []),
+            clear: asyncFunction("alarms", "clear", takesCallbacks, nameArgument),
+            clearAll: asyncFunction("alarms", "clearAll", takesCallbacks, () => []),
+            onAlarm: onAlarm.event,
+        };
+    }
+
+    // The keys of storage.*.get() and storage.*.getBytesInUse(): a key, a list of keys, an object of keys with their
+    // defaults, or nothing for every key.
+    function normalizeStorageKeysArguments(args) {
+        return [args.length === 0 || args[0] === undefined ? null : args[0]];
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/get
+    // NB: The keys of an object of defaults go to the Hub apart from the defaults, as JSON leaves out a default that
+    //     is undefined, but its key still names an item to get.
+    function normalizeStorageGetArguments(args) {
+        const keys = normalizeStorageKeysArguments(args)[0];
+        if (keys === null || typeof keys !== "object" || ArrayIsArray(keys)) return [keys];
+        return [ObjectKeys(keys), keys];
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/set
+    // NB: An item whose value is undefined is left out, as JSON leaves it out of an object.
+    function normalizeStorageSetArguments(args) {
+        const items = args[0];
+        if (items === null || typeof items !== "object" || ArrayIsArray(items))
+            throw new TypeErrorConstructor("The items must be an object");
+        const copy = ObjectCreate(null);
+        const entries = ObjectEntries(items);
+        for (let i = 0; i < entries.length; ++i) {
+            const value = entries[i][1];
+            if (value !== undefined) copy[entries[i][0]] = value;
+        }
+        return [copy];
+    }
+
+    function buildStorage(takesCallbacks) {
+        const storage = { onChanged: onStorageChanged.event };
+        for (let i = 0; i < storageAreaNames.length; ++i) {
+            const areaName = storageAreaNames[i];
+            // NB: storage.session holds what an extension keeps from the processes of web pages, where content scripts
+            //     run, so content scripts do not get it.
+            if (isContentScript && areaName === "session") continue;
+            const namespaceName = `storage.${areaName}`;
+            const area = {
+                get: asyncFunction(namespaceName, "get", takesCallbacks, normalizeStorageGetArguments),
+                getBytesInUse: asyncFunction(
+                    namespaceName,
+                    "getBytesInUse",
+                    takesCallbacks,
+                    normalizeStorageKeysArguments
+                ),
+                set: asyncFunction(namespaceName, "set", takesCallbacks, normalizeStorageSetArguments),
+                remove: asyncFunction(namespaceName, "remove", takesCallbacks, args => [args[0]]),
+                clear: asyncFunction(namespaceName, "clear", takesCallbacks, () => []),
+                // https://developer.chrome.com/docs/extensions/reference/api/storage#method-StorageArea-setAccessLevel
+                // NB: A stub. Content scripts may not use storage.session here anyway, whatever the level.
+                setAccessLevel: stubFunction(takesCallbacks, () => undefined),
+                onChanged: call(MapPrototypeGet, onStorageAreaChanged, areaName).event,
+            };
+            const constants = ObjectEntries(bootstrap.storage[areaName]);
+            for (let j = 0; j < constants.length; ++j) area[constants[j][0]] = constants[j][1];
+            storage[areaName] = area;
+        }
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/managed
+        // NB: A stub. No policy manages the storage of an extension.
+        storage.managed = {
+            get: stubFunction(takesCallbacks, () => {
+                throw new ErrorConstructor("Managed storage manifest not found");
+            }),
+            onChanged: makeEvent().event,
+        };
+        return storage;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/i18n/getMessage
+    function getMessage(messageName, substitutions) {
+        const name = call(StringPrototypeToLowerCase, StringConstructor(messageName));
+        const message = call(MapPrototypeGet, messages, name);
+        if (message === undefined) return "";
+        let list = [];
+        if (ArrayIsArray(substitutions)) list = substitutions;
+        else if (substitutions !== undefined && substitutions !== null) list = [substitutions];
+        // NB: "$" and a number is the substitution with that number, from 1, and "$" before more of them stands for
+        //     those. The page can change the built-ins of regular expressions, so this reads the message itself.
+        let result = "";
+        let i = 0;
+        while (i < message.length) {
+            if (message[i] !== "$" || i + 1 === message.length) {
+                result += message[i++];
+                continue;
+            }
+            let end = i + 1;
+            if (message[end] === "$") {
+                while (end < message.length && message[end] === "$") result += message[end++];
+            } else if (message[end] >= "1" && message[end] <= "9") {
+                let index = 0;
+                while (end < message.length && message[end] >= "0" && message[end] <= "9")
+                    index = index * 10 + (message[end++] - 0);
+                if (index <= list.length) result += StringConstructor(list[index - 1]);
+            } else {
+                result += "$";
+            }
+            i = end;
+        }
+        return result;
+    }
+
+    // Whether the manifest asks for the API permission, as the Hub read it.
+    function hasPermission(name) {
+        const permissions = bootstrap.permissions.api;
+        for (let i = 0; i < permissions.length; ++i) {
+            if (permissions[i] === name) return true;
+        }
+        return false;
+    }
+
+    // A string of the manifest, with the message that "__MSG_name__" names in the user's locale.
+    function localizedManifestString(value) {
+        if (typeof value !== "string") return "";
+        if (!call(StringPrototypeStartsWith, value, "__MSG_") || !call(StringPrototypeEndsWith, value, "__"))
+            return value;
+        return getMessage(call(StringPrototypeSlice, value, 6, value.length - 2));
+    }
+
+    // NB: The Hub has one window, whose ID is that of the windows of the tabs API.
+    const windowId = 1;
+    const windowIdCurrent = -2;
+
+    // The namespaces of extension pages that the browser has no feature for yet. Their functions do nothing and settle
+    // at once with what the browser would answer when it has nothing to show, and their events never fire, so that an
+    // extension that uses them goes on. Each has only the members that the browsers have, and only with the
+    // permission or the key of the manifest that it needs.
+    function addStubs(api, takesCallbacks) {
+        const manifest = bootstrap.manifest;
+        const nothing = () => undefined;
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/notifications
+        // NB: A stub. No notification is shown, so none is ever clicked or closed.
+        if (hasPermission("notifications")) {
+            let nextNotificationId = 1;
+            api.notifications = {
+                create: stubFunction(takesCallbacks, args =>
+                    typeof args[0] === "string" ? args[0] : `notification-${nextNotificationId++}`
+                ),
+                update: stubFunction(takesCallbacks, () => false),
+                clear: stubFunction(takesCallbacks, () => false),
+                getAll: stubFunction(takesCallbacks, () => ({})),
+                onClicked: makeEvent().event,
+                onButtonClicked: makeEvent().event,
+                onClosed: makeEvent().event,
+                onShown: makeEvent().event,
+            };
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus
+        // NB: A stub. The items are shown in no menu, so none is ever clicked.
+        const menuPermissions = ["contextMenus", "menus"];
+        for (let i = 0; i < menuPermissions.length; ++i) {
+            if (!hasPermission(menuPermissions[i])) continue;
+            let nextMenuItemId = 1;
+            api[menuPermissions[i]] = {
+                ACTION_MENU_TOP_LEVEL_LIMIT: 6,
+                // NB: create() returns the ID of the item, and calls its callback once the item is created.
+                create(createProperties, callback) {
+                    const id =
+                        createProperties !== null &&
+                        typeof createProperties === "object" &&
+                        createProperties.id !== undefined
+                            ? createProperties.id
+                            : nextMenuItemId++;
+                    if (typeof callback === "function") {
+                        call(PromisePrototypeThen, new PromiseConstructor(resolve => resolve()), () =>
+                            callWithLastError(callback, null, [])
+                        );
+                    }
+                    return id;
+                },
+                update: stubFunction(takesCallbacks, nothing),
+                remove: stubFunction(takesCallbacks, nothing),
+                removeAll: stubFunction(takesCallbacks, nothing),
+                onClicked: makeEvent().event,
+            };
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/commands
+        // NB: A stub. The commands of the manifest have no shortcuts, so none is ever run.
+        if (manifest.commands !== null && typeof manifest.commands === "object") {
+            const commands = ObjectEntries(manifest.commands);
+            api.commands = {
+                getAll: stubFunction(takesCallbacks, () => {
+                    const result = [];
+                    for (let i = 0; i < commands.length; ++i) {
+                        const command = commands[i][1];
+                        const description = command !== null && typeof command === "object" ? command.description : "";
+                        result[i] = {
+                            name: commands[i][0],
+                            description: localizedManifestString(description),
+                            shortcut: "",
+                        };
+                    }
+                    return result;
+                }),
+                update: stubFunction(takesCallbacks, nothing),
+                reset: stubFunction(takesCallbacks, nothing),
+                onCommand: makeEvent().event,
+                onChanged: makeEvent().event,
+            };
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/windows
+        // NB: A stub. There is one window, which the extension can neither create, change nor close.
+        const describeWindow = () => ({
+            id: windowId,
+            focused: true,
+            incognito: false,
+            alwaysOnTop: false,
+            type: "normal",
+            state: "normal",
+        });
+        const getWindow = args => {
+            const id = args[0];
+            if (id !== windowId && id !== windowIdCurrent) throw new ErrorConstructor(`Invalid window ID: ${id}`);
+            return describeWindow();
+        };
+        const notSupported = name => () => {
+            throw new ErrorConstructor(`${name}() is not supported`);
+        };
+        api.windows = {
+            WINDOW_ID_NONE: -1,
+            WINDOW_ID_CURRENT: windowIdCurrent,
+            get: stubFunction(takesCallbacks, getWindow),
+            getCurrent: stubFunction(takesCallbacks, describeWindow),
+            getLastFocused: stubFunction(takesCallbacks, describeWindow),
+            getAll: stubFunction(takesCallbacks, () => [describeWindow()]),
+            create: stubFunction(takesCallbacks, notSupported("windows.create")),
+            update: stubFunction(takesCallbacks, notSupported("windows.update")),
+            remove: stubFunction(takesCallbacks, notSupported("windows.remove")),
+            onCreated: makeEvent().event,
+            onRemoved: makeEvent().event,
+            onFocusChanged: makeEvent().event,
+        };
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/idle
+        // NB: A stub. The user is always active.
+        if (hasPermission("idle")) {
+            api.idle = {
+                queryState: stubFunction(takesCallbacks, () => "active"),
+                setDetectionInterval: nothing,
+                onStateChanged: makeEvent().event,
+            };
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/management
+        // NB: A stub. The extension sees itself, and nothing else of the extensions.
+        const describeSelf = () => ({
+            id: bootstrap.id,
+            name: localizedManifestString(manifest.name),
+            shortName: localizedManifestString(manifest.short_name),
+            description: localizedManifestString(manifest.description),
+            version: typeof manifest.version === "string" ? manifest.version : "",
+            homepageUrl: typeof manifest.homepage_url === "string" ? manifest.homepage_url : "",
+            optionsUrl: "",
+            enabled: true,
+            mayDisable: true,
+            type: "extension",
+            installType: "development",
+            permissions: JSONParse(JSONStringify(bootstrap.permissions.api)),
+            hostPermissions: JSONParse(JSONStringify(bootstrap.permissions.hosts)),
+        });
+        api.management = { getSelf: stubFunction(takesCallbacks, describeSelf) };
+        if (hasPermission("management")) {
+            api.management.getAll = stubFunction(takesCallbacks, () => [describeSelf()]);
+            api.management.get = stubFunction(takesCallbacks, args => {
+                if (args[0] !== bootstrap.id) throw new ErrorConstructor(`No such addon ${args[0]}`);
+                return describeSelf();
+            });
+            api.management.setEnabled = stubFunction(takesCallbacks, notSupported("management.setEnabled"));
+            api.management.onInstalled = makeEvent().event;
+            api.management.onUninstalled = makeEvent().event;
+            api.management.onEnabled = makeEvent().event;
+            api.management.onDisabled = makeEvent().event;
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/privacy/services
+        // NB: A stub. The browser saves no passwords, and no extension can change that.
+        if (hasPermission("privacy")) {
+            api.privacy = {
+                services: {
+                    passwordSavingEnabled: {
+                        get: stubFunction(takesCallbacks, () => ({ value: false, levelOfControl: "not_controllable" })),
+                        set: stubFunction(takesCallbacks, () => false),
+                        clear: stubFunction(takesCallbacks, () => false),
+                        onChange: makeEvent().event,
+                    },
+                },
+            };
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserAction
+        // NB: A stub. The toolbar button shows what the manifest gives it, so setting what it shows does nothing, and
+        //     onClicked never fires.
+        const browserAction = manifest.browser_action;
+        if (browserAction !== null && typeof browserAction === "object") {
+            const title =
+                localizedManifestString(browserAction.default_title) || localizedManifestString(manifest.name);
+            const popup = typeof browserAction.default_popup === "string" ? browserAction.default_popup : "";
+            api.browserAction = {
+                setIcon: stubFunction(takesCallbacks, nothing),
+                setTitle: stubFunction(takesCallbacks, nothing),
+                getTitle: stubFunction(takesCallbacks, () => title),
+                setPopup: stubFunction(takesCallbacks, nothing),
+                getPopup: stubFunction(takesCallbacks, () =>
+                    popup === "" ? "" : new URLConstructor(popup, bootstrap.baseURL).href
+                ),
+                setBadgeText: stubFunction(takesCallbacks, nothing),
+                getBadgeText: stubFunction(takesCallbacks, () => ""),
+                setBadgeBackgroundColor: stubFunction(takesCallbacks, nothing),
+                getBadgeBackgroundColor: stubFunction(takesCallbacks, () => [0, 0, 0, 0]),
+                setBadgeTextColor: stubFunction(takesCallbacks, nothing),
+                getBadgeTextColor: stubFunction(takesCallbacks, () => [255, 255, 255, 255]),
+                enable: stubFunction(takesCallbacks, nothing),
+                disable: stubFunction(takesCallbacks, nothing),
+                isEnabled: stubFunction(takesCallbacks, () => true),
+                getUserSettings: stubFunction(takesCallbacks, () => ({ isOnToolbar: false })),
+                openPopup: stubFunction(takesCallbacks, notSupported("browserAction.openPopup")),
+                onClicked: makeEvent().event,
+            };
+        }
+    }
+
+    function buildAPI(takesCallbacks) {
+        const runtime = {
+            id: bootstrap.id,
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getURL
+            // INTEROP: The path goes after the base of the extension's URLs, less one leading "/". It never replaces
+            //          the base, so that even an absolute URL gives a URL of the extension.
+            getURL(path) {
+                if (typeof path !== "string") throw new TypeErrorConstructor("The path is not a string");
+                if (call(StringPrototypeStartsWith, path, "/")) path = call(StringPrototypeSlice, path, 1);
+                return new URLConstructor(bootstrap.baseURL + path).href;
+            },
+            sendMessage: asyncFunction("runtime", "sendMessage", takesCallbacks, normalizeSendMessageArguments),
+            onMessage: onMessage.event,
+            getManifest: () => JSONParse(manifestJSON),
+            connect: connectToExtension,
+            onConnect: onConnect.event,
+        };
+        if (!isContentScript) {
+            runtime.getPlatformInfo = asyncFunction("runtime", "getPlatformInfo", takesCallbacks);
+            runtime.onInstalled = onInstalled.event;
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onUpdateAvailable
+            // NB: The browser does not update extensions, so this never fires.
+            runtime.onUpdateAvailable = makeEvent().event;
+            runtime.reload = () => requestWithoutAnswer("reload", "[]");
+        }
+        ObjectDefineProperty(runtime, "lastError", {
+            get() {
+                lastErrorWasChecked = true;
+                return lastError === null ? undefined : lastError;
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getBrowserInfo
+        // NB: Only the browser namespace of extension pages has it, as in the browsers that have it at all.
+        if (!takesCallbacks && !isContentScript) {
+            runtime.getBrowserInfo = () => {
+                const info = bootstrap.browserInfo;
+                return new PromiseConstructor(resolve =>
+                    resolve({ name: info.name, vendor: info.vendor, version: info.version })
+                );
+            };
+        }
+        const i18n = {
+            getMessage,
+            getUILanguage() {
+                return bootstrap.uiLanguage;
+            },
+        };
+        const tabs = {
+            TAB_ID_NONE: -1,
+            query: asyncFunction("tabs", "query", takesCallbacks, args => [args[0] ?? null]),
+            get: asyncFunction("tabs", "get", takesCallbacks, args => [args[0] ?? null]),
+            getCurrent: asyncFunction("tabs", "getCurrent", takesCallbacks, () => []),
+            create: asyncFunction("tabs", "create", takesCallbacks, args => [args[0] ?? null]),
+            update: asyncFunction("tabs", "update", takesCallbacks, normalizeTabArguments),
+            remove: asyncFunction("tabs", "remove", takesCallbacks, args => [args[0] ?? null]),
+            reload: asyncFunction("tabs", "reload", takesCallbacks, normalizeTabArguments),
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/sendMessage
+            connect: connectToTab,
+            sendMessage: asyncFunction("tabs", "sendMessage", takesCallbacks, args => [
+                args[0] ?? null,
+                args[1],
+                args[2] ?? null,
+            ]),
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/executeScript
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/insertCSS
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/removeCSS
+            executeScript: asyncFunction("tabs", "executeScript", takesCallbacks, normalizeTabArguments),
+            insertCSS: asyncFunction("tabs", "insertCSS", takesCallbacks, normalizeTabArguments),
+            removeCSS: asyncFunction("tabs", "removeCSS", takesCallbacks, normalizeTabArguments),
+        };
+        for (let i = 0; i < tabsEventNames.length; ++i)
+            tabs[tabsEventNames[i]] = call(MapPrototypeGet, tabsEvents, tabsEventNames[i]).event;
+        const api = { runtime, i18n };
+        // NB: Only an extension with the storage permission has the storage API.
+        if (bootstrap.storage !== null) api.storage = buildStorage(takesCallbacks);
+        if (isContentScript) return api;
+        api.tabs = tabs;
+        // NB: Only an extension with the alarms permission has the alarms API.
+        if (bootstrap.alarms === true) api.alarms = buildAlarms(takesCallbacks);
+        addStubs(api, takesCallbacks);
+        // NB: Only an extension with the webNavigation permission has the webNavigation API.
+        if (bootstrap.webNavigation === true) {
+            const webNavigation = {
+                // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getFrame
+                getFrame: asyncFunction("webNavigation", "getFrame", takesCallbacks, args => [args[0]]),
+                // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getAllFrames
+                getAllFrames: asyncFunction("webNavigation", "getAllFrames", takesCallbacks, args => [args[0]]),
+            };
+            for (let i = 0; i < webNavigationEventNames.length; ++i)
+                webNavigation[webNavigationEventNames[i]] = makeWebNavigationEvent(webNavigationEventNames[i]);
+            api.webNavigation = webNavigation;
+        }
+        // NB: Only an extension with the webRequest permission has the webRequest API.
+        if (bootstrap.webRequest !== null) {
+            const resourceTypes = {};
+            const types = bootstrap.webRequest.resourceTypes;
+            for (let i = 0; i < types.length; ++i) resourceTypes[call(StringPrototypeToUpperCase, types[i])] = types[i];
+            api.webRequest = {
+                onBeforeRequest: onBeforeRequest,
+                onBeforeSendHeaders: onBeforeSendHeaders,
+                onHeadersReceived: onHeadersReceived,
+                ResourceType: ObjectFreeze(resourceTypes),
+            };
+        }
+        return api;
+    }
+
+    const namespaces = [
+        ["browser", false],
+        ["chrome", true],
+    ];
+    for (let i = 0; i < namespaces.length; ++i) {
+        const name = namespaces[i][0];
+        const takesCallbacks = namespaces[i][1];
+        ObjectDefineProperty(globalObject, name, {
+            value: buildAPI(takesCallbacks),
+            writable: true,
+            configurable: true,
+        });
+    }
+});

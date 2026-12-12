@@ -13,7 +13,7 @@ use crate::css::css_enums::keyword;
 use crate::css::declaration_block::SharedDeclarationBlock;
 use crate::css::property_metadata::property_id;
 use crate::css::serialize::{serialize_resolved_style_value_to_utf16, serialize_style_value_to_utf16};
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -21,7 +21,7 @@ use crate::dom::range::{RangeCell, range_boundary_points};
 use crate::dom::strings::units_equal_ascii;
 use crate::editing::algorithms::{
     declared_value, for_each_formattable_node_effectively_contained, is_inline_node, property_in_style_attribute,
-    resolved_value, value_contains_keyword,
+    resolved_value, string, value_contains_keyword,
 };
 use crate::html::presentational_hints::{attribute, font_element_presentational_hint};
 use crate::stage::MainThread;
@@ -65,14 +65,6 @@ impl Command {
     }
 }
 
-fn string(ascii: &str) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(ascii.as_bytes())
-}
-
-fn element_of<'a>(main_thread: &'a MainThread<'_>, node: NodeRef) -> Element<'a> {
-    node.read(main_thread).as_element().expect("the node is an element")
-}
-
 fn local_name_is_one_of(main_thread: &MainThread<'_>, node: NodeRef, names: &[&str]) -> bool {
     node.read(main_thread).as_element().is_some_and(|element| {
         let name = element.local_name().units();
@@ -81,11 +73,11 @@ fn local_name_is_one_of(main_thread: &MainThread<'_>, node: NodeRef, names: &[&s
 }
 
 fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: &str) -> bool {
-    attribute(element_of(main_thread, element), name).is_some()
+    attribute(as_element(main_thread, element), name).is_some()
 }
 
 fn attribute_value(main_thread: &MainThread<'_>, element: NodeRef, name: &str) -> Option<ak::Utf16String> {
-    attribute(element_of(main_thread, element), name).map(|value| value.to_utf16_string())
+    attribute(as_element(main_thread, element), name).map(|value| value.to_utf16_string())
 }
 
 /// The number of declarations of the style attribute declarations `block`, as the length attribute of the
@@ -134,7 +126,7 @@ pub(crate) fn is_simple_indentation_element(main_thread: &mut MainThread<'_>, no
     let block = hooks::inline_style_declarations(main_thread, node);
 
     // that has no attributes except possibly
-    element_of(main_thread, node).attributes().iter().all(|attribute| {
+    as_element(main_thread, node).attributes().iter().all(|attribute| {
         let name = attribute.name().parts().local_name().units();
 
         // * a style attribute that sets no properties other than "margin", "border", "padding", or subproperties of
@@ -181,7 +173,7 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
     // * It is an a, b, em, font, i, s, span, strike, strong, sub, sup, or u element with no attributes.
     // * It is an a, b, em, font, i, s, span, strike, strong, sub, sup, or u element with exactly one attribute, which
     //   is style, which sets no CSS properties (including invalid or unrecognized properties).
-    let attribute_count = element_of(main_thread, node).attributes().len();
+    let attribute_count = as_element(main_thread, node).attributes().len();
     if local_name_is_one_of(
         main_thread,
         node,
@@ -349,7 +341,7 @@ pub(crate) fn specified_command_value(
     //     property, return the value that the hint sets property to. (For a size of 7, this will be the non-CSS value
     //     "xxx-large".)
     if element.class_id().is_a(NodeClassId::HTMLFontElement)
-        && let Some(hint) = font_element_presentational_hint(element_of(main_thread, element), property)
+        && let Some(hint) = font_element_presentational_hint(as_element(main_thread, element), property)
     {
         return Some(ak::Utf16String::from_utf16(&serialize_style_value_to_utf16(&hint)));
     }

@@ -7,6 +7,7 @@
 //! What the drag-and-drop processing model asks of the nodes it drags and drops onto, see
 //! Bindings/Rust/src/html/drag_and_drop.rs. https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model
 
+use crate::dom::bindings::cell_of;
 use crate::dom::editability;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::hooks;
@@ -27,12 +28,6 @@ pub(crate) fn first_draggable_inclusive_ancestor(main_thread: &MainThread<'_>, n
         .find(|&node| node.class_id().is_a(NodeClassId::HTMLElement) && draggable(main_thread, node))
 }
 
-/// The cell of a node that the node the caller holds keeps alive for as long as the caller makes no call into C++.
-fn cell_of(_this: &NodeCell, node: NodeRef) -> &NodeCell {
-    // SAFETY: The node lives as long as the node the caller holds, for as long as the caller makes no call into C++.
-    unsafe { &*core::ptr::from_ref(node.cell()) }
-}
-
 /// See first_draggable_inclusive_ancestor().
 ///
 /// # Safety
@@ -40,9 +35,7 @@ fn cell_of(_this: &NodeCell, node: NodeRef) -> &NodeCell {
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn draggable_inclusive_ancestor(node: &NodeCell) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let this = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (main_thread, this) = unsafe { main_thread_and_node(node) };
     first_draggable_inclusive_ancestor(&main_thread, this).map(|element| cell_of(node, element))
 }
 
@@ -65,9 +58,7 @@ pub unsafe extern "C" fn rust_html_first_draggable_inclusive_ancestor(node: &Nod
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn urls_of_dragged_node(node: &NodeCell) -> Vec<ak::Utf16String> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     let class_id = node.class_id();
     let url_attribute = if class_id.is_a(NodeClassId::HTMLAnchorElement) {
         // If the node is an a element with an href attribute
@@ -107,9 +98,7 @@ pub unsafe fn urls_of_dragged_node(node: &NodeCell) -> Vec<ak::Utf16String> {
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn is_text_drop_target(node: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (main_thread, node) = unsafe { main_thread_and_node(node) };
     if editability::is_editable_or_editing_host(&main_thread, node) {
         return true;
     }
@@ -125,9 +114,7 @@ pub unsafe fn is_text_drop_target(node: &NodeCell) -> bool {
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn inclusive_ancestor_element(node: &NodeCell) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let this = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, this) = unsafe { main_thread_and_node(node) };
     core::iter::successors(Some(this), |node| node.parent())
         .find(|node| node.is_element())
         .map(|element| cell_of(node, element))

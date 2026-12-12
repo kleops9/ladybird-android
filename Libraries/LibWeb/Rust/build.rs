@@ -271,7 +271,7 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) enum DescriptorSyntax { Keyword(&'static str), Property(u16), ValueType(DescriptorValueType) }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub(crate) enum DescriptorValueType { CounterStyleSystem, CounterStyleAdditiveSymbols, CounterStyleName, CounterStyleNegative, CounterStylePad, CounterStyleRange, CropOrCross, FamilyName, FontSrcList, FontWeightAbsolutePair, FontWidthPair, Length, OptionalDeclarationValue, PageSize, PositivePercentage, String, Symbol, Symbols, UnicodeRangeTokens }\n\n\
+         pub(crate) enum DescriptorValueType { CounterStyleSystem, CounterStyleAdditiveSymbols, CounterStyleName, CounterStyleNegative, CounterStylePad, CounterStyleRange, CropOrCross, FamilyName, FamilyNames, FontSrcList, FontWeightAbsolutePair, FontWidthPair, Length, NonNegativeInteger, OptionalDeclarationValue, OverrideColors, PageSize, PositivePercentage, String, Symbol, Symbols, UnicodeRangeTokens }\n\n\
          pub(crate) struct DescriptorMetadata { pub id: u8, pub syntax: &'static [DescriptorSyntax], pub allow_arbitrary_substitution_functions: bool, pub allow_css_wide_keywords: bool }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) struct DescriptorLonghand { pub descriptor_id: u8, pub property_id: u16, pub name: &'static str }\n\n\
@@ -305,6 +305,8 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
                 } else if syntax.starts_with('<') {
                     let value_type = match syntax {
                         "<family-name>" => "FamilyName",
+                        "<family-name>#" => "FamilyNames",
+                        "<integer [0,∞]>" => "NonNegativeInteger",
                         "<font-src-list>" => "FontSrcList",
                         "<font-weight-absolute>{1,2}" => "FontWeightAbsolutePair",
                         "<'font-width'>{1,2}" => "FontWidthPair",
@@ -330,6 +332,11 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
                     )?;
                 } else if syntax == "crop || cross" {
                     write!(output, "DescriptorSyntax::ValueType(DescriptorValueType::CropOrCross),")?;
+                } else if syntax == "[ <integer [0,∞]> <color> ]#" {
+                    write!(
+                        output,
+                        "DescriptorSyntax::ValueType(DescriptorValueType::OverrideColors),"
+                    )?;
                 } else {
                     write!(output, "DescriptorSyntax::Keyword(\"{syntax}\"),")?;
                 }
@@ -926,6 +933,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         "font-feature-settings",
         "font-kerning",
         "font-optical-sizing",
+        "font-palette",
         "font-size",
         "font-size-adjust",
         "font-style",
@@ -3049,6 +3057,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     dom_config.export.include = vec![
         "NodeCore".to_string(),
+        "ImageProviderCore".to_string(),
         "TreeVersions".to_string(),
         "CharacterDataCore".to_string(),
         "TextCore".to_string(),
@@ -3103,6 +3112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "TextAreaCore".to_string(),
         "TextControlCore".to_string(),
         "MediaCore".to_string(),
+        "LinkCore".to_string(),
         "RadioButtonGroupMembership".to_string(),
         "ShadowRootCore".to_string(),
         "ToggleAttributeForce".to_string(),
@@ -3172,7 +3182,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("MoveScope", "Web::DOM::MoveScope"),
         // NB: Rust hands the registry back to C++, which alone names it.
         ("FallbackRegistry", "Web::HTML::CustomElementRegistry*"),
+        // NB: Rust hands the event handler of a navigable back to C++, which alone names it.
+        ("EventHandlerRef", "Web::EventHandler*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
+        ("RangeRef", "GC::Ref<Web::DOM::Range>"),
+        ("AbstractRangeRef", "GC::Ref<Web::DOM::AbstractRange>"),
         // NB: HTMLCollection and LiveNodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::GCAllocatedWrappable"),
         // NB: The visitor LibGC hands visit_edges(), which C++ passes as the GCVisitor of LibGC/CAPI.h.
@@ -3198,7 +3212,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     expose_css_pixel_types_as_web_types(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -3217,6 +3231,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/qualified_name.rs"),
             manifest_dir.join("src/dom/dispatch.rs"),
             manifest_dir.join("src/dom/event.rs"),
+            manifest_dir.join("src/dom/event_handlers.rs"),
             manifest_dir.join("src/dom/event_listeners.rs"),
             manifest_dir.join("src/dom/event_target.rs"),
             manifest_dir.join("src/dom/fullscreen.rs"),
@@ -3250,6 +3265,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/collection.rs"),
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
+            manifest_dir.join("src/dom/user_select.rs"),
+            manifest_dir.join("src/dom/highlight_states.rs"),
+            manifest_dir.join("src/dom/box_description.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
             manifest_dir.join("src/dom/xpath.rs"),
             manifest_dir.join("src/html/accessible_name.rs"),
@@ -3260,13 +3278,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/directionality.rs"),
             manifest_dir.join("src/html/scroll_into_view.rs"),
             manifest_dir.join("src/html/tokenized_features.rs"),
-            manifest_dir.join("src/html/attr_associated.rs"),
             manifest_dir.join("src/html/button.rs"),
             manifest_dir.join("src/html/close_watcher.rs"),
             manifest_dir.join("src/html/constraint_validation.rs"),
             manifest_dir.join("src/html/html_element.rs"),
             manifest_dir.join("src/html/drag_and_drop.rs"),
             manifest_dir.join("src/html/press_targets.rs"),
+            manifest_dir.join("src/html/key_input.rs"),
             manifest_dir.join("src/html/autocomplete.rs"),
             manifest_dir.join("src/html/available_images.rs"),
             manifest_dir.join("src/html/bitmap_image.rs"),
@@ -3284,6 +3302,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/frameset.rs"),
             manifest_dir.join("src/html/gauges.rs"),
             manifest_dir.join("src/html/input.rs"),
+            manifest_dir.join("src/html/input_interaction.rs"),
+            manifest_dir.join("src/html/input_autofill.rs"),
             manifest_dir.join("src/html/input_state.rs"),
             manifest_dir.join("src/html/hyperlink.rs"),
             manifest_dir.join("src/html/label.rs"),
@@ -3295,6 +3315,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
             manifest_dir.join("src/html/image.rs"),
+            manifest_dir.join("src/html/image_provider.rs"),
             manifest_dir.join("src/html/link.rs"),
             manifest_dir.join("src/html/radio_button_group.rs"),
             manifest_dir.join("src/html/select.rs"),
@@ -3302,13 +3323,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/selected_content.rs"),
             manifest_dir.join("src/html/source_set.rs"),
             manifest_dir.join("src/html/summary.rs"),
+            manifest_dir.join("src/html/table.rs"),
             manifest_dir.join("src/html/template.rs"),
             manifest_dir.join("src/html/text_area.rs"),
             manifest_dir.join("src/html/text_control.rs"),
+            manifest_dir.join("src/html/text_control_editing.rs"),
+            manifest_dir.join("src/html/date_time_fields.rs"),
             manifest_dir.join("src/html/title.rs"),
             manifest_dir.join("src/mathml/mod.rs"),
             manifest_dir.join("src/selection/caret_navigation.rs"),
             manifest_dir.join("src/selection/modifier.rs"),
+            manifest_dir.join("src/selection/user_selection.rs"),
             manifest_dir.join("src/editing/algorithms.rs"),
             manifest_dir.join("src/editing/command_table.rs"),
             manifest_dir.join("src/editing/commands.rs"),
@@ -3509,6 +3534,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/layer_names.rs"),
             manifest_dir.join("src/css/container_conditions.rs"),
             manifest_dir.join("src/css/font_feature_values.rs"),
+            manifest_dir.join("src/css/font_palette_values.rs"),
             manifest_dir.join("src/css/font_matching.rs"),
             manifest_dir.join("src/css/keyframes.rs"),
             manifest_dir.join("src/css/style_rule.rs"),
@@ -3872,11 +3898,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     tree_builder_config.export.include = vec![
         "DomPaintFact".to_string(),
         "FfiDomTextRange".to_string(),
-        "FfiCodePointCategoryFacts".to_string(),
         "FfiGeneratedImage".to_string(),
         "FfiNodeIdentity".to_string(),
         "FfiPseudoElement".to_string(),
-        "FfiRenderedTextView".to_string(),
         "FfiStylePayloads".to_string(),
         "FfiUtf16View".to_string(),
         // Lent and handed back through the layout header, which builds on this one.
@@ -3887,7 +3911,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "NodeKind".to_string(),
     ];
     tree_builder_config.export.exclude = vec![
-        "ladybird_layout_code_point_category_facts".to_string(),
         "ladybird_layout_node_shell_destroy".to_string(),
         "rust_calc_resolve".to_string(),
     ];
@@ -4178,6 +4201,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         .export
         .rename
         .insert("NodeCell".to_string(), "Web::DOM::Node".to_string());
+    // A recording reads the ranges of the document's text fragment directives, which C++ hands over as the cells it
+    // allocates.
+    layout_config.export.exclude.push("RangeCell".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RangeCell".to_string(), "Web::DOM::AbstractRange".to_string());
+    layout_config.export.exclude.push("RangeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RangeRef".to_string(), "GC::Ref<Web::DOM::Range>".to_string());
     // A shape element whose geometry the DOM measures crosses as the cell C++ allocates it.
     layout_config.includes.push("LibGC/Ptr.h".to_string());
     layout_config.export.exclude.push("NodeRef".to_string());
@@ -4185,6 +4220,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .export
         .rename
         .insert("NodeRef".to_string(), "GC::Ref<Web::DOM::Node>".to_string());
+    layout_config.export.exclude.push("NullableNodeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("NullableNodeRef".to_string(), "GC::Ptr<Web::DOM::Node>".to_string());
     // The line content of a text geometry source is opaque to C++, which holds it by pointer.
     layout_config
         .after_includes
@@ -4192,6 +4232,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .push_str("\nnamespace Web::Layout::RustFFI { struct InlineContent; }");
     // The effects whose descriptions and samples cross here are named by their identities.
     declare_animation_effect_id_of_animations_header(&mut layout_config);
+    // The style an SVG element held before its references are published is named by its groups.
+    declare_style_record_groups_of_computed_values_header(&mut layout_config);
     generate_ffi_header(
         layout_config,
         &[
@@ -4204,6 +4246,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/display.rs"),
             manifest_dir.join("src/layout/formatting_context.rs"),
             manifest_dir.join("src/layout/layout_changes.rs"),
+            manifest_dir.join("src/layout/generated_image.rs"),
             manifest_dir.join("src/layout/viewport_propagation.rs"),
             manifest_dir.join("src/layout/update_layout.rs"),
             manifest_dir.join("src/layout/update_layout/main_thread_entries.rs"),
@@ -4243,6 +4286,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/svg_graphics_element.rs"),
             manifest_dir.join("src/svg/paint_servers.rs"),
             manifest_dir.join("src/svg/resources.rs"),
+            manifest_dir.join("src/svg/style_references.rs"),
             manifest_dir.join("src/svg/view_box.rs"),
         ],
         &out_dir,

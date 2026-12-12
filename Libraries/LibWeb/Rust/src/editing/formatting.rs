@@ -19,7 +19,7 @@ use crate::css::property_metadata::property_id;
 use crate::css::serialize::serialize_style_value_to_utf16;
 use crate::css::style_value::StyleValueData;
 use crate::dom::attributes::synchronize_attribute;
-use crate::dom::editability;
+use crate::dom::editability::{self, is_editable};
 use crate::dom::hooks::{self, CreatedElementName, ElementCreation};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -32,11 +32,11 @@ use crate::dom::strings::{equals_ignoring_ascii_case, units_equal, units_equal_a
 use crate::editing::algorithms::{
     BoundaryPoint, EffectivelyContainedFilter, JustifyAlignment, NodeOrName, active_range, alignment_value_of_node,
     block_extend_a_range, declared_value, for_each_node_effectively_contained, index_of, is_allowed_child_of_node,
-    is_block_node, is_br, is_html_element, is_in_same_editing_host, is_inline_node, is_invisible_node, is_list,
+    is_block_node, is_br, is_html_element, is_in_same_editing_host, is_inline_node, is_invisible_node, is_li, is_list,
     is_modifiable_element, is_prohibited_paragraph_child, is_visible_node, length_of, local_name,
     move_node_preserving_ranges, next_in_pre_order, normalize_sublists_in_node, property_in_style_attribute,
     remove_extraneous_line_breaks_at_the_end_of_node, remove_extraneous_line_breaks_before_node,
-    remove_node_preserving_its_descendants, resolved_display, split_the_parent_of_nodes,
+    remove_node_preserving_its_descendants, resolved_display, split_the_parent_of_nodes, string,
 };
 use crate::editing::command_values::{
     Command, effective_command_value, is_indentation_element, is_simple_indentation_element,
@@ -74,14 +74,6 @@ const NAMED_FONT_SIZES: [&str; 7] = [
     "xxx-large",
 ];
 
-fn string(ascii: &str) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(ascii.as_bytes())
-}
-
-fn fly_string(ascii: &str) -> ak::Utf16FlyString {
-    ak::Utf16FlyString::from_utf8(ascii)
-}
-
 fn value_is(value: Value<'_>, ascii: &str) -> bool {
     value.is_some_and(|value| units_equal_ascii(value.as_units(), ascii))
 }
@@ -97,10 +89,6 @@ pub(crate) fn is_html_element_named_units(node: NodeRef, name: Utf16StringUnits<
 pub(crate) fn has_attributes(node: NodeRef) -> bool {
     node.element_core()
         .is_some_and(|element| !element.attributes().is_empty())
-}
-
-fn is_editable(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
-    editability::is_editable(main_thread, node)
 }
 
 fn is_allowed_child_of_name(main_thread: &MainThread<'_>, node: NodeRef, name: &str) -> bool {
@@ -122,12 +110,11 @@ fn push_children(list: &mut RootedNodes<'_>, node: NodeRef) {
 
 /// The number of children of `node`.
 pub(crate) fn child_count(node: NodeRef) -> u32 {
-    u32::try_from(core::iter::successors(node.first_child(), |child| child.next_sibling()).count())
-        .expect("a child count fits in an unsigned long")
+    u32::try_from(node.children().count()).expect("a child count fits in an unsigned long")
 }
 
 /// Whether `a` is before `b` in tree order.
-fn is_before_in_tree_order(main_thread: &MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
+pub(crate) fn is_before_in_tree_order(main_thread: &MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
     a != b
         && position_of_boundary_point((a.read(main_thread), 0), (b.read(main_thread), 0))
             == RelativeBoundaryPointPosition::Before
@@ -214,11 +201,6 @@ fn push_contained_nodes(
         }
         ControlFlow::Continue(())
     });
-}
-
-/// Whether `ancestor` is an ancestor of `node`.
-pub(crate) fn is_ancestor_of(ancestor: NodeRef, node: NodeRef) -> bool {
-    core::iter::successors(node.parent(), |parent| parent.parent()).any(|parent| parent == ancestor)
 }
 
 impl Command {
@@ -340,10 +322,6 @@ pub(crate) fn values_are_loosely_equivalent(
     false
 }
 
-fn specified_value_of(main_thread: &mut MainThread<'_>, node: NodeRef, command: Command) -> Option<ak::Utf16String> {
-    specified_command_value(main_thread, node, command)
-}
-
 /// Whether the effective command value of `command` is loosely equivalent to `new_value` on `node`.
 fn effective_value_is_loosely_equivalent(
     main_thread: &mut MainThread<'_>,
@@ -365,7 +343,7 @@ fn has_other_specified_value(
     if !node.is_element() {
         return false;
     }
-    let specified_value = specified_value_of(main_thread, node, command);
+    let specified_value = specified_command_value(main_thread, node, command);
     specified_value.is_some()
         && !values_are_equivalent(main_thread, command, specified_value.as_ref(), value, Some(node))
 }
@@ -384,7 +362,7 @@ fn ancestor_with_specified_value(main_thread: &mut MainThread<'_>, node: NodeRef
     // 3. While ancestor is an Element and its specified command value for command is null, set it to its parent.
     while let Some(current) = ancestor
         && current.is_element()
-        && specified_value_of(main_thread, current, command).is_none()
+        && specified_command_value(main_thread, current, command).is_none()
     {
         ancestor = current.parent();
     }
@@ -415,7 +393,7 @@ pub(crate) fn record_the_values_of_nodes(
             // 4. If ancestor is an Element, add (node, command, ancestor's specified command value for
             //    command) to values. Otherwise add (node, command, null) to values.
             values.push(match ancestor {
-                Some(ancestor) if ancestor.is_element() => specified_value_of(main_thread, ancestor, command),
+                Some(ancestor) if ancestor.is_element() => specified_command_value(main_thread, ancestor, command),
                 _ => None,
             });
         }
@@ -456,7 +434,7 @@ pub(crate) fn restore_the_values_of_nodes(
         //    node.
         let should_force = match ancestor {
             Some(ancestor) => {
-                let ancestor_value = specified_value_of(main_thread, ancestor, command);
+                let ancestor_value = specified_command_value(main_thread, ancestor, command);
                 !values_are_equivalent(main_thread, command, ancestor_value.as_ref(), value, Some(node))
             }
             None => value.is_some(),
@@ -865,7 +843,7 @@ pub(crate) fn clear_the_value(
     }
 
     // 3. If element's specified command value for command is null, return the empty list.
-    if specified_value_of(main_thread, element, command).is_none() {
+    if specified_command_value(main_thread, element, command).is_none() {
         return;
     }
 
@@ -912,17 +890,17 @@ pub(crate) fn clear_the_value(
     if element.class_id().is_a(NodeClassId::HTMLFontElement) {
         // 1. If command is "foreColor", unset element's color attribute, if set.
         if command == Command::ForeColor {
-            history::remove_attribute(main_thread, element, &fly_string("color"));
+            history::remove_attribute(main_thread, element, &ak::Utf16FlyString::from_utf8("color"));
         }
 
         // 2. If command is "fontName", unset element's face attribute, if set.
         if command == Command::FontName {
-            history::remove_attribute(main_thread, element, &fly_string("face"));
+            history::remove_attribute(main_thread, element, &ak::Utf16FlyString::from_utf8("face"));
         }
 
         // 3. If command is "fontSize", unset element's size attribute, if set.
         if command == Command::FontSize {
-            history::remove_attribute(main_thread, element, &fly_string("size"));
+            history::remove_attribute(main_thread, element, &ak::Utf16FlyString::from_utf8("size"));
         }
     }
 
@@ -930,16 +908,16 @@ pub(crate) fn clear_the_value(
     if element.class_id().is_a(NodeClassId::HTMLAnchorElement)
         && matches!(command, Command::CreateLink | Command::Unlink)
     {
-        history::remove_attribute(main_thread, element, &fly_string("href"));
+        history::remove_attribute(main_thread, element, &ak::Utf16FlyString::from_utf8("href"));
     }
 
     // 10. If element's specified command value for command is null, return the empty list.
-    if specified_value_of(main_thread, element, command).is_none() {
+    if specified_command_value(main_thread, element, command).is_none() {
         return;
     }
 
     // 11. Set the tag name of element to "span", and return the one-node list consisting of the result.
-    let span = set_the_tag_name(main_thread, element, &fly_string("span"));
+    let span = set_the_tag_name(main_thread, element, &ak::Utf16FlyString::from_utf8("span"));
     result.push(span);
 }
 
@@ -1007,7 +985,7 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
                     if !is_simple_modifiable_element(main_thread, sibling) {
                         return false;
                     }
-                    let specified_value = specified_value_of(main_thread, sibling, command);
+                    let specified_value = specified_command_value(main_thread, sibling, command);
                     values_are_equivalent(main_thread, command, specified_value.as_ref(), new_value, Some(sibling))
                         && effective_value_is_loosely_equivalent(main_thread, sibling, command, new_value)
                 },
@@ -1048,7 +1026,12 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
     let mut new_parent: Option<NodeRef> = None;
     let document = node.document();
     let create = |main_thread: &mut MainThread<'_>, name: &str| {
-        hooks::create_element_named(main_thread, document, &fly_string(name), ElementCreation::HtmlNamespace)
+        hooks::create_element_named(
+            main_thread,
+            document,
+            &ak::Utf16FlyString::from_utf8(name),
+            ElementCreation::HtmlNamespace,
+        )
     };
 
     // 10. If the CSS styling flag is false:
@@ -1102,7 +1085,7 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
                 history::set_attribute_value(
                     main_thread,
                     font,
-                    &fly_string("color"),
+                    &ak::Utf16FlyString::from_utf8("color"),
                     ak::Utf16String::from_ascii(&serialized),
                 );
             }
@@ -1113,7 +1096,12 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
         if command == Command::FontName {
             let font = create(main_thread, "font");
             new_parent = Some(font);
-            history::set_attribute_value(main_thread, font, &fly_string("face"), new_value_string.clone());
+            history::set_attribute_value(
+                main_thread,
+                font,
+                &ak::Utf16FlyString::from_utf8("face"),
+                new_value_string.clone(),
+            );
         }
     }
 
@@ -1124,7 +1112,12 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
         new_parent = Some(a);
 
         // 2. Set the href attribute of new parent to new value.
-        history::set_attribute_value(main_thread, a, &fly_string("href"), new_value_string.clone());
+        history::set_attribute_value(
+            main_thread,
+            a,
+            &ak::Utf16FlyString::from_utf8("href"),
+            new_value_string.clone(),
+        );
 
         // 3. Let ancestor be node's parent.
         let mut ancestor = node.parent();
@@ -1133,7 +1126,7 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
         while let Some(mut current) = ancestor {
             // 1. If ancestor is an a, set the tag name of ancestor to "span", and let ancestor be the result.
             if current.class_id().is_a(NodeClassId::HTMLAnchorElement) {
-                current = set_the_tag_name(main_thread, current, &fly_string("span"));
+                current = set_the_tag_name(main_thread, current, &ak::Utf16FlyString::from_utf8("span"));
             }
 
             // 2. Set ancestor to its parent.
@@ -1163,7 +1156,7 @@ pub(crate) fn force_the_value(main_thread: &mut MainThread<'_>, node: NodeRef, c
         history::set_attribute_value(
             main_thread,
             font,
-            &fly_string("size"),
+            &ak::Utf16FlyString::from_utf8("size"),
             ak::Utf16String::from_ascii(&size),
         );
     }
@@ -1302,7 +1295,7 @@ pub(crate) fn push_down_values(
         }
 
         // 8. Let propagated value be the specified command value of command on the last member of ancestor list.
-        let mut propagated_value = specified_value_of(main_thread, ancestor_list.last(), command);
+        let mut propagated_value = specified_command_value(main_thread, ancestor_list.last(), command);
 
         // 9. If propagated value is null and is not equal to new value, abort this algorithm.
         if propagated_value.is_none() && new_value.is_some() {
@@ -1340,7 +1333,7 @@ pub(crate) fn push_down_values(
             // 3. If the specified command value of current ancestor for command is not null, set propagated value to that
             //    value.
             // NOTE: Step 6 above guarantees that current_ancestor is an Element.
-            let command_value = specified_value_of(main_thread, current_ancestor, command);
+            let command_value = specified_command_value(main_thread, current_ancestor, command);
             if command_value.is_some() {
                 propagated_value = command_value.clone();
             }
@@ -1409,7 +1402,7 @@ pub(crate) fn reorder_modifiable_descendants(
             break;
         }
         if is_simple_modifiable_element(main_thread, candidate) {
-            let specified_value = specified_value_of(main_thread, candidate, command);
+            let specified_value = specified_command_value(main_thread, candidate, command);
             if values_are_equivalent(
                 main_thread,
                 command,
@@ -1428,7 +1421,7 @@ pub(crate) fn reorder_modifiable_descendants(
     if candidate == node || !is_simple_modifiable_element(main_thread, candidate) {
         return;
     }
-    let specified_value = specified_value_of(main_thread, candidate, command);
+    let specified_value = specified_command_value(main_thread, candidate, command);
     if !values_are_equivalent(
         main_thread,
         command,
@@ -1668,7 +1661,7 @@ pub(crate) fn fix_disallowed_ancestors_of_node(main_thread: &mut MainThread<'_>,
                         Some(hooks::create_element_named(
                             main_thread,
                             node.document(),
-                            &fly_string("dl"),
+                            &ak::Utf16FlyString::from_utf8("dl"),
                             ElementCreation::HtmlNamespace,
                         ))
                     },
@@ -1806,7 +1799,7 @@ pub(crate) fn indent(main_thread: &mut MainThread<'_>, node_list: &[NodeRef]) {
             Some(hooks::create_element_named(
                 main_thread,
                 document,
-                &fly_string("blockquote"),
+                &ak::Utf16FlyString::from_utf8("blockquote"),
                 ElementCreation::HtmlNamespace,
             ))
         },
@@ -1836,7 +1829,7 @@ pub(crate) fn outdent(main_thread: &mut MainThread<'_>, node: NodeRef) {
     // 3. If node is an indentation element:
     if is_indentation_element(main_thread, node) {
         // 1. Unset the dir attribute of node, if any.
-        history::remove_attribute(main_thread, node, &fly_string("dir"));
+        history::remove_attribute(main_thread, node, &ak::Utf16FlyString::from_utf8("dir"));
 
         // 2. Unset the margin, padding, and border CSS properties of node.
         for property in [property_id::BORDER, property_id::MARGIN, property_id::PADDING] {
@@ -1844,7 +1837,7 @@ pub(crate) fn outdent(main_thread: &mut MainThread<'_>, node: NodeRef) {
         }
 
         // 3. Set the tag name of node to "div".
-        set_the_tag_name(main_thread, node, &fly_string("div"));
+        set_the_tag_name(main_thread, node, &ak::Utf16FlyString::from_utf8("div"));
 
         // 4. Abort these steps.
         return;
@@ -1900,7 +1893,7 @@ pub(crate) fn outdent(main_thread: &mut MainThread<'_>, node: NodeRef) {
         if is_list(node) && !current_is_editable_indentation_element(main_thread) {
             // 1. Unset the reversed, start, and type attributes of node, if any are set.
             for name in ["reversed", "start", "type"] {
-                history::remove_attribute(main_thread, node, &fly_string(name));
+                history::remove_attribute(main_thread, node, &ak::Utf16FlyString::from_utf8(name));
             }
 
             with_rooted_nodes(main_thread, |main_thread, children| {
@@ -1909,7 +1902,7 @@ pub(crate) fn outdent(main_thread: &mut MainThread<'_>, node: NodeRef) {
 
                 // 3. If node has attributes, and its parent is not an ol or ul, set the tag name of node to "div".
                 if has_attributes(node) && !node.parent().is_some_and(is_list) {
-                    set_the_tag_name(main_thread, node, &fly_string("div"));
+                    set_the_tag_name(main_thread, node, &ak::Utf16FlyString::from_utf8("div"));
                 }
                 // 4. Otherwise:
                 else {
@@ -1956,7 +1949,8 @@ pub(crate) fn outdent(main_thread: &mut MainThread<'_>, node: NodeRef) {
             // 3. Let target be the child of current ancestor that is equal to either node or the last member of ancestor
             //    list.
             let last_member = (!ancestor_list.is_empty()).then(|| ancestor_list.last());
-            let target = core::iter::successors(current_ancestor.first_child(), |child| child.next_sibling())
+            let target = current_ancestor
+                .children()
                 .find(|&child| child == node || Some(child) == last_member)
                 .expect("current ancestor has the target as a child");
 
@@ -2024,7 +2018,7 @@ fn block_extend_the_active_range(
 
 /// https://w3c.github.io/editing/docs/execCommand/#justify-the-selection
 pub(crate) fn justify_the_selection(main_thread: &mut MainThread<'_>, document: NodeRef, alignment: JustifyAlignment) {
-    let align = fly_string("align");
+    let align = ak::Utf16FlyString::from_utf8("align");
 
     with_rooted_nodes(main_thread, |main_thread, element_list| {
         // 1. Block-extend the active range, and let new range be the result.
@@ -2063,7 +2057,7 @@ pub(crate) fn justify_the_selection(main_thread: &mut MainThread<'_>, document: 
 
             // 4. If element is a center with one or more attributes, set the tag name of element to "div".
             if is_named("center") && has_attributes(element) {
-                set_the_tag_name(main_thread, element, &fly_string("div"));
+                set_the_tag_name(main_thread, element, &ak::Utf16FlyString::from_utf8("div"));
             }
         }
     });
@@ -2078,7 +2072,7 @@ pub(crate) fn justify_the_selection(main_thread: &mut MainThread<'_>, document: 
         //    is not an ancestor of node; node is editable; node is an allowed child of "div"; and node's alignment value is
         //    not alignment.
         push_contained_nodes(main_thread, new_range, node_list, |main_thread, node_list, node| {
-            (node_list.is_empty() || !is_ancestor_of(node_list.last(), node))
+            (node_list.is_empty() || !node_list.last().is_ancestor_of(node))
                 && is_editable(main_thread, node)
                 && is_allowed_child_of_name(main_thread, node, "div")
                 && alignment_value_of_node(main_thread, Some(node)) != alignment
@@ -2120,7 +2114,7 @@ pub(crate) fn justify_the_selection(main_thread: &mut MainThread<'_>, document: 
                     {
                         number_of_matching_attributes += 1;
                     }
-                    if has_attribute(main_thread, sibling, &fly_string("style"))
+                    if has_attribute(main_thread, sibling, &ak::Utf16FlyString::from_utf8("style"))
                         && let Some(block) = hooks::inline_style_declarations(main_thread, sibling)
                         && block.properties().entries().len() + block.custom_properties().len() == 1
                         && let Some((text_align, _)) = declared_value(&block, property_id::TEXT_ALIGN)
@@ -2137,7 +2131,7 @@ pub(crate) fn justify_the_selection(main_thread: &mut MainThread<'_>, document: 
                     let div = hooks::create_element_named(
                         main_thread,
                         document,
-                        &fly_string("div"),
+                        &ak::Utf16FlyString::from_utf8("div"),
                         ElementCreation::HtmlNamespace,
                     );
                     hooks::set_inline_style_property(main_thread, div, property_id::TEXT_ALIGN, Some(&string(keyword)));
@@ -2156,7 +2150,7 @@ pub(crate) fn has_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, 
 }
 
 /// The value of the attribute of `element` whose qualified name is `name`, if it has one.
-fn attribute_value(
+pub(crate) fn attribute_value(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     name: &ak::Utf16FlyString,
@@ -2168,7 +2162,6 @@ fn attribute_value(
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#selection's-list-state
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionsListState {
     Ol,
@@ -2187,10 +2180,6 @@ fn is_ul(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLUListElement)
 }
 
-fn is_li(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::HTMLLIElement)
-}
-
 /// Whether `node` is an ol or ul, or the child of an ol or ul, or an allowed child of "li", as the selection's list
 /// state and toggling lists ask.
 fn is_list_or_list_child_or_allowed_child_of_li(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
@@ -2207,7 +2196,7 @@ fn push_list_candidates(
 ) {
     push_contained_nodes(main_thread, new_range, node_list, |main_thread, node_list, node| {
         is_editable(main_thread, node)
-            && (node_list.is_empty() || !is_ancestor_of(node_list.last(), node))
+            && (node_list.is_empty() || !node_list.last().is_ancestor_of(node))
             && !is_indentation_element(main_thread, node)
             && is_list_or_list_child_or_allowed_child_of_li(main_thread, node)
     });
@@ -2329,7 +2318,7 @@ pub(crate) fn toggle_lists(main_thread: &mut MainThread<'_>, document: NodeRef, 
         || (list_state == SelectionsListState::Ul && !tag_name_is_ol));
 
     // 2. Let other tag name be "ol" if tag name is "ul", and "ul" if tag name is "ol".
-    let other_tag_name = fly_string(if tag_name_is_ol { "ul" } else { "ol" });
+    let other_tag_name = ak::Utf16FlyString::from_utf8(if tag_name_is_ol { "ul" } else { "ol" });
     let is_html_element_named_tag_name = |node: NodeRef| is_html_element_named_units(node, tag_name.as_units());
     let create_tag_name = |main_thread: &mut MainThread<'_>| {
         hooks::create_element_named(main_thread, document, tag_name, ElementCreation::HtmlNamespace)
@@ -2503,7 +2492,7 @@ pub(crate) fn toggle_lists(main_thread: &mut MainThread<'_>, document: NodeRef, 
                     if first_member.class_id().is_a(NodeClassId::HTMLParagraphElement)
                         || first_member.class_id().is_a(NodeClassId::HTMLDivElement)
                     {
-                        let li = set_the_tag_name(main_thread, first_member, &fly_string("li"));
+                        let li = set_the_tag_name(main_thread, first_member, &ak::Utf16FlyString::from_utf8("li"));
                         sublist.push(li);
                         first += 1;
                     }
@@ -2541,7 +2530,7 @@ pub(crate) fn toggle_lists(main_thread: &mut MainThread<'_>, document: NodeRef, 
                                 Some(hooks::create_element_named(
                                     main_thread,
                                     document,
-                                    &fly_string("li"),
+                                    &ak::Utf16FlyString::from_utf8("li"),
                                     ElementCreation::HtmlNamespace,
                                 ))
                             },
@@ -2686,7 +2675,7 @@ pub(crate) fn indent_command_action(main_thread: &mut MainThread<'_>, document: 
             is_editable(main_thread, node)
                 && (is_allowed_child_of_name(main_thread, node, "div")
                     || is_allowed_child_of_name(main_thread, node, "ol"))
-                && (node_list.is_empty() || !is_ancestor_of(node_list.last(), node))
+                && (node_list.is_empty() || !node_list.last().is_ancestor_of(node))
         });
 
         // 6. If the first visible member of node list is an li whose parent is an ol or ul:
@@ -2771,7 +2760,7 @@ pub(crate) fn outdent_command_action(main_thread: &mut MainThread<'_>, document:
         //    any) is not an ancestor of node; node is editable; and either node has no editable descendants, or is an
         //    ol or ul, or is an li whose parent is an ol or ul.
         push_contained_nodes(main_thread, new_range, node_list, |main_thread, node_list, node| {
-            (node_list.is_empty() || !is_ancestor_of(node_list.last(), node))
+            (node_list.is_empty() || !node_list.last().is_ancestor_of(node))
                 && is_editable(main_thread, node)
                 && (!has_editable_descendants(main_thread, node)
                     || is_list(node)

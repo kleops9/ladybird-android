@@ -14,7 +14,7 @@ use crate::host::WebContentClientId;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::webgl::host::{
-    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, PresentOutcome, VideoFrameCopy, WebGLHost,
+    ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, ImageCopy, PresentOutcome, WebGLHost,
 };
 use crate::window_server::{VideoColorMetadata, VideoFrameAlpha, VideoFrameForWindowServer};
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
@@ -403,6 +403,7 @@ pub struct FfiRasterHost {
     pub destroy_webgl_context: unsafe extern "C" fn(*mut c_void, u64, CanvasId),
     /// Makes the GL context of the client's canvas current, and writes its default framebuffer and renderbuffer.
     pub make_webgl_context_current: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut DefaultBuffers),
+    pub resolve_webgl_drawing_buffer: unsafe extern "C" fn(*mut c_void, u64, CanvasId),
     pub set_webgl_drawing_buffer_size: unsafe extern "C" fn(*mut c_void, u64, CanvasId, IntSize),
     /// Arguments: the client, the canvas, whether the drawing buffer is preserved, and whether the frame presented last
     /// goes on being shown where there is one.
@@ -416,9 +417,10 @@ pub struct FfiRasterHost {
     /// written. Answers whether the client holds that frame.
     pub held_video_frame: unsafe extern "C" fn(*mut c_void, u64, u64, u64, *mut FfiCppObject, *mut IntSize) -> bool,
     /// Writes an image of the frame on the GPU, which is null where there cannot be one.
+    /// Arguments: the client, and the canvas of a 2D context. Writes its content as an image, and its size.
+    pub canvas_2d_image: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut FfiCppObject, *mut IntSize) -> bool,
     pub video_frame_image: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut FfiCppObject),
-    pub copy_video_frame_image_into_bound_texture:
-        unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut c_void, VideoFrameCopy) -> bool,
+    pub copy_image_into_bound_texture: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut c_void, ImageCopy) -> bool,
     pub convert_image_source_for_webgl: unsafe extern "C" fn(
         *mut c_void,
         u64,
@@ -432,6 +434,7 @@ pub struct FfiRasterHost {
 #[derive(Clone, Copy)]
 pub struct FfiImageSource {
     pub is_held_video_frame: bool,
+    pub is_canvas_2d: bool,
     pub id: u64,
     pub generation: u64,
 }
@@ -1112,7 +1115,7 @@ impl RasterHost {
 impl WebGLHost for RasterHost {
     type Pixels = ConvertedPixels;
     type VideoFrame = CppObject;
-    type VideoFrameImage = CppObject;
+    type Image = CppObject;
 
     fn gl_proc_address(&self, name: &CStr) -> *const c_void {
         // SAFETY: The host outlives this, and reads the name during the call.
@@ -1138,6 +1141,11 @@ impl WebGLHost for RasterHost {
         // SAFETY: The host outlives this, and writes the default buffers.
         unsafe { (self.0.make_webgl_context_current)(self.host(), client.0, canvas_id, &raw mut defaults) };
         defaults
+    }
+
+    fn resolve_webgl_drawing_buffer(&self, client: WebContentClientId, canvas_id: CanvasId) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.0.resolve_webgl_drawing_buffer)(self.host(), client.0, canvas_id) };
     }
 
     fn set_webgl_drawing_buffer_size(&self, client: WebContentClientId, canvas_id: CanvasId, size: IntSize) {
@@ -1221,6 +1229,19 @@ impl WebGLHost for RasterHost {
         unsafe { CppObject::adopt(frame) }.map(|frame| (frame, size))
     }
 
+    fn canvas_2d_image(&self, client: WebContentClientId, canvas_id: CanvasId) -> Option<(CppObject, IntSize)> {
+        let mut image = FfiCppObject::default();
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this, and writes the image and its size where it answers true.
+        let has_image =
+            unsafe { (self.0.canvas_2d_image)(self.host(), client.0, canvas_id, &raw mut image, &raw mut size) };
+        if !has_image {
+            return None;
+        }
+        // SAFETY: The host handed the image over.
+        unsafe { CppObject::adopt(image) }.map(|image| (image, size))
+    }
+
     fn video_frame_image(&self, frame: &CppObject) -> Option<CppObject> {
         let mut image = FfiCppObject::default();
         // SAFETY: The host outlives this, the frame is one it made, and it writes an image or null.
@@ -1229,17 +1250,15 @@ impl WebGLHost for RasterHost {
         unsafe { CppObject::adopt(image) }
     }
 
-    fn copy_video_frame_image_into_bound_texture(
+    fn copy_image_into_bound_texture(
         &self,
         client: WebContentClientId,
         canvas_id: CanvasId,
         image: &CppObject,
-        copy: VideoFrameCopy,
+        copy: ImageCopy,
     ) -> bool {
         // SAFETY: The host outlives this, and the image is one it made.
-        unsafe {
-            (self.0.copy_video_frame_image_into_bound_texture)(self.host(), client.0, canvas_id, image.as_ptr(), copy)
-        }
+        unsafe { (self.0.copy_image_into_bound_texture)(self.host(), client.0, canvas_id, image.as_ptr(), copy) }
     }
 
     fn convert_image_source(
@@ -1251,7 +1270,14 @@ impl WebGLHost for RasterHost {
         let source = match source {
             ImageSource::RegisteredImageFrame(id) => FfiImageSource {
                 is_held_video_frame: false,
+                is_canvas_2d: false,
                 id: id.0,
+                generation: 0,
+            },
+            ImageSource::Canvas2D(canvas_id) => FfiImageSource {
+                is_held_video_frame: false,
+                is_canvas_2d: true,
+                id: canvas_id.0,
                 generation: 0,
             },
             ImageSource::HeldVideoFrame {
@@ -1259,6 +1285,7 @@ impl WebGLHost for RasterHost {
                 generation,
             } => FfiImageSource {
                 is_held_video_frame: true,
+                is_canvas_2d: false,
                 id: sink_handle.0,
                 generation,
             },

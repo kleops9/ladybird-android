@@ -15,44 +15,25 @@ use libjs_rust::api::{
     Gc, Object, PrimitiveString, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr,
     Value, Vm, wrappable_of,
 };
+use libweb_rust::dom::bindings::{self as dom_bindings, EventState};
+use libweb_rust::dom::event::EventCell;
+use libweb_rust::dom::event_handlers;
 
-use crate::bindings::CallContext;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::interface::InterfaceCell;
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world_boundary::web_native;
-use crate::dom::event_handlers::{UncompiledEventHandler, compile_event_handler};
+use crate::dom::event_handlers::current_value_of_event_handler;
 use crate::dom::event_listener_invocation::invoke_event_handler;
 use crate::html::before_unload_event::BeforeUnloadEvent;
 use crate::html::error_event::ErrorEvent;
 
 unsafe extern "C" {
-    /// Steps 2 to 5 of the event handler processing algorithm, given the event's currentTarget and type: the current
-    /// value of the event handler, a WebIDL::CallbackType, or null if the algorithm returns before it invokes it. Writes
-    /// the ErrorEvent that the event is if special error event handling is true, the BeforeUnloadEvent that the event
-    /// is if it is one, and whether the event's type is beforeunload, to the out parameters. For an event handler whose
-    /// value is an internal raw uncompiled handler, writes it to `uncompiled_handler` instead, and returns null.
-    fn web_dom_current_event_handler_for_event(
-        event: *mut c_void,
-        uncompiled_handler: *mut UncompiledEventHandler,
-        special_error_event: *mut *const InterfaceCell,
-        before_unload_event: *mut *const InterfaceCell,
-        is_beforeunload: *mut bool,
-    ) -> *mut c_void;
-
-    /// Steps 2 to 5 of the event handler processing algorithm, as web_dom_current_event_handler_for_event() runs them,
-    /// with the event handler of `world`, a Web::Bindings::WrapperWorld other than the main one, which is never
-    /// uncompiled.
-    fn web_dom_current_other_world_event_handler_for_event(
-        event: *mut c_void,
-        world: *mut c_void,
-        special_error_event: *mut *const InterfaceCell,
-        before_unload_event: *mut *const InterfaceCell,
-        is_beforeunload: *mut bool,
-    ) -> *mut c_void;
-
-    /// Steps 4 and 5 of the event handler processing algorithm, given callback, as
-    /// web_dom_current_event_handler_for_event() runs them.
+    /// Steps 4 and 5 of the event handler processing algorithm, given callback, the current value of the event
+    /// handler, a WebIDL::CallbackType: returns it, or null if the algorithm returns before it invokes it. Writes the
+    /// ErrorEvent that the event is if special error event handling is true, the BeforeUnloadEvent that the event is
+    /// if it is one, and whether the event's type is beforeunload, to the out parameters.
     fn web_dom_event_handler_callback_for_event(
         event: *mut c_void,
         callback: *mut c_void,
@@ -60,8 +41,12 @@ unsafe extern "C" {
         before_unload_event: *mut *const InterfaceCell,
         is_beforeunload: *mut bool,
     ) -> *mut c_void;
+}
 
-    fn web_bindings_event_set_canceled(event: *mut c_void);
+/// Sets the canceled flag of `event`, https://dom.spec.whatwg.org/#canceled-flag
+fn set_canceled_flag(event: NonNull<c_void>) {
+    // SAFETY: The event is live, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_event_state(event.cast::<EventCell>().as_ref(), EventState::Canceled) };
 }
 
 /// The steps of the callback of the listener that activating an event handler adds: the event handler processing
@@ -112,51 +97,33 @@ fn process_event_handler_for_event(
     // 5. Let special error event handling be true if event is an ErrorEvent object, event's type is error, and event's
     //    currentTarget implements the WindowOrWorkerGlobalScope mixin. Otherwise, let special error event handling be
     //    false.
-    let mut uncompiled_handler = UncompiledEventHandler::none();
+    // SAFETY: The event and the world are live, and the bindings run on the main thread.
+    let value = unsafe {
+        event_handlers::current_event_handler_for_event(
+            event.cast::<EventCell>().as_ref(),
+            other_world.and_then(|world| NonNull::new(world.as_ptr())),
+        )
+    };
+    // NB: Getting the current value of an event handler whose value is an internal raw uncompiled handler compiles it,
+    //     after which steps 3 to 5 run with its new value.
+    let Some(callback) = current_value_of_event_handler(vm, value) else {
+        return Ok(());
+    };
     let mut special_error_event: *const InterfaceCell = core::ptr::null();
     let mut before_unload_event: *const InterfaceCell = core::ptr::null();
     let mut is_beforeunload = false;
-    // SAFETY: The event and the world are live, and the out parameters outlive the call.
-    let mut callback = unsafe {
-        match other_world {
-            None => web_dom_current_event_handler_for_event(
-                event.as_ptr(),
-                &raw mut uncompiled_handler,
-                &raw mut special_error_event,
-                &raw mut before_unload_event,
-                &raw mut is_beforeunload,
-            ),
-            Some(world) => web_dom_current_other_world_event_handler_for_event(
-                event.as_ptr(),
-                world.as_ptr(),
-                &raw mut special_error_event,
-                &raw mut before_unload_event,
-                &raw mut is_beforeunload,
-            ),
-        }
+    // SAFETY: The event and the callback are live, and the out parameters outlive the call.
+    let callback = unsafe {
+        web_dom_event_handler_callback_for_event(
+            event.as_ptr(),
+            callback.as_ptr(),
+            &raw mut special_error_event,
+            &raw mut before_unload_event,
+            &raw mut is_beforeunload,
+        )
     };
     if callback.is_null() {
-        if !uncompiled_handler.is_some() {
-            return Ok(());
-        }
-        // NB: Getting the current value of an event handler whose value is an internal raw uncompiled handler
-        //     compiles it, after which steps 3 to 5 run with its new value.
-        let Some(compiled_callback) = compile_event_handler(vm, &uncompiled_handler) else {
-            return Ok(());
-        };
-        // SAFETY: The event and the callback are live, and the out parameters outlive the call.
-        callback = unsafe {
-            web_dom_event_handler_callback_for_event(
-                event.as_ptr(),
-                compiled_callback.as_ptr(),
-                &raw mut special_error_event,
-                &raw mut before_unload_event,
-                &raw mut is_beforeunload,
-            )
-        };
-        if callback.is_null() {
-            return Ok(());
-        }
+        return Ok(());
     }
     // SAFETY: LibWeb returns a live WebIDL::CallbackType.
     let callback = unsafe { CallbackFunction::from_raw(callback) };
@@ -184,7 +151,7 @@ fn process_event_handler_for_event(
             // NB: The error is a value of the wrapper world of the script that threw it, or that created the event.
             //     The callback of another world gets it as the event's error attribute gives it to script of that
             //     world, as it must never get an object of another world.
-            let error = CallContext::new(vm, callback.associated_realm()).with_brand(|cx| error.load(cx).raw());
+            let error = with_call_context(vm, callback.associated_realm(), |cx| error.load(cx).raw());
             let error_arguments = [
                 Value::from_string(PrimitiveString::create(vm, message)),
                 Value::from_string(PrimitiveString::create(vm, filename)),
@@ -205,8 +172,7 @@ fn process_event_handler_for_event(
         //        If return value is not null, then:
         if !return_value.is_nullish() {
             // 1. Set event's canceled flag.
-            // SAFETY: The event is live.
-            unsafe { web_bindings_event_set_canceled(event.as_ptr()) };
+            set_canceled_flag(event);
 
             // 2. If event's returnValue attribute's value is the empty string, then set event's returnValue
             //    attribute's value to return value.
@@ -222,8 +188,7 @@ fn process_event_handler_for_event(
         // NB: the return type of EventHandler is `any`, so no coercion happens, meaning we have to check if it's a
         //     boolean first.
         if return_value.is_boolean() && return_value.as_bool() {
-            // SAFETY: The event is live.
-            unsafe { web_bindings_event_set_canceled(event.as_ptr()) };
+            set_canceled_flag(event);
         }
     } else {
         // -> Otherwise
@@ -234,8 +199,7 @@ fn process_event_handler_for_event(
         //       BeforeUnloadEvent object, then return value will never be false, since in such cases return value will
         //       have been coerced into either null or a DOMString.
         if return_value.is_boolean() && !return_value.as_bool() && !is_beforeunload {
-            // SAFETY: The event is live.
-            unsafe { web_bindings_event_set_canceled(event.as_ptr()) };
+            set_canceled_flag(event);
         }
     }
 

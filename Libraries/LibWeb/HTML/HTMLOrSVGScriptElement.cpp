@@ -57,6 +57,8 @@ void HTMLOrSVGScriptElement::visit_script_element_edges(GC::Cell::Visitor& visit
     visitor.visit(m_preparation_time_document);
 }
 
+// NB: Only SVG script elements run these steps here. libweb_rust runs those of HTML script elements, see
+//     Rust/src/html/script.rs.
 void HTMLOrSVGScriptElement::script_element_attribute_changed(Utf16FlyString const& name)
 {
     // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:script-force-async
@@ -167,6 +169,8 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
     switch (step) {
     case Step::IsInAUseElementShadowTree:
         return is_in_a_use_element_shadow_tree(element);
+    case Step::IsParserInserted:
+        return self.is_parser_inserted();
     case Step::SetParserDocument:
         self.m_parser_document = as_if<DOM::Document>(other);
         return false;
@@ -249,12 +253,6 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
         return false;
     case Step::ResultIsNull:
         return self.m_result.has<ResultState::Null>();
-    case Step::FireErrorEvent:
-        element.dispatch_event(create_event_for_element(element, HTML::EventNames::error));
-        return false;
-    case Step::FireLoadEvent:
-        element.dispatch_event(create_event_for_element(element, HTML::EventNames::load));
-        return false;
     case Step::IncrementIgnoreDestructiveWritesCounter:
         as<DOM::Document>(*other).increment_ignore_destructive_writes_counter();
         return false;

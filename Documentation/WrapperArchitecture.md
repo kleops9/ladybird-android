@@ -161,8 +161,14 @@ compiler check this with the types of
 - `BrandedCallContext<'w>` is the context of one call. `'w` is its brand: a
   lifetime that names no data and that no other call shares.
   `CallContext::with_brand()` creates one for a closure that must accept any
-  lifetime, so each call gets a fresh brand. It derefs to `CallContext`, so code
-  that does not know the brand yet takes it as it is.
+  lifetime, so each call gets a fresh brand. `CallContext` itself is private to
+  `bindings/`: code outside it gets a context only as a `BrandedCallContext`,
+  from the bindings, from `with_call_context()` for steps that run outside a
+  call, such as those of a task, or from `with_brand()` for a fresh brand of the
+  same realm. The bindings call every implementation with one, and an
+  implementation that takes no script values takes it as
+  `&BrandedCallContext<'_>`. So do the methods of the traits of the bindings,
+  such as `ToJs` and `Maplike`.
 - `Value<'w>` is a script value of the world of that call, and `Promise<'w>` a
   Promise object of it. Both are `Copy` and as large as the raw value they wrap.
   They cannot outlive the call or pass to another call, as no other code can name
@@ -227,14 +233,18 @@ An exception that script threw stays raw in `Exception::Thrown`, and
 into, as `load()` converts a stored value: script of another world gets a clone
 of an Error and its own wrapper of a DOMException.
 
-Two lists track the code that does not use the brand yet. Both only shrink:
+Two lists track the code that keeps raw values. Both only shrink:
 
 - `Meta/Generators/libweb_bindings/raw_script_value_definitions.txt` names the
   interfaces and dictionaries whose bindings still pass raw values. A definition
   that is not on it gets branded bindings. The generator fails when a definition
   on the list no longer takes, returns or holds a script value.
-- `Meta/Linters/libweb_raw_script_value_files.txt` names the Rust files that may
-  still keep raw values in their structs and enums.
+- `Meta/Linters/libweb_raw_script_value_files.txt` names the Rust files that
+  keep raw values in their structs and enums by design, each with its reason:
+  the binding infrastructure, and the few files whose raw values reach no
+  script of another world, such as the objects of WebAssembly: their
+  interfaces are `[NotSharedAcrossWorlds]`, so script of another world gets
+  null for them, or a clone of its own for a module and a shared memory.
   `Meta/Linters/check_libweb_raw_script_values.py` fails when any other file
   does, when a file on the list no longer keeps a raw value or settles a promise
   raw, and when a file outside `world.rs` uses the conversions of

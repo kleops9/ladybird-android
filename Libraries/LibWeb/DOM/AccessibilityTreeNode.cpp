@@ -45,10 +45,8 @@
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Numbers.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/TextNode.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintableTypes.h>
@@ -349,6 +347,9 @@ static bool fill_text_geometry(WebView::AccessibilityNodeData& node_data, DOM::T
     };
     Vector<RenderedLine> rendered_lines;
     for (auto const& line : lines) {
+        // FIXME: Find why layout gives a line that ends before it starts. Its characters can't be placed, so skip it.
+        if (line.end_offset < line.start_offset)
+            continue;
         if (auto rect = line_rect_at_offset(line.start_offset); rect.has_value())
             rendered_lines.append({ line, *rect });
     }

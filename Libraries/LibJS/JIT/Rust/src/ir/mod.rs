@@ -139,6 +139,9 @@ pub enum BranchCondition {
     MagicalLength,
     /// The input is the `Repr::Pointer` of an object: is it extensible?
     Extensible,
+    /// The input is the `Repr::Pointer` of an object: does it have the
+    /// `[[IsHTMLDDA]]` internal slot (`document.all`)?
+    HtmlDdaObject,
     /// The input is the `Repr::Pointer` of an object: is it an array that a
     /// `[[Set]]` of an element it does not have defines that element on
     /// without running any code, because it is extensible, does not
@@ -189,6 +192,10 @@ pub enum BranchCondition {
     Double,
     /// The input is a tagged value: is it a string?
     String,
+    /// The inputs are tagged values: is either a boolean, undefined, null,
+    /// an object or a symbol, so that they are strictly equal exactly when
+    /// their bits are?
+    IdentityComparable,
     /// The input is the `Repr::Pointer` of a string (see
     /// `Op::StringAddress`): can its characters be read, because it is no
     /// rope or substring whose characters are elsewhere (see
@@ -770,6 +777,10 @@ define_ops! {
         /// offset masked into the cage, as a `Repr::Pointer`. Whatever the
         /// offset, accesses at a zero-extended 32-bit index scaled by at most 8
         /// from it stay within the cage or the guard region past it.
+        ///
+        /// NB: The address keeps neither the typed array nor its buffer alive: the garbage collector finds cells through
+        ///     addresses of them or into them, and the cage holds no cells. Whatever accesses memory through it takes the address of the typed array as an input too
+        ///     (see `LoadElementAt`), so that the typed array is live wherever its storage is accessed.
         TypedArrayDataAddress,
         /// The `Repr::Pointer` storage offset input 0, checked to be valid.
         /// Exits with `ExitKind::OutOfBounds` if it is invalid, so a captured
@@ -783,15 +794,21 @@ define_ops! {
         /// object's `LoadElementsLength` and `LoadElementsCapacity`, or its
         /// `LoadTypedArrayLength`) of the object at the `Repr::Pointer` input 0,
         /// whose elements are of `kind`, in `kind.loaded_repr()`. For typed
-        /// arrays, input 0 is instead their `TypedArrayDataAddress`. A hole
-        /// of holey elements is the empty value.
+        /// arrays, input 0 is instead their `TypedArrayDataAddress`, and the
+        /// last input is the `Repr::Pointer` address of the typed array, which
+        /// no code reads: it keeps the typed array, and so the storage that
+        /// the data address points into, alive up to the access, wherever
+        /// the data address was computed. A hole of holey elements is the
+        /// empty value.
         LoadElementAt {
             kind: ElementsKind,
         },
         /// Stores input 2, in `kind.stored_repr()`, as the element at index
         /// input 1 (like for `LoadElementAt`) of the object at the
         /// `Repr::Pointer` input 0, whose elements are of `kind`. For typed
-        /// arrays, input 0 is instead their `TypedArrayDataAddress`.
+        /// arrays, input 0 is instead their `TypedArrayDataAddress`, and the
+        /// last input is the address of the typed array, like for
+        /// `LoadElementAt`.
         StoreElementAt {
             kind: ElementsKind,
         },
@@ -1244,6 +1261,9 @@ define_ops! {
         /// the empty value. It saves the registers the call clobbers and restores
         /// them afterwards, so it is no call for the register allocator.
         OpenArrayIteration,
+        /// The cached keys of the object in tagged input 0, or empty on a
+        /// miss. Saves registers across the call like `OpenArrayIteration`.
+        OpenPropertyIteration,
         /// The `[[IteratedArrayLike]]` of the array iterator at the
         /// `Repr::Pointer` input 0, as a tagged value: the array, or `undefined`
         /// once the iterator is done.

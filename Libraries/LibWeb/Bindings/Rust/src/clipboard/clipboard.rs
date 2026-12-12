@@ -25,8 +25,10 @@ use crate::bindings::interface::{
     with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task, spin_until_promise_is_settled};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard_item::{ClipboardItem, Representation};
 use crate::file_api::blob::{AnyBlob, Blob};
 use crate::file_api::file::File;
@@ -445,7 +447,7 @@ impl Clipboard {
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-read
     pub(crate) fn read(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         formats: ClipboardUnsanitizedFormats,
     ) -> WebIdlResult<()> {
@@ -504,7 +506,7 @@ impl Clipboard {
     }
 
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-readtext
-    pub(crate) fn read_text(&self, cx: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+    pub(crate) fn read_text(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -549,7 +551,7 @@ impl Clipboard {
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-write
     pub(crate) fn write(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         data: MarkedVec<'_, Ref<ClipboardItem>>,
     ) -> WebIdlResult<()> {
@@ -593,7 +595,7 @@ impl Clipboard {
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-writetext
     pub(crate) fn write_text(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         promise: StoredPromise,
         data: Utf16String,
     ) -> WebIdlResult<()> {
@@ -807,11 +809,12 @@ fn read_steps_with_data(vm: &Vm, request: Gc<EmbedderCell<ReadRequest>>, data: V
                 }
 
                 // 3. Resolve p with clipboardItems.
-                let cx = CallContext::new(vm, realm);
-                let clipboard_items =
-                    rooted_sequence_to_js(&cx, clipboard_items, |item| Ok(Value::from_object(wrap(&cx, *item))))
-                        .expect("converting clipboard items does not throw");
-                items.request.promise.resolve(vm, clipboard_items);
+                with_call_context(vm, realm, |cx| {
+                    let clipboard_items =
+                        rooted_sequence_to_js(cx, clipboard_items, |item| Ok(Value::from_object(wrap(cx, *item))))
+                            .expect("converting clipboard items does not throw");
+                    items.request.promise.resolve(vm, clipboard_items);
+                });
             });
         });
     });

@@ -842,22 +842,13 @@ pub(crate) fn kind_and_style_make_scroll_container(kind: NodeKind, style: Option
 /// Whether the overflow values of `style` make a box other than the viewport a scroll container.
 pub(crate) fn style_makes_scroll_container(style: ComputedValuesView<'_>) -> bool {
     let overflow_value_makes_box_a_scroll_container =
-        |overflow_keyword: u8| matches!(overflow_keyword, overflow::AUTO | overflow::HIDDEN | overflow::SCROLL);
+        |overflow_keyword: u8| super::node_data::SCROLL_CONTAINER_OVERFLOW_KEYWORDS & (1 << overflow_keyword) != 0;
     overflow_value_makes_box_a_scroll_container(style.overflow_x())
         || overflow_value_makes_box_a_scroll_container(style.overflow_y())
 }
 
 pub(crate) fn kind_is_box(kind: NodeKind) -> bool {
-    !matches!(
-        kind,
-        NodeKind::Unset
-            | NodeKind::BreakNode
-            | NodeKind::WordBreakOpportunityNode
-            | NodeKind::InlineNode
-            | NodeKind::Node
-            | NodeKind::GeneratedTextNode
-            | NodeKind::TextNode
-    )
+    super::node_data::NON_BOX_NODE_KINDS & (1 << kind as u8) == 0
 }
 
 pub(crate) fn kind_is_block_container(kind: NodeKind) -> bool {
@@ -1967,6 +1958,22 @@ mod node_facts_tests {
         );
         assert_eq!(auto_content_size(contained), Some((5, 0)));
     }
+}
+
+/// Writes the max-content inline size of the document's content, as the last full layout measured it, in raw CSS
+/// pixels to `size` and returns true, or returns false if no layout measured it.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_max_content_inline_size(
+    host: &crate::render_state::DocumentHost,
+    read: &crate::render_state::BegunRead,
+    size: &mut i32,
+) -> bool {
+    let measured = super::shell_reads::read_arena(host, read, (), |arena, ()| arena.max_content_inline_size());
+    let Some(measured) = measured else {
+        return false;
+    };
+    *size = measured.raw_value();
+    true
 }
 
 /// Writes the natural size of the document's `<svg>` document element as its last layout

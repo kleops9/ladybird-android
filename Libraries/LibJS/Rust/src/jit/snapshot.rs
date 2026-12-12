@@ -32,7 +32,6 @@ use super::allocation::{
     lexical_environment_templates,
 };
 use super::code::{CapturedBindingAccesses, InlinedFunction, SnapshotExecutable, speculated_cache_size};
-use super::runtime_info::RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS;
 use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryData, PropertyLookupCacheTier};
 use crate::bytecode::feedback::{CallFeedback, CallFeedbackForwarding, call_feedback_flags};
 use crate::bytecode::instruction::instruction_length_from_bytes;
@@ -212,11 +211,12 @@ fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
 }
 
 /// The intrinsics the compiler knows by their native functions (of any realm).
-static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 25] = [
+static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 26] = [
     (&function_prototype::APPLY_FUNCTION, Intrinsic::FunctionPrototypeApply),
     (&function_prototype::CALL_FUNCTION, Intrinsic::FunctionPrototypeCall),
     (&array_constructor::IS_ARRAY_FUNCTION, Intrinsic::ArrayIsArray),
     (&array_prototype::PUSH_FUNCTION, Intrinsic::ArrayPrototypePush),
+    (&array_prototype::SHIFT_FUNCTION, Intrinsic::ArrayPrototypeShift),
     (&array_prototype::SLICE_FUNCTION, Intrinsic::ArrayPrototypeSlice),
     (&array_prototype::SPLICE_FUNCTION, Intrinsic::ArrayPrototypeSplice),
     (
@@ -380,9 +380,8 @@ fn direct_call_target(feedback: &CallFeedback) -> Option<(Gc<EcmascriptFunctionO
 }
 
 /// The target of a call site if it is a native function, which JIT code can call directly in the frame the
-/// interpreter's call fast path builds for it, or replace with an intrinsic, and the entry it calls it at, if it can:
-/// none where native functions do not return their completion in two registers, and JIT code leaves calls of them to
-/// the runtime. Function.prototype.call and apply forward their calls, which the runtime does for JIT code.
+/// interpreter's call fast path builds for it, or replace with an intrinsic, and the entry it calls it at, if it has
+/// one. Function.prototype.call and apply forward their calls, which the runtime does for JIT code.
 fn native_call_target(vm: &Vm, feedback: &CallFeedback) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
     if feedback.flags.get() & call_feedback_flags::POLYMORPHIC != 0 {
         return None;
@@ -402,9 +401,7 @@ fn native_function_call_target(vm: &Vm, target: Gc<CellHeader>) -> Option<(Gc<Na
     } else {
         function.capturing_call_entry()
     };
-    let entry = entry
-        .filter(|_| RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS)
-        .and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
+    let entry = entry.and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
     Some((function, entry))
 }
 
@@ -1253,8 +1250,11 @@ impl SnapshotBuilder<'_> {
                 .map(|builtin| builtin as u8),
             ..CallFeedbackSnapshot::default()
         };
-        if monomorphic {
+        let direct_target = direct_call_target(call);
+        if monomorphic || direct_target.is_some() {
             snapshot.inline_executable = self.inline_executable_index(target, entry);
+        }
+        if monomorphic {
             if flags & call_feedback_flags::SAW_CONSTRUCT != 0 {
                 snapshot.construct = self.construct_target(target, entry);
             }
@@ -1264,7 +1264,7 @@ impl SnapshotBuilder<'_> {
         }
         // NB: The environment of a direct call's function environment is the target's, so closures with their own
         //     environments are only called directly if they need no function environment.
-        if let Some((function, closures)) = direct_call_target(call)
+        if let Some((function, closures)) = direct_target
             && let Some(environment) = self.direct_call_environment(function)
             && !(closures && environment.is_some())
         {
@@ -1289,9 +1289,6 @@ impl SnapshotBuilder<'_> {
         function_cell: CellId,
         direct_getter_validated: bool,
     ) -> Option<NativeCallTarget> {
-        if !RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS {
-            return None;
-        }
         let native_function = function.downcast::<RawNativeFunction>()?;
         let entry = NonZeroU64::new(native_function.native_function(self.vm)? as usize as u64)?;
         let direct_getter = function

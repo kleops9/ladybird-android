@@ -18,6 +18,7 @@ use libjs_rust::api::{Gc, GcRefCell, Object, Realm, Root, Throw, ThrowCompletion
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node_class::NodeClassId;
 
+use crate::bindings::Exception;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, wrap_wrappable};
@@ -26,7 +27,7 @@ use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::promise::exception_value;
 use crate::bindings::world;
-use crate::bindings::{CallContext, Exception};
+use crate::bindings::world::with_call_context;
 use crate::html::custom_element_registry::{CustomElementDefinition, definition_from_abi};
 
 unsafe extern "C" {
@@ -149,13 +150,15 @@ pub(crate) fn document_relevant_realm(document: *mut c_void) -> Gc<Realm> {
 
 /// A "NotSupportedError" DOMException with the message, created in the realm.
 fn not_supported_error(vm: &Vm, realm: Gc<Realm>, message: &str) -> Throw {
-    Exception::Dom("NotSupportedError", ak::Utf16String::from_utf8(message)).throw(&CallContext::new(vm, realm))
+    with_call_context(vm, realm, |cx| {
+        Exception::Dom("NotSupportedError", ak::Utf16String::from_utf8(message)).throw(cx)
+    })
 }
 
 /// The result of constructing the constructor of a custom element definition with no arguments, as script of the
 /// world of the constructor sees it, https://webidl.spec.whatwg.org/#construct-a-callback-function
 fn construct_with_no_arguments(vm: &Vm, constructor: &CallbackFunction) -> ThrowCompletionOr<Value> {
-    CallContext::new(vm, constructor.callback_realm()).with_brand(|cx| {
+    with_call_context(vm, constructor.callback_realm(), |cx| {
         constructor
             .construct(cx, ())
             .map(world::Value::raw)
@@ -219,8 +222,11 @@ fn upgrade_an_element(
 
         let constructor_realm = constructor.callback_realm();
         // SAFETY: An element is a live wrappable.
-        let element_wrapper =
-            unsafe { wrap_wrappable(&CallContext::new(vm, constructor_realm), NonNull::from(element).cast()) };
+        let element_wrapper = unsafe {
+            with_call_context(vm, constructor_realm, |cx| {
+                wrap_wrappable(cx, NonNull::from(element).cast())
+            })
+        };
 
         // 3. Let constructResult be the result of constructing C, with no arguments.
         let construct_result = construct_with_no_arguments(vm, constructor)?;

@@ -400,6 +400,8 @@ pub mod arith_feedback {
     /// does not include there.
     pub const BOOLEAN: u8 = 1 << 7;
     pub const NON_NUMERIC: u8 = STRING | BIG_INT | OTHER | OBJECT_PAIR | BOOLEAN;
+    /// Operands that strict equality compares by their bits.
+    pub const IDENTITY_COMPARABLE: u8 = OTHER | OBJECT_PAIR | BOOLEAN;
 }
 
 /// `value_feedback` bits: the types of the values an instruction produced.
@@ -906,6 +908,8 @@ pub enum Intrinsic {
     ArrayIsArray,
     /// `Array.prototype.push`.
     ArrayPrototypePush,
+    /// `Array.prototype.shift`.
+    ArrayPrototypeShift,
     /// `Array.prototype.slice`.
     ArrayPrototypeSlice,
     /// `Array.prototype.splice`.
@@ -1088,6 +1092,13 @@ impl Intrinsic {
                 reads: Locations::NAMED,
                 writes: Locations::NAMED_SLOTS,
             }),
+            Intrinsic::ArrayPrototypeShift => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS_AND_COUNTS.union(Locations::SHAPES),
+                writes: Locations::ELEMENTS_AND_COUNTS,
+            }),
             // NB: The helpers decline for receivers that are no Map, which
             //     the slow path throws for.
             Intrinsic::MapPrototypeGet | Intrinsic::MapPrototypeHas => Some(HelperCall {
@@ -1245,6 +1256,8 @@ pub struct RuntimeInfo {
     /// the frame of a raw native function that threw, and returns a slow
     /// path control word for the exception.
     pub raw_native_exception: u64,
+    /// How the raw native functions that code calls give it their completion.
+    pub raw_native_result: RawNativeResult,
     /// `ExecutionContext* libjs_jit_push_inlined_call_frames(VM*,
     /// ExecutionContext* frame, u32 site, u64 frame_pointer)`: pushes the
     /// frames of the inlined calls of the `SiteKind::Call` `site` of
@@ -1288,6 +1301,9 @@ pub struct RuntimeInfo {
     /// iterator method is `%Array.prototype.values%` and whose iterators have
     /// the builtin `next` method; the empty value otherwise.
     pub open_array_iteration: u64,
+    /// `u64 libjs_jit_open_property_iteration(VM*, u64 receiver)`: the
+    /// receiver's cached key snapshot or the empty value.
+    pub open_property_iteration: u64,
     /// The builtin `%ArrayIteratorPrototype%.next` of the realm of the
     /// compiled code, if `%ArrayIteratorPrototype%` holds it. Code that
     /// embeds it must list it in `CompiledCode::embedded_cells`.
@@ -1333,6 +1349,18 @@ pub struct RuntimeInfo {
     pub offsets: RuntimeOffsets,
     pub layout: RuntimeLayout,
     pub dynamic_calls: DynamicCallLayout,
+}
+
+/// How a raw native function gives its caller its `ThrowCompletionOr<Value>`: the value or the exception, and in the
+/// low byte of a second word whether it is an exception.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RawNativeResult {
+    /// The function takes the VM and returns the two words in the two return registers.
+    #[default]
+    Registers,
+    /// The function takes a pointer to the two words, which it fills in, and then the VM, by the C calling convention
+    /// of the host.
+    Memory,
 }
 
 /// What generic calls need to call any ECMAScript function the way the
@@ -1550,8 +1578,9 @@ impl ObjectAllocationInfo {
 /// no fast path. Where there is no local free cell or the heap wants to
 /// collect garbage, JIT code calls
 /// `PrimitiveString* slow_path(VM*, PrimitiveString* lhs, PrimitiveString* rhs)`
-/// instead, which returns the rope string; if `slow_path` is 0, the
-/// interpreter's slow path concatenates the strings.
+/// instead. This returns the concatenation and also handles short strings
+/// missing from the fly string cache. If `slow_path` is 0, the interpreter
+/// concatenates the strings.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RopeAllocationInfo {
     /// The `GC::CellAllocator` of rope strings.
@@ -2272,6 +2301,8 @@ pub struct RuntimeLayout {
     pub builtin_math_tan: u8,
     pub builtin_math_pow: u8,
     pub builtin_math_random: u8,
+    /// The VM's empty string as a tagged value, or 0 for code without one.
+    pub empty_string: u64,
     /// The strings `typeof` results in, as values, or all 0 for code
     /// without them.
     pub typeof_strings: TypeofStrings,
@@ -2510,8 +2541,6 @@ pub struct RuntimeLayout {
     pub property_lookup_cache_entry_size: u32,
     /// `PropertyLookupCache::Entry::key` (u64): the encoded key Value of a keyed access's entry.
     pub property_lookup_cache_entry_key: u32,
-    /// `PropertyLookupCache::data` of a keyed access that saw too many keys to cache.
-    pub property_lookup_cache_keyed_generic: u64,
     /// `PropertyLookupCache::Entry::new_shape` (cell pointer): the shape an
     /// `AddOwnProperty` entry transitions to.
     pub property_lookup_cache_entry_new_shape: u32,

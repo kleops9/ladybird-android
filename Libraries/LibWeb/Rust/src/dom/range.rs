@@ -26,6 +26,7 @@ use super::node_core::NodeMember;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use super::pre_insert::{is_character_data, is_text};
 use super::queries::ConcatenatedUnits;
 use super::queries::flat_tree_parent;
 use super::slots::assigned_node;
@@ -151,6 +152,31 @@ impl RangeCell {
     pub(crate) fn core(&self) -> &RangeCore {
         // SAFETY: Every range embeds its core RANGE_CORE_OFFSET bytes into its cell, which AbstractRange.cpp asserts.
         unsafe { &*(self as *const Self).byte_add(RANGE_CORE_OFFSET).cast::<RangeCore>() }
+    }
+}
+
+/// A GC::Ref<DOM::Range> as C++ stores it, which C++ hands over in the traced storage it keeps it in. A Range starts with
+/// its AbstractRange, which Range.cpp asserts, so the range's cell is that of an abstract range.
+#[repr(transparent)]
+pub struct RangeRef(NonNull<RangeCell>);
+
+impl RangeRef {
+    #[inline(always)]
+    pub(crate) fn cell(&self) -> &RangeCell {
+        // SAFETY: The storage C++ hands over keeps the range alive for as long as it lends the reference.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// A GC::Ref<DOM::AbstractRange> as C++ stores it, which C++ hands over in the traced storage it keeps it in.
+#[repr(transparent)]
+pub struct AbstractRangeRef(NonNull<RangeCell>);
+
+impl AbstractRangeRef {
+    #[inline(always)]
+    pub(crate) fn cell(&self) -> &RangeCell {
+        // SAFETY: The storage C++ hands over keeps the range alive for as long as it lends the reference.
+        unsafe { self.0.as_ref() }
     }
 }
 
@@ -867,7 +893,12 @@ fn is_point_in_range(
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-comparepoint
-fn compare_point(main_thread: &MainThread<'_>, this: &RangeCore, node: Node<'_>, node_offset: u32) -> RangeComparison {
+pub(crate) fn compare_point(
+    main_thread: &MainThread<'_>,
+    this: &RangeCore,
+    node: Node<'_>,
+    node_offset: u32,
+) -> RangeComparison {
     // The comparePoint(node, offset) method steps are:
 
     // 1. If node’s root is not this’s root, then throw a "WrongDocumentError" DOMException.
@@ -974,7 +1005,7 @@ fn flat_tree_child_count_of_host_or_slot(node: NodeRef) -> usize {
         return assigned_node_count(node);
     }
     let shadow_root = node.shadow_root().expect("the node is a shadow host");
-    core::iter::successors(shadow_root.first_child(), |child| child.next_sibling()).count()
+    shadow_root.children().count()
 }
 
 /// The index of `node` among the children of its parent in the flat tree, or none where it is not in the flat tree.
@@ -996,7 +1027,8 @@ fn flat_tree_position(mut node: NodeRef, offset: u32) -> Option<(NodeRef, SmallV
         indices.push(offset as usize);
     } else if offset == 0 {
         indices.push(0);
-    } else if let Some(child) = core::iter::successors(node.first_child(), |child| child.next_sibling())
+    } else if let Some(child) = node
+        .children()
         .nth(offset as usize)
         .filter(|&child| index_in_flat_tree(child).is_some())
     {
@@ -1115,24 +1147,6 @@ pub unsafe extern "C" fn rust_dom_range_is_point_in_range(
     is_point_in_range(&main_thread, range.core(), node, offset)
 }
 
-/// Compares (`node`, `offset`) with `range` as comparePoint() does, for DOM::Range.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_compare_point(
-    range: &RangeCell,
-    node: &NodeCell,
-    offset: u32,
-) -> RangeComparison {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    compare_point(&main_thread, range.core(), node, offset)
-}
-
 /// Whether `range` intersects `node`, as intersectsNode() answers, for DOM::Range.
 ///
 /// # Safety
@@ -1149,7 +1163,6 @@ pub unsafe extern "C" fn rust_dom_range_intersects_node(range: &RangeCell, node:
 
 /// Which boundary point setStartBefore(), setStartAfter(), setEndBefore() and setEndAfter() set, and to which side of
 /// the node.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundaryPointBesideNode {
     StartBefore,
@@ -1237,25 +1250,6 @@ fn select_node_contents(range: &RangeCore, node: Node<'_>) -> RangeException {
     // 4. Set end to the boundary point (node, length).
     range.set_end(node.pointer(), length);
     RangeException::None
-}
-
-/// Whether the node is a CharacterData node.
-/// https://dom.spec.whatwg.org/#characterdata
-#[inline(always)]
-fn is_character_data(node: Node<'_>) -> bool {
-    matches!(
-        node.node_type(),
-        NodeType::TEXT_NODE
-            | NodeType::CDATA_SECTION_NODE
-            | NodeType::PROCESSING_INSTRUCTION_NODE
-            | NodeType::COMMENT_NODE
-    )
-}
-
-/// Whether the node is a Text node, which a CDATASection node is too.
-#[inline(always)]
-fn is_text(node: Node<'_>) -> bool {
-    matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE)
 }
 
 /// The node after `node` and its descendants in tree order.

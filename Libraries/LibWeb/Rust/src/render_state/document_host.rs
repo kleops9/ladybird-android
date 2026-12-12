@@ -14,6 +14,7 @@ use super::{
     ArenaChange, ArenaFacts, ChangeQueue, EngineFacts, ForcedRead, Landing, Moves, NoFrameInFlight, Owed, RenderState,
     RenderWait, RowWrite, StateFacts, on_render_side, post_to_render_side,
 };
+use crate::cow_map::CowSet;
 use crate::css::style::rule_writes::{PublishedRules, RuleWrite};
 use crate::css::style::style_job::{SealedStyleInputs, StyleJobAnswer};
 use crate::css::style::tree::StyleNodeID;
@@ -83,6 +84,9 @@ pub struct DocumentHost {
     compositor_animations: RefCell<Vec<VisualAnimation>>,
     /// Whether the visual context tree currently holds any published compositor animations.
     has_published_compositor_animations: Cell<bool>,
+    /// Whether the host scrolled a box since the last layout update, in a document that may have boxes laid out with
+    /// position options.
+    scrolled_since_layout_update: Cell<bool>,
     /// Where the document's boxes are scrolled to, as the host refreshed it last: what its queries map through, and its
     /// frames take to the compositor. It is handed out by reference count, as the rows are.
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
@@ -217,6 +221,7 @@ impl DocumentHost {
             absolute_rects: RefCell::default(),
             compositor_animations: RefCell::default(),
             has_published_compositor_animations: Cell::new(false),
+            scrolled_since_layout_update: Cell::new(false),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
             vector_images: RefCell::default(),
@@ -1458,11 +1463,11 @@ impl DocumentHost {
     }
 
     /// Answers `read` from the rows as of every write the host made, as [`Self::read_rows`] does, handing it the text
-    /// rows that do not carry the text they render as well, by slot index.
+    /// rows that do not yet carry the text they render.
     pub(crate) fn read_rows_with_rendered_text<R>(
         &self,
         wait: impl RenderWait,
-        read: impl FnOnce(&PaintSource<'_>, &[NodeSlotId]) -> R,
+        read: impl FnOnce(&PaintSource<'_>, &CowSet<NodeSlotId>) -> R,
     ) -> R {
         let rows = self.rows_as_of_writes(wait, MeasuredOverflow::None);
         read(
@@ -1640,6 +1645,20 @@ impl DocumentHost {
     /// Ends the current update pass of the document's compositor animations, answering what its effects published.
     pub(crate) fn take_compositor_animations(&self) -> Vec<VisualAnimation> {
         self.compositor_animations.take()
+    }
+
+    pub(crate) fn note_scrolled_since_layout_update(&self) {
+        if self
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+        {
+            return;
+        }
+        self.scrolled_since_layout_update.set(true);
+    }
+
+    pub(crate) fn take_scrolled_since_layout_update(&self) -> bool {
+        self.scrolled_since_layout_update.take()
     }
 
     pub(crate) fn has_published_compositor_animations(&self) -> bool {

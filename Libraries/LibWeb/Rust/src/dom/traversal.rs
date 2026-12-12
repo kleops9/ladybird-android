@@ -268,7 +268,6 @@ fn filter(
 }
 
 /// Whether a NodeIterator traverses to the next node or the previous one.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeIteratorDirection {
     Next,
@@ -518,7 +517,6 @@ fn run_node_iterator_pre_remove_steps_slow(main_thread: &MainThread<'_>, node: N
 }
 
 /// The child traversals of a TreeWalker.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildTraversalType {
     First,
@@ -526,7 +524,6 @@ pub enum ChildTraversalType {
 }
 
 /// The sibling traversals of a TreeWalker.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiblingTraversalType {
     Next,
@@ -534,7 +531,6 @@ pub enum SiblingTraversalType {
 }
 
 /// The TreeWalker method that tree_walker_traverse() runs.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeWalkerTraversal {
     ParentNode,
@@ -893,9 +889,8 @@ fn next_node(
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn new_node_iterator_core(root: &NodeCell, what_to_show: u32) -> NodeIteratorCore {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    NodeIteratorCore::new(unsafe { NodeRef::from_cell(root, &main_thread) }, what_to_show)
+    let (_, root) = unsafe { main_thread_and_node(root) };
+    NodeIteratorCore::new(root, what_to_show)
 }
 
 /// The state of a new TreeWalker with `root` and `what_to_show`.
@@ -905,9 +900,8 @@ pub unsafe fn new_node_iterator_core(root: &NodeCell, what_to_show: u32) -> Node
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn new_tree_walker_core(root: &NodeCell, what_to_show: u32) -> TreeWalkerCore {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    TreeWalkerCore::new(unsafe { NodeRef::from_cell(root, &main_thread) }, what_to_show)
+    let (_, root) = unsafe { main_thread_and_node(root) };
+    TreeWalkerCore::new(root, what_to_show)
 }
 
 /// Registers the NodeIterator whose cell starts at `cell`, and which holds `core`, with its root's node document, which

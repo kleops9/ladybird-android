@@ -10,6 +10,7 @@
 
 use ak::Utf16StringUnits;
 
+use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
 use crate::dom::element_core::BUTTON_TYPE_STATE_SUBMIT;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
@@ -33,6 +34,10 @@ use crate::html::input_state;
 use crate::html::option;
 use crate::html::option::nearest_ancestor_select;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::radio_button_group;
+use crate::painting::host::FfiFormControlPaintFacts;
+use crate::painting::paint_changes::set_form_control_paint_facts;
+use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -101,9 +106,7 @@ pub(crate) fn reset_resettable_elements(main_thread: &mut MainThread<'_>, form: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_optional_value(element: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     element_steps::form_value(element.class_id())
         .and_then(|form_value| form_value(&mut main_thread, element))
         .map_or(0, ak::Utf16String::into_raw)
@@ -131,9 +134,7 @@ pub(crate) fn run_reset_algorithm_of_new_element(main_thread: &mut MainThread<'_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_run_clear_algorithm(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     if let Some(clear_algorithm) = element_steps::clear_algorithm(element.class_id()) {
         clear_algorithm(&mut main_thread, element);
         return;
@@ -181,10 +182,7 @@ pub(crate) fn is_submit_button(main_thread: &MainThread<'_>, element: NodeRef) -
                 //   present, and the parent node is not a select element; or
                 // FIXME: Check that the parent node is not a select element.
                 BUTTON_TYPE_STATE_AUTO => {
-                    let button = element
-                        .read(main_thread)
-                        .as_element()
-                        .expect("a button element is an element");
+                    let button = as_element(main_thread, element);
                     !has_attribute(button, "command") && !has_attribute(button, "commandfor")
                 }
                 // - the type attribute is in the Submit Button state.
@@ -205,9 +203,7 @@ pub(crate) fn is_submit_button(main_thread: &MainThread<'_>, element: NodeRef) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_submit_button(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     is_submit_button(&main_thread, element)
 }
 
@@ -229,7 +225,8 @@ fn is_in_disabled_field_set(main_thread: &MainThread<'_>, element: NodeRef) -> b
     let mut child = element;
     while let Some(ancestor) = child.parent() {
         if ancestor.class_id() == NodeClassId::HTMLFieldSetElement && has_disabled_attribute(main_thread, ancestor) {
-            let first_legend_element_child = core::iter::successors(ancestor.first_child(), |node| node.next_sibling())
+            let first_legend_element_child = ancestor
+                .children()
                 .find(|node| node.class_id() == NodeClassId::HTMLLegendElement);
             if child == element || first_legend_element_child != Some(child) {
                 return true;
@@ -322,9 +319,7 @@ pub(crate) fn is_actually_disabled(main_thread: &MainThread<'_>, element: NodeRe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_actually_disabled(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     is_actually_disabled(&main_thread, element)
 }
 
@@ -377,10 +372,35 @@ pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &m
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_disabled_form_control(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     is_disabled_form_control(&main_thread, element)
+}
+
+/// The checkbox or radio button `input`, with `input_style_node`, paints as it is enabled, checked and indeterminate
+/// now, and as being activated where `being_activated` says so.
+///
+/// # Safety
+///
+/// `host` must be the live host of the document of `input`, a live input element, and the call must be made on the main
+/// thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_push_form_control_paint_facts(
+    host: &DocumentHost,
+    input_style_node: u32,
+    input: &NodeCell,
+    being_activated: bool,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The input is live.
+    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let facts = FfiFormControlPaintFacts {
+        enabled: !is_disabled_form_control(&main_thread, input),
+        checked: radio_button_group::is_checked(input),
+        indeterminate: radio_button_group::is_indeterminate(input),
+        being_activated,
+    };
+    set_form_control_paint_facts(host, input_style_node, facts);
 }
 
 /// Enqueues the formDisabledCallback of `element`, where it is a form-associated custom element whose disabled state
@@ -392,8 +412,6 @@ pub unsafe extern "C" fn rust_html_is_disabled_form_control(element: &NodeCell) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_update_face_disabled_state(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     update_face_disabled_state(&mut main_thread, element);
 }

@@ -20,8 +20,9 @@ use crate::bindings::interface::{
     with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::in_parallel;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::blob::{AnyBlob, BlobPart};
 use crate::file_system::entry::{FileSystemError, LockedFile};
 use crate::file_system::file_system_file_handle::FileSystemWritableFileStreamMode;
@@ -110,7 +111,7 @@ fn nullable_to_js<T>(value: Option<T>, to_js: impl FnOnce(T) -> ThrowCompletionO
     value.map_or(Ok(Value::NULL), to_js)
 }
 
-fn blob_part_to_js(cx: &CallContext, data: BlobPart) -> ThrowCompletionOr<Value> {
+fn blob_part_to_js(cx: &BrandedCallContext<'_>, data: BlobPart) -> ThrowCompletionOr<Value> {
     match data {
         BlobPart::BufferSource(buffer_source) => buffer_source_to_js(buffer_source),
         BlobPart::Blob(blob) => blob.to_js(cx),
@@ -131,7 +132,7 @@ fn buffer_source_to_js(buffer_source: BufferSource) -> ThrowCompletionOr<Value> 
 }
 
 /// A FileSystemWriteChunkType converted to a JS value, which a chunk that is written to a writer is.
-fn chunk_to_js(cx: &CallContext, chunk: FileSystemWriteChunkType) -> ThrowCompletionOr<Value> {
+fn chunk_to_js(cx: &BrandedCallContext<'_>, chunk: FileSystemWriteChunkType) -> ThrowCompletionOr<Value> {
     let params = match chunk {
         FileSystemWriteChunkType::BufferSource(buffer_source) => return buffer_source_to_js(buffer_source),
         FileSystemWriteChunkType::Blob(blob) => return blob.to_js(cx),
@@ -171,7 +172,11 @@ enum WriteRejection {
 impl FileSystemWritableFileStream {
     /// https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream in the realm of the context, given what
     /// taking the lock of a file entry with "shared" for the stream gave, which is the [[buffer]] of the stream.
-    pub(crate) fn create(cx: &CallContext, buffer: LockedFile, mode: FileSystemWritableFileStreamMode) -> Ref<Self> {
+    pub(crate) fn create(
+        cx: &BrandedCallContext<'_>,
+        buffer: LockedFile,
+        mode: FileSystemWritableFileStreamMode,
+    ) -> Ref<Self> {
         // 1. Let stream be a new FileSystemWritableFileStream in realm.
         // 2. Set stream's [[file]] to file.
         let writable_stream = WritableStream::allocate(cx.vm(), cx.realm());
@@ -235,7 +240,7 @@ impl FileSystemWritableFileStream {
     }
 
     /// The closeAlgorithm of creating a new FileSystemWritableFileStream.
-    pub(crate) fn close_algorithm(stream: Ref<Self>, cx: &CallContext) -> StoredPromise {
+    pub(crate) fn close_algorithm(stream: Ref<Self>, cx: &BrandedCallContext<'_>) -> StoredPromise {
         // 1. Let closeResult be a new promise.
         let close_result = StoredPromise::create(cx.vm(), cx.realm());
 
@@ -253,27 +258,27 @@ impl FileSystemWritableFileStream {
                 queue_a_storage_task(vm, global, (stream, close_result), |vm, (stream, close_result)| {
                     let realm = stream.stream.realm();
                     with_temporary_execution_context_and_callbacks(realm, || {
-                        let cx = CallContext::new(vm, realm);
+                        with_call_context(vm, realm, |cx| {
+                            // 1. If accessResult's permission state is not "granted", reject closeResult with a DOMException
+                            //    of accessResult's error name and abort these steps.
+                            // 2. Run implementation-defined malware scans and safe browsing checks. If these checks fail,
+                            //    reject closeResult with an "AbortError" DOMException and abort these steps.
 
-                        // 1. If accessResult's permission state is not "granted", reject closeResult with a DOMException
-                        //    of accessResult's error name and abort these steps.
-                        // 2. Run implementation-defined malware scans and safe browsing checks. If these checks fail,
-                        //    reject closeResult with an "AbortError" DOMException and abort these steps.
+                            // 3. Set stream's [[file]]'s binary data to stream's [[buffer]]. If that throws an exception,
+                            //    reject closeResult with that exception and abort these steps.
 
-                        // 3. Set stream's [[file]]'s binary data to stream's [[buffer]]. If that throws an exception,
-                        //    reject closeResult with that exception and abort these steps.
-
-                        // 4. Enqueue the following steps to the file system queue:
-                        //     1. Release the lock on stream's [[file]].
-                        //     2. Queue a storage task with file's relevant global object to resolve closeResult with
-                        //        undefined.
-                        // NB: What keeps the entries sets the binary data and releases the lock in one step, whether the
-                        //     binary data could be set or not.
-                        let result = stream.release_lock(true);
-                        match result {
-                            Ok(()) => close_result.resolve(vm, world::Value::UNDEFINED),
-                            Err(error) => close_result.reject_with_exception(vm, exception_for(&cx, error)),
-                        }
+                            // 4. Enqueue the following steps to the file system queue:
+                            //     1. Release the lock on stream's [[file]].
+                            //     2. Queue a storage task with file's relevant global object to resolve closeResult with
+                            //        undefined.
+                            // NB: What keeps the entries sets the binary data and releases the lock in one step, whether the
+                            //     binary data could be set or not.
+                            let result = stream.release_lock(true);
+                            match result {
+                                Ok(()) => close_result.resolve(vm, world::Value::UNDEFINED),
+                                Err(error) => close_result.reject_with_exception(vm, exception_for(cx, error)),
+                            }
+                        });
                     });
                 });
             },
@@ -284,7 +289,7 @@ impl FileSystemWritableFileStream {
     }
 
     /// The abortAlgorithm of creating a new FileSystemWritableFileStream.
-    pub(crate) fn abort_algorithm(stream: Ref<Self>, cx: &CallContext) -> StoredPromise {
+    pub(crate) fn abort_algorithm(stream: Ref<Self>, cx: &BrandedCallContext<'_>) -> StoredPromise {
         // 1. Enqueue this step to the file system queue:
         //     1. Release the lock on stream's [[file]].
         // NB: Nothing but the lock of the file entry is touched by the step, so it runs here.
@@ -446,7 +451,7 @@ impl FileSystemWritableFileStream {
     /// truncate() do.
     fn write_chunk_to_a_writer(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         chunk: FileSystemWriteChunkType,
     ) -> WebIdlResult<StoredPromise> {
         let chunk = chunk_to_js(cx, chunk)?;
@@ -489,7 +494,7 @@ impl FileSystemWritableFileStream {
     }
 
     // https://github.com/whatwg/fs/blob/main/proposals/MultipleReadersWriters.md
-    pub(crate) fn mode(&self, _: &mut CallContext) -> WebIdlResult<FileSystemWritableFileStreamMode> {
+    pub(crate) fn mode(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<FileSystemWritableFileStreamMode> {
         Ok(self.mode)
     }
 
@@ -511,7 +516,7 @@ impl FileSystemWritableFileStream {
 
 /// https://fs.spec.whatwg.org/#write-a-chunk
 pub(crate) fn write_a_chunk(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<FileSystemWritableFileStream>,
     chunk: Value,
 ) -> StoredPromise {
@@ -540,29 +545,31 @@ pub(crate) fn write_a_chunk(
         queue_a_storage_task(vm, global, (stream, p, input), |vm, (stream, p, input)| {
             let realm = stream.stream.realm();
             with_temporary_execution_context_and_callbacks(realm, || {
-                let cx = CallContext::new(vm, realm);
-
-                // 1. If accessResult's permission state is not "granted", reject p with a DOMException of
-                //    accessResult's error name and abort these steps.
-                match stream.perform_write_command(input) {
-                    Ok(()) => p.resolve(vm, world::Value::UNDEFINED),
-                    Err(rejection) => {
-                        let exception = match rejection {
-                            // AD-HOC: The standard has a TypeError here, which is not what is thrown elsewhere,
-                            //         nor what web-platform-tests expects. See https://github.com/whatwg/fs/issues/168
-                            WriteRejection::MissingMember(member) => Exception::Dom(
-                                "SyntaxError",
-                                Utf16String::from_utf8(&format!("The write command needs the member '{member}'")),
-                            ),
-                            WriteRejection::NullData => Exception::type_error("The data of a write command is null"),
-                            WriteRejection::Error(error) => exception_for(&cx, error),
-                        };
-                        // AD-HOC: The stream is errored by the promise that is rejected here, so it will never be
-                        //         closed, and nothing else would release the lock on its [[file]].
-                        let _ = stream.release_lock(false);
-                        p.reject_with_exception(vm, exception);
+                with_call_context(vm, realm, |cx| {
+                    // 1. If accessResult's permission state is not "granted", reject p with a DOMException of
+                    //    accessResult's error name and abort these steps.
+                    match stream.perform_write_command(input) {
+                        Ok(()) => p.resolve(vm, world::Value::UNDEFINED),
+                        Err(rejection) => {
+                            let exception = match rejection {
+                                // AD-HOC: The standard has a TypeError here, which is not what is thrown elsewhere,
+                                //         nor what web-platform-tests expects. See https://github.com/whatwg/fs/issues/168
+                                WriteRejection::MissingMember(member) => Exception::Dom(
+                                    "SyntaxError",
+                                    Utf16String::from_utf8(&format!("The write command needs the member '{member}'")),
+                                ),
+                                WriteRejection::NullData => {
+                                    Exception::type_error("The data of a write command is null")
+                                }
+                                WriteRejection::Error(error) => exception_for(cx, error),
+                            };
+                            // AD-HOC: The stream is errored by the promise that is rejected here, so it will never be
+                            //         closed, and nothing else would release the lock on its [[file]].
+                            let _ = stream.release_lock(false);
+                            p.reject_with_exception(vm, exception);
+                        }
                     }
-                }
+                });
             });
         });
     });

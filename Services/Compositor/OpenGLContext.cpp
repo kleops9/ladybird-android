@@ -338,6 +338,15 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
         dbgln("Failed to create EGL context");
         return {};
     }
+#    if defined(AK_OS_ANDROID)
+    // The system's driver can give ANGLE a context and still refuse to make it current, and nothing can be drawn
+    // with it then. The emulator does that for lack of OpenGL ES 3.2, so the page gets no WebGL instead.
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+        dbgln("Failed to make the EGL context current: {:#x}", eglGetError());
+        eglDestroyContext(display, context);
+        return {};
+    }
+#    endif
 
 #    ifdef USE_VULKAN_DMABUF_IMAGES
     PFNEGLQUERYDMABUFFORMATSEXTPROC pfn_egl_query_dma_buf_formats_ext = nullptr;

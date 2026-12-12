@@ -65,6 +65,10 @@ if (ANDROID)
     # The Choreographer times frames to the display.
     target_sources(compositorservice PRIVATE VSyncSchedulerAndroid.cpp)
     target_link_libraries(compositorservice PRIVATE android)
+    # ANGLE's EGL and GLES functions have the names of the system's, which Skia links in too, and a program exports
+    # what a library it links also defines. Exported, ANGLE's would stand in for the system's in the whole process,
+    # and the system's driver would call ANGLE where it means to call itself.
+    target_link_options(Compositor PRIVATE LINKER:--exclude-libs,libEGL_angle.a:libGLESv2_angle.a)
 endif()
 
 if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)

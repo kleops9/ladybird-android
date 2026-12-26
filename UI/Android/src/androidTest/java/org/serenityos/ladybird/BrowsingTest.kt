@@ -287,7 +287,13 @@ internal class BrowsingTest : BrowserTest() {
         onView(withId(R.id.list_recycler)).inRoot(isDialog())
             .perform(RecyclerViewActions.actionOnItem<RecyclerView.ViewHolder>(hasDescendant(withText(context.getString(R.string.theme))), click()))
         onView(withText(theme)).inRoot(isDialog()).perform(click())
-        onView(withId(R.id.list_back)).inRoot(isDialog()).perform(click())
+        // The app opens the settings again in the new colors, which can be just after the old ones took the press.
+        assertTrue("The settings stay open", waitUntil {
+            onView(withId(R.id.list_back)).inRoot(isDialog()).perform(click())
+            Thread.sleep(1000)
+            instrumentation.waitForIdleSync()
+            !isOnScreen(context.getString(R.string.settings))
+        })
     }
 
     private fun nightModeOf(scenario: ActivityScenario<LadybirdActivity>): Int {

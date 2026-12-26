@@ -212,6 +212,40 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    @Test
+    fun blocksWhatTheFilterRulesSay() = PageServer().use { server ->
+        server.serve("/advert.js", "text/javascript", ByteArray(0))
+        // Loads the script over and over, as the rules apply a moment after they're set.
+        server.servePage("/blocker", "Blocker", head = """
+            <script>
+                function load() {
+                    const script = document.createElement("script");
+                    script.src = "/advert.js";
+                    script.onload = () => { report("script", "loaded"); setTimeout(load, 500); };
+                    script.onerror = () => report("script", "blocked");
+                    document.head.append(script);
+                }
+                load();
+            </script>
+        """)
+        browse(server.url("/blocker")) { scenario ->
+            server.waitForReport("script", "loaded")
+            try {
+                scenario.onActivity {
+                    it.engineSettings.setCustomFilters("/advert.js")
+                    // Not setContentBlockingEnabled(), which downloads filter lists.
+                    it.engineSettings.set("contentBlockers.enabled", true)
+                }
+                server.waitForReport("script", "blocked")
+            } finally {
+                scenario.onActivity {
+                    it.engineSettings.set("contentBlockers.enabled", false)
+                    it.engineSettings.setCustomFilters("")
+                }
+            }
+        }
+    }
+
     private fun string(id: Int) = instrumentation.targetContext.getString(id)
 
     /** Waits for a dialog that says [message], and presses its button [text]. */

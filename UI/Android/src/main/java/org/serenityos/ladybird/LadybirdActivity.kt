@@ -5870,7 +5870,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun nativeGeolocationError(id: Long, type: Int, message: String)
 
     /** The engine's own settings, which the Hub keeps, as on desktop. */
-    private val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }
+    internal val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }
 
     private external fun execMainEventLoop()
 

@@ -464,6 +464,13 @@ impl adblock::url_parser::ResolvesDomain for LibUrlDomainResolver {
     }
 }
 
+/// Every process that compiles rules or checks requests against them needs the resolver, which the adblock crate panics
+/// without.
+fn set_domain_resolver() {
+    // NB: Only the first call sets it; later ones get theirs back, as the same one is set already.
+    let _ = adblock::url_parser::set_domain_resolver(Box::new(LibUrlDomainResolver));
+}
+
 fn redirect_resources() -> [Resource; 6] {
     fn resource(name: &str, aliases: &[&str], mime: MimeType, content: &str) -> Resource {
         Resource {
@@ -514,8 +521,7 @@ pub extern "C" fn rust_content_blocker_compile(rules: ak::Span<'_, u8>) -> Conte
             return ContentBlockerString::default();
         };
 
-        // NB: Only the first call sets it; later ones get theirs back, as the same one is set already.
-        let _ = adblock::url_parser::set_domain_resolver(Box::new(LibUrlDomainResolver));
+        set_domain_resolver();
 
         let mut filter_set = adblock::lists::FilterSet::new(false);
         filter_set.add_filter_list(rules.to_string(), adblock::lists::ParseOptions::default());
@@ -577,6 +583,9 @@ pub unsafe extern "C" fn rust_content_blocker_create(
             return std::ptr::null_mut();
         }
         compiled_rules.serialized_engine_offset = serialized_engine_offset;
+
+        // The rules were compiled in another process, unless this is the browser's.
+        set_domain_resolver();
 
         let mut engine = adblock::engine::Engine::default();
         // SAFETY: The caller promises that the compiled rules do not change while the engine reads them.

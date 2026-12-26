@@ -2160,12 +2160,13 @@ void ViewImplementation::finish_input_event(PendingInputEvent const& pending, We
     // A view can decide what a mouse event goes on to do by whether the page handled it, such as whether the page
     // claimed the press that starts a drag.
     if (auto const* mouse_event = event.get_pointer<Web::MouseEvent>()) {
-        // NB: A view that scrolls by a finger's drag learns whether the page cancelled the touch.
-        if (auto const* pointer = mouse_event->pointer_data.ptr()) {
-            if (pointer->pointer_type == Web::PointerType::Touch && on_finish_handling_mouse_event)
-                on_finish_handling_mouse_event(*mouse_event, event_result);
+#if defined(AK_OS_ANDROID)
+        // NB: Android's view scrolls by a finger's drag, so it learns whether the page cancelled the touch.
+        if (auto const* pointer = mouse_event->pointer_data.ptr(); pointer && pointer->pointer_type == Web::PointerType::Touch && on_finish_handling_mouse_event)
+            on_finish_handling_mouse_event(*mouse_event, event_result);
+#endif
+        if (mouse_event->pointer_data.ptr())
             return;
-        }
         if (on_finish_handling_mouse_event)
             on_finish_handling_mouse_event(*mouse_event, event_result);
 

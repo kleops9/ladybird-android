@@ -15,7 +15,8 @@ upstream engine. This document explains how to build it, how it's put together, 
 - Java 21, for Gradle.
 - Rust through rustup, with the Android target: `rustup target add aarch64-linux-android`.
 - Python 3, Git, and what upstream's [build instructions](BuildInstructionsLadybird.md) list for building Ladybird on
-  Linux, such as autoconf, automake, libtool, nasm and pkg-config, which vcpkg needs to build the dependencies.
+  Linux, such as autoconf, automake, libtool, nasm, pkg-config and GNU Make 4.4, which vcpkg needs to build the
+  dependencies.
 - A phone or emulator with Android 11 or later. Builds are for 64-bit ARM (arm64-v8a). The x86_64 emulator runs them
   through its ARM translation, slowly.
 

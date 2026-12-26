@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.4 (2026-12-26)
+
 ### Changed
 - The Ladybird engine as of 25 December 2026, with many crashes fixed. A site that answers with an error and no page shows
   an error page now.

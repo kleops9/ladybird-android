@@ -1,0 +1,31 @@
+name: Protection test
+on:
+  pull_request:
+    branches: [protection-test]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+  test:
+    needs: build
+    if: github.head_ref != 'pt-skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: '[ "$GITHUB_HEAD_REF" != pt-failed ]'
+
+  android-tests:
+    name: android-tests
+    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Build and tests: $RESULTS"
+          [ "$RESULTS" = "success success" ]

@@ -16,6 +16,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/SearchEngine.h>
+#include <LibWebView/Settings.h>
 #include <LibWebView/URL.h>
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
@@ -38,9 +39,16 @@ static String string_from_jstring(JNIEnv* env, jstring string)
     return result;
 }
 
+// The engines that every browser has, as settings with nothing set list them.
+static ReadonlySpan<WebView::SearchEngine> builtin_search_engines()
+{
+    static auto const& settings = *new WebView::Settings(WebView::Settings::create_from_json("{}"sv));
+    return settings.search_engines();
+}
+
 static Optional<WebView::SearchEngine> find_search_engine(StringView name)
 {
-    for (auto const& engine : WebView::builtin_search_engines()) {
+    for (auto const& engine : builtin_search_engines()) {
         if (engine.name == name)
             return engine;
     }
@@ -131,7 +139,7 @@ LADYBIRD_JNI_STATIC(jstring, nativeSanitizeURL, JNIEnv* env, jobject, jstring te
 
 LADYBIRD_JNI_STATIC(jobjectArray, nativeSearchEngineNames, JNIEnv* env, jobject)
 {
-    auto engines = WebView::builtin_search_engines();
+    auto engines = builtin_search_engines();
     auto string_class = env->FindClass("java/lang/String");
     auto result = env->NewObjectArray(engines.size(), string_class, nullptr);
     JavaEnvironment jenv(global_vm);

@@ -12,6 +12,9 @@ explains how releases are made.
   an error page now.
 - When a page goes away or asks something else, its open dialog, menu or date picker closes with it.
 
+### Fixed
+- The app no longer stops when you clear a date or a time in its picker.
+
 ## 0.4.3.3 (2026-12-25)
 
 ### Changed

@@ -129,18 +129,22 @@ internal class BrowsingTest : BrowserTest() {
 
     @Test
     fun answersDialogsOfAPage() = PageServer().use { server ->
-        server.servePage("/dialogs", "Dialogs", color = "rgb(200, 230, 200)", body = """
+        // NB: The page waits for a touch, as the prompt to be the default browser goes first.
+        server.servePage("/dialogs", "Dialogs", body = """
+            <button id="ask" style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)"></button>
             <script>
-                setTimeout(() => {
+                ask.onclick = () => {
                     alert("An alert");
                     report("alert", "closed");
                     report("accepted", confirm("Yes?"));
                     report("refused", confirm("No?"));
                     report("prompt", prompt("A prompt", "Grüße 🐞"));
-                }, 1000);
+                };
             </script>
         """)
-        browse(server.url("/dialogs")) {
+        browse(server.url("/dialogs")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
             val ok = string(android.R.string.ok)
             pressButtonUnder("An alert", ok)
             server.waitForReport("alert", "closed")
@@ -155,18 +159,20 @@ internal class BrowsingTest : BrowserTest() {
 
     @Test
     fun picksFromAMenuAndADate() = PageServer().use { server ->
-        val style = "display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)"
+        val style = "display: block; width: 100%; height: 100vh; border: none"
         server.servePage("/menu", "Menu", body = """
-            <select style="$style" onchange="report('picked', value); location = '/date'"><option>First</option><option>Second</option></select>
+            <select style="$style; background: rgb(200, 230, 200)" onchange="report('picked', value)"><option>First</option><option>Second</option></select>
         """)
         server.servePage("/date", "Date", body = """
-            <input type="date" value="2026-12-25" style="$style; background: rgb(200, 200, 250)" onchange="report('date', '[' + value + ']')">
+            <button style="$style; background: rgb(200, 200, 250)" onclick="date.showPicker()"></button>
+            <input id="date" type="date" value="2026-12-25" onchange="report('date', '[' + value + ']')">
         """)
         browse(server.url("/menu")) { scenario ->
             waitForPageColor(scenario, Color.rgb(200, 230, 200))
             touchPage(scenario)
             assertTrue("The menu didn't open", pressButton("Second", timeoutSeconds = 20))
             server.waitForReport("picked", "Second")
+            onPageView(scenario) { it.loadURL(server.url("/date")) }
             waitForPageColor(scenario, Color.rgb(200, 200, 250))
             touchPage(scenario)
             assertTrue("The date picker didn't open", pressButton(string(R.string.clear), timeoutSeconds = 20))

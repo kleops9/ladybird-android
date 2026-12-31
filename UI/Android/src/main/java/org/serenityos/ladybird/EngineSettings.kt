@@ -217,9 +217,17 @@ class EngineSettings(private val readJson: () -> String, private val sendChanges
     fun setAutoplayPolicy(policy: String) = set("autoplay.policy", policy)
 
     companion object {
+        /**
+         * What [allowedSites] calls the site of a web page, written the way the engine compares it: its whole host, with
+         * a "www." it may have (Web::content_blocking_site()).
+         */
+        fun contentBlockingSiteOf(url: String): String? =
+            HOST_OF_WEB_PAGE.find(url)?.groupValues?.get(1)?.lowercase()?.removeSuffix(".")?.ifEmpty { null }
+
         private const val RECENT_CHANGE_MILLIS = 5_000L
 
         private const val CONFIG_VARIABLES = "configVariables"
+        private val HOST_OF_WEB_PAGE = Regex("^https?://(?:[^/?#@]*@)?(\\[[^\\]/?#]*\\]|[^:/?#]+)", RegexOption.IGNORE_CASE)
         private const val MAXIMUM_CONNECTIONS_PER_DOWNLOAD = "downloads.maximum_connections_per_download"
         private const val OFFER_TO_TRUST_SELF_SIGNED = "security.certificates.offer_to_trust_self_signed"
         private const val OFFER_TO_TRUST_INVALID = "security.certificates.offer_to_trust_invalid"

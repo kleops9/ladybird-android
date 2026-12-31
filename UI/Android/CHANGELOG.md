@@ -11,6 +11,7 @@ explains how releases are made.
 - The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
   you switch to another tab.
 - Copying or sharing very long text no longer closes the app. A message says that the text is too long.
+- Turning off "Block ads and trackers" for a site works for sites whose address starts with `www.` too.
 
 ## 0.4.5.2 (2026-12-30)
 

@@ -3799,12 +3799,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val secure = tab.url.startsWith("https://")
         val host = BrowserStore.hostOf(tab.url)
         val origin = BrowserStore.originOf(tab.url)
+        val blockingSite = EngineSettings.contentBlockingSiteOf(tab.url)
         val (rows, refresh) = SettingsPage.rows(this) {
             val settings = engineSettings
-            if (origin != null && settings.contentBlockingEnabled) {
-                toggle(R.drawable.ic_shield, getString(R.string.block_ads_trackers), getString(R.string.on_this_site), host !in settings.allowedSites) { block ->
+            if (blockingSite != null && settings.contentBlockingEnabled) {
+                toggle(R.drawable.ic_shield, getString(R.string.block_ads_trackers), getString(R.string.on_this_site), blockingSite !in settings.allowedSites) { block ->
                     val allowed = engineSettings.allowedSites
-                    settings.setAllowedSites(if (block) allowed - host else allowed + host)
+                    settings.setAllowedSites(if (block) allowed - blockingSite else allowed + blockingSite)
                     tab.view?.impl?.reload()
                 }
             }

@@ -31,6 +31,8 @@ explains how releases are made.
 - Downloads with very long names keep their file extension.
 - A download that can't be saved no longer keeps taking up space, and neither does the picture of a printed page.
 - A site that downloads many files at once asks one question, not one for each file.
+- Extensions can open tabs from the background. Their list no longer empties, and their questions no longer go away, when
+  the phone's colors change.
 
 ## 0.4.5.2 (2026-12-30)
 

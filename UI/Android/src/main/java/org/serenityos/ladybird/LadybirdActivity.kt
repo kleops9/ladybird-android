@@ -268,6 +268,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         Handler(Looper.getMainLooper()).postDelayed({ CrashReports.onStarted(applicationContext, store) }, START_MS)
 
+        session.extensionPrompts.forEach { (requestId, prompt) -> showExtensionPrompt(requestId, prompt) }
+
         reportDefaultBrowserStatus()
         // At a start after a crash, its report takes the place of the question to be the default browser.
         if (lastCrash != null && activeTab?.hasOwnBar != true) {
@@ -556,6 +558,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         for (waiting in waitingPageDialogs.values.flatten())
             waiting.dismiss()
         waitingPageDialogs.clear()
+        for (prompt in extensionPrompts.values) {
+            prompt.setOnDismissListener(null)
+            prompt.dismiss()
+        }
+        // The activity that replaces this one asks again.
+        if (!isChangingConfigurations) {
+            for (requestId in session.extensionPrompts.keys)
+                nativeAnswerConfirmation(requestId, false)
+            session.extensionPrompts.clear()
+        }
         if (isChangingConfigurations) {
             for (tab in tabs)
                 tab.detach()
@@ -597,6 +609,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val incognitoHostsWithoutHttps = HashSet<String>()
         val upgradedHosts = HashMap<String, Long>()
         val incognitoUpgradedHosts = HashMap<String, Long>()
+        val extensionPrompts = LinkedHashMap<Long, ExtensionPrompt>()
     }
 
     /** Takes over the tabs of the activity that this one replaces, with their pages. */
@@ -5076,9 +5089,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     // --- Extensions: Firefox's, which the Hub runs. The app shows their buttons, popups and prompts, and tells the Hub
     // of its tabs. ---
 
-    private var extensionButtons = emptyList<ExtensionButton>()
     private var extensionPopup: ExtensionPopup? = null
     private val extensionPrompts = mutableMapOf<Long, androidx.appcompat.app.AlertDialog>()
+
+    /** What an extension asks, which outlives the activity: the Hub asks only once. */
+    private class ExtensionPrompt(val isInstall: Boolean, val title: String, val message: String)
 
     private fun showExtensions() {
         showListScreen(getString(R.string.extensions), getString(R.string.install), getString(R.string.extensions_empty), {
@@ -5186,18 +5201,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     @Suppress("unused")
     private fun onExtensionPrompt(requestId: Long, isInstall: Boolean, title: String, message: String) {
-        var answered = false
+        val prompt = ExtensionPrompt(isInstall, title, message)
+        session.extensionPrompts[requestId] = prompt
+        showExtensionPrompt(requestId, prompt)
+    }
+
+    private fun showExtensionPrompt(requestId: Long, prompt: ExtensionPrompt) {
         val answer = { accepted: Boolean ->
-            if (!answered) {
-                answered = true
-                extensionPrompts.remove(requestId)
+            extensionPrompts.remove(requestId)
+            if (session.extensionPrompts.remove(requestId) != null)
                 nativeAnswerConfirmation(requestId, accepted)
-            }
         }
         val dialog = menuDialog()
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton(if (isInstall) R.string.extension_add else R.string.allow) { _, _ -> answer(true) }
+            .setTitle(prompt.title)
+            .setMessage(prompt.message)
+            .setPositiveButton(if (prompt.isInstall) R.string.extension_add else R.string.allow) { _, _ -> answer(true) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> answer(false) }
             .setOnDismissListener { answer(false) }
             .show()
@@ -5207,6 +5225,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** The Hub no longer wants the answer of a prompt, as when the extension went away. */
     @Suppress("unused")
     private fun onExtensionPromptClose(requestId: Long) {
+        session.extensionPrompts.remove(requestId)
         val dialog = extensionPrompts.remove(requestId) ?: return
         dialog.setOnDismissListener(null)
         dialog.dismiss()
@@ -6022,6 +6041,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // The engine outlives the activity, and these go with it.
         private val timerService = TimerExecutorService()
         private val session = Session()
+        /** The buttons of the installed extensions. The Hub only sends them when they change. */
+        private var extensionButtons = emptyList<ExtensionButton>()
         @SuppressLint("StaticFieldLeak") // It only holds the application's context.
         private var audioFocus: AudioFocus? = null
         /** The activity on screen. It's cleared when that is destroyed. */

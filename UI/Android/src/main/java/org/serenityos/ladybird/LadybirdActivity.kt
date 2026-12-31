@@ -552,6 +552,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 tab.detach()
             session.leftTabs = LeftTabs(tabs.toList(), activeTab, nextTabId, tabGroups.toList(), nextGroupId)
         } else {
+            // Android won't tell a new activity what the user answered this one.
+            if (isFinishing && current === this)
+                permissionRequests.abandon()
             audioFocus?.abandon()
             MediaPlayback.shared?.release()
             MediaPlayback.shared = null
@@ -1757,8 +1760,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
             return
         store.askedToNotifyOfIncognitoTabs = true
-        withAndroidPermission(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { granted ->
-            if (granted) {
+        permissionRequests.request(listOf(Manifest.permission.POST_NOTIFICATIONS)) { answer ->
+            if (answer == AndroidPermissionRequests.Answer.GRANTED) {
                 notifiedIncognitoTabs = -1
                 updateIncognitoNotification()
             }
@@ -2743,11 +2746,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * The Android permissions that a site's permission needs. The location and the microphone are asked for when a site
      * first uses them, as the engine says; the camera and notifications as soon as the user allows the site.
      */
-    private fun androidPermissionsToAskFirst(permission: Int): Array<String> = when (permission) {
-        WebViewImplementation.PERMISSION_CAMERA -> arrayOf(Manifest.permission.CAMERA)
+    private fun androidPermissionsToAskFirst(permission: Int): List<String> = when (permission) {
+        WebViewImplementation.PERMISSION_CAMERA -> listOf(Manifest.permission.CAMERA)
         WebViewImplementation.PERMISSION_NOTIFICATIONS ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
-        else -> emptyArray()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) listOf(Manifest.permission.POST_NOTIFICATIONS) else emptyList()
+        else -> emptyList()
     }
 
     override fun onTabPermissionRequest(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
@@ -2783,10 +2786,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 return@showForPage
             }
             // Allowing the site would get it nothing if Android doesn't let the app have the feature either.
-            withAndroidPermission(androidPermissionsToAskFirst(permission)) { granted ->
-                if (!granted)
+            permissionRequests.request(androidPermissionsToAskFirst(permission)) { answer ->
+                if (answer == AndroidPermissionRequests.Answer.DENIED)
                     Toast.makeText(applicationContext, getString(R.string.permission_denied_toast, words), Toast.LENGTH_LONG).show()
-                tab.view?.impl?.answerPermissionRequest(answerId, if (granted) outcome else WebViewImplementation.PROMPT_DISMISSED)
+                tab.view?.impl?.answerPermissionRequest(answerId, if (answer == AndroidPermissionRequests.Answer.GRANTED) outcome else WebViewImplementation.PROMPT_DISMISSED)
             }
         }, tab = tab) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
         dialog.holdAllowingButtons()
@@ -2868,35 +2871,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private val androidPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        val then = pendingAndroidPermission ?: return@registerForActivityResult
-        pendingAndroidPermission = null
-        then(result.values.any { it })
-        // A page that captures from the camera and the microphone at once has Android ask for each in turn.
-        waitingAndroidPermissions.removeFirstOrNull()?.let { (permissions, next) -> withAndroidPermission(permissions, next) }
-    }
-
-    /** Asks Android for the permissions unless the app has one of them already, then answers whether it has one. */
-    private fun withAndroidPermission(permissions: Array<String>, then: (Boolean) -> Unit) {
-        if (permissions.isEmpty() || permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
-            then(true)
-            return
-        }
-        if (pendingAndroidPermission != null) {
-            waitingAndroidPermissions.addLast(permissions to then)
-            return
-        }
-        pendingAndroidPermission = then
-        androidPermissionRequest.launch(permissions)
+        permissionRequests.onResult(result)
     }
 
     override fun onTabCancelPermissionPrompt(answerId: Long) {
         val dialog = permissionPrompts.remove(answerId) ?: return
         pageDialogs.remove(dialog)
         dialog.dismiss()
-    }
-
-    private val locationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        geolocation.onPermissionResult(result.values.any { it })
     }
 
     // --- Downloads ---
@@ -5653,8 +5634,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      */
     @Suppress("unused") // Called from native code.
     private fun onCaptureAuthorizationRequest(requestId: Long, device: Int) {
-        withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
-            if (!granted)
+        permissionRequests.request(listOf(capturePermission(device))) { answer ->
+            if (answer == AndroidPermissionRequests.Answer.DENIED)
                 captureDeniedThisSession[device] = true
             val activity = current ?: this
             val authorization = activity.captureAuthorization(device)
@@ -5910,10 +5891,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             override fun onError(id: Long, type: Int, message: String) {
                 current?.nativeGeolocationError(id, type, message)
             }
-            override fun requestPermission(): Boolean {
-                val activity = current ?: return false
-                activity.locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-                return true
+            override fun requestPermission() {
+                permissionRequests.request(listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                    geolocation.onPermissionResult(it)
+                }
             }
         }).also { sharedGeolocation = it }
 
@@ -5992,9 +5973,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private var sharedGeolocation: Geolocation? = null
         @SuppressLint("StaticFieldLeak") // It only holds the application's context.
         private var sharedSiteNotifications: SiteNotifications? = null
-        /** What waits for the user to answer Android's prompt for a permission. */
-        private var pendingAndroidPermission: ((Boolean) -> Unit)? = null
-        private val waitingAndroidPermissions = ArrayDeque<Pair<Array<String>, (Boolean) -> Unit>>()
+        private val permissionRequests: AndroidPermissionRequests = AndroidPermissionRequests(
+            isGranted = { current?.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED },
+            prompt = { permissions -> current?.androidPermissionRequest?.launch(permissions.toTypedArray()) != null },
+        )
         /** This start of the app asked the user to make it the default browser already. */
         private var askedToBeDefaultBrowser = false
         private const val ANSWERED_WITHOUT_ASKING_MILLIS = 500L

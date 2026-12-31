@@ -32,8 +32,8 @@ class Geolocation(context: Context, private val callbacks: Callbacks) {
         fun onPosition(id: Long, values: DoubleArray)
         /** One of the ERROR_* types. */
         fun onError(id: Long, type: Int, message: String)
-        /** Asks the user to let the app use the location, answered with [onPermissionResult]. False if it can't ask. */
-        fun requestPermission(): Boolean
+        /** Asks the user to let the app use the location, answered with [onPermissionResult]. */
+        fun requestPermission()
     }
 
     private val context = context.applicationContext
@@ -93,9 +93,9 @@ class Geolocation(context: Context, private val callbacks: Callbacks) {
         watches.remove(id)?.let { manager.removeUpdates(it) }
     }
 
-    fun onPermissionResult(granted: Boolean) {
+    fun onPermissionResult(answer: AndroidPermissionRequests.Answer) {
         isAskingPermission = false
-        if (!granted && !hasPermission())
+        if (answer == AndroidPermissionRequests.Answer.DENIED && !hasPermission())
             deniedThisSession = true
         reportAuthorization()
         val positions = waitingPositions.toList()
@@ -113,11 +113,13 @@ class Geolocation(context: Context, private val callbacks: Callbacks) {
     private fun askForPermission() {
         if (isAskingPermission)
             return
-        if (!deniedThisSession && callbacks.requestPermission()) {
-            isAskingPermission = true
+        if (deniedThisSession) {
+            onPermissionResult(AndroidPermissionRequests.Answer.DENIED)
             return
         }
-        onPermissionResult(false)
+        // The answer can come at once.
+        isAskingPermission = true
+        callbacks.requestPermission()
     }
 
     private fun reportAuthorization() {

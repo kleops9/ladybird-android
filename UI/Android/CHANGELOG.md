@@ -17,6 +17,8 @@ explains how releases are made.
 - A question that a page asked goes away with its tab, rather than staying over the next page.
 - Opening a tab when the tab switcher is empty opens one tab, not two.
 - Plugging a headset in or out no longer silences the microphone in a call.
+- Sites can ask for your location again if Android's question went away without your answer, and several questions for
+  permissions no longer get stuck.
 
 ## 0.4.5.2 (2026-12-30)
 

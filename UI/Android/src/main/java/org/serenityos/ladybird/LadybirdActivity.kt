@@ -5565,6 +5565,20 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             onTabStateChanged(tab)
     }
 
+    /** The Hub made a page for a new tab that no tab asked for, such as one that an extension opens in the background. */
+    @Suppress("unused")
+    private fun openViewInNewTabFromHub(viewId: Long, activate: Boolean, isPrivate: Boolean) {
+        val tab = Tab(nextTabId++, this, url = Tab.ABOUT_BLANK, isIncognito = isPrivate)
+        tabs.add(tab)
+        tab.ensureView(this, viewId)
+        if (activate) {
+            activateTab(tab)
+        } else {
+            updateTabCount()
+            onTabStateChanged(tab)
+        }
+    }
+
     private fun setClipboardText(text: String) = copyToClipboard(text)
 
     private fun clipboardText(): String {

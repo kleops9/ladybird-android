@@ -33,6 +33,7 @@ static RefPtr<Ladybird::HubConnection> s_hub_connection;
 static jobject s_java_instance;
 static jmethodID s_schedule_event_loop_method;
 static jmethodID s_open_url_in_new_tab_method;
+static jmethodID s_open_view_in_new_tab_method;
 static jmethodID s_set_clipboard_text_method;
 static jmethodID s_clipboard_text_method;
 static jmethodID s_did_copy_image_method;
@@ -243,6 +244,12 @@ void AndroidApplication::open_url_in_new_tab(String const& url, bool activate, b
     auto jurl = env.jstring_from_ak_string(url);
     env.get()->CallVoidMethod(s_java_instance, s_open_url_in_new_tab_method, jurl, activate, is_private);
     env.get()->DeleteLocalRef(jurl);
+}
+
+void AndroidApplication::open_view_in_new_tab(u64 view_id, bool activate, bool is_private)
+{
+    JavaEnvironment env(global_vm);
+    env.get()->CallVoidMethod(s_java_instance, s_open_view_in_new_tab_method, static_cast<jlong>(view_id), static_cast<jboolean>(activate), static_cast<jboolean>(is_private));
 }
 
 void AndroidApplication::set_clipboard_text(String const& text)
@@ -640,6 +647,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     VERIFY(clazz);
     s_schedule_event_loop_method = env->GetMethodID(clazz, "scheduleEventLoop", "()V");
     s_open_url_in_new_tab_method = env->GetMethodID(clazz, "openUrlInNewTabFromHub", "(Ljava/lang/String;ZZ)V");
+    s_open_view_in_new_tab_method = env->GetMethodID(clazz, "openViewInNewTabFromHub", "(JZZ)V");
     s_set_clipboard_text_method = env->GetMethodID(clazz, "setClipboardText", "(Ljava/lang/String;)V");
     s_clipboard_text_method = env->GetMethodID(clazz, "clipboardText", "()Ljava/lang/String;");
     s_did_copy_image_method = env->GetMethodID(clazz, "onCopiedImage", "([B)V");

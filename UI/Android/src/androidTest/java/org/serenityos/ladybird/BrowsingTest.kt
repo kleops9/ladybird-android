@@ -32,6 +32,7 @@ import androidx.test.filters.LargeTest
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -133,6 +134,32 @@ internal class BrowsingTest : BrowserTest() {
                 scenario.onActivity { copied = it.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() }
                 copied?.trim() == "Vedalia"
             })
+        }
+    }
+
+    @Test
+    fun closesTheToolbarOfSelectedTextWithItsPage() = PageServer().use { server ->
+        server.servePage("/text", "Text", color = "rgb(250, 240, 200)", body = """
+            <p style="margin: 0; font-size: 18vw; line-height: 100vh; text-align: center">Vedalia</p>
+        """)
+        server.servePage("/other", "Other", color = "rgb(30, 30, 200)")
+        browse(server.url("/text")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(250, 240, 200))
+            val view = onPageView(scenario) { it }
+            fun hasToolbar(): Boolean {
+                var has = false
+                scenario.onActivity { has = view.hasSelectionToolbar }
+                return has
+            }
+            // The selection is lost if the GPU process restarts.
+            assertTrue("The selected text has no toolbar", waitUntil(timeoutSeconds = 40) {
+                touchPage(scenario, milliseconds = 1500)
+                waitUntil(timeoutSeconds = 5) { hasToolbar() }
+            })
+            openLink(server.url("/other"))
+            server.waitForReport("shown", "/other")
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+            assertFalse("The toolbar is still there, over another page", hasToolbar())
         }
     }
 

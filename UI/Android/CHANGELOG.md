@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
+  you switch to another tab.
+
 ## 0.4.5.2 (2026-12-30)
 
 ### Added

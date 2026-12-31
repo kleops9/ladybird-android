@@ -141,6 +141,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     }
 
     fun dispose() {
+        endInteractions()
         if (impl.isInitialized)
             impl.setSurface(null)
         impl.dispose()
@@ -548,6 +549,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private var fingerDown = false
     private var selectionDragging = false
     private var selectionToolbar: ActionMode? = null
+    val hasSelectionToolbar get() = selectionToolbar != null
     private var selectionRequest = 0L
     /** Set when the selection is in a text field. */
     private var selectionEditable = false
@@ -893,7 +895,17 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     override fun onDetachedFromWindow() {
         // The tab is no longer on screen, and the user with it.
         autofill.cancel()
+        endInteractions()
         super.onDetachedFromWindow()
+    }
+
+    /** Ends what would act on the page later: once the view is off screen, that's another page, or none at all. */
+    private fun endInteractions() {
+        removeCallbacks(scrollUnansweredDrag)
+        clearHeldScroll()
+        // The answer to an earlier request would bring the toolbar back.
+        selectionRequest++
+        selectionToolbar?.finish()
     }
 
     private fun sendKey(key: Int, codePoint: Int, modifiers: Int = 0) {

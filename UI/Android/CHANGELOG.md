@@ -8,8 +8,6 @@ explains how releases are made.
 ## Unreleased
 
 ### Fixed
-- The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
-  storage.
 - The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
   you switch to another tab.
 - Copying or sharing very long text no longer closes the app. A message says that the text is too long.
@@ -38,6 +36,12 @@ explains how releases are made.
 - Links from a site to a device or service in your own network, under the same domain, open.
 - After a crash of the part that draws pages, a page no longer stays on an old picture, and pictures of tabs are no longer
   half drawn.
+
+## 0.4.5.3 (2026-12-31)
+
+### Fixed
+- The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
+  storage.
 - A page's other videos no longer stop when the phone's decoder fails at the end of an H.264 or H.265 video.
 - The app no longer freezes for a while when a large download is done.
 - A finished download is no longer lost if the app closes while it copies the file into the Downloads folder.

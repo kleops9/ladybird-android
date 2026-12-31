@@ -243,16 +243,15 @@ internal class BrowsingTest : BrowserTest() {
             waitForPageColor(scenario, Color.rgb(200, 230, 200))
             touchPage(scenario)
             assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
-            onPageView(scenario) { view ->
-                fun press(key: Int, meta: Int = 0) {
-                    for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
-                        view.dispatchKeyEvent(KeyEvent(0, 0, action, key, 0, meta))
-                }
-                press(KeyEvent.KEYCODE_E, KeyEvent.META_ALT_ON)
-                press(KeyEvent.KEYCODE_E)
-                press(KeyEvent.KEYCODE_T)
+            fun press(key: Int, meta: Int = 0) = onPageView(scenario) { view ->
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    view.dispatchKeyEvent(KeyEvent(0, 0, action, key, 0, meta))
             }
+            press(KeyEvent.KEYCODE_E, KeyEvent.META_ALT_ON)
+            press(KeyEvent.KEYCODE_E)
             assertEquals("é", server.nextReport("typed"))
+            // Reports that are on their way at the same time can overtake each other.
+            press(KeyEvent.KEYCODE_T)
             assertEquals("ét", server.nextReport("typed"))
         }
     }

@@ -202,6 +202,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         webApps = WebApps(this)
         setUpEngineEnvironment()
         val hubDownloads = File(cacheDir, "downloads").apply { mkdirs() }
+        // Pictures of printed pages (View::take_full_screenshot()) that were left behind when the app ended.
+        if (!hasInitializedEngine)
+            cacheDir.listFiles { _, name -> name.startsWith("page-") && name.endsWith(".png") }?.forEach { it.delete() }
         // The pages and the image decoders run in isolated processes. The Hub starts the background pages of extensions
         // before initNativeCode() returns, and only the app can start a process for each, so they're made ready first.
         if (store.sandbox && isolatedProcesses == null) {
@@ -220,6 +223,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         nativeStarted = true
+        hasInitializedEngine = true
         current = this
         // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
         // uses what this one finds.
@@ -5584,6 +5588,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                             .setAction(getString(R.string.action_open)) { openDownload(entry) }
                             .show()
                     } catch (e: Exception) {
+                        // The user can't get at the app's own files, so it would only take up space.
+                        file.delete()
                         makeSnackbar(getString(R.string.save_failed, file.name, e.message), Snackbar.LENGTH_LONG).show()
                     }
                 }
@@ -5983,6 +5989,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
 
         private var hasSetUpEngineEnvironment = false
+        private var hasInitializedEngine = false
         /** Whether the engine that runs now was started with the sandbox, which a change of the setting waits for. */
         private var engineIsSandboxed = true
 

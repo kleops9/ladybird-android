@@ -29,6 +29,7 @@ explains how releases are made.
 - Deleting an emoji no longer deletes the character before it too, and emoji that you paste into a page stay whole.
 - A page that keeps changing its title, such as a chat that counts messages, no longer counts as visited each time.
 - Downloads with very long names keep their file extension.
+- A download that can't be saved no longer keeps taking up space, and neither does the picture of a printed page.
 
 ## 0.4.5.2 (2026-12-30)
 

@@ -12,6 +12,7 @@ explains how releases are made.
   you switch to another tab.
 - Copying or sharing very long text no longer closes the app. A message says that the text is too long.
 - Turning off "Block ads and trackers" for a site works for sites whose address starts with `www.` too.
+- Some sites that redirect you after you log in or accept cookies no longer end in an error page.
 
 ## 0.4.5.2 (2026-12-30)
 

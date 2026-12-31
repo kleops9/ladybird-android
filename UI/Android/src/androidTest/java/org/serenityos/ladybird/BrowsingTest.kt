@@ -272,10 +272,10 @@ internal class BrowsingTest : BrowserTest() {
                 // The keyboard counts in UTF-16.
                 connection.deleteSurroundingText(2, 0)
                 connection.commitText("c", 1)
+            }
             // What's pasted doesn't wait for the keys that the page hasn't handled yet.
             server.waitForReport("typed", "abc")
             onPageView(scenario) { it.onCreateInputConnection(EditorInfo())!!.performContextMenuAction(android.R.id.paste) }
-            }
             server.waitForReport("typed", "abc🐞")
         }
     }
@@ -303,9 +303,9 @@ internal class BrowsingTest : BrowserTest() {
         browse(server.url("/article")) { scenario ->
             server.waitForReport("shown", "/article")
             onView(withId(R.id.menu_button)).perform(click())
-            assertTrue("The menu has no reader view", pressButton(string(R.string.reader_view), timeoutSeconds = 10))
             // The menu's button has the same words, but only as its description.
             onView(withText(R.string.more_options)).inRoot(isPlatformPopup()).perform(click())
+            assertTrue("The menu has no reader view", pressButton(string(R.string.reader_view), timeoutSeconds = 10))
             assertTrue("The page didn't open in reader view", waitUntil { onPageView(scenario) { it.impl.documentUrl } == "about:srcdoc" })
             onView(withId(R.id.url_field)).perform(click()).check(matches(withText(server.url("/article"))))
         }

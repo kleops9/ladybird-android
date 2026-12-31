@@ -114,10 +114,15 @@ def main():
     span = f"v{previous}..{head}"
     notes = subprocess.run([SCRIPT_DIR / "release.sh", "notes"], check=True, capture_output=True, text=True).stdout.strip()
 
-    # A merge of upstream brings its second parent's commits. The rest are the port's own.
+    # A merge of upstream brings its second parent's commits. The rest are the port's own, also those that were made on
+    # the branch of such a merge. So only the subject counts: GitHub writes the title of the branch's pull request into
+    # the body of the commit that merges it into android.
     upstream = set()
-    for line in git("log", "--merges", "--format=%H %P %s", "--grep=^Merge upstream Ladybird", span).splitlines():
-        merge, first, second = line.split(" ")[:3]
+    for line in git("log", "--merges", "--format=%H %P\t%s", span).splitlines():
+        hashes, subject = line.split("\t", 1)
+        if not subject.startswith("Merge upstream Ladybird"):
+            continue
+        merge, first, second = hashes.split(" ")[:3]
         upstream.update(git("rev-list", f"{first}..{second}").split())
     # Merges too, as one can change more than the commits it brings.
     everything = commits(span)

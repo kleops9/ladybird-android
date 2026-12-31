@@ -31,6 +31,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
+import com.google.android.material.materialswitch.MaterialSwitch
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
@@ -149,6 +150,36 @@ internal class BrowsingTest : BrowserTest() {
         )
         for ((text, url) in addresses)
             assertEquals("For '$text'", url, WebViewImplementation.sanitizeURL(text, ""))
+    }
+
+    @Test
+    fun keepsASwitchThatIsScrolledAway() = browse(null) { scenario ->
+        lateinit var rows: RecyclerView
+        fun firstSwitch(action: (MaterialSwitch) -> Unit) {
+            scenario.onActivity { rows.scrollToPosition(0) }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity { action(rows.findViewHolderForAdapterPosition(0)!!.itemView.findViewById(R.id.settings_item_switch)) }
+        }
+        lateinit var page: SettingsPage
+        val choices = mutableListOf<Boolean>()
+        scenario.onActivity { activity ->
+            page = SettingsPage(activity, isNight = false, title = "Switches") {
+                for (i in 0 until 100)
+                    toggle(null, "Switch $i", checked = false) { if (i == 0) choices.add(it) }
+            }
+            page.dialog.show()
+            rows = page.dialog.findViewById(R.id.list_recycler)
+        }
+        try {
+            firstSwitch { (it.parent as View).performClick() }
+            scenario.onActivity { rows.scrollToPosition(99) }
+            instrumentation.waitForIdleSync()
+            firstSwitch { assertTrue("The switch went back", it.isChecked) }
+            firstSwitch { (it.parent as View).performClick() }
+            assertEquals(listOf(true, false), choices)
+        } finally {
+            scenario.onActivity { page.dialog.dismiss() }
+        }
     }
 
     @Test

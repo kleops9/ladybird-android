@@ -21,6 +21,7 @@ explains how releases are made.
   permissions no longer get stuck.
 - Links that end in a bracket, such as those of many Wikipedia articles, open whole when you share them with the browser.
 - The address bar opens addresses such as `example.com?q=1` and searches for numbers such as `3.14`, not the other way around.
+- Switches in the settings no longer show their old state after you scroll.
 
 ## 0.4.5.2 (2026-12-30)
 

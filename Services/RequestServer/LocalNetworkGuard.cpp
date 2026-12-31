@@ -31,8 +31,8 @@ bool LocalNetworkGuard::remember_host(String const&, HostLocation) { return fals
 static constexpr size_t maximum_remembered_hosts = 16384;
 
 // The registrable domains of hosts with a local address that the user navigated to. The hosts of one belong together, such
-// as those of services on the same network that share a login.
-static HashTable<String>& navigated_local_domains()
+// as those of services on the same network that share a login. A host that a page of its own site led to is here by itself.
+static HashTable<String>& navigated_local_hosts()
 {
     static auto& hosts = *new HashTable<String>;
     return hosts;
@@ -47,7 +47,7 @@ static HashTable<String>& public_hosts()
 
 bool LocalNetworkGuard::remember_host(String const& host, HostLocation location)
 {
-    auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_domains();
+    auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_hosts();
     if (hosts.contains(host))
         return false;
     if (hosts.size() >= maximum_remembered_hosts)
@@ -61,7 +61,7 @@ void LocalNetworkGuard::did_reach_host(HostLocation location) const
     // Addresses stay what they are.
     if (!m_is_domain)
         return;
-    auto const& host = location == HostLocation::Internet ? m_host : m_domain;
+    auto const& host = location == HostLocation::Internet || m_access == Access::SameSiteNavigation ? m_host : m_domain;
     if (!remember_host(host, location))
         return;
     // The service tells the UI process, which passes it on to the other RequestServers of the session.
@@ -177,6 +177,8 @@ RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url,
         is_same_site = URL::Site::serialize_for_partitioning(url.origin()) == key->top_level_site;
         if (key->is_cross_site_main_frame_navigation) {
             access = Access::Navigation;
+        } else if (key->is_main_frame_navigation) {
+            access = Access::SameSiteNavigation;
         } else if (auto top_level_site = URL::Parser::basic_parse(key->top_level_site); top_level_site.has_value()) {
             // Documents of the device itself have no host.
             if (!top_level_site->host().has_value() || top_level_site->host()->is_empty_host() || names_a_local_host(*top_level_site->host()))
@@ -216,10 +218,11 @@ bool LocalNetworkGuard::may_connect_to(bool address_is_local)
     case Access::Allowed:
         return true;
     case Access::Navigation:
+    case Access::SameSiteNavigation:
         did_reach_host(HostLocation::NavigatedLocalNetwork);
         return true;
     case Access::Refused:
-        return m_is_same_site && navigated_local_domains().contains(m_domain);
+        return m_is_same_site && (navigated_local_hosts().contains(m_domain) || navigated_local_hosts().contains(m_host));
     }
     VERIFY_NOT_REACHED();
 }
@@ -269,7 +272,7 @@ static StringView utf8_view(u8 const* bytes, size_t length)
     return { reinterpret_cast<char const*>(bytes), length };
 }
 
-void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool caused_by_browser)
+void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool is_main_frame_navigation, bool caused_by_browser)
 {
     auto parsed_url = URL::Parser::basic_parse(utf8_view(url, url_length));
     if (!parsed_url.has_value())
@@ -279,7 +282,7 @@ void* requestserver_local_network_guard_create(u8 const* url, size_t url_length,
         auto site = String::from_utf8(utf8_view(top_level_site, top_level_site_length));
         if (site.is_error())
             return nullptr;
-        key = LocalNetworkGuard::IsolationKey { site.release_value(), is_cross_site_main_frame_navigation };
+        key = LocalNetworkGuard::IsolationKey { site.release_value(), is_cross_site_main_frame_navigation, is_main_frame_navigation };
     }
     auto guard = LocalNetworkGuard::create(*parsed_url, key, caused_by_browser ? LocalNetworkGuard::CausedBy::Browser : LocalNetworkGuard::CausedBy::Page);
     return guard ? guard.leak_ref() : nullptr;

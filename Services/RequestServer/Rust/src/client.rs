@@ -854,7 +854,7 @@ impl Client {
 
         let local_network_guard = match proxy {
             Some(_) => None,
-            None => LocalNetworkGuard::create(fetch_url, None, CausedBy::Page),
+            None => LocalNetworkGuard::create(fetch_url, None, false, CausedBy::Page),
         };
         if let Some(guard) = &local_network_guard {
             // SAFETY: The handle uses no proxy, and the fetch keeps the guard for as long as it has the handle.

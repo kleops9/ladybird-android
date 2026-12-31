@@ -26,6 +26,8 @@ public:
     struct IsolationKey {
         String top_level_site;
         bool is_cross_site_main_frame_navigation { false };
+        // Whether the request is any top-level navigation, also one that a document of the same site initiated.
+        bool is_main_frame_navigation { false };
     };
 
     // Pages of opaque origins have no network isolation key, and neither do some requests that pages only cause. Nothing
@@ -36,7 +38,7 @@ public:
     };
     static RefPtr<LocalNetworkGuard> create(URL::URL const&, Optional<IsolationKey> const&, CausedBy);
 
-    // The host is the registrable domain of one that the user navigated to. Returns whether it was new. The UI process passes on the hosts that the other RequestServers of the session
+    // The host is one that the user navigated to, or the registrable domain of one that they came to from another site. Returns whether it was new. The UI process passes on the hosts that the other RequestServers of the session
     // reach, as the one that makes a navigation need not be the one that makes the requests of its document.
     static bool remember_host(String const&, HostLocation);
 
@@ -48,6 +50,8 @@ private:
         Refused,
         // The hosts of the site get to be ones that its pages may reach.
         Navigation,
+        // Only the host itself gets to be one that the pages of its site may reach, as those can navigate by themselves.
+        SameSiteNavigation,
         Allowed,
     };
 
@@ -75,7 +79,7 @@ extern "C" {
 void requestserver_service_did_reach_host(u8 const* host, size_t host_length, u8 location);
 
 // The guard of a request, or null if nothing guards it. The service releases it once no handle uses it.
-void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool caused_by_browser);
+void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool is_main_frame_navigation, bool caused_by_browser);
 void requestserver_local_network_guard_install(void* guard, CURL* handle);
 void requestserver_local_network_guard_release(void* guard);
 bool requestserver_local_network_guard_remember_host(u8 const* host, size_t host_length, u8 location);

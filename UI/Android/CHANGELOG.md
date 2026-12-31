@@ -33,6 +33,7 @@ explains how releases are made.
 - A site that downloads many files at once asks one question, not one for each file.
 - Extensions can open tabs from the background. Their list no longer empties, and their questions no longer go away, when
   the phone's colors change.
+- Links from a site to a device or service in your own network, under the same domain, open.
 
 ## 0.4.5.2 (2026-12-30)
 

@@ -259,9 +259,9 @@ String AndroidApplication::clipboard_text()
     auto jtext = static_cast<jstring>(env.get()->CallObjectMethod(s_java_instance, s_clipboard_text_method));
     if (!jtext)
         return {};
-    auto text = byte_string_from_jstring(env.get(), jtext);
+    auto text = string_from_jstring(env.get(), jtext);
     env.get()->DeleteLocalRef(jtext);
-    return String::from_utf8_with_replacement_character(text);
+    return text;
 }
 
 void AndroidApplication::did_copy_image(ReadonlyBytes png)
@@ -787,7 +787,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeUpdateSettings(JNIEnv* env, 
 {
     if (!s_hub_connection)
         return;
-    s_hub_connection->async_update_settings(s_next_settings_change_id++, byte_string_from_jstring(env, changes));
+    s_hub_connection->async_update_settings(s_next_settings_change_id++, string_from_jstring(env, changes).to_byte_string());
 }
 
 // The sites that the user allowed or blocked a permission for, as JSON: [{ "origin", "permission", "decision" }].
@@ -890,7 +890,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationError(JNIEnv* env
         return;
     Core::GeolocationError error {
         .type = static_cast<Core::GeolocationError::Type>(type),
-        .message = String::from_utf8_with_replacement_character(byte_string_from_jstring(env, message)),
+        .message = string_from_jstring(env, message),
     };
     s_hub_connection->did_fail_to_get_position(static_cast<u64>(id), error);
 }

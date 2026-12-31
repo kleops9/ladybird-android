@@ -74,6 +74,24 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun goesBackToATabThatIsLeft() = PageServer().use { server ->
+        server.servePage("/first", "First page", color = "rgb(200, 30, 30)")
+        server.servePage("/incognito", "Incognito page", color = "rgb(30, 30, 200)")
+        browse(server.url("/first")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            openIncognito(scenario, server.url("/incognito"))
+            server.waitForReport("shown", "/incognito")
+
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(withId(R.id.switcher_menu)).perform(click())
+            assertTrue("The menu can't close the incognito tabs", pressButton(string(R.string.close_incognito_tabs), timeoutSeconds = 10))
+            assertTrue("There's no switcher to leave", waitUntil { !isOnScreen("Incognito page") })
+            pressBack()
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    @Test
     fun closesTheDialogOfATabThatCloses() = PageServer().use { server ->
         server.servePage("/first", "First page", color = "rgb(200, 30, 30)")
         server.servePage("/alert", "Alert", body = "<script>setTimeout(() => alert('Left behind'), 1000);</script>")

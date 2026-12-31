@@ -1773,7 +1773,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val wasIncognito = activeTab?.isIncognito == true
         if (fullscreenTab?.isIncognito == true)
             exitFullscreen(byUser = true)
-        val next = if (wasIncognito) tabs.filter { !it.isIncognito && !it.hasOwnBar }.maxByOrNull { it.lastActive } else null
         if (wasIncognito) {
             hideFindBar()
             // What the user was typing into the address bar was incognito too.
@@ -1782,13 +1781,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         closeAllTabs(incognito = true)
         if (binding.tabSwitcher.root.isVisible && switcherShowsIncognito)
             setSwitcherMode(false)
-        if (wasIncognito) {
-            activeTab = null
-            if (next != null)
-                activateTab(next)
-            else if (!binding.tabSwitcher.root.isVisible)
-                createTab(null, activate = true)
-        }
+        if (activeTab == null && !binding.tabSwitcher.root.isVisible)
+            createTab(null, activate = true)
     }
 
     private fun updateToolbar() {
@@ -3371,8 +3365,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             forgetIncognito()
         }
         tabGroups.removeAll { it.isIncognito == incognito }
-        if (activeTab?.let { it !in tabs } != false)
-            activeTab = tabs.lastOrNull()
+        if (activeTab?.let { it !in tabs } != false) {
+            activeTab = null
+            // The switcher may cover it until the user goes back.
+            tabs.filter { !it.hasOwnBar }.maxByOrNull { it.lastActive }?.let { activateTab(it) }
+        }
         tabAdapter.refresh()
         updateTabCount()
         saveTabs()

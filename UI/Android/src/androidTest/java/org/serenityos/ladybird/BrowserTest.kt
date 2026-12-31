@@ -75,10 +75,11 @@ internal abstract class BrowserTest {
     /** Waits until the toolbar counts [count] tabs. */
     protected fun waitForTabCount(scenario: ActivityScenario<LadybirdActivity>, count: Int) {
         var shown = ""
-        assertTrue("The toolbar doesn't count $count tabs, but $shown", waitUntil {
+        val isCount = waitUntil {
             scenario.onActivity { shown = it.findViewById<TextView>(R.id.tab_count).text.toString() }
             shown == count.toString()
-        })
+        }
+        assertTrue("The toolbar doesn't count $count tabs, but $shown", isCount)
     }
 
     /** The view of the page on screen. */

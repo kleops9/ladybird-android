@@ -133,6 +133,25 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun tellsAddressesFromSearches() = browse(null) {
+        // Without a search engine, there's nothing to open for what isn't an address.
+        val addresses = mapOf(
+            "example.com?q=1" to "https://example.com/?q=1",
+            "example.com#top" to "https://example.com/#top",
+            "example.com/a?b" to "https://example.com/a?b",
+            "localhost?a" to "http://localhost/?a",
+            "192.168.1.1" to "http://192.168.1.1/",
+            "127.0.0.1:8000/a" to "http://127.0.0.1:8000/a",
+            "3.14" to null,
+            "1.2.3" to null,
+            "1.2.3.400" to null,
+            "what?example.com" to null,
+        )
+        for ((text, url) in addresses)
+            assertEquals("For '$text'", url, WebViewImplementation.sanitizeURL(text, ""))
+    }
+
+    @Test
     fun goesBackAndForward() = PageServer().use { server ->
         server.servePage("/start", "Start", color = "rgb(200, 30, 30)",
             body = """<a href="/next" style="display: block; height: 100%"></a>""")

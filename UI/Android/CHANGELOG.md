@@ -8,6 +8,8 @@ explains how releases are made.
 ## Unreleased
 
 ### Fixed
+- The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
+  storage.
 - The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
   you switch to another tab.
 - Copying or sharing very long text no longer closes the app. A message says that the text is too long.

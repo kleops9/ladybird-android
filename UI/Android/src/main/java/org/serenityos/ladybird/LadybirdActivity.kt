@@ -252,8 +252,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         acceptsShortcutWithoutToken = !store.shortcutsHaveToken
         addTokenToShortcuts()
         IncognitoTabs.addShortcuts(this)
-        // A new activity for the same task still has the intent of the first one, whose page is among the tabs.
-        if (sharedSiteNotifications?.handleClick(intent) != true && (savedInstanceState == null || tabs.isEmpty()))
+        // A new activity for the same task still has the intent of the first one, whose page is among the tabs. So has one
+        // that the user opens from the recent apps after leaving the browser, which may have closed that page since.
+        val isFromRecentApps = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val isNewIntent = if (savedInstanceState == null) !isFromRecentApps else tabs.isEmpty()
+        if (sharedSiteNotifications?.handleClick(intent) != true && isNewIntent)
             openUrlFromIntent(intent)
         acceptsShortcutWithoutToken = false
         if (tabs.isEmpty())

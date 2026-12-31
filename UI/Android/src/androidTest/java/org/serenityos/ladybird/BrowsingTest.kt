@@ -228,6 +228,21 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun doesNotOpenALinkAgainFromTheRecentApps() = PageServer().use { server ->
+        server.servePage("/link", "Link")
+        browse(server.url("/link")) { scenario ->
+            server.waitForReport("shown", "/link")
+            waitForTabCount(scenario, 1)
+        }
+        // Android starts the app with the intent of its first start then.
+        val intent = intentFor(server.url("/link")).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+        ActivityScenario.launch<LadybirdActivity>(intent).use { scenario ->
+            scenario.onActivity { assumeTrue("Android drops the flag", it.intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) }
+            waitForTabCount(scenario, 1)
+        }
+    }
+
+    @Test
     fun selectsAndCopiesText() = PageServer().use { server ->
         server.servePage("/text", "Text", color = "rgb(250, 240, 200)", body = """
             <p style="margin: 0; font-size: 18vw; line-height: 100vh; text-align: center">Vedalia</p>

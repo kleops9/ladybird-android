@@ -53,7 +53,7 @@ internal abstract class BrowserTest {
     protected fun openLink(url: String) =
         instrumentation.targetContext.startActivity(intentFor(url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
-    private fun intentFor(url: String?) = (if (url != null) Intent(Intent.ACTION_VIEW, Uri.parse(url)) else Intent(Intent.ACTION_MAIN))
+    protected fun intentFor(url: String?) = (if (url != null) Intent(Intent.ACTION_VIEW, Uri.parse(url)) else Intent(Intent.ACTION_MAIN))
         .setClass(instrumentation.targetContext, LadybirdActivity::class.java)
 
     /**

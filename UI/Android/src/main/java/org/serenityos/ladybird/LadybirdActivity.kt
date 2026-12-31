@@ -684,9 +684,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // The page doesn't notice that its dialog is another one.
         val dialogs = pageDialogs.filterKeys { it.isShowing }
         pageDialogs.keys.removeAll(dialogs.keys)
-        for ((dialog, reopen) in dialogs) {
+        for ((dialog, pageDialog) in dialogs) {
             dialog.dismiss()
-            reopen()
+            pageDialog.reopen()
         }
     }
 
@@ -1364,7 +1364,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (fullscreenTab === tab)
             exitFullscreen(byUser = true)
         val wasActive = activeTab === tab
-        waitingPageDialogs.remove(tab)
+        closeDialogsOf(tab)
         tab.close()
         tabs.removeAt(index)
         if (undoable)
@@ -2388,18 +2388,30 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             addView(view)
     }
 
-    /** The dialogs of pages, which wait until they're closed, and what shows them again. */
-    private val pageDialogs = mutableMapOf<Dialog, () -> Unit>()
+    /** A dialog that a page waits for until it's closed, which [onClose] tells it, and what shows it again. */
+    private class PageDialog(val tab: Tab?, val onClose: () -> Unit, val reopen: () -> Unit)
+    private val pageDialogs = mutableMapOf<Dialog, PageDialog>()
+
+    /** Closes the dialogs of a tab that goes away, which would stay over the next one and pass for its page's. */
+    private fun closeDialogsOf(tab: Tab) {
+        waitingPageDialogs.remove(tab)
+        for ((dialog, pageDialog) in pageDialogs.filterValues { it.tab === tab }) {
+            pageDialogs.remove(dialog)
+            dialog.dismiss()
+            pageDialog.onClose()
+        }
+    }
 
     /** The dialogs that ask one of WebViewImplementation's QUESTION_* kinds, which the page can take back. */
     private val questionDialogs = mutableMapOf<Pair<Tab, Int>, Dialog>()
 
     private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, reopen: () -> Unit) =
-        create().showForPage(onClose, question, reopen)
+        create().showForPage(onClose, question, reopen = reopen)
 
-    private fun Dialog.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, reopen: () -> Unit): Dialog {
+    /** Shows a dialog of the page in [tab], or one that no tab is known for, which stays when tabs close. */
+    private fun Dialog.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, tab: Tab? = question?.first, reopen: () -> Unit): Dialog {
         val dialog = this
-        pageDialogs[dialog] = reopen
+        pageDialogs[dialog] = PageDialog(tab, onClose, reopen)
         question?.let { questionDialogs[it] = dialog }
         dialog.setOnDismissListener {
             if (question != null && questionDialogs[question] === dialog)
@@ -2781,7 +2793,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     Toast.makeText(applicationContext, getString(R.string.permission_denied_toast, words), Toast.LENGTH_LONG).show()
                 tab.view?.impl?.answerPermissionRequest(answerId, if (granted) outcome else WebViewImplementation.PROMPT_DISMISSED)
             }
-        }) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
+        }, tab = tab) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
         dialog.holdAllowingButtons()
         permissionPrompts[answerId] = dialog
     }
@@ -3348,7 +3360,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun closeAllTabs(incognito: Boolean) {
         for (tab in tabs.filter { it.isIncognito == incognito }) {
             val index = tabs.indexOf(tab)
-            waitingPageDialogs.remove(tab)
+            closeDialogsOf(tab)
             tab.close()
             // Closing all incognito tabs is meant to leave nothing of them, so it can't be undone.
             if (!incognito)
@@ -5720,7 +5732,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (passkeyPrompts[tab] === dialog)
                 passkeyPrompts.remove(tab)
             tab.view?.impl?.answerPasskeyChoice(answerId, chosen)
-        }) { onTabPasskeyChoice(tab, answerId, kind, rpId, options) }
+        }, tab = tab) { onTabPasskeyChoice(tab, answerId, kind, rpId, options) }
         passkeyPrompts[tab] = dialog
     }
 

@@ -1,11 +1,13 @@
 package org.serenityos.ladybird
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.util.Log
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -69,6 +71,35 @@ internal class BrowsingTest : BrowserTest() {
             waitForTabCount(scenario, 1)
             waitForPageColor(scenario, Color.rgb(200, 30, 30))
         }
+    }
+
+    @Test
+    fun closesTheDialogOfATabThatCloses() = PageServer().use { server ->
+        server.servePage("/first", "First page", color = "rgb(200, 30, 30)")
+        server.servePage("/alert", "Alert", body = "<script>setTimeout(() => alert('Left behind'), 1000);</script>")
+        browse(server.url("/first")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            openIncognito(scenario, server.url("/alert"))
+            assertTrue("The page showed no dialog", waitUntil(timeoutSeconds = 40) { isOnScreen("Left behind") })
+            scenario.onActivity { LadybirdActivity.closeIncognitoTabsFromNotification() }
+            assertTrue("The dialog stays without its page", waitUntil { !isOnScreen("Left behind") })
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    /** Opens [url] in a new incognito tab. */
+    private fun openIncognito(scenario: ActivityScenario<LadybirdActivity>, url: String) {
+        // The first incognito tab has Android ask for this otherwise, over the page.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            instrumentation.uiAutomation.grantRuntimePermission(instrumentation.targetContext.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        val intent = Intent(IncognitoTabs.ACTION_NEW_INCOGNITO_TAB).setClass(instrumentation.targetContext, LadybirdActivity::class.java)
+        instrumentation.targetContext.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        assertTrue("No incognito tab opened", waitUntil {
+            var isShown = false
+            scenario.onActivity { isShown = it.findViewById<View>(R.id.incognito_ntp).isShown }
+            isShown
+        })
+        onView(withId(R.id.url_field)).perform(click(), replaceText(url), pressImeActionButton())
     }
 
     @Test

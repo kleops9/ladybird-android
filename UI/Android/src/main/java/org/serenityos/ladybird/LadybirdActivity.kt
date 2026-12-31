@@ -339,7 +339,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * links they share, or else a search for the text, as the address bar does.
      */
     private fun urlForSharedText(text: String): String? {
-        val link = SHARED_LINK.find(text)?.value?.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '"', '\'')
+        val link = SharedText.linkIn(text)
         val url = WebViewImplementation.sanitizeURL(link ?: text.trim().take(MAX_SHARED_SEARCH_LENGTH), store.searchEngine) ?: return null
         val uri = Uri.parse(url)
         if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrEmpty())
@@ -6001,8 +6001,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
         /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_SHORTCUT_TOKEN = "org.serenityos.ladybird.SHORTCUT_TOKEN"
-        /** A web address in shared text, which ends at the first space. */
-        private val SHARED_LINK = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
         /** How much of shared text without a web address is searched for. */
         private const val MAX_SHARED_SEARCH_LENGTH = 1000
         private const val EXTRA_WEB_APP = "org.serenityos.ladybird.WEB_APP"

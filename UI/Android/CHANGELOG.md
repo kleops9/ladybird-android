@@ -19,6 +19,7 @@ explains how releases are made.
 - Plugging a headset in or out no longer silences the microphone in a call.
 - Sites can ask for your location again if Android's question went away without your answer, and several questions for
   permissions no longer get stuck.
+- Links that end in a bracket, such as those of many Wikipedia articles, open whole when you share them with the browser.
 
 ## 0.4.5.2 (2026-12-30)
 

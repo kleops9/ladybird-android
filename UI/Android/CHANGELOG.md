@@ -30,6 +30,7 @@ explains how releases are made.
 - A page that keeps changing its title, such as a chat that counts messages, no longer counts as visited each time.
 - Downloads with very long names keep their file extension.
 - A download that can't be saved no longer keeps taking up space, and neither does the picture of a printed page.
+- A site that downloads many files at once asks one question, not one for each file.
 
 ## 0.4.5.2 (2026-12-30)
 

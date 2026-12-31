@@ -2919,29 +2919,41 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 refuse()
                 return
             }
-            var allowed = false
-            val dialog = menuDialog()
-                .setTitle(getString(R.string.multiple_downloads_title, site))
-                .setMessage(getString(R.string.multiple_downloads_message, fileName))
-                .setPositiveButton(getString(R.string.allow)) { _, _ -> allowed = true }
-                .setNegativeButton(getString(R.string.block), null)
-                .create()
-            dialog.setOnDismissListener {
-                if (allowed) {
-                    requests.allowsDownloads = true
-                    askBeforeInstallable(fileName, mimeType, refuse, keep)
-                } else {
-                    requests.blocksDownloads = true
-                    refuse()
-                }
+            val answer = { allowed: Boolean -> if (allowed) askBeforeInstallable(fileName, mimeType, refuse, keep) else refuse() }
+            // One question is enough for all that the page downloads in the meantime.
+            requests.waitingDownloads?.let {
+                it.add(answer)
+                return
             }
-            dialog.show()
-            dialog.holdAllowingButtons()
+            requests.waitingDownloads = mutableListOf(answer)
+            askToDownloadMore(requests, site, fileName)
             return
         }
         if (requests != null)
             requests.downloadCount++
         askBeforeInstallable(fileName, mimeType, refuse, keep)
+    }
+
+    /** Asks whether a site may download more than one file, for all of its downloads that wait for the answer. */
+    private fun askToDownloadMore(requests: Tab.SiteRequests, site: String?, fileName: String) {
+        var allowed = false
+        val dialog = menuDialog()
+            .setTitle(getString(R.string.multiple_downloads_title, site))
+            .setMessage(getString(R.string.multiple_downloads_message, fileName))
+            .setPositiveButton(getString(R.string.allow)) { _, _ -> allowed = true }
+            .setNegativeButton(getString(R.string.block), null)
+            .create()
+        dialog.showForPage({
+            if (allowed)
+                requests.allowsDownloads = true
+            // The dialog also closes with the activity, which is no answer for the downloads to come.
+            else if (!isDestroyed)
+                requests.blocksDownloads = true
+            val waiting = requests.waitingDownloads.orEmpty()
+            requests.waitingDownloads = null
+            waiting.forEach { it(allowed) }
+        }) { askToDownloadMore(requests, site, fileName) }
+        dialog.holdAllowingButtons()
     }
 
     /** Asks before a file that can install an app goes into the Downloads folder, and then calls [keep] or [refuse]. */

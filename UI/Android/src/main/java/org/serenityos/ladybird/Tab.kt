@@ -125,6 +125,8 @@ class Tab(
         var downloadCount = 0
         var allowsDownloads = false
         var blocksDownloads = false
+        /** The downloads that wait for the answer to the question on screen, which is told whether the user allows them. */
+        var waitingDownloads: MutableList<(allowed: Boolean) -> Unit>? = null
     }
 
     /** Those of the site on screen. Another site starts again, so that it doesn't get what the user allowed this one. */

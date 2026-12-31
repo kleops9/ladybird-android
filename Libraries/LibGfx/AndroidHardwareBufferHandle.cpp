@@ -11,6 +11,7 @@
 
 #ifdef AK_OS_ANDROID
 #    include <android/hardware_buffer.h>
+#    include <poll.h>
 #    include <sys/socket.h>
 #    include <unistd.h>
 #endif
@@ -131,6 +132,10 @@ ErrorOr<Gfx::AndroidHardwareBufferHandle> decode(Decoder& decoder)
 {
     auto socket = TRY(decoder.decode<IPC::File>());
 #ifdef AK_OS_ANDROID
+    // NB: The buffer is in the socket before the message is sent. A sender that put none there must not have this wait.
+    pollfd poll_fd { .fd = socket.fd(), .events = POLLIN, .revents = 0 };
+    if (::poll(&poll_fd, 1, 0) != 1)
+        return Error::from_string_literal("No hardware buffer in its socket");
     AHardwareBuffer* buffer = nullptr;
     if (auto result = AHardwareBuffer_recvHandleFromUnixSocket(socket.fd(), &buffer); result != 0)
         return Error::from_errno(-result);

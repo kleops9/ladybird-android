@@ -19,6 +19,8 @@
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebView/URL.h>
 #include <android/native_window.h>
+#include <errno.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/system_properties.h>
 #include <stdarg.h>
@@ -715,6 +717,25 @@ static void fill_rgba_rows(u8* destination, size_t destination_pitch, int width,
     }
 }
 
+// The GPU may still be painting a frame that has arrived.
+void RemoteViewAndroid::wait_until_painted(SurfaceControlPresenter::BufferID buffer) const
+{
+    int fence = -1;
+    if (auto index = m_acquire_fences.find_first_index_if([&](auto const& entry) { return entry.buffer == buffer; }); index.has_value())
+        fence = m_acquire_fences[*index].fence.fd();
+    else if (m_shown_acquire_fence.has_value() && m_shown_acquire_fence->buffer == buffer)
+        fence = m_shown_acquire_fence->fence.fd();
+    if (fence < 0)
+        return;
+    // NB: A fence reads as readable once it signals. The main thread waits here, so not for a GPU that got stuck.
+    static constexpr int longest_wait_in_milliseconds = 250;
+    pollfd poll_fd { .fd = fence, .events = POLLIN, .revents = 0 };
+    int result = 0;
+    do {
+        result = ::poll(&poll_fd, 1, longest_wait_in_milliseconds);
+    } while (result < 0 && errno == EINTR);
+}
+
 bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_pitch, int width, int height) const
 {
     auto frame = m_backing_stores.displayed_frame();
@@ -725,6 +746,7 @@ bool RemoteViewAndroid::copy_frame_to_rgba(u8* destination, size_t destination_p
         frame_size = frame->size;
         // A frame that the GPU painted is only in the GPU's memory, so the GPU copies it, and the rest is filled in here.
         if (auto const* hardware_buffer = frame->shared_image_buffer->android_hardware_buffer()) {
+            wait_until_painted({ m_backing_stores_page_id.value_or(0), frame->bitmap_id.value_or(-1) });
             auto rows = min(height, min(frame_size.height(), hardware_buffer->size().height()));
             auto columns = min(width, min(frame_size.width(), hardware_buffer->size().width()));
             if (!read_hardware_buffer(hardware_buffer->buffer(), { columns, rows }, destination, destination_pitch))
@@ -778,8 +800,12 @@ void RemoteViewAndroid::present()
             SurfaceControlPresenter::BufferID buffer { m_backing_stores_page_id.value_or(0), frame->bitmap_id.value_or(-1) };
             // NB: The system's compositor waits for the GPU to finish painting the frame, rather than the frame waiting.
             IPC::File acquire_fence;
-            if (auto index = m_acquire_fences.find_first_index_if([&](auto const& entry) { return entry.buffer == buffer; }); index.has_value())
+            if (auto index = m_acquire_fences.find_first_index_if([&](auto const& entry) { return entry.buffer == buffer; }); index.has_value()) {
                 acquire_fence = m_acquire_fences.take(*index).fence;
+                m_shown_acquire_fence = {};
+                if (auto copy = IPC::File::clone_fd(acquire_fence.fd()); !copy.is_error())
+                    m_shown_acquire_fence = AcquireFence { buffer, copy.release_value() };
+            }
             // NB: The system's compositor scales a window whose own buffer is of another size than the window to fit it,
             //     and the layer of the frame on top with it, as when the window shrinks to picture-in-picture. So the
             //     window gets a buffer of its new size, under the frame.

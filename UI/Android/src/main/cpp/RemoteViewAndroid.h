@@ -173,6 +173,7 @@ private:
     void update_window_size();
     void set_screen_size(Gfx::IntSize);
     void copy_frame_into_window();
+    void wait_until_painted(SurfaceControlPresenter::BufferID) const;
     // Gives the backing store back to the Compositor to paint into, once the system's compositor no longer reads it.
     void release_backing_store_once_not_shown(u64 page_id, i32 bitmap_id);
     void did_stop_showing(SurfaceControlPresenter::BufferID);
@@ -219,6 +220,8 @@ private:
         IPC::File fence;
     };
     Vector<AcquireFence> m_acquire_fences;
+    // A copy of the fence of the frame that was last given to the system's compositor.
+    Optional<AcquireFence> m_shown_acquire_fence;
 };
 
 }

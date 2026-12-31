@@ -34,6 +34,8 @@ explains how releases are made.
 - Extensions can open tabs from the background. Their list no longer empties, and their questions no longer go away, when
   the phone's colors change.
 - Links from a site to a device or service in your own network, under the same domain, open.
+- After a crash of the part that draws pages, a page no longer stays on an old picture, and pictures of tabs are no longer
+  half drawn.
 
 ## 0.4.5.2 (2026-12-30)
 

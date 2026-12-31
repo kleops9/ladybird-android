@@ -273,7 +273,9 @@ internal class BrowsingTest : BrowserTest() {
                 // The keyboard counts in UTF-16.
                 connection.deleteSurroundingText(2, 0)
                 connection.commitText("c", 1)
-                connection.performContextMenuAction(android.R.id.paste)
+            // What's pasted doesn't wait for the keys that the page hasn't handled yet.
+            server.waitForReport("typed", "abc")
+            onPageView(scenario) { it.onCreateInputConnection(EditorInfo())!!.performContextMenuAction(android.R.id.paste) }
             }
             server.waitForReport("typed", "abc🐞")
         }

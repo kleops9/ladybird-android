@@ -1103,7 +1103,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.menuButton.isVisible = !editing
         binding.suggestions.isVisible = editing
         if (editing) {
-            val fullUrl = if (tab == null || tab.url == Tab.NEW_TAB_URL) "" else tab.url
+            val fullUrl = if (tab == null || tab.url == Tab.NEW_TAB_URL) "" else tab.pageUrl
             binding.urlField.setText(fullUrl)
             binding.urlField.selectAll()
             binding.clearButton.isVisible = fullUrl.isNotEmpty()
@@ -3814,10 +3814,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab ?: return
         if (tab.url == Tab.NEW_TAB_URL)
             return
-        val secure = tab.url.startsWith("https://")
-        val host = BrowserStore.hostOf(tab.url)
-        val origin = BrowserStore.originOf(tab.url)
-        val blockingSite = EngineSettings.contentBlockingSiteOf(tab.url)
+        val url = tab.pageUrl
+        val secure = url.startsWith("https://")
+        val host = BrowserStore.hostOf(url)
+        val origin = BrowserStore.originOf(url)
+        val blockingSite = EngineSettings.contentBlockingSiteOf(url)
         val (rows, refresh) = SettingsPage.rows(this) {
             val settings = engineSettings
             if (blockingSite != null && settings.contentBlockingEnabled) {
@@ -4574,7 +4575,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private fun addPageShortcut(tab: Tab, shortcuts: android.content.pm.ShortcutManager) {
-        val url = tab.url
+        val url = tab.pageUrl
         val icon = Icon.createWithAdaptiveBitmap(shortcutBitmap(tab))
         promptForText(getString(R.string.add_to_home_screen), getString(R.string.name), tab.title.ifBlank { BrowserStore.hostOf(url) }) { name ->
             val intent = Intent(this, LadybirdActivity::class.java)
@@ -4607,7 +4608,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             canvas.drawBitmap(favicon, null, android.graphics.RectF(left, left, left + side, left + side), paint)
         } else {
             canvas.drawColor(getColor(R.color.brand_indigo))
-            val letter = BrowserStore.hostOf(tab.url).removePrefix("www.").take(1).uppercase().ifEmpty { "?" }
+            val letter = BrowserStore.hostOf(tab.pageUrl).removePrefix("www.").take(1).uppercase().ifEmpty { "?" }
             val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = android.graphics.Color.WHITE
                 textSize = size * 0.3f
@@ -4647,7 +4648,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 makeSnackbar(getString(R.string.print_failed), Snackbar.LENGTH_LONG).show()
             return
         }
-        val name = tab.title.ifBlank { BrowserStore.hostOf(tab.url) }
+        val name = tab.title.ifBlank { BrowserStore.hostOf(tab.pageUrl) }
         val printManager = getSystemService(android.print.PrintManager::class.java)
         // No print job where Android can't show its print dialog, such as when its Print Spooler is turned off.
         if (runCatching { printManager.print(name, PagePrintAdapter(this, file, name), null) }.getOrNull() == null) {

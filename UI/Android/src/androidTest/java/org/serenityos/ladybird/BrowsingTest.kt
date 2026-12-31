@@ -228,6 +228,19 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun showsTheAddressOfAPageInReaderView() = PageServer().use { server ->
+        val text = "This is a sentence of an article that is long enough to read. ".repeat(20)
+        server.servePage("/article", "Article", body = "<article><h1>Article</h1>" + "<p>$text</p>".repeat(5) + "</article>")
+        browse(server.url("/article")) { scenario ->
+            server.waitForReport("shown", "/article")
+            onView(withId(R.id.menu_button)).perform(click())
+            assertTrue("The menu has no reader view", pressButton(string(R.string.reader_view), timeoutSeconds = 10))
+            assertTrue("The page didn't open in reader view", waitUntil { onPageView(scenario) { it.impl.documentUrl } == "about:srcdoc" })
+            onView(withId(R.id.url_field)).perform(click()).check(matches(withText(server.url("/article"))))
+        }
+    }
+
+    @Test
     fun doesNotOpenALinkAgainFromTheRecentApps() = PageServer().use { server ->
         server.servePage("/link", "Link")
         browse(server.url("/link")) { scenario ->

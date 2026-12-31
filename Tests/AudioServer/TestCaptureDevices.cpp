@@ -15,6 +15,9 @@ static constexpr u32 CHANNEL_COUNT = FakeRecordStream::CHANNEL_COUNT;
 struct CaptureFixture {
     Vector<Audio::SampleSpecification> requested_specifications;
     Vector<RefPtr<FakeRecordStream>> opened;
+    // Whether the "headset" device can be opened, and the rate it opens with.
+    bool headset_is_available { true };
+    u32 headset_sample_rate { SAMPLE_RATE };
     // Opens of the "slow" device, left for the test to settle.
     Vector<NonnullRefPtr<Audio::RecordStream::CreatePromise>> pending_opens;
     NonnullRefPtr<Audio::CaptureDevices> devices;
@@ -29,7 +32,10 @@ struct CaptureFixture {
                 pending_opens.append(promise);
                 return promise;
             }
-            auto stream = make_ref_counted<FakeRecordStream>(Audio::SampleSpecification(SAMPLE_RATE, Audio::ChannelMap::stereo()), move(callback));
+            if (device_id == "headset"sv && !headset_is_available)
+                return Audio::RecordStream::CreatePromise::rejected(Error::from_string_literal("No such device"));
+            auto sample_rate = device_id == "headset"sv ? headset_sample_rate : SAMPLE_RATE;
+            auto stream = make_ref_counted<FakeRecordStream>(Audio::SampleSpecification(sample_rate, Audio::ChannelMap::stereo()), move(callback));
             opened.append(stream);
             return Audio::RecordStream::CreatePromise::resolved(NonnullRefPtr<Audio::RecordStream>(stream));
         }))
@@ -208,4 +214,66 @@ TEST_CASE(a_ring_detaches_with_its_subscriber_while_others_keep_receiving)
     fixture.opened[0]->capture(100, 1.0f);
     EXPECT_EQ(first_ring.frames_available(), 0u);
     EXPECT_EQ(second_ring.frames_available(), 100u);
+}
+
+TEST_CASE(a_lost_device_opens_again_and_fills_the_same_rings)
+{
+    CaptureFixture fixture;
+    Optional<ErrorOr<Audio::SampleSpecification>> result;
+    auto subscriber = fixture.subscribe("headset"sv, result);
+    auto ring = CaptureFixture::ring();
+    fixture.devices->attach_ring(subscriber, ring);
+
+    auto lost_stream = fixture.opened[0];
+    lost_stream->on_capture_lost();
+    EXPECT_EQ(fixture.opened.size(), 2u);
+    EXPECT_EQ(fixture.devices->open_device_count(), 1u);
+    EXPECT(fixture.requested_specifications[1] == result->value());
+    fixture.opened[1]->capture(100, 1.0f);
+    EXPECT_EQ(ring.frames_available(), 100u);
+
+    // What a stream that was replaced reports is old news.
+    lost_stream->on_capture_lost();
+    EXPECT_EQ(fixture.opened.size(), 2u);
+
+    // The new stream can be lost too.
+    fixture.opened[1]->on_capture_lost();
+    EXPECT_EQ(fixture.opened.size(), 3u);
+    fixture.opened[2]->capture(100, 1.0f);
+    EXPECT_EQ(ring.frames_available(), 200u);
+}
+
+TEST_CASE(subscribers_hear_of_a_lost_device_that_does_not_open_again)
+{
+    for (bool opens_in_another_format : { false, true }) {
+        CaptureFixture fixture;
+        size_t ready_count = 0;
+        Vector<Audio::CaptureSubscriberId> lost;
+        auto subscribe = [&] {
+            return fixture.devices->subscribe(
+                "headset"sv,
+                [&](Audio::CaptureSubscriberId, ErrorOr<Audio::SampleSpecification> const&) { ready_count++; },
+                [&](Audio::CaptureSubscriberId subscriber_id) {
+                    lost.append(subscriber_id);
+                    fixture.devices->unsubscribe(subscriber_id);
+                });
+        };
+        auto first = subscribe();
+        auto second = subscribe();
+        EXPECT_EQ(ready_count, 2u);
+
+        if (opens_in_another_format)
+            fixture.headset_sample_rate = SAMPLE_RATE / 2;
+        else
+            fixture.headset_is_available = false;
+        fixture.opened[0]->on_capture_lost();
+        EXPECT_EQ(lost, (Vector<Audio::CaptureSubscriberId> { first, second }));
+        EXPECT_EQ(fixture.devices->open_device_count(), 0u);
+
+        // The next subscriber tries again.
+        fixture.headset_is_available = true;
+        (void)subscribe();
+        EXPECT_EQ(ready_count, 3u);
+        EXPECT_EQ(fixture.devices->open_device_count(), 1u);
+    }
 }

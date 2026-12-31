@@ -68,6 +68,7 @@ private:
     void send_device_list();
     void capture_permission_decided(u64 stream_id, ByteString const& device_id, bool allowed);
     void capture_device_ready(u64 stream_id, CaptureSubscriberId, ErrorOr<SampleSpecification> const&);
+    void capture_device_lost(u64 stream_id, CaptureSubscriberId);
 
     struct StreamState {
         MixerClientId mixer_client_id { 0 };

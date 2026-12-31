@@ -46,11 +46,11 @@ static SampleSpecification native_specification_for(StringView device_id)
     return SampleSpecification(sample_rate, channel_count == 1 ? ChannelMap::mono() : ChannelMap::stereo());
 }
 
-CaptureSubscriberId CaptureDevices::subscribe(StringView device_id, ReadyCallback on_ready)
+CaptureSubscriberId CaptureDevices::subscribe(StringView device_id, ReadyCallback on_ready, LostCallback on_lost)
 {
     auto subscriber_id = m_next_subscriber_id++;
     ByteString device_key { device_id };
-    m_subscribers.set(subscriber_id, Subscriber { .device_id = device_key, .on_ready = move(on_ready) });
+    m_subscribers.set(subscriber_id, Subscriber { .device_id = device_key, .on_ready = move(on_ready), .on_lost = move(on_lost) });
 
     auto& device = m_devices.ensure(device_key, [] {
         return Device { .fanout = make_ref_counted<Fanout>(), .stream = nullptr, .specification = {}, .error = {}, .subscribers = {} };
@@ -68,7 +68,8 @@ CaptureSubscriberId CaptureDevices::subscribe(StringView device_id, ReadyCallbac
 
 void CaptureDevices::open_device(ByteString const& device_id, Device& device)
 {
-    auto specification = native_specification_for(device_id);
+    // The rings of a device that is opened again are in the format that it had.
+    auto specification = device.specification.has_value() ? *device.specification : native_specification_for(device_id);
     auto fragment_size_bytes = specification.sample_rate() / FRAGMENTS_PER_SECOND * specification.channel_count() * sizeof(float);
     auto promise = m_factory(specification, static_cast<u32>(fragment_size_bytes), device_id, [fanout = device.fanout](ReadonlyBytes interleaved_samples, SampleSpecification const&, MonotonicTime captured_at) {
         fanout->deliver(interleaved_samples, captured_at);
@@ -92,11 +93,15 @@ void CaptureDevices::device_opened(ByteString const& device_id, Fanout const& op
         m_devices.remove(device_id);
         return;
     }
+    if (device->specification.has_value()) {
+        device_reopened(device_id, *device, move(stream_or_error));
+        return;
+    }
 
     if (stream_or_error.is_error()) {
         device->error = stream_or_error.release_error();
     } else {
-        device->stream = stream_or_error.release_value();
+        set_stream(device_id, *device, stream_or_error.release_value());
         device->specification = device->stream->sample_specification();
     }
     auto result = ready_result_for(*device);
@@ -109,6 +114,45 @@ void CaptureDevices::device_opened(ByteString const& device_id, Fanout const& op
     // A device that would not open is forgotten, so the next subscriber tries again.
     if (result.is_error())
         m_devices.remove(device_id);
+}
+
+void CaptureDevices::set_stream(ByteString const& device_id, Device& device, NonnullRefPtr<RecordStream> stream)
+{
+    stream->on_capture_lost = [weak_self = make_weak_ptr<CaptureDevices>(), device_id, stream = stream.ptr()] {
+        if (auto self = weak_self.strong_ref())
+            self->stream_lost(device_id, *stream);
+    };
+    device.stream = move(stream);
+}
+
+// The platform may still have a device to capture from, such as the phone's own microphone once a headset is unplugged.
+// Its frames go into the same rings, so the subscribers only miss what is captured meanwhile.
+void CaptureDevices::stream_lost(ByteString const& device_id, RecordStream const& stream)
+{
+    auto device = m_devices.get(device_id);
+    if (!device.has_value() || device->stream.ptr() != &stream)
+        return;
+    device->stream = nullptr;
+    open_device(device_id, *device);
+}
+
+void CaptureDevices::device_reopened(ByteString const& device_id, Device& device, ErrorOr<NonnullRefPtr<RecordStream>> stream_or_error)
+{
+    if (!stream_or_error.is_error() && stream_or_error.value()->sample_specification() == *device.specification) {
+        set_stream(device_id, device, stream_or_error.release_value());
+        return;
+    }
+
+    // The next subscriber tries again. Each callback may subscribe or unsubscribe in turn, as in device_opened().
+    auto subscribers = device.subscribers;
+    m_devices.remove(device_id);
+    for (auto subscriber_id : subscribers) {
+        auto subscriber = m_subscribers.get(subscriber_id);
+        if (!subscriber.has_value() || !subscriber->on_lost)
+            continue;
+        auto on_lost = move(subscriber->on_lost);
+        on_lost(subscriber_id);
+    }
 }
 
 ErrorOr<SampleSpecification> CaptureDevices::ready_result_for(Device const& device)

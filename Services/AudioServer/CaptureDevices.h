@@ -15,6 +15,8 @@
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/Vector.h>
+#include <AK/WeakPtr.h>
+#include <AK/Weakable.h>
 #include <LibAudio/RecordStream.h>
 #include <LibAudio/SharedAudioFrameRing.h>
 
@@ -23,7 +25,9 @@ namespace Audio {
 using CaptureSubscriberId = u64;
 
 // One RecordStream per open device, filling the ring of every subscriber recording from it. Control thread only.
-class CaptureDevices : public RefCounted<CaptureDevices> {
+class CaptureDevices
+    : public RefCounted<CaptureDevices>
+    , public Weakable<CaptureDevices> {
 public:
     using RecordStreamFactory = Function<NonnullRefPtr<RecordStream::CreatePromise>(SampleSpecification const& requested_specification, u32 fragment_size_bytes, StringView device_id, RecordStream::RecordCallback)>;
 
@@ -32,7 +36,9 @@ public:
 
     // Runs with the device's format once it is open, or with the error that kept it from opening; at once if known.
     using ReadyCallback = Function<void(CaptureSubscriberId, ErrorOr<SampleSpecification> const&)>;
-    CaptureSubscriberId subscribe(StringView device_id, ReadyCallback);
+    // Runs if the open device is lost, such as when a headset is unplugged, and can't be opened again in the same format.
+    using LostCallback = Function<void(CaptureSubscriberId)>;
+    CaptureSubscriberId subscribe(StringView device_id, ReadyCallback, LostCallback = {});
     // The ring must be in the device format; it receives every frame captured from here on.
     void attach_ring(CaptureSubscriberId, SharedAudioFrameRing);
     void unsubscribe(CaptureSubscriberId);
@@ -55,7 +61,7 @@ private:
     struct Device {
         NonnullRefPtr<Fanout> fanout;
         RefPtr<RecordStream> stream;
-        // Both unset while the stream is opening.
+        // Both unset while the stream is opening for the first time.
         Optional<SampleSpecification> specification;
         Optional<Error> error;
         Vector<CaptureSubscriberId> subscribers;
@@ -64,12 +70,16 @@ private:
     struct Subscriber {
         ByteString device_id;
         ReadyCallback on_ready;
+        LostCallback on_lost;
     };
 
     explicit CaptureDevices(RecordStreamFactory);
 
     void open_device(ByteString const& device_id, Device&);
     void device_opened(ByteString const& device_id, Fanout const& opened_for, ErrorOr<NonnullRefPtr<RecordStream>>);
+    void device_reopened(ByteString const& device_id, Device&, ErrorOr<NonnullRefPtr<RecordStream>>);
+    void set_stream(ByteString const& device_id, Device&, NonnullRefPtr<RecordStream>);
+    void stream_lost(ByteString const& device_id, RecordStream const&);
     void report_ready(CaptureSubscriberId, ErrorOr<SampleSpecification> const&);
     static ErrorOr<SampleSpecification> ready_result_for(Device const&);
 

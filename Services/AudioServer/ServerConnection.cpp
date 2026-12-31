@@ -322,11 +322,17 @@ void ServerConnection::capture_permission_decided(u64 stream_id, ByteString cons
         on_capture_started(stream.group);
 
     // The state exists before subscribing, since a device that is already open reports at once.
-    auto subscriber_id = m_capture_devices->subscribe(device_id, [weak_self = make_weak_ptr<ServerConnection>(), stream_id](CaptureSubscriberId subscriber_id, ErrorOr<SampleSpecification> const& result) {
+    auto on_ready = [weak_self = make_weak_ptr<ServerConnection>(), stream_id](CaptureSubscriberId subscriber_id, ErrorOr<SampleSpecification> const& result) {
         auto self = weak_self.strong_ref();
         if (self)
             self->capture_device_ready(stream_id, subscriber_id, result);
-    });
+    };
+    auto on_lost = [weak_self = make_weak_ptr<ServerConnection>(), stream_id](CaptureSubscriberId subscriber_id) {
+        auto self = weak_self.strong_ref();
+        if (self)
+            self->capture_device_lost(stream_id, subscriber_id);
+    };
+    auto subscriber_id = m_capture_devices->subscribe(device_id, move(on_ready), move(on_lost));
     // The callback may have failed and removed the stream already.
     if (auto stream = m_record_streams.get(stream_id); stream.has_value())
         stream->subscriber_id = subscriber_id;
@@ -358,6 +364,16 @@ void ServerConnection::capture_device_ready(u64 stream_id, CaptureSubscriberId s
     }
     m_capture_devices->attach_ring(subscriber_id, ring.value());
     m_record_streams.get(stream_id)->creation_reply.release_value()(ring.release_value(), {});
+}
+
+// The page's track ends, rather than staying silent for good.
+void ServerConnection::capture_device_lost(u64 stream_id, CaptureSubscriberId subscriber_id)
+{
+    auto stream = m_record_streams.get(stream_id);
+    if (!stream.has_value() || stream->subscriber_id != subscriber_id)
+        return;
+    async_record_stream_closed(stream_id);
+    record_stream_gone(m_record_streams.take(stream_id).release_value());
 }
 
 void ServerConnection::destroy_record_stream(u64 stream_id)

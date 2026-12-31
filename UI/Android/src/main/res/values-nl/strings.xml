@@ -171,6 +171,7 @@
     <string name="image_failed">Kan de afbeelding niet ophalen</string>
     <string name="image_copied">Afbeelding gekopieerd</string>
     <string name="link_copied">Link gekopieerd</string>
+    <string name="text_too_long">De tekst is te lang om te kopiëren of te delen</string>
     <string name="settings_general">Algemeen</string>
     <string name="search_engine">Zoekmachine</string>
     <string name="theme">Thema</string>

@@ -7,8 +7,6 @@
 package org.serenityos.ladybird
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -632,9 +630,8 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
                 when (item.itemId) {
-                    android.R.id.copy -> context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
-                    android.R.id.cut -> {
-                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
+                    android.R.id.copy -> TextHandover.copy(context, "Text", text.orEmpty())
+                    android.R.id.cut -> if (TextHandover.copy(context, "Text", text.orEmpty())) {
                         // Backspace deletes the selection, as a cut does, and the page sees the edit as typing.
                         sendKey(KEY_BACKSPACE, 0)
                         resetInputMethod()
@@ -646,7 +643,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                     android.R.id.autofill -> post { autofill.request() }
                     SELECTION_SHARE -> {
                         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-                        context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        TextHandover.share(context, Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
                     SELECTION_SEARCH -> text?.let { client?.onSearchText(it) }
                     android.R.id.selectAll -> {

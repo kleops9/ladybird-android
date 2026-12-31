@@ -170,6 +170,7 @@
     <string name="image_failed">تعذّر جلب الصورة</string>
     <string name="image_copied">تم نسخ الصورة</string>
     <string name="link_copied">تم نسخ الرابط</string>
+    <string name="text_too_long">النص أطول من أن يُنسخ أو يُشارك</string>
     <string name="settings_general">عام</string>
     <string name="search_engine">محرك البحث</string>
     <string name="theme">المظهر</string>

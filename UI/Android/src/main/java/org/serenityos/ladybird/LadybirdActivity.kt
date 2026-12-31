@@ -3839,7 +3839,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (!title.isNullOrBlank())
                 putExtra(Intent.EXTRA_SUBJECT, title)
         }
-        startActivity(Intent.createChooser(intent, null))
+        TextHandover.share(this, Intent.createChooser(intent, null))
     }
 
     private enum class ImageAction { Copy, Share }
@@ -3906,8 +3906,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private fun copyToClipboard(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("URL", text))
-        Toast.makeText(this, getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
+        if (TextHandover.copy(this, "URL", text))
+            Toast.makeText(this, getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
     }
 
     // --- Settings ---

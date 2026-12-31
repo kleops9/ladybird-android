@@ -10,6 +10,7 @@ explains how releases are made.
 ### Fixed
 - The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
   you switch to another tab.
+- Copying or sharing very long text no longer closes the app. A message says that the text is too long.
 
 ## 0.4.5.2 (2026-12-30)
 

@@ -170,6 +170,7 @@
     <string name="image_failed">Не удалось получить изображение</string>
     <string name="image_copied">Изображение скопировано</string>
     <string name="link_copied">Ссылка скопирована</string>
+    <string name="text_too_long">Текст слишком длинный, чтобы скопировать его или поделиться им</string>
     <string name="settings_general">Общие</string>
     <string name="search_engine">Поисковая система</string>
     <string name="theme">Тема</string>

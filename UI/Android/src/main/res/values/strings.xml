@@ -176,6 +176,7 @@
     <string name="image_failed">Couldn\'t get the image</string>
     <string name="image_copied">Image copied</string>
     <string name="link_copied">Link copied</string>
+    <string name="text_too_long">The text is too long to copy or share</string>
     <string name="settings_general">General</string>
     <string name="search_engine">Search engine</string>
     <string name="theme">Theme</string>

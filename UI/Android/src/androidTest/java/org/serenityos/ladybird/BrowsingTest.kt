@@ -164,6 +164,33 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun staysOpenWhenTextIsTooLongToCopy() = PageServer().use { server ->
+        server.servePage("/copy", "Copy", color = "rgb(200, 230, 200)", head = """
+            <script>
+                let next = "x".repeat(1500000);
+                addEventListener("click", async () => {
+                    const text = next;
+                    next = "short";
+                    await navigator.clipboard.writeText(text).catch(() => {});
+                    report("copied", text.length);
+                });
+            </script>
+        """)
+        browse(server.url("/copy")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            server.waitForReport("copied", "1500000")
+            touchPage(scenario)
+            server.waitForReport("copied", "5")
+            var copied: String? = null
+            assertTrue("The clipboard doesn't have the short text", waitUntil {
+                scenario.onActivity { copied = it.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() }
+                copied == "short"
+            })
+        }
+    }
+
+    @Test
     fun answersDialogsOfAPage() = PageServer().use { server ->
         // NB: The page waits for a touch, as the prompt to be the default browser goes first.
         server.servePage("/dialogs", "Dialogs", body = """

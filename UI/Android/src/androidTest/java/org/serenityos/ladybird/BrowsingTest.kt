@@ -14,6 +14,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -275,6 +276,22 @@ internal class BrowsingTest : BrowserTest() {
                 connection.performContextMenuAction(android.R.id.paste)
             }
             server.waitForReport("typed", "abc🐞")
+        }
+    }
+
+    @Test
+    fun countsAPageThatChangesItsTitleOnce() = PageServer().use { server ->
+        // Later than the two seconds in which another visit doesn't count.
+        server.servePage("/chat", "Chat", body = "<script>setTimeout(() => document.title = '(1) Chat', 4000);</script>")
+        browse(server.url("/chat")) { scenario ->
+            server.waitForReport("shown", "/chat")
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            assertTrue("The title didn't change", waitUntil { isOnScreen("(1) Chat") })
+            // What changes that often is written once the user leaves.
+            scenario.moveToState(Lifecycle.State.CREATED)
+            val entry = BrowserStore(instrumentation.targetContext).history.single { it.url == server.url("/chat") }
+            assertEquals("(1) Chat", entry.title)
+            assertEquals(1, entry.visitCount)
         }
     }
 

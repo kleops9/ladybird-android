@@ -203,6 +203,24 @@ class BrowserStore(context: Context) {
         saveHistory()
     }
 
+    /** Whether titles changed that aren't written yet. */
+    private var hasUnsavedTitles = false
+
+    /**
+     * Notes the new title of a page that is still open, which is no visit. Some pages change theirs all the time, as to
+     * count messages, so [saveTitles] writes it later.
+     */
+    fun updateTitle(url: String, title: String) {
+        val entry = history.find { it.url == url }?.takeIf { title.isNotBlank() && it.title != title } ?: return
+        entry.title = title
+        hasUnsavedTitles = true
+    }
+
+    fun saveTitles() {
+        if (hasUnsavedTitles)
+            saveHistory()
+    }
+
     fun removeHistory(entry: HistoryEntry) {
         history.remove(entry)
         saveHistory()
@@ -255,6 +273,7 @@ class BrowserStore(context: Context) {
     }
 
     private fun saveHistory() {
+        hasUnsavedTitles = false
         val array = JSONArray()
         history.forEach { array.put(JSONObject().put("url", it.url).put("title", it.title).put("lastVisit", it.lastVisit).put("visitCount", it.visitCount)) }
         writeArray("history.json", array)

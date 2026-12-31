@@ -451,6 +451,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onPause() {
         super.onPause()
         saveTabs()
+        if (::store.isInitialized)
+            store.saveTitles()
         // In picture-in-picture, the page stays on screen.
         if (!isInPictureInPictureMode)
             activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
@@ -2137,6 +2139,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         store.recordVisit(url, title)
         // Save as we go: Android can kill the app in the background without calling onPause again.
         saveTabs()
+    }
+
+    override fun onTabTitleChanged(tab: Tab, url: String, title: String) {
+        if (!tab.isIncognito)
+            store.updateTitle(url, title)
     }
 
     override fun onTabRequestsNewTab(opener: Tab, activate: Boolean, pageIndex: Long): Tab? {

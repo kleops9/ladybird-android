@@ -28,6 +28,7 @@ explains how releases are made.
 - Accents that hardware keyboards type with a key of their own, such as ´ and then e for é, work in pages.
 - Deleting an emoji no longer deletes the character before it too, and emoji that you paste into a page stay whole.
 - A page that keeps changing its title, such as a chat that counts messages, no longer counts as visited each time.
+- Downloads with very long names keep their file extension.
 
 ## 0.4.5.2 (2026-12-30)
 

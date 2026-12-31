@@ -213,6 +213,8 @@ class Downloads(private val context: Context) {
 
     companion object {
         private const val MAX_ENTRIES = 200
+        private const val MAX_NAME_LENGTH = 120
+        private const val MAX_EXTENSION_LENGTH = 16
 
         /** The name that [start] gives the file. */
         fun fileNameFor(url: String, contentDisposition: String, mimeType: String) =
@@ -270,7 +272,14 @@ class Downloads(private val context: Context) {
             return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: ""
         }
 
-        private fun sanitize(name: String) = name.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_").trim().ifEmpty { "download" }.take(120)
+        private fun sanitize(name: String): String {
+            val clean = name.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_").trim().ifEmpty { "download" }
+            if (clean.length <= MAX_NAME_LENGTH)
+                return clean
+            // The extension stays, as it tells Android what opens the file.
+            val extension = clean.substringAfterLast('.', "").takeIf { it.length in 1..MAX_EXTENSION_LENGTH }?.let { ".$it" }.orEmpty()
+            return clean.take(MAX_NAME_LENGTH - extension.length).trimEnd { it.isHighSurrogate() || it == ' ' || it == '.' } + extension
+        }
 
         fun formatBytes(bytes: Long): String = when {
             bytes < 0 -> "?"

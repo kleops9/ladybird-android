@@ -303,6 +303,8 @@ internal class BrowsingTest : BrowserTest() {
             server.waitForReport("shown", "/article")
             onView(withId(R.id.menu_button)).perform(click())
             assertTrue("The menu has no reader view", pressButton(string(R.string.reader_view), timeoutSeconds = 10))
+            // The menu's button has the same words, but only as its description.
+            onView(withText(R.string.more_options)).inRoot(isPlatformPopup()).perform(click())
             assertTrue("The page didn't open in reader view", waitUntil { onPageView(scenario) { it.impl.documentUrl } == "about:srcdoc" })
             onView(withId(R.id.url_field)).perform(click()).check(matches(withText(server.url("/article"))))
         }

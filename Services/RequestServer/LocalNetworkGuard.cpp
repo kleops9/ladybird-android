@@ -116,6 +116,14 @@ static bool is_local_ipv6(u8 const* bytes)
     static constexpr Array<u8, 12> nat64_prefix { 0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0 };
     if (nat64_prefix.span() == ReadonlySpan<u8> { bytes, 12 })
         return is_local_ipv4(embedded_ipv4(12));
+    // 64:ff9b:1::/48, NAT64 of the network itself (RFC 8215), which can also reach the network's own IPv4 addresses. With
+    // the whole prefix, the IPv4 address comes right after it, around a byte of zeros, and with a longer one at the end.
+    static constexpr Array<u8, 6> local_nat64_prefix { 0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01 };
+    if (local_nat64_prefix.span() == ReadonlySpan<u8> { bytes, 6 }) {
+        if (embedded_ipv4(12) == 0)
+            return is_local_ipv4(static_cast<u32>(bytes[6]) << 24 | static_cast<u32>(bytes[7]) << 16 | static_cast<u32>(bytes[9]) << 8 | bytes[10]);
+        return is_local_ipv4(embedded_ipv4(12));
+    }
     if (bytes[0] == 0x20 && bytes[1] == 0x02) // 2002::/16, 6to4
         return is_local_ipv4(embedded_ipv4(2));
     return (bytes[0] & 0xFE) == 0xFC                        // fc00::/7, unique local

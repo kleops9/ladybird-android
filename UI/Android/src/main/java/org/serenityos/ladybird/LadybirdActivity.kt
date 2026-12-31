@@ -404,9 +404,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             createTab(null, activate = true)
     }
 
+    /** Closes the tab switcher for a tab that the caller shows then. */
     private fun hideTabSwitcherIfShown() {
         if (binding.tabSwitcher.root.isVisible)
-            hideTabSwitcher()
+            hideTabSwitcher(showsTabNext = true)
     }
 
     /**
@@ -3074,7 +3075,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         switcher.switcherGrid.adapter = tabAdapter
         switcher.switcherNewTab.setOnClickListener {
             val group = openGroup
-            hideTabSwitcher()
+            hideTabSwitcher(showsTabNext = true)
             val tab = createTab(null, activate = true, incognito = group?.isIncognito ?: switcherShowsIncognito)
             if (group != null && group in tabGroups) {
                 moveTabToGroup(tab, group)
@@ -3096,7 +3097,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             } else {
                 listOf(
                     MenuItem(R.drawable.ic_incognito, R.string.new_incognito_tab) {
-                        hideTabSwitcher()
+                        hideTabSwitcher(showsTabNext = true)
                         createTab(null, activate = true, incognito = true)
                     },
                     MenuItem(R.drawable.ic_tab_reopen, R.string.recently_closed_tabs) { showRecentlyClosedTabs() },
@@ -3336,7 +3337,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             view.startAnimation(AnimationUtils.loadAnimation(this, animation))
     }
 
-    private fun hideTabSwitcher() {
+    /** Goes back to the tab, or to a new one if there is none, unless the caller [shows a tab next][showsTabNext]. */
+    private fun hideTabSwitcher(showsTabNext: Boolean = false) {
         binding.tabSwitcher.root.isVisible = false
         // Incognito tabs go at once, as a screenshot could show them once a normal tab is on screen.
         if (switcherShowsIncognito)
@@ -3345,7 +3347,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             animate(binding.tabSwitcher.root, R.anim.tabs_close)
         openGroup = null
         updateScreenshotPolicy()
-        if (activeTab == null || tabs.isEmpty())
+        if (activeTab == null && !showsTabNext)
             createTab(null, activate = true)
         applyChromeColors()
         showWaitingPageDialogs()

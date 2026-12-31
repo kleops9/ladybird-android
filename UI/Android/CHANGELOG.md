@@ -15,6 +15,7 @@ explains how releases are made.
 - Some sites that redirect you after you log in or accept cookies no longer end in an error page.
 - Going back after "Close all tabs" or "Close incognito tabs" no longer shows a page that was just closed.
 - A question that a page asked goes away with its tab, rather than staying over the next page.
+- Opening a tab when the tab switcher is empty opens one tab, not two.
 
 ## 0.4.5.2 (2026-12-30)
 

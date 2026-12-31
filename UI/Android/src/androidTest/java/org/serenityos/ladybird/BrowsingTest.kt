@@ -74,6 +74,18 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun opensOneTabFromAnEmptySwitcher() = PageServer().use { server ->
+        server.servePage("/only", "Only page")
+        browse(server.url("/only")) { scenario ->
+            server.waitForReport("shown", "/only")
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(allOf(withId(R.id.card_close), hasSibling(withText("Only page")))).perform(click())
+            onView(withId(R.id.switcher_new_tab)).perform(click())
+            waitForTabCount(scenario, 1)
+        }
+    }
+
+    @Test
     fun goesBackToATabThatIsLeft() = PageServer().use { server ->
         server.servePage("/first", "First page", color = "rgb(200, 30, 30)")
         server.servePage("/incognito", "Incognito page", color = "rgb(30, 30, 200)")

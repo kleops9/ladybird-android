@@ -723,6 +723,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                 fingerDown = true
                 longPress = null
                 selectionToolbar?.finish()
+                typedText.clear()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> fingerDown = false
         }
@@ -799,12 +800,15 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (!isFocusedEditable)
             return null
+        typedText.clear()
         outAttrs.inputType = androidInputType(focusedInputType)
         outAttrs.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         if (isIncognito)
             outAttrs.imeOptions = outAttrs.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         return PageInputConnection()
     }
+
+    private val typedText = TypedText()
 
     /**
      * The page owns the text, so the keyboard's edits are replayed as key presses. While the keyboard is
@@ -830,7 +834,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         private fun replaceComposing(newText: String) {
             val common = composing.commonPrefixWith(newText).length
-            backspace(composing.codePointCount(common, composing.length))
+            backspace(TypedText.backspacesFor(composing.substring(common)))
             typeText(newText.substring(common))
             composing = newText
         }
@@ -842,28 +846,36 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
             replaceComposing(text.toString())
-            composing = ""
-            return true
+            return finishComposingText()
         }
 
         override fun finishComposingText(): Boolean {
+            typedText.add(composing)
             composing = ""
             return true
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            backspace(beforeLength)
+            backspace(typedText.delete(beforeLength))
+            repeat(afterLength) { sendKey(KEY_DELETE, 0) }
+            return true
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            backspace(typedText.deleteCodePoints(beforeLength))
             repeat(afterLength) { sendKey(KEY_DELETE, 0) }
             return true
         }
 
         override fun performEditorAction(actionCode: Int): Boolean {
             composing = ""
+            typedText.clear()
             sendKey(KEY_RETURN, '\n'.code)
             return true
         }
 
         override fun performContextMenuAction(id: Int): Boolean {
+            typedText.clear()
             when (id) {
                 android.R.id.paste, android.R.id.pasteAsPlainText -> {
                     composing = ""
@@ -921,6 +933,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
             KeyEvent.ACTION_UP -> false
             else -> return false
         }
+        typedText.clear()
         var modifiers = 0
         if (event.isAltPressed) modifiers = modifiers or MOD_ALT
         if (event.isCtrlPressed) modifiers = modifiers or MOD_CTRL

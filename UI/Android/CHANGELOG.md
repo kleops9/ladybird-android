@@ -26,6 +26,7 @@ explains how releases are made.
 - Opening the browser from the recent apps no longer opens an old link again.
 - In reader view, the address bar, the page's information and shortcuts for the home screen use the page's own address.
 - Accents that hardware keyboards type with a key of their own, such as ´ and then e for é, work in pages.
+- Deleting an emoji no longer deletes the character before it too, and emoji that you paste into a page stay whole.
 
 ## 0.4.5.2 (2026-12-30)
 

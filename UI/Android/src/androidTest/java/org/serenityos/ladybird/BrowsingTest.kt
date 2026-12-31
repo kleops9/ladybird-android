@@ -2,6 +2,7 @@ package org.serenityos.ladybird
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -252,6 +253,28 @@ internal class BrowsingTest : BrowserTest() {
             }
             assertEquals("é", server.nextReport("typed"))
             assertEquals("ét", server.nextReport("typed"))
+        }
+    }
+
+    @Test
+    fun deletesAndPastesEmoji() = PageServer().use { server ->
+        server.servePage("/form", "Form", body = """
+            <input oninput="report('typed', this.value)" style="display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)">
+        """)
+        browse(server.url("/form")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
+            onPageView(scenario) { view ->
+                view.context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", "🐞"))
+                val connection = view.onCreateInputConnection(EditorInfo())!!
+                connection.commitText("ab🐞", 1)
+                // The keyboard counts in UTF-16.
+                connection.deleteSurroundingText(2, 0)
+                connection.commitText("c", 1)
+                connection.performContextMenuAction(android.R.id.paste)
+            }
+            server.waitForReport("typed", "abc🐞")
         }
     }
 

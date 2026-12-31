@@ -910,6 +910,8 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         impl.keyEvent(false, key, modifiers, codePoint)
     }
 
+    private val deadKeys = DeadKeys()
+
     /** Hardware keyboards (and the emulator's host keyboard) send KeyEvents directly. */
     private fun dispatchPageKey(event: KeyEvent): Boolean {
         if (!impl.isInitialized)
@@ -927,6 +929,21 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         val special = specialKeys[event.keyCode]
         val unicode = event.unicodeChar
+        if (special != null) {
+            if (down)
+                deadKeys.reset()
+        } else if (DeadKeys.isDead(unicode)) {
+            if (down && event.repeatCount == 0)
+                deadKeys.type(unicode).forEach { sendKey(keyCodeForCodePoint(it), it) }
+            return true
+        } else if (down) {
+            val typed = deadKeys.type(unicode)
+            // An accent before the character, or on it.
+            if (typed.isNotEmpty() && typed != listOf(unicode)) {
+                typed.forEach { sendKey(keyCodeForCodePoint(it), it) }
+                return true
+            }
+        }
         val codePoint = when {
             event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER -> '\n'.code
             special != null -> 0
@@ -954,6 +971,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        deadKeys.reset()
         if (impl.isInitialized)
             impl.setHasFocus(gainFocus)
     }

@@ -25,6 +25,7 @@ explains how releases are made.
 - A tab that you drag in the tab switcher no longer jumps back while a page loads.
 - Opening the browser from the recent apps no longer opens an old link again.
 - In reader view, the address bar, the page's information and shortcuts for the home screen use the page's own address.
+- Accents that hardware keyboards type with a key of their own, such as ´ and then e for é, work in pages.
 
 ## 0.4.5.2 (2026-12-30)
 

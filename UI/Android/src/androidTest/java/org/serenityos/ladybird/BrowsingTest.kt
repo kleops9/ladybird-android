@@ -9,6 +9,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.util.Log
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.recyclerview.widget.RecyclerView
@@ -224,6 +226,32 @@ internal class BrowsingTest : BrowserTest() {
                 connection.performEditorAction(EditorInfo.IME_ACTION_GO)
             }
             server.waitForReport("sent", "Grüße, Ladybird 🐞")
+        }
+    }
+
+    @Test
+    fun typesAccentsOfDeadKeys() = PageServer().use { server ->
+        // Android's own layout has the acute accent on Alt and E.
+        val layout = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        assumeTrue("The keyboard has no dead keys", DeadKeys.isDead(layout.get(KeyEvent.KEYCODE_E, KeyEvent.META_ALT_ON)))
+        server.servePage("/form", "Form", body = """
+            <input oninput="report('typed', this.value)" style="display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)">
+        """)
+        browse(server.url("/form")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
+            onPageView(scenario) { view ->
+                fun press(key: Int, meta: Int = 0) {
+                    for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                        view.dispatchKeyEvent(KeyEvent(0, 0, action, key, 0, meta))
+                }
+                press(KeyEvent.KEYCODE_E, KeyEvent.META_ALT_ON)
+                press(KeyEvent.KEYCODE_E)
+                press(KeyEvent.KEYCODE_T)
+            }
+            assertEquals("é", server.nextReport("typed"))
+            assertEquals("ét", server.nextReport("typed"))
         }
     }
 

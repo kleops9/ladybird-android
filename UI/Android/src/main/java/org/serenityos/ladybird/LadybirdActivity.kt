@@ -3131,6 +3131,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (actionState != ItemTouchHelper.ACTION_STATE_DRAG || vh == null)
                 return
             dragged = vh
+            tabAdapter.holdsRefresh = true
             reordered = false
             farthest = 0f
             vh.itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -3206,6 +3207,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             rv.post {
                 if (moved)
                     applySwitcherOrder()
+                val missedRefresh = tabAdapter.stopHoldingRefresh()
+                // Pages can close their own tabs, also during the drag.
+                if (tab != null && tab !in tabs || target is SwitcherItem.TabItem && target.tab !in tabs || target is SwitcherItem.GroupItem && target.group !in tabGroups) {
+                    tabAdapter.refresh()
+                    return@post
+                }
                 when {
                     tab != null && target is SwitcherItem.TabItem -> groupTabs(target.tab, tab)
                     tab != null && target is SwitcherItem.GroupItem -> moveTabToGroup(tab, target.group)
@@ -3214,13 +3221,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                         ?.let { showTabGroupMenu(tab, it.title) }
                     stayed && item is SwitcherItem.GroupItem -> renameGroup(item.group)
                 }
+                if (missedRefresh)
+                    tabAdapter.refresh()
             }
         }
     }
 
     /** Puts the tabs in the order of the cards in the tab switcher, after the user moved some. */
     private fun applySwitcherOrder() {
-        val shown = tabAdapter.shownTabs()
+        val shown = tabAdapter.shownTabs().filter { it in tabs }
         val shownSet = shown.toHashSet()
         // The shown tabs take the places that they had among the others, in their new order.
         val ordered = shown.iterator()
@@ -3388,8 +3397,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
 
+        /** Whether the user is moving a card, which would jump back to its place if the cards were laid out again. */
+        var holdsRefresh = false
+        private var missedRefresh = false
+
+        /** Returns whether the cards have to be refreshed now. */
+        fun stopHoldingRefresh(): Boolean {
+            holdsRefresh = false
+            return missedRefresh.also { missedRefresh = false }
+        }
+
         @SuppressLint("NotifyDataSetChanged")
         fun refresh() {
+            if (holdsRefresh) {
+                missedRefresh = true
+                return
+            }
             items = switcherItems().toMutableList()
             notifyDataSetChanged()
             binding.tabSwitcher.switcherEmpty.isVisible = items.isEmpty() && switcherShowsIncognito && openGroup == null

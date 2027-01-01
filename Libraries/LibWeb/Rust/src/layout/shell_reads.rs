@@ -14,11 +14,12 @@
 //! The entries that find the layout node of an element, a document or a row take the read the host began, and the
 //! reads of a node found so spend that read (see [`NodeRead`]).
 
-use super::node_data::{CompositorAnimationFrameKind, FfiNodeLink, NodeSlotId};
+use super::node_data::{FfiNodeLink, LayoutStyleRef, NodeKind, NodeSlotId};
 use super::row_reads::{RowIdentities, RowSnapshot};
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::paint_read::{PaintRead, PaintSource};
 use crate::render_state::{BegunRead, DocumentHost, RenderWait};
+use libcompositing_rust::css_pixels::CssPixelPoint;
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -33,6 +34,11 @@ pub(crate) fn read_arena<A, R>(
     answer: fn(&mut super::LayoutNodeArena, A) -> R,
 ) -> R {
     host.ask(wait, |state| answer(state.arena_mut(), args))
+}
+
+/// What the row is scrolled to, as the document published it.
+pub(crate) fn row_scroll_offset(host: &DocumentHost, slot: NodeSlotId) -> CssPixelPoint {
+    read_arena(host, node_read(), slot, |arena, slot| arena.row_scroll_offset(slot))
 }
 
 /// The rows of `host`'s document as of every write the host made, spending `wait`.
@@ -71,18 +77,12 @@ pub extern "C" fn layout_row_link_shell(host: &DocumentHost, id: NodeSlotId, lin
     shell_of(host, node_read(), (!linked.is_invalid()).then_some(linked))
 }
 
+/// What kind of box the row holds.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_generated_for(host: &DocumentHost, id: NodeSlotId) -> u8 {
-    identities(host, node_read()).generated_for(id)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_has_compositor_animation_frame(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    kind: CompositorAnimationFrameKind,
-) -> bool {
-    rows(host, node_read()).has_compositor_animation_frame(id, kind)
+pub extern "C" fn layout_row_kind(host: &DocumentHost, id: NodeSlotId) -> NodeKind {
+    identities(host, node_read())
+        .shell_facts(id)
+        .map_or(NodeKind::Unset, |facts| facts.kind)
 }
 
 /// The style node of the row, or 0 for a row that is gone or carries none.
@@ -93,31 +93,8 @@ pub extern "C" fn layout_row_style_node(host: &DocumentHost, id: NodeSlotId) -> 
         .map_or(0, crate::css::style::tree::StyleNodeID::raw)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_style_record(host: &DocumentHost, id: NodeSlotId) -> u64 {
-    styles(host, id, node_read()).style_record(id)
-}
-
-/// Whether the arena derived the style record of the row `id`, which only a job changes but for the layout node's own
-/// writes, and a job tells the layout node of.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_style_is_derived(host: &DocumentHost, id: NodeSlotId) -> bool {
-    styles(host, id, node_read()).style_is_derived(id)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_style(
-    host: &DocumentHost,
-    id: NodeSlotId,
-) -> *const crate::css::computed_value_views::StyleRecordGroups {
-    styles(host, id, node_read())
-        .style(id)
-        .map_or(std::ptr::null(), |style| style.as_ptr())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_is_atomic_inline(host: &DocumentHost, id: NodeSlotId) -> bool {
-    rows(host, node_read()).is_atomic_inline(id)
+pub(crate) fn layout_row_style(host: &DocumentHost, id: NodeSlotId) -> Option<LayoutStyleRef> {
+    styles(host, id, node_read()).style(id)
 }
 
 pub(crate) fn row_is_fragmented_inline(host: &DocumentHost, id: NodeSlotId) -> bool {
@@ -165,140 +142,13 @@ pub extern "C" fn layout_row_bound_shell(host: &DocumentHost, read: &BegunRead, 
     bound_shell(host, read, |identities| identities.bound_row(style_node))
 }
 
-/// The layout node of the row the pseudo-element of kind `generated_for` on the element with `style_node` is bound to,
-/// made if nothing has asked for it yet, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_bound_pseudo_element_shell(
-    host: &DocumentHost,
-    read: &BegunRead,
-    style_node: u32,
-    generated_for: u8,
-) -> *mut c_void {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return std::ptr::null_mut();
-    };
-    bound_shell(host, read, |identities| {
-        identities.bound_pseudo_element_row(style_node, generated_for)
-    })
-}
-
 /// The layout node of the viewport row the document is bound to, made if nothing has asked for it yet, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_row_bound_viewport_shell(host: &DocumentHost, read: &BegunRead) -> *mut c_void {
     bound_shell(host, read, RowIdentities::bound_viewport_row)
 }
 
-/// The read of the layout node the host holds, which the host lends the entries it calls about the node's document.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_read_of_held_node(host: &DocumentHost) -> *const BegunRead {
-    host.begun_read_of_held_node(node_read())
-}
-
-/// The layout node of the box whose content box the row is laid out against, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_containing_block_shell_if_live(host: &DocumentHost, id: NodeSlotId) -> *mut c_void {
-    let containing_block = read_rows(host, |rows| rows.node_containing_block_if_live(id));
-    shell_of(host, node_read(), containing_block)
-}
-
 /// The row of the box whose content box the row is laid out against, or the invalid slot. It makes no layout node.
 pub(crate) fn layout_row_containing_block_if_live(host: &DocumentHost, id: NodeSlotId) -> NodeSlotId {
     read_rows(host, |rows| rows.node_containing_block_if_live(id)).unwrap_or(NodeSlotId::INVALID)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_establishes_an_absolute_positioning_containing_block(
-    host: &DocumentHost,
-    id: NodeSlotId,
-) -> bool {
-    read_rows(host, |rows| {
-        crate::painting::style_queries::establishes_positioning_containing_blocks(rows, id).0
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_establishes_a_fixed_positioning_containing_block(
-    host: &DocumentHost,
-    id: NodeSlotId,
-) -> bool {
-    read_rows(host, |rows| {
-        crate::painting::style_queries::establishes_positioning_containing_blocks(rows, id).1
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_any_ancestor_establishes_a_fixed_position_containing_block(
-    host: &DocumentHost,
-    id: NodeSlotId,
-) -> bool {
-    read_rows(host, |rows| {
-        crate::painting::style_queries::any_ancestor_establishes_a_fixed_position_containing_block(rows, id)
-    })
-}
-
-/// The layout node of the row whose paintable row `slot` is, or null when the row has none.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_paintable_layout_node_shell(
-    host: &DocumentHost,
-    read: &BegunRead,
-    slot: NodeSlotId,
-) -> *mut c_void {
-    let populated = rows(host, read).paintable.paintable_row_is_populated(slot);
-    shell_of(host, read, populated.then_some(slot))
-}
-
-/// The z-index a box paints at, where it has one that applies; the boxes of the top layer have the highest.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_effective_z_index(host: &DocumentHost, id: NodeSlotId, z_index: &mut i32) -> bool {
-    read_rows(host, |rows| {
-        match crate::painting::style_queries::effective_z_index(rows, id) {
-            Some(value) => {
-                *z_index = value;
-                true
-            }
-            None => false,
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_order_for_painting(host: &DocumentHost, id: NodeSlotId) -> i32 {
-    read_rows(host, |rows| crate::painting::paint_order::order_for_painting(rows, id))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_background_samples(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    viewport: &super::FfiCssPixelRect,
-    image_samples: &mut u64,
-) -> u64 {
-    let (color, images) = read_rows(host, |rows| {
-        crate::painting::record::paint::background_resolution::background_samples(rows, id, (*viewport).into())
-    });
-    *image_samples = images;
-    color
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_alters_what_it_paints(host: &DocumentHost, id: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        rows.node_style_if_live(id)
-            .is_some_and(crate::painting::style_queries::alters_what_it_paints)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_establishes_stacking_context(host: &DocumentHost, id: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        crate::painting::style_queries::establishes_stacking_context(rows, id)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_has_css_transform(host: &DocumentHost, id: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        rows.node_style_if_live(id)
-            .is_some_and(|style| crate::painting::style_queries::has_css_transform(rows, id, style))
-    })
 }

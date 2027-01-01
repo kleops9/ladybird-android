@@ -1696,89 +1696,12 @@ pub(crate) struct FlexLayoutData {
     pub(crate) lines: Vec<FlexLayoutLine>,
 }
 
-/// The calls the layout stage makes into the document, registered once per arena. Each callback
-/// receives the registered `context`, the owning document, as its first argument. The fields are
-/// private: the callbacks are reached only through the methods below, which take the main thread
-/// token.
-///
-/// NB: The callbacks are typed as safe functions because the table only comes from the host through an export
-///     whose safety contract keeps them callable, and the private fields let nothing else call them.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiLayoutHostCallbacks {
-    context: *mut c_void,
-    /// The commit messages a finished commit leaves for the document, in the order it produced
-    /// them.
-    deliver_commit_messages:
-        extern "C" fn(*mut c_void, &crate::render_state::BegunRead, *const commit::FfiCommitMessage, usize),
-    /// The scroll containers a finished layout tree build gave a style, each with whether it is a
-    /// scroll snap container.
-    take_built_scroll_containers:
-        extern "C" fn(*mut c_void, &crate::render_state::BegunRead, *const FfiBuiltScrollContainer, usize),
-}
-
 /// A scroll container a layout tree build gave a style, with whether it was a scroll snap
 /// container as the build finished.
 #[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiBuiltScrollContainer {
+pub struct BuiltScrollContainer {
     pub slot: NodeSlotId,
     pub is_scroll_snap_container: bool,
-}
-
-impl FfiLayoutHostCallbacks {
-    /// The layout host the document the entry was called for registered.
-    pub(crate) fn of(main_thread: &crate::stage::MainThread) -> Self {
-        main_thread
-            .host_tables()
-            .and_then(|host_tables| host_tables.layout_host.get())
-            .expect("layout node arena has no layout host")
-    }
-
-    /// Delivers `messages` to the document, in `read`.
-    pub(crate) fn deliver_commit_messages(
-        &self,
-        _: &crate::stage::MainThread,
-        read: &crate::render_state::BegunRead,
-        messages: &[commit::FfiCommitMessage],
-    ) {
-        if messages.is_empty() {
-            return;
-        }
-        // The document registered the host with the arena and outlives this call.
-        (self.deliver_commit_messages)(self.context, read, messages.as_ptr(), messages.len());
-    }
-
-    /// Hands the document the scroll containers a build gave a style, in `read`.
-    pub(crate) fn take_built_scroll_containers(
-        &self,
-        main_thread: &crate::stage::MainThread,
-        read: &crate::render_state::BegunRead,
-        built: &[FfiBuiltScrollContainer],
-    ) {
-        if built.is_empty() {
-            return;
-        }
-        if let Some(host_tables) = main_thread.host_tables() {
-            for scroll_container in built.iter().filter(|built| built.is_scroll_snap_container) {
-                host_tables.register_scroll_snap_container(scroll_container.slot);
-            }
-        }
-        // The document registered the host with the arena and outlives this call.
-        (self.take_built_scroll_containers)(self.context, read, built.as_ptr(), built.len());
-    }
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. The callbacks must remain valid until they are
-/// cleared or the host is destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_layout_host_callbacks(
-    host: &crate::render_state::DocumentHost,
-    callbacks: FfiLayoutHostCallbacks,
-) {
-    host.host_tables().layout_host.set(Some(callbacks));
 }
 
 #[derive(Clone)]
@@ -2936,10 +2859,11 @@ fn sizes_and_box_sides(cells: used_values::RootInputCells) -> used_values::RootI
 }
 
 /// The size of the contents of a box with size containment in its block axis, which it takes as if it had no content.
+/// The options of a list box do not decide its size in that axis either.
 /// https://drafts.csswg.org/css-contain-2/#containment-size
 pub(crate) fn size_containment_content_block_size(facts: &NodeFacts<'_>) -> Option<CssPixels> {
     if !facts.node_has_size_containment() {
-        return None;
+        return facts.list_box_rows_height();
     }
     let style = facts.style();
     // Giving an element size containment makes its principal box a size containment box and has the following effects:

@@ -77,6 +77,7 @@ add_library(ladybird_impl STATIC
     SessionHistorySnapshotStorage.cpp
     SessionStore.cpp
     SelectDropdown.cpp
+    SidebarReveal.cpp
     SiteSettingsPopover.cpp
     StringUtils.cpp
     SuggestionProvider.cpp
@@ -101,6 +102,7 @@ add_library(ladybird_impl STATIC
 if (NOT APPLE AND NOT ANDROID)
     target_sources(ladybird_impl PRIVATE
         AccessibilityInterface.cpp
+        SwipeNavigation.cpp
     )
 endif()
 
@@ -318,7 +320,7 @@ if (HAS_DIRECTX)
 endif()
 
 if (WIN32)
-    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp UpdateInstallerWindows.cpp)
+    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp ExternalURLHandlerWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp UpdateInstallerWindows.cpp WindowsAssociations.cpp)
     target_link_libraries(ladybird_impl PRIVATE advapi32 crypt32 dwmapi runtimeobject shlwapi version wintrust)
 else()
     target_sources(ladybird_impl PRIVATE DisplaySources.cpp)

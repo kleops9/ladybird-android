@@ -33,6 +33,27 @@ pub(super) fn find_matching_block<T: Copy, U: Copy, const REVERSE: bool, const N
     let right = tails[start..].as_chunks::<N>().0;
     #[inline(always)]
     fn any<T: Copy, U: Copy, const N: usize>(left: &[T; N], right: &[U; N], matches: &impl Fn(T, U) -> bool) -> bool {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if N.is_multiple_of(16) {
+            use core::arch::aarch64::*;
+
+            // Keep the comparisons in vector registers until we know
+            // whether the block has any matches. Reducing bools directly
+            // can make LLVM extract a separate bit mask for each vector.
+            let mut lanes = [0u8; N];
+            for i in 0..N {
+                lanes[i] = 0u8.wrapping_sub(u8::from(matches(left[i], right[i])));
+            }
+            // SAFETY: NEON is enabled and each chunk contains a full vector.
+            unsafe {
+                let mut combined = vdupq_n_u8(0);
+                for chunk in lanes.as_chunks::<16>().0 {
+                    combined = vorrq_u8(combined, vld1q_u8(chunk.as_ptr()));
+                }
+                return vmaxvq_u8(combined) != 0;
+            }
+        }
+
         let mut matched = false;
         for lane in 0..N {
             matched |= matches(left[lane], right[lane]);
@@ -366,16 +387,38 @@ impl From<Utf16View<'_>> for Utf16FlyString {
 }
 
 #[inline]
-pub(super) fn any_unit<T: Copy>(units: &[T], predicate: impl Fn(T) -> bool) -> bool {
+fn matching_unit_block<T: Copy>(units: &[T], predicate: impl Fn(T) -> bool) -> Option<usize> {
     match units.len() {
-        0..8 => units.iter().copied().any(predicate),
-        8..32 => find_matching_block::<_, _, false, 8>(units, units, |unit, _| predicate(unit)).is_some(),
-        32..128 => find_matching_block::<_, _, false, 32>(units, units, |unit, _| predicate(unit)).is_some(),
-        _ => find_matching_block::<_, _, false, 128>(units, units, |unit, _| predicate(unit)).is_some(),
+        0..8 => units.iter().copied().position(predicate),
+        8..32 => find_matching_block::<_, _, false, 8>(units, units, |unit, _| predicate(unit)),
+        32..128 => find_matching_block::<_, _, false, 32>(units, units, |unit, _| predicate(unit)),
+        _ => find_matching_block::<_, _, false, 128>(units, units, |unit, _| predicate(unit)),
     }
 }
 
+#[inline]
+pub(super) fn any_unit<T: Copy>(units: &[T], predicate: impl Fn(T) -> bool) -> bool {
+    matching_unit_block(units, predicate).is_some()
+}
+
 impl<'a> Utf16View<'a> {
+    /// The start of the first block containing a match, or None if there
+    /// are no matches. Every unit before that offset failed the predicate.
+    /// Testing whole blocks allows vectorization and can test a unit twice.
+    #[inline]
+    pub fn first_matching_code_unit_block(self, predicate: impl Fn(u16) -> bool) -> Option<usize> {
+        match self {
+            Self::Latin1(units) => matching_unit_block(units, |unit| predicate(u16::from(unit))),
+            Self::Utf16(units) => matching_unit_block(units, predicate),
+        }
+    }
+
+    /// The predicate can run after a matching unit.
+    #[inline]
+    pub fn contains_matching_code_unit(self, predicate: impl Fn(u16) -> bool) -> bool {
+        self.first_matching_code_unit_block(predicate).is_some()
+    }
+
     /// Whether a one-byte representation can hold all the code units in the view.
     #[inline]
     pub fn fits_in_latin1(self) -> bool {
@@ -864,6 +907,38 @@ mod tests {
         }
         assert!(Utf16View::Latin1(b"ab") < Utf16View::Utf16(&[97, 98, 0]));
         assert!(Utf16View::Utf16(&[0xff]) < Utf16View::Utf16(&[0x100]));
+    }
+
+    #[test]
+    fn code_unit_predicates_on_both_widths() {
+        for length in [0, 1, 7, 8, 15, 16, 31, 32, 127, 128, 129, 256, 511] {
+            let mut narrow = vec![b'a'; length];
+            let mut wide = vec![0x4e2d; length];
+            for index in 0..=length {
+                let found = index != length;
+                if found {
+                    narrow[index] = 0xff;
+                    wide[index] = 0x0388;
+                }
+                assert_eq!(
+                    Utf16View::Latin1(&narrow).contains_matching_code_unit(|unit| unit == 0xff),
+                    found
+                );
+                assert_eq!(
+                    Utf16View::Utf16(&wide).contains_matching_code_unit(|unit| (0x370..=0x3ff).contains(&unit)),
+                    found
+                );
+                let offset = Utf16View::Utf16(&wide).first_matching_code_unit_block(|unit| unit == 0x0388);
+                assert_eq!(offset.is_some(), found);
+                if let Some(offset) = offset {
+                    assert!(offset <= index && index - offset < 128);
+                }
+                if found {
+                    narrow[index] = b'a';
+                    wide[index] = 0x4e2d;
+                }
+            }
+        }
     }
 
     #[test]

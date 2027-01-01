@@ -547,7 +547,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         module: bool,
         interner: Interner<'k>,
         names: &'k mut [NameState],
-        stamp: u32,
         first_pass_index: FunctionIndexView<'k>,
         source: &'k [U],
         estimated_nodes: usize,
@@ -565,7 +564,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             256,
             validate_regex,
         );
-        parser.stamp = stamp;
         parser.first_pass_index = Some(first_pass_index);
         parser
     }
@@ -2293,11 +2291,12 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             .expect("a parser that parses functions again has their index")
     }
 
-    /// Ends the parse of a function again, whether it went well or not. Gives back the tree, and the stamp for the
-    /// reparse context, whose name states are clean again.
-    pub fn end_reparse(mut self) -> (Ast<'a>, u32) {
+    /// Ends the parse of a function again, whether it went well or not. Gives back the tree. The name
+    /// states of the reparse context are clean again.
+    pub fn end_reparse(mut self) -> Ast<'a> {
+        assert_eq!(self.stamp, 0, "only the first parse of a source stamps its names");
         self.finish_reparse();
-        (self.ast, self.stamp)
+        self.ast
     }
 
     /// Gets ready for the next function, whether this one went well or not.
@@ -2490,11 +2489,24 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.ast.push(tag::FUNCTION, state.start, 0, row)
     }
 
+    fn next_stamp(&mut self) -> u32 {
+        #[cfg_attr(
+            ladybird_gc_lints,
+            expect(
+                raw_generation_counter,
+                reason = "a parse takes at most one for each function, field initializer and static block of a source"
+            )
+        )]
+        {
+            self.stamp += 1;
+        }
+        self.stamp
+    }
+
     /// Code of a class that runs as a function captures what the functions in it capture. Their uses stay, since each
     /// of those functions has to capture the name as well.
     pub(crate) fn note_uses_of_nested_functions(&mut self, mark: u32, func: u32) {
-        self.stamp += 1;
-        let stamp = self.stamp;
+        let stamp = self.next_stamp();
         let mut nested_names = self.free_names_scratch.take();
         nested_names.clear();
         for row in &self.uses[mark as usize..] {
@@ -2533,8 +2545,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
 
     /// Replaces every use above `mark` by one row per name, as seen from the enclosing scope.
     fn collapse_uses(&mut self, mark: u32, func: u32) {
-        self.stamp += 1;
-        let stamp = self.stamp;
+        let stamp = self.next_stamp();
         let mut free_names = self.free_names_scratch.take();
         free_names.clear();
         let mut i = self.uses.len();

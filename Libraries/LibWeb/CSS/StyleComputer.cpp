@@ -24,20 +24,11 @@
 #include <AK/QuickSort.h>
 #include <AK/Utf8View.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleProperty.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
-#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -51,19 +42,16 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
-#include <LibWeb/WebDriver/JSON.h>
 #include <math.h>
 
 namespace Web::CSS {
-
-// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/devtools_applied_rules.rs.
-extern "C" void web_css_collect_devtools_applied_style_rules(DOM::Node const* element, bool is_pseudo_element, Parser::ValueParserFFI::DeclarationBlock const* inline_declarations, bool include_inherited, bool include_user_agent_styles, WebDriver::JSONBuilder& builder);
 
 GC_DEFINE_ALLOCATOR(StyleComputer);
 
@@ -71,14 +59,6 @@ StyleComputer::StyleComputer(DOM::Document& document)
     : m_document(document)
     , m_style_engine(this)
 {
-}
-
-ComputedStyleRecordView StyleComputer::computed_style_record_view(InstalledStyle const& style) const
-{
-    if (!style)
-        return {};
-    // NB: The view holds the style it reads, so it reads it however long it lives.
-    return ComputedStyleRecordView { style };
 }
 
 // Registration is where an element's publications keyed by its style node begin: an attribute written before it had one
@@ -156,44 +136,9 @@ Optional<Utf16String> StyleComputer::user_agent_style_sheet_source(Utf16View nam
     return {};
 }
 
-static ComputedValuesFFI::FfiEffectiveColorSchemeInput color_scheme_input_of(DOM::Document const& document, u8 (&supported_scheme_codes)[4])
+u8 StyleEngineFFI::web_css_preferred_color_scheme(DOM::Node const* document)
 {
-    u8 supported_scheme_count = 0;
-    auto has_supported_schemes = StyleEngineFFI::style_engine_supported_color_scheme_codes(&document, &supported_scheme_codes, &supported_scheme_count);
-    return {
-        .preferred_color_scheme = static_cast<u8>(to_underlying(document.page().preferred_color_scheme())),
-        .has_document_supported_schemes = has_supported_schemes,
-        .document_supported_scheme_codes = supported_scheme_codes,
-        .document_supported_scheme_count = supported_scheme_count,
-    };
-}
-
-void StyleEngineFFI::web_css_with_style_computation_environment(DOM::Node const* document_node, void* context, void (*run)(void*, ComputedValuesFFI::FfiStyleComputationEnvironment const*))
-{
-    auto const& document = as<DOM::Document>(*document_node);
-    u8 supported_scheme_codes[4] {};
-    auto document_base_url_bytes = document.serialized_base_url().bytes();
-    ComputedValuesFFI::FfiStyleComputationEnvironment const environment {
-        .box_type_input = {},
-        .color_scheme_input = color_scheme_input_of(document, supported_scheme_codes),
-        .is_th_element = false,
-        .has_new_font_size = false,
-        .new_font_size_includes_cascaded_value = false,
-        .has_tree_counting_context = false,
-        .sibling_count = 0,
-        .sibling_index = 0,
-        .random_base_values = nullptr,
-        .random_base_value_count = 0,
-        .document_base_url = document_base_url_bytes.data(),
-        .document_base_url_length = document_base_url_bytes.size(),
-        .style_sheet_resource_contexts = nullptr,
-        .style_sheet_resource_context_count = 0,
-        .device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel_for_style(),
-        .initial_font_size_raw = InitialValues::font_size().raw_value(),
-        .default_font_size_raw = StyleComputer::default_user_font_size().raw_value(),
-        .root_effective_zoom = 0,
-    };
-    run(context, &environment);
+    return to_underlying(as<DOM::Document>(*document).page().preferred_color_scheme());
 }
 
 u64 StyleEngineFFI::web_css_timeline_declarations_generation(DOM::Node const* document)
@@ -201,83 +146,10 @@ u64 StyleEngineFFI::web_css_timeline_declarations_generation(DOM::Node const* do
     return as<DOM::Document>(*document).timeline_declarations_generation();
 }
 
-StyleEngineFFI::FfiTransitionStepFacts StyleEngineFFI::web_css_transition_step_facts(DOM::Node const* document_node)
+bool StyleEngineFFI::web_css_is_in_rendering_update(DOM::Node const* document)
 {
-    auto const& document = as<DOM::Document>(*document_node);
     auto const& event_loop = HTML::main_thread_event_loop();
-    return {
-        .transition_generation = document.transition_generation(),
-        .is_in_rendering_update = event_loop.running_rendering_task() || event_loop.has_rendering_update_in_flight_of(document),
-    };
-}
-
-JsonValue StyleComputer::collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement abstract_element, bool include_inherited, bool include_user_agent_styles)
-{
-    // Asking for the rules that match is an observation boundary. A read of the style of a detached document can arrive
-    // while mutation facts are still staged, which the committed arrangement does not know.
-    if (style_engine().has_pending_transaction(read))
-        StyleEngineFFI::rust_css_flush_style_engine(&document());
-    return WebDriver::build_json_value([&](WebDriver::JSONBuilder& builder) {
-        web_css_collect_devtools_applied_style_rules(&abstract_element.element(), abstract_element.pseudo_element().has_value(),
-            abstract_element.inline_style_declarations(), include_inherited, include_user_agent_styles, builder);
-    });
-}
-
-Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties(DOM::AbstractElement abstract_element)
-{
-    Vector<PresentationalHint> properties;
-    if (abstract_element.pseudo_element().has_value())
-        return properties;
-
-    auto& element = abstract_element.element();
-    element.append_presentational_hints(properties);
-    if (properties.size() > 1) {
-        if (properties.size() <= 16) {
-            for (size_t i = properties.size(); i > 0; --i) {
-                auto property_id = properties[i - 1].property_id;
-                for (size_t j = i; j < properties.size(); ++j) {
-                    if (properties[j].property_id == property_id) {
-                        properties.remove(i - 1);
-                        break;
-                    }
-                }
-            }
-        } else {
-            HashTable<CSS::PropertyID> seen_properties;
-            for (size_t i = properties.size(); i > 0; --i) {
-                if (seen_properties.set(properties[i - 1].property_id) != AK::HashSetResult::InsertedNewEntry)
-                    properties.remove(i - 1);
-            }
-        }
-    }
-    // Which properties a hint decides is a fact about the element, and this is the one place that
-    // knows it: mapping the attributes needs the element fully built, and for a table cell it needs
-    // the table's computed style, so it cannot be done when the element arrives.
-    // NB: The style engine ignores hints that are the ones it has.
-    record_element_presentational_hint_properties(element, properties);
-    return properties;
-}
-
-CSSPixels StyleComputer::default_user_font_size()
-{
-    // FIXME: This value should be configurable by the user.
-    return 16;
-}
-
-StyleRecordID StyleComputer::intern_document_style(Layout::BegunRead const& read) const
-{
-    u8 supported_scheme_codes[4] {};
-    ComputedValuesFFI::FfiDocumentLonghandInput const input {
-        .color_scheme_input = color_scheme_input_of(document(), supported_scheme_codes),
-        .device_pixels_per_css_pixel = m_document->page().client().device_pixels_per_css_pixel_for_style(),
-        .initial_font_size_raw = InitialValues::font_size().raw_value(),
-        .default_font_size_raw = default_user_font_size().raw_value(),
-    };
-    if (auto record = ComputedValuesFFI::rust_intern_document_style(m_style_engine.host(), &read, &input, document().style_node_id().value()))
-        return StyleRecordID { record };
-    // The engine resolves the document style's font, so a document never styled gives it its fonts first.
-    web_css_font_computer_publish(document().font_computer());
-    return StyleRecordID { ComputedValuesFFI::rust_intern_document_style(m_style_engine.host(), &read, &input, document().style_node_id().value()) };
+    return event_loop.running_rendering_task() || event_loop.has_rendering_update_in_flight_of(as<DOM::Document>(*document));
 }
 
 // The FontStyleKeyword discriminants cross the boundary as the mapped keyword code; pin them.

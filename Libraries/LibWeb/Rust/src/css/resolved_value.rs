@@ -16,7 +16,7 @@ use crate::css::color_resolution::{
 use crate::css::computed_value_types::{
     ComputedLengthPercentageOrAuto, ComputedShadow, ComputedStyleValueHandle, TransformValues,
 };
-use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups, resolve_calc_to_px_without_rounding};
+use crate::css::computed_value_views::{ComputedValuesView, resolve_calc_to_px_without_rounding};
 use crate::css::css_enums::{box_sizing, keyword, positioning, writing_mode};
 use crate::css::css_pixels::{
     CssPixelRect, CssPixels, FfiCssPixelRect, FfiCssPixelSize, MAX_INTEGER_VALUE, MIN_INTEGER_VALUE,
@@ -37,7 +37,7 @@ use crate::css::transform_functions::multiply_transform_functions;
 use crate::css::value_codes::{COLOR_SYNTAX_LEGACY, COLOR_SYNTAX_MODERN, COLOR_TYPE_RGB};
 use crate::dom::cssom_view::{forced_read, principal_box};
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
-use crate::layout::script_entries::FfiAnchorSizedProperty;
+use crate::layout::script_entries::{FfiAnchorSizedProperty, box_model, content_size};
 use crate::layout::shell_reads::{layout_row_containing_block_if_live, layout_row_flags};
 use crate::painting::ffi::FfiBoxModelMetrics;
 use crate::painting::style_queries::is_scroll_container;
@@ -529,26 +529,13 @@ struct ResolvedValueBox<'a> {
 }
 
 pub(crate) fn node_style(host: &DocumentHost, node: NodeSlotId) -> ComputedValuesView<'_> {
-    let groups = crate::layout::shell_reads::layout_row_style(host, node);
-    assert!(!groups.is_null(), "a layout node has a style");
+    let style = crate::layout::shell_reads::layout_row_style(host, node).expect("a layout node has a style");
     // SAFETY: The style of a layout node stays live while the host reads the node.
-    ComputedValuesView::of_record_groups(unsafe { &*groups.cast::<StyleRecordGroups>() })
+    unsafe { style.view() }
 }
 
-fn has_committed_box(host: &DocumentHost, node: NodeSlotId) -> bool {
+pub(crate) fn has_committed_box(host: &DocumentHost, node: NodeSlotId) -> bool {
     crate::painting::ffi::render_state_has_paintable_row(host, node)
-}
-
-fn box_model(host: &DocumentHost, node: NodeSlotId) -> FfiBoxModelMetrics {
-    let mut metrics = FfiBoxModelMetrics::default();
-    crate::layout::script_entries::layout_script_paintable_box_model(host, node, &mut metrics);
-    metrics
-}
-
-fn content_size(host: &DocumentHost, node: NodeSlotId) -> FfiCssPixelSize {
-    let mut size = FfiCssPixelSize::default();
-    crate::layout::script_entries::layout_script_paintable_content_size(host, node, &mut size);
-    size
 }
 
 fn transform_reference_box(host: &DocumentHost, node: NodeSlotId) -> CssPixelRect {
@@ -862,6 +849,9 @@ impl ResolvedValueBox<'_> {
                 // SAFETY: The list holds `length` shadows while the style lives.
                 let shadows = unsafe { ak::slice_from_raw_parts(shadows.pointer.cast_const(), shadows.length) };
                 style_value_for_shadow(SHADOW_TYPE_NORMAL, shadows, current)
+            }
+            property_id::ACCENT_COLOR if !style.inherited_ui().accent_color.is_auto => {
+                self.resolved_color(property, style.inherited_ui().accent_color.color.resolve(current_color))
             }
             property_id::CARET_COLOR => {
                 self.resolved_color(property, style.inherited_ui().caret_color.color.resolve(current_color))
@@ -1252,6 +1242,9 @@ pub(crate) fn resolved_value_of_style(record: &Record, boxless: BoxlessStyle, pr
         property_id::COLOR => resolve_color_style_value(&computed(), current, Some(&color_input)),
         property_id::FILL | property_id::FLOOD_COLOR | property_id::STOP_COLOR | property_id::STROKE => {
             resolve_svg_color_style_value(&computed(), &color_input)
+        }
+        property_id::ACCENT_COLOR if !ui.accent_color.is_auto => {
+            used_color(ui.accent_color.color.resolve(current_color))
         }
         property_id::CARET_COLOR => used_color(ui.caret_color.color.resolve(current_color)),
         property_id::BACKGROUND_COLOR => match handle_value(&background.background_color_style_value) {

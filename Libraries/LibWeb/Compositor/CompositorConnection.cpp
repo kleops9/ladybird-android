@@ -16,10 +16,17 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Canvas/PredefinedColorSpace.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+
+// Defined in Bindings/Rust/src/html/html_canvas_element.rs.
+extern "C" void web_html_placeholder_canvas_frame_committed(u64 canvas_id, Gfx::IntSize, bool origin_clean);
+
+extern "C" {
+
+void web_webgl_lose_context_of_canvas(u64 canvas_id);
+}
 
 namespace Web::Compositor {
 
@@ -72,7 +79,7 @@ static void overlay_scrollbar_visibility_changed(i64 node_id, u8 kind, u8 pseudo
 {
     AsyncScrollNodeStableID scroller { .node_id = node_id, .kind = static_cast<AsyncScrollNodeKind>(kind), .pseudo_element_type = pseudo_element_type };
     for (auto& navigable : HTML::all_local_navigables()) {
-        if (navigable.set_overlay_scrollbar_hidden(scroller, vertical, hidden))
+        if (auto document = navigable.active_document(); document && DOM::RustFFI::rust_dom_document_set_overlay_scrollbar_hidden(document.ptr(), &scroller, vertical, hidden))
             break;
     }
 }
@@ -116,7 +123,8 @@ ErrorOr<NonnullRefPtr<CompositorConnection>> CompositorConnection::create(IPC::C
         .animated_content_moved_under_pointer = animated_content_moved_under_pointer,
         .overlay_scrollbar_visibility_changed = overlay_scrollbar_visibility_changed,
         .paint_contexts_for_screenshot = paint_contexts_for_screenshot,
-        .placeholder_canvas_committed = [](u64 canvas_id, Gfx::IntSize size, bool origin_clean) { HTML::placeholder_canvas_frame_committed(canvas_id, size, origin_clean); },
+        .did_lose_webgl_context = web_webgl_lose_context_of_canvas,
+        .placeholder_canvas_committed = web_html_placeholder_canvas_frame_committed,
     };
     CompositorConnection const* connection = nullptr;
     TRY(end.handle().hand_over_to_rust([&](auto handle) { connection = RustFFI::compositor_connection_create(handle, host); }));

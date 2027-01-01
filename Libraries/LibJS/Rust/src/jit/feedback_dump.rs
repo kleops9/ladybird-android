@@ -15,7 +15,7 @@ use crate::bytecode::executable::Executable;
 use crate::bytecode::feedback::{
     CallFeedbackForwarding, CallSite, KeyedSite, call_feedback_flags, keyed_feedback_bits, value_feedback,
 };
-use crate::bytecode::instruction::instruction_name_from_opcode;
+use crate::bytecode::instruction::{OpCode, instruction_name_from_opcode};
 use crate::gc::class::class_of;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::function_object::NativeFunction;
@@ -149,16 +149,16 @@ fn append_call_feedback(out: &mut String, feedback: CallSite<'_>) {
 
 fn append_keyed_feedback(out: &mut String, feedback: KeyedSite<'_>) {
     let bits = feedback.bits.get();
-    // NB: The slots of GetIterator record no keys, and one key bit means another thing there.
-    let iterated_iterator = if bits & keyed_feedback_bits::ITERATOR_KINDS_MASK != 0 {
-        bits & keyed_feedback_bits::ITERATED_ITERATOR
-    } else {
+    // NB: GetIterator records iterator details in place of key kinds.
+    let keys = if bits & keyed_feedback_bits::ITERATOR_KINDS_MASK != 0 {
         0
+    } else {
+        bits & keyed_feedback_bits::KEY_KINDS_MASK
     };
     out.push_str("keys=");
     append_bits(
         out,
-        bits & keyed_feedback_bits::KEY_KINDS_MASK & !iterated_iterator,
+        keys,
         &[
             (keyed_feedback_bits::INT32_INDEX, "Int32Index"),
             (keyed_feedback_bits::STRING_KEY, "String"),
@@ -172,7 +172,6 @@ fn append_keyed_feedback(out: &mut String, feedback: KeyedSite<'_>) {
         (keyed_feedback_bits::PACKED, "Packed"),
         (keyed_feedback_bits::HOLEY, "Holey"),
         (keyed_feedback_bits::OTHER_ELEMENTS, "Other"),
-        (keyed_feedback_bits::MAGICAL_LENGTH, "MagicalLength"),
         (keyed_feedback_bits::DIRECT_INDEXED_GETTER, "DirectIndexedGetter"),
     ];
     let typed_array_names = TYPED_ARRAY_KINDS.map(|kind| format!("{kind:?}"));
@@ -193,7 +192,7 @@ fn append_keyed_feedback(out: &mut String, feedback: KeyedSite<'_>) {
         out.push_str(" iterators=");
         append_bits(
             out,
-            bits & keyed_feedback_bits::ITERATOR_KINDS_MASK,
+            bits,
             &[
                 (keyed_feedback_bits::ARRAY_ITERATOR, "Array"),
                 (keyed_feedback_bits::MAP_ITERATOR, "Map"),
@@ -201,9 +200,11 @@ fn append_keyed_feedback(out: &mut String, feedback: KeyedSite<'_>) {
                 (keyed_feedback_bits::STRING_ITERATOR, "String"),
                 (keyed_feedback_bits::OTHER_ITERATOR, "Other"),
                 (keyed_feedback_bits::FAST_ARRAY_MODE, "FastArrayMode"),
+                (keyed_feedback_bits::ARRAY_KEYS, "ArrayKeys"),
+                (keyed_feedback_bits::ARRAY_ENTRIES, "ArrayEntries"),
             ],
         );
-        if iterated_iterator != 0 {
+        if bits & keyed_feedback_bits::ITERATED_ITERATOR != 0 {
             out.push_str(" iterated-iterator");
         }
     }
@@ -267,7 +268,21 @@ pub fn describe_feedback(executable: &Executable) -> Option<String> {
             }
             if let Some(slot) = slots.keyed {
                 let _ = write!(out, " keyed#{slot}: ");
-                append_keyed_feedback(&mut out, feedback.keyed_site(slot));
+                let site = feedback.keyed_site(slot);
+                if opcode == OpCode::GetLength as u8 {
+                    out.push_str("length=");
+                    append_bits(
+                        &mut out,
+                        site.bits.get(),
+                        &[
+                            (keyed_feedback_bits::STRING_LENGTH, "String"),
+                            (keyed_feedback_bits::MAGICAL_LENGTH, "MagicalLength"),
+                            (keyed_feedback_bits::OTHER_ELEMENTS, "Other"),
+                        ],
+                    );
+                } else {
+                    append_keyed_feedback(&mut out, site);
+                }
             }
             out.push('\n');
         }

@@ -16,6 +16,7 @@ pub(crate) mod bidi;
 pub(crate) mod block_formatting_context;
 pub(crate) mod box_alignment;
 pub mod commit;
+mod commit_messages;
 mod committed_layout_reads;
 mod content_inline_size;
 pub(crate) mod counters;
@@ -41,9 +42,10 @@ mod intrinsic_sizing;
 pub(crate) mod layout_changes;
 mod layout_node_arena;
 pub(crate) use layout_node_arena::main_thread_entries::{
-    render_state_refresh_line_and_letter_styles, render_state_reinherit_display_contents_text,
+    render_state_node_is_live, render_state_refresh_line_and_letter_styles,
+    render_state_reinherit_display_contents_text,
 };
-pub(crate) use layout_node_arena::render_state_row_scroll_offset;
+pub(crate) use layout_node_arena::set_node_needs_compositor_animation_frame;
 mod layout_pass;
 pub(crate) mod line_box;
 pub(crate) mod line_box_fragment;
@@ -54,6 +56,7 @@ mod memo_invalidations;
 pub(crate) mod memory_report;
 pub mod node_data;
 pub(crate) mod node_facts;
+pub(crate) mod node_style;
 pub mod paint_timing;
 mod parallel_layout;
 mod pass_column;
@@ -113,9 +116,7 @@ use crate::layout::node_data::{AncestorFact, ElementFact};
 pub(crate) use abspos_inputs::AbsposAxisAlignment;
 pub(crate) use box_alignment::AxisEdge;
 pub(crate) use committed_layout_reads::CommittedRect;
-pub(crate) use formatting_context::{
-    DerivedBaselines, FfiLayoutHostCallbacks, FormattingContextRun, Node, SizingAxis, SizingProperty,
-};
+pub(crate) use formatting_context::{DerivedBaselines, FormattingContextRun, Node, SizingAxis, SizingProperty};
 pub(crate) use fragment_tree::FragmentLink;
 pub(crate) use geometry::{
     AvailableSize, AvailableSpace, ContainingBlockConstraints, LayoutInput, ParticipationInParentFormattingContext,
@@ -138,8 +139,8 @@ use std::ffi::c_void;
 pub(crate) use style_values::StyleValues;
 pub(crate) use tree_builder::{code_point_category_facts, node_kind_for_element_box_kind, skips_contents};
 pub(crate) use update_layout::{
-    ClockRound, ClockRoundDeclined, FfiLayoutUpdateInputs, FlownRound, SealedRound, awaits_layout_in_skipped_contents,
-    committed_box_rect_holds, committed_box_size_holds, document_host_update_layout_is_running, is_in_skipped_contents,
-    run_layout_update, seal_clock_round,
+    ClockRound, ClockRoundDeclined, FlownRound, SealedRound, awaits_layout_in_skipped_contents,
+    committed_box_rect_holds, committed_box_size_holds, document_host_update_layout_is_running, document_of,
+    is_in_skipped_contents, run_layout_update, seal_clock_round,
 };
 pub(crate) use used_values::{BoxMetricCells, BoxMetricCellsMut, FfiCssPixelPoint, FfiCssPixelRect, FfiCssPixelSize};

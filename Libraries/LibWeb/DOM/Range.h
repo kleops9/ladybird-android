@@ -13,21 +13,9 @@
 #include <LibWeb/DOM/AbstractRange.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/HTML/Parser/ParserScriptingMode.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
-namespace Web::HTML {
-
-enum class ParserScriptingMode : u8;
-
-}
-
 namespace Web::DOM {
-
-// The callbacks of the range algorithms in libweb_rust, which DOM::Node registers with the other DOM hooks.
-struct RustRangeHooks {
-    static void selected_range_changed(Node* document);
-};
 
 // https://dom.spec.whatwg.org/#concept-live-range
 class WEB_API Range final : public AbstractRange {
@@ -39,14 +27,8 @@ public:
 
     GC::Ref<Range> clone_range() const;
 
-    // NB: Only the hooks of Selection/Selection.cpp call this.
-    void set_associated_with_selection(bool);
-
     // NB: For WebContent, which cannot call into Rust directly.
     Gfx::DoubleRect bounding_client_rect();
-
-    // NB: Null if the steps threw.
-    GC::Ptr<DocumentFragment> create_contextual_fragment(Utf16String const& fragment, HTML::ParserScriptingMode = HTML::ParserScriptingMode::Fragment);
 };
 
 template<>

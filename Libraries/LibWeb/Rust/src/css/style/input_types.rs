@@ -37,19 +37,13 @@ pub(super) enum TransactionFactSide {
 pub enum ElementDeclarationKind {
     /// The `style` attribute.
     InlineStyle,
-    /// An HTML presentational-hint attribute.
+    /// The presentational hints of an HTML element, or the presentation attributes of an SVG element.
     PresentationalHint,
-    /// An SVG presentation attribute such as `fill` or `stroke`.
-    SvgPresentationAttribute,
 }
 
 impl ElementDeclarationKind {
-    pub const COUNT: usize = Self::SvgPresentationAttribute as usize + 1;
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::InlineStyle,
-        Self::PresentationalHint,
-        Self::SvgPresentationAttribute,
-    ];
+    pub const COUNT: usize = Self::PresentationalHint as usize + 1;
+    pub const ALL: [Self; Self::COUNT] = [Self::InlineStyle, Self::PresentationalHint];
 
     #[must_use]
     pub const fn index(self) -> usize {
@@ -156,6 +150,15 @@ impl StyleEnvironment {
     /// The parts the host names by `bits`, as `StyleEnvironmentChange` bits.
     pub fn from_bits(bits: u8) -> Self {
         Self(bits & Self::ALL.0)
+    }
+
+    pub(super) fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The parts of this that `other` has not.
+    pub(super) fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     #[must_use]

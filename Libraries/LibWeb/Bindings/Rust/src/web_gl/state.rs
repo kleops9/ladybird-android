@@ -12,24 +12,26 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 use std::collections::HashMap;
 
+use ak::time::{Duration, MonotonicTime};
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, RecordedCell, Trace, Visitor, Vm};
 
 use super::buffer_source::{NumberList, list_bytes};
 use super::canvas::texture_image_frame;
 use super::constants::{
-    GL_BROWSER_DEFAULT_WEBGL, GL_BYTE, GL_CONTEXT_LOST_WEBGL, GL_DRAW_FRAMEBUFFER, GL_FLOAT, GL_HALF_FLOAT,
-    GL_HALF_FLOAT_OES, GL_INT, GL_INT_2_10_10_10_REV, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE,
-    GL_MAX_3D_TEXTURE_SIZE, GL_MAX_ARRAY_TEXTURE_LAYERS, GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
+    GL_BROWSER_DEFAULT_WEBGL, GL_BYTE, GL_CONTEXT_LOST_WEBGL, GL_DRAW_FRAMEBUFFER, GL_FLOAT, GL_FRAMEBUFFER,
+    GL_HALF_FLOAT, GL_HALF_FLOAT_OES, GL_INT, GL_INT_2_10_10_10_REV, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_INVALID_VALUE, GL_MAX_3D_TEXTURE_SIZE, GL_MAX_ARRAY_TEXTURE_LAYERS, GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
     GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_TEXTURE_SIZE, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
-    GL_MAX_UNIFORM_BUFFER_BINDINGS, GL_MAX_VERTEX_ATTRIBS, GL_NO_ERROR, GL_READ_FRAMEBUFFER, GL_SHORT, GL_TEXTURE_2D,
-    GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
+    GL_MAX_UNIFORM_BUFFER_BINDINGS, GL_MAX_VERTEX_ATTRIBS, GL_NO_ERROR, GL_READ_FRAMEBUFFER, GL_SAMPLES, GL_SHORT,
+    GL_TEXTURE_2D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
     GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT,
     GL_UNSIGNED_INT_2_10_10_10_REV, GL_UNSIGNED_SHORT,
 };
 use super::extensions::{EnabledEmptyExtension, EnabledExtension};
 use super::host::{Frame, RemoteContext};
 use super::indexed_bindings::IndexedBindings;
+use super::losses_by_gl::LossesByGL;
 use super::object_memory::DroppedObject;
 use super::pixel_unpacking::PixelUnpackState;
 use super::proxy::custom::FrameUpload;
@@ -55,6 +57,7 @@ use crate::canvas_2d::canvas::{Canvas, CanvasImageSourceKind, capture_video_fram
 use crate::canvas_2d::compositor_memory::CompositorMemory;
 use crate::html::canvas_bitmap::ReadIn;
 use crate::html::html_canvas_element::{self, canvas_element};
+use crate::platform::timer::CppTimer;
 use libcompositing_rust::display_list::canvas_2d_recorder::ColorSpace;
 use libcompositing_rust::webgl::texture_upload::texture_export_format;
 use libgfx_rust::IntSize;
@@ -190,6 +193,8 @@ pub(crate) enum UploadSource<'a> {
     Image(&'a TexImageSource),
 }
 
+const FIRST_DELAY_AFTER_FAILED_RESTORE: Duration = Duration::from_seconds(1);
+
 #[derive(Trace)]
 pub(crate) struct ContextState {
     #[gc(untraced)]
@@ -215,6 +220,8 @@ pub(crate) struct ContextState {
     #[gc(untraced)]
     pub(crate) actual_context_parameters: WebGLContextAttributes,
     #[gc(untraced)]
+    antialiasing_of_drawing_buffer: Cell<Option<bool>>,
+    #[gc(untraced)]
     pub(crate) supported_opengl_extensions: RefCell<Vec<Vec<u8>>>,
 
     #[gc(untraced)]
@@ -226,6 +233,11 @@ pub(crate) struct ContextState {
     context_restore_requested: Cell<bool>,
     #[gc(untraced)]
     loss_by_page: Cell<LossByPage>,
+    #[gc(untraced)]
+    losses_by_gl: Cell<LossesByGL>,
+    pub(super) restore_timer: GcRefCell<Option<CppTimer>>,
+    #[gc(untraced)]
+    pub(super) delay_after_failed_restore: Cell<Duration>,
     #[gc(untraced)]
     context_generation: Cell<u64>,
 
@@ -330,11 +342,15 @@ impl ContextState {
             dropped_objects: RefCell::new(Vec::new()),
             context_creation_parameters: parameters.context_attributes,
             actual_context_parameters: parameters.context_attributes,
+            antialiasing_of_drawing_buffer: Cell::new(None),
             supported_opengl_extensions: RefCell::new(parameters.supported_opengl_extensions),
             error: Cell::new(GL_NO_ERROR),
             context_lost: Cell::new(false),
             context_restore_requested: Cell::new(false),
             loss_by_page: Cell::new(LossByPage::None),
+            losses_by_gl: Cell::new(LossesByGL::default()),
+            restore_timer: GcRefCell::new(None),
+            delay_after_failed_restore: Cell::new(FIRST_DELAY_AFTER_FAILED_RESTORE),
             context_generation: Cell::new(0),
             unpack_state: Cell::new(PixelUnpackState::default()),
             unpack_flip_y: Cell::new(false),
@@ -393,9 +409,40 @@ impl ContextState {
             drawing_buffer_dimension(canvas_size.width),
             drawing_buffer_dimension(canvas_size.height),
         );
+        self.antialiasing_of_drawing_buffer.set(None);
         if !self.context_lost.get() {
             self.count_drawing_buffer(canvas_size);
         }
+    }
+
+    /// GL decides this each time that it creates a drawing buffer.
+    pub(crate) fn is_drawing_buffer_antialiased(&self) -> bool {
+        if !self.context_creation_parameters.antialias {
+            return false;
+        }
+        if let Some(is_antialiased) = self.antialiasing_of_drawing_buffer.get() {
+            return is_antialiased;
+        }
+        let target = if self.is_webgl2() {
+            GL_DRAW_FRAMEBUFFER
+        } else {
+            GL_FRAMEBUFFER
+        };
+        let bound_framebuffer = self
+            .draw_framebuffer_binding
+            .get()
+            .and_then(|framebuffer| framebuffer.parent().handle(self).ok());
+        if bound_framebuffer.is_some() {
+            self.proxy.bind_framebuffer(target, 0);
+        }
+        let mut samples = [0];
+        self.proxy.get_integerv_robust_angle(GL_SAMPLES, 1, &mut samples);
+        if let Some(framebuffer) = bound_framebuffer {
+            self.proxy.bind_framebuffer(target, framebuffer);
+        }
+        let is_antialiased = samples[0] > 0;
+        self.antialiasing_of_drawing_buffer.set(Some(is_antialiased));
+        is_antialiased
     }
 
     /// Counts the memory of a drawing buffer for a canvas of the size towards the next collection.
@@ -723,6 +770,21 @@ impl ContextState {
             return Ok(None);
         }
         let frame = match *source {
+            TexImageSource::VideoFrame(video) => match video
+                .held_frame()
+                .map(Frame::Video)
+                .or_else(|| video.frame().map(Frame::Image))
+            {
+                Some(frame) => format_and_type_upload_images.then_some(frame),
+                None => {
+                    self.set_error(if video.is_closed() {
+                        GL_INVALID_OPERATION
+                    } else {
+                        GL_INVALID_VALUE
+                    });
+                    return Ok(None);
+                }
+            },
             TexImageSource::ImageBitmap(image_bitmap) => match image_bitmap.frame() {
                 Some(image_frame) => format_and_type_upload_images.then_some(Frame::Image(image_frame)),
                 // If this function is called with an ImageBitmap that has been neutered, an INVALID_VALUE error is
@@ -997,6 +1059,16 @@ impl ContextState {
         self.context_restore_requested.set(requested);
     }
 
+    pub(crate) fn mark_lost_by_gl(&self) -> bool {
+        if !self.mark_lost() {
+            return false;
+        }
+        self.proxy.destroy_context();
+        let losses = self.losses_by_gl.get().after_loss_at(MonotonicTime::now());
+        self.losses_by_gl.set(losses);
+        true
+    }
+
     /// Returns false if the context was lost already.
     pub(crate) fn mark_lost_by_page(&self) -> bool {
         if !self.mark_lost() {
@@ -1022,9 +1094,19 @@ impl ContextState {
             && self.loss_by_page.get() != LossByPage::UntilRestoreContext
     }
 
-    /// The new replayer context has no GL objects: the page creates its objects anew once told of the restore.
-    pub(crate) fn restore(&self, vm: &Vm, transport: RemoteContext, supported_opengl_extensions: Vec<Vec<u8>>) {
+    pub(crate) fn time_until_restoring(&self) -> Duration {
+        self.losses_by_gl.get().time_until_restoring(MonotonicTime::now())
+    }
+
+    /// The new replayer context has no GL objects: the page creates its objects anew once told of the restore. Returns
+    /// false if the new context is lost already, which leaves this one lost.
+    pub(crate) fn restore(&self, vm: &Vm, transport: RemoteContext, supported_opengl_extensions: Vec<Vec<u8>>) -> bool {
         self.proxy.restore(transport);
+        if self.proxy.is_lost() {
+            self.proxy.destroy_context();
+            return false;
+        }
+        self.antialiasing_of_drawing_buffer.set(None);
         self.count_drawing_buffer(self.canvas.bitmap_size());
         self.supported_opengl_extensions.replace(supported_opengl_extensions);
         self.enabled_extensions
@@ -1043,8 +1125,13 @@ impl ContextState {
 
         self.context_lost.set(false);
         self.context_restore_requested.set(false);
+        self.delay_after_failed_restore.set(FIRST_DELAY_AFTER_FAILED_RESTORE);
+        if let Some(timer) = self.restore_timer.borrow_mut(vm).take() {
+            timer.stop();
+        }
         self.loss_by_page.set(LossByPage::None);
         self.error.set(GL_NO_ERROR);
+        true
     }
 
     fn reset_client_side_state(&self) {
@@ -1107,7 +1194,7 @@ fn reject_texture_image_source_that_is_not_origin_clean(source: &TexImageSource)
 fn tex_image_source_is_not_origin_clean(source: &TexImageSource) -> bool {
     match *source {
         TexImageSource::ImageBitmap(image_bitmap) => !image_bitmap.origin_clean(),
-        TexImageSource::ImageData(_) => false,
+        TexImageSource::ImageData(_) | TexImageSource::VideoFrame(_) => false,
         TexImageSource::HTMLImageElement(object) => CanvasImageSourceKind::HTMLImageElement.is_not_origin_clean(object),
         TexImageSource::HTMLCanvasElement(object) => !html_canvas_element::is_origin_clean(&canvas_element(object)),
         TexImageSource::HTMLVideoElement(object) => CanvasImageSourceKind::HTMLVideoElement.is_not_origin_clean(object),

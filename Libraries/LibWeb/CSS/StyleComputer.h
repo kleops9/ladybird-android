@@ -13,16 +13,9 @@
 #include <AK/Utf16View.h>
 #include <AK/WeakPtr.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/CSS/CascadeOrigin.h>
-#include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/PresentationalHint.h>
-#include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/Selector.h>
-#include <LibWeb/CSS/StyleInvalidation.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -38,30 +31,12 @@ class WEB_API StyleComputer final : public GC::Cell {
 public:
     static Optional<Utf16String> user_agent_style_sheet_source(Utf16View name);
 
-    static Vector<PresentationalHint> collect_presentational_hint_properties(DOM::AbstractElement);
-
     explicit StyleComputer(DOM::Document&);
     virtual ~StyleComputer() override = default;
 
     DOM::Document& document() { return m_document; }
     DOM::Document const& document() const { return m_document; }
 
-    // Interns the document's own style, the viewport's, which no element holds.
-    [[nodiscard]] StyleRecordID intern_document_style(Layout::BegunRead const&) const;
-
-    // The style of a pseudo-element the element holds no style for, as the style engine derives it for one read alone;
-    // null where the engine leaves the read to C++.
-    [[nodiscard]] JsonValue collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement, bool include_inherited, bool include_user_agent_styles);
-
-    // The way back from a StyleEngine rule identity to what that rule contributes to the cascade.
-    // Matching in the engine answers with identities; the cascade needs a declaration and the place
-    // it sits in. Rust owns the rule data and per-document identities; this side resolves only
-    // the source's document/loading state.
-    // DevTools resolves native identities to CSSOM wrappers only when requested.
-
-    static CSSPixels default_user_font_size();
-
-    [[nodiscard]] ComputedStyleRecordView computed_style_record_view(InstalledStyle const&) const;
     void begin_style_record_view_epoch() const { StyleEngineFFI::style_engine_begin_style_record_view_epoch(m_style_engine.host()); }
     void end_style_record_view_epoch() const { StyleEngineFFI::style_engine_end_style_record_view_epoch(m_style_engine.host()); }
 

@@ -5,32 +5,33 @@
  */
 
 use super::tree_shape::ShapeCell;
+use crate::css::selector::PseudoElementType;
 use crate::layout::CssPixels;
-use std::ffi::c_void;
 
-pub const GENERATED_FOR_AFTER: u8 = 1;
-pub const GENERATED_FOR_BACKDROP: u8 = 2;
-pub const GENERATED_FOR_BEFORE: u8 = 3;
-pub const GENERATED_FOR_FIRST_LETTER: u8 = 4;
-pub const GENERATED_FOR_MARKER: u8 = 6;
+/// What the row of a box of `pseudo_element` is generated for, which 0 says of a row that is generated for none.
+const fn generated_for(pseudo_element: PseudoElementType) -> u8 {
+    pseudo_element as u8 + 1
+}
+
+pub(crate) const GENERATED_FOR_AFTER: u8 = generated_for(PseudoElementType::After);
+pub(crate) const GENERATED_FOR_BACKDROP: u8 = generated_for(PseudoElementType::Backdrop);
+pub(crate) const GENERATED_FOR_BEFORE: u8 = generated_for(PseudoElementType::Before);
+pub(crate) const GENERATED_FOR_FIRST_LETTER: u8 = generated_for(PseudoElementType::FirstLetter);
+pub(crate) const GENERATED_FOR_MARKER: u8 = generated_for(PseudoElementType::Marker);
 /// The last pseudo-element an element holds a box for in its own right; the ones from
 /// `GENERATED_FOR_AFTER` up to it are an element's synthetic pseudo-elements.
-pub const GENERATED_FOR_LAST_SYNTHETIC: u8 = 11;
-/// `CSS::PseudoElement::Selection`, as the style engine numbers an element's pseudo-element
-/// records. It generates no box, so no row names it.
-pub const SELECTION_PSEUDO_KIND: u8 = 8;
-/// `CSS::PseudoElement::SearchText`, as the style engine numbers an element's pseudo-element
-/// records. It generates no box either.
-pub const SEARCH_TEXT_PSEUDO_KIND: u8 = 6;
-/// The current find-in-page match's `::search-text`, as the style engine numbers an element's
-/// pseudo-element records. It generates no box either.
-pub const SEARCH_TEXT_CURRENT_PSEUDO_KIND: u8 = 7;
-/// `CSS::PseudoElement::SpellingError`, as the style engine numbers an element's pseudo-element
-/// records. It generates no box either.
-pub const SPELLING_ERROR_PSEUDO_KIND: u8 = 9;
+pub(crate) const GENERATED_FOR_LAST_SYNTHETIC: u8 = generated_for(PseudoElementType::LAST_SYNTHETIC);
+
+// The highlight pseudo-elements, as the style engine numbers an element's pseudo-element records.
+// They generate no box, so no row names them.
+pub(crate) const SELECTION_PSEUDO_KIND: u8 = PseudoElementType::Selection as u8;
+pub(crate) const SEARCH_TEXT_PSEUDO_KIND: u8 = PseudoElementType::SearchText as u8;
+/// The current find-in-page match's `::search-text`.
+pub(crate) const SEARCH_TEXT_CURRENT_PSEUDO_KIND: u8 = PseudoElementType::SearchTextCurrent as u8;
+pub(crate) const SPELLING_ERROR_PSEUDO_KIND: u8 = PseudoElementType::SpellingError as u8;
 
 /// The pseudo-element a row generated for `generated_for` stands for, as the style engine numbers
-/// an element's pseudo-element records. `Layout::Node::encode_generated_for` is its inverse.
+/// an element's pseudo-element records.
 pub(crate) const fn pseudo_kind_of(generated_for: u8) -> u8 {
     generated_for - 1
 }
@@ -56,14 +57,6 @@ impl LayoutStyleRef {
 
     pub(crate) fn of_groups(groups: &crate::css::computed_values::StyleGroups) -> Self {
         Self::of(crate::css::computed_value_views::StyleRecordGroups::of(groups))
-    }
-
-    /// The style `pointer` names, as the host passes one, or `None` for null.
-    ///
-    /// # Safety
-    /// A non-null `pointer` must point at the groups of a style that outlives every row holding it.
-    pub(crate) unsafe fn from_raw(pointer: *const c_void) -> Option<Self> {
-        std::ptr::NonNull::new(pointer.cast_mut()).map(|pointer| Self(pointer.cast()))
     }
 
     pub(crate) fn as_ptr(self) -> *const crate::css::computed_value_views::StyleRecordGroups {
@@ -246,7 +239,8 @@ pub enum NodeFlag {
 
 impl NodeFlag {
     /// The flags that say what node a row stands for. A row is built with them, and installing a style changes none.
-    pub(crate) const IDENTITY: u32 = Self::Anonymous as u32 | Self::IsBody as u32 | Self::IsDocumentElement as u32;
+    pub(crate) const IDENTITY: u32 =
+        Self::Anonymous as u32 | Self::IsReplacedElement as u32 | Self::IsBody as u32 | Self::IsDocumentElement as u32;
     /// The flags a box is built with from what its element is, which no style change changes: see
     /// `node_facts::construction_flags`.
     pub(crate) const CONSTRUCTION: u32 = Self::Anonymous as u32
@@ -326,6 +320,14 @@ pub enum DomPaintFact {
     /// https://drafts.csswg.org/css-ui/#devolvable
     DevolvableWidget = 1 << 4,
     Placeholder = 1 << 5,
+    /// The node is the element that stands for a ::view-transition. Its containing block is the snapshot containing
+    /// block, so its box stays where the viewport is as the document scrolls, as a fixed positioned box does.
+    /// https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block
+    ViewTransitionLayer = 1 << 6,
+    /// The node is an element that is captured in a view transition, which the page neither paints nor hit tests: the
+    /// view transition pseudo-elements show its captured image instead.
+    /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
+    CapturedInAViewTransition = 1 << 7,
 }
 
 #[cfg(test)]

@@ -81,6 +81,10 @@ struct SourceLocation {
 pub(crate) struct Violation {
     // NB: This is none for a global object that is null or a WorkletGlobalScope.
     global: Option<ViolationGlobal>,
+    /// https://w3c.github.io/webappsec-csp/#violation-status
+    /// Each violation has a status which is a non-negative integer representing the HTTP status code of the resource
+    /// for which the global object was instantiated.
+    status: u16,
     /// https://w3c.github.io/webappsec-csp/#violation-element
     /// Each violation has a element, which is either null or an element.
     element: Option<CppElement>,
@@ -115,13 +119,6 @@ pub(crate) struct Violation {
     report_uri: Vec<Utf16String>,
 }
 
-/// https://w3c.github.io/webappsec-csp/#violation-status
-/// Each violation has a status which is a non-negative integer representing the HTTP status code of the resource for
-/// which the global object was instantiated.
-// FIXME: 4. Set violation’s status to the HTTP status code for the resource associated with violation’s global object.
-// SPEC ISSUE 2: How, exactly, do we get the status code? We don’t actually store it anywhere.
-const STATUS: u16 = 0;
-
 /// https://w3c.github.io/webappsec-csp/#strip-url-for-use-in-reports
 fn strip_url_for_use_in_reports(url: &Url) -> String {
     // 1. If url’s scheme is not an HTTP(S) scheme, then return url’s scheme.
@@ -142,6 +139,13 @@ fn strip_url_for_use_in_reports(url: &Url) -> String {
 
     // 5. Return the result of executing the URL serializer on url.
     url.serialize(ExcludeFragment::No).to_string()
+}
+
+fn stripped_url(url: Option<&Url>) -> UsvString {
+    // AD-HOC: CSP requires stripping the referrer URL but allows a null referrer. Use the empty string in both the
+    // report and the event when there's no URL to strip.
+    // https://github.com/w3c/webappsec-csp/issues/406
+    UsvString::from_utf8(&url.map(strip_url_for_use_in_reports).unwrap_or_default())
 }
 
 impl Violation {
@@ -193,6 +197,13 @@ impl Violation {
             _ => None,
         };
 
+        // 4. Set violation's status to the HTTP status code for the resource associated with violation's global object.
+        let status = match &global {
+            Some(ViolationGlobal::Window(window)) => window.associated_document().http_status(),
+            // AD-HOC: The spec requires the status of a worker's script here, but for web compatibility, it's 0.
+            Some(ViolationGlobal::WorkerGlobalScope(_)) | None => 0,
+        };
+
         // 5. Return violation.
         let report_uri = match policy.directive(DirectiveKind::ReportUri) {
             Some(directive) if policy.directive(DirectiveKind::ReportTo).is_none() => directive.value().to_vec(),
@@ -200,6 +211,7 @@ impl Violation {
         };
         Self {
             global,
+            status,
             element: None,
             resource,
             referrer,
@@ -259,25 +271,17 @@ impl Violation {
             //    The result of executing § 5.4 Strip URL for use in reports on violation's url.
             (
                 "document-uri",
-                string(
-                    self.url()
-                        .as_ref()
-                        .map(strip_url_for_use_in_reports)
-                        .unwrap_or_default(),
-                ),
+                InfraValue::String(stripped_url(self.url().as_ref()).into_utf16_string()),
             ),
             // "referrer"
             //    The result of executing § 5.4 Strip URL for use in reports on violation's referrer.
-            // FIXME: File spec issue that referrer can be null here.
             (
                 "referrer",
-                self.referrer.as_ref().map_or(InfraValue::Null, |referrer| {
-                    string(strip_url_for_use_in_reports(referrer))
-                }),
+                InfraValue::String(stripped_url(self.referrer.as_ref()).into_utf16_string()),
             ),
             // "blocked-uri"
             //    The result of executing § 5.2 Obtain the blockedURI of a violation’s resource on violation’s resource.
-            ("blocked_uri", string(self.obtain_the_blocked_uri_of_resource())),
+            ("blocked-uri", string(self.obtain_the_blocked_uri_of_resource())),
             // "effective-directive"
             //    violation's effective directive
             ("effective-directive", effective_directive()),
@@ -298,7 +302,7 @@ impl Violation {
             ),
             // "status-code"
             //    violation's status
-            ("status-code", number(u32::from(STATUS))),
+            ("status-code", number(u32::from(self.status))),
             // "script-sample"
             //    violation's sample
             // Spec Note: The name script-sample was chosen for compatibility with an earlier iteration of this feature
@@ -414,8 +418,6 @@ impl Violation {
         let Some(event_target) = self.event_target() else {
             return;
         };
-        let stripped_url =
-            |url: Option<&Url>| UsvString::from_utf8(&url.map(strip_url_for_use_in_reports).unwrap_or_default());
         let effective_directive = Utf16String::from_utf8(directive_name(self.effective_directive));
         let source_location = self.source_location.as_ref();
         let event_init = SecurityPolicyViolationEventInit {
@@ -436,7 +438,6 @@ impl Violation {
             document_uri: stripped_url(self.url().as_ref()),
             // referrer
             //    The result of executing § 5.4 Strip URL for use in reports on violation's referrer.
-            // FIXME: File spec issue for referrer being potentially null.
             referrer: stripped_url(self.referrer.as_ref()),
             // blockedURI
             //    The result of executing § 5.2 Obtain the blockedURI of a violation's resource on violation’s
@@ -462,7 +463,7 @@ impl Violation {
             source_file: stripped_url(source_location.map(|location| &location.file)),
             // statusCode
             //    violation's status
-            status_code: STATUS,
+            status_code: self.status,
             // lineNumber
             //    violation’s line number
             line_number: source_location.map_or(0, |location| location.line_number),
@@ -564,11 +565,7 @@ impl Violation {
             fetch(
                 settings_object,
                 &materialize(&request),
-                &FetchAlgorithms {
-                    body_intent: BodyIntent::DrainAndDiscard,
-                    process_response: None,
-                    process_response_consume_body: None,
-                },
+                &FetchAlgorithms::new(BodyIntent::DrainAndDiscard),
                 UseParallelQueue::No,
             );
         }

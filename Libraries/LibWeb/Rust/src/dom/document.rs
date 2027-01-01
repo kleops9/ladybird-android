@@ -16,6 +16,7 @@
 use crate::animations::animated_style_updates::flush_throttled_animation_style_update;
 use crate::animations::animated_style_updates::flush_throttled_animation_style_update_for_node;
 use crate::animations::animated_style_updates::needs_animated_style_update;
+use crate::css::style::non_author_sheets::document_origin_changed;
 use crate::dom::entry_node::EntryNode;
 use crate::html::offset_parent::flat_tree_parent_element;
 use core::ffi::c_void;
@@ -29,6 +30,7 @@ use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::url::{ExcludeFragment, UrlInput, UrlRef};
 use liburl_rust::{FfiOrigin, RustUrl, Url};
 use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use smallvec::SmallVec;
 
@@ -38,6 +40,7 @@ use super::bindings::main_thread_and_node;
 use super::clone::CloneError;
 use super::clone::Cloning;
 use super::clone::clone_a_node;
+use super::content_blocker;
 use super::cssom_view::document_element;
 use super::cssom_view::forced_read;
 use super::cssom_view::layout_node;
@@ -57,13 +60,12 @@ use super::list_item_renumbering::pending_tree_build_may_reconcile_stale_list_ab
 use super::list_item_renumbering::process_pending_list_item_renumbers;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
-use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::ParserStartHold;
 use super::node_objects::DocumentObject;
-use super::node_ref::NodeRef;
 use super::node_ref::RawNodeRef;
+use super::node_ref::{NodeRef, RawNullableNodeRef};
 use super::pre_insert::PreInsertValidity;
 use super::qualified_name::ValidationContext;
 use super::qualified_name::is_valid_element_local_name;
@@ -81,7 +83,6 @@ use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states::link_href;
 use crate::css::scroll_state::snapshot_post_layout_state;
 use crate::css::style::arrival_walk::has_pending_list_box_updates;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::document_style::begin_style_stabilization_epoch;
 use crate::css::style::document_style::end_style_stabilization_epoch;
 use crate::css::style::document_style::has_dirty_style_attributes;
@@ -90,6 +91,8 @@ use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::engine_calls::has_size_containers_needing_evaluation_after_layout;
 use crate::css::style::engine_calls::may_have_styles_decided_by_size_containers;
 use crate::css::style::engine_calls::pending_layout_may_change_styles;
+use crate::css::style::input_types::StateFact;
+use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::css::style::sheet_input::host_of;
 use crate::css::style::style_computer::style_engine_begin_style_record_view_epoch;
@@ -98,6 +101,7 @@ use crate::css::style::style_update::can_keep_style_for_geometry_read;
 use crate::css::style::style_update::drain_flown_style_update;
 use crate::css::style::style_update::update_style;
 use crate::css::style::transaction;
+use crate::dom::range::RangeCell;
 use crate::domurl;
 use crate::encoding_detection::get_an_encoding;
 use crate::html::body::body_element;
@@ -107,7 +111,6 @@ use crate::html::document_lifecycle::web_html_run_function;
 use crate::html::event_loop::task::TaskSource;
 use crate::html::event_loop::task::queue_a_global_task;
 use crate::html::form_owner;
-use crate::html::html_image_element::republish_presentational_hints;
 use crate::html::navigable::LocalNavigableRef;
 use crate::html::navigable::NavigableRef;
 use crate::html::navigable::RawNullableNavigableRef;
@@ -127,7 +130,6 @@ use crate::html::presentational_hints::has_attribute;
 use crate::html::script::web_dom_document_schedule_html_parser_end_check;
 use crate::html::the_end::release_service_worker_jobs;
 use crate::layout::CommittedRect;
-use crate::layout::FfiLayoutUpdateInputs;
 use crate::layout::committed_box_rect_holds;
 use crate::layout::committed_box_size_holds;
 use crate::layout::document_host_update_layout_is_running;
@@ -140,6 +142,7 @@ use crate::namespace;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::render_state::BegunRead;
 use crate::render_state::DocumentHost;
+use crate::selection::core::selection_range_of;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 use crate::svg::referrers;
@@ -148,12 +151,13 @@ use crate::svg::svg_element;
 unsafe extern "C" {
     /// Has the cookie version of `document` follow its URL, which changed from `old_url` to `new_url`.
     fn web_dom_document_url_changed(document: RawNodeRef, old_url: &RustUrl, new_url: &RustUrl);
-    /// Has the style of `document` follow its origin, which changed.
-    fn web_dom_document_origin_changed(document: RawNodeRef);
+    fn web_dom_document_create(
+        associated_document: RawNodeRef,
+        class_id: NodeClassId,
+        url: &RustUrl,
+    ) -> RawNullableNodeRef;
     fn web_dom_document_is_temporary_for_fragment_parsing(document: NonNull<NodeCell>) -> bool;
-    fn web_dom_document_shared_element_data_cache(document: NonNull<NodeCell>) -> *mut core::ffi::c_void;
     fn web_dom_document_layout_state(document: RawNodeRef, state: &mut DocumentLayoutState);
-    fn web_dom_document_pending_work(document: RawNodeRef, work: &mut DocumentPendingWork);
     fn web_dom_document_layout_step(document: RawNodeRef, step: DocumentLayoutStep) -> bool;
     fn web_dom_document_node_navigable_changed(
         document: RawNodeRef,
@@ -162,20 +166,34 @@ unsafe extern "C" {
     );
     /// Returns a Platform::Timer that releases the held parser start of `document`, or null in test mode.
     fn web_dom_document_start_parser_start_hold_cap(document: RawNodeRef) -> Option<NonNull<c_void>>;
-    fn web_dom_document_current_high_resolution_time(document: RawNodeRef) -> f64;
+    fn web_dom_document_relative_high_resolution_time(document: RawNodeRef, time: f64) -> f64;
     fn web_dom_document_request_rendering_update(document: RawNodeRef);
+    fn web_dom_document_device_pixels_per_css_pixel_for_style(document: RawNodeRef) -> f64;
+}
+
+/// The device pixels per CSS pixel that the style of `document` resolves against, which for an SVG image are those of
+/// the page that shows it.
+pub(crate) fn device_pixels_per_css_pixel_for_style(document: NodeRef) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_device_pixels_per_css_pixel_for_style(document) }
 }
 
 /// https://www.w3.org/TR/hr-time-3/#dfn-current-high-resolution-time
 pub(crate) fn current_high_resolution_time(document: NodeRef) -> f64 {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_current_high_resolution_time(document) }
+    relative_high_resolution_time(document, unsafe_shared_current_time())
 }
 
-/// The initial attribute lists a document keeps for its elements to share.
-pub(crate) fn shared_element_data_cache(document: NodeRef) -> *mut core::ffi::c_void {
-    // SAFETY: The document is live. The caller must not keep the pointer across script or an event loop turn.
-    unsafe { web_dom_document_shared_element_data_cache(document.cell().into()) }
+/// https://w3c.github.io/hr-time/#dfn-relative-high-resolution-time
+pub(crate) fn relative_high_resolution_time(document: NodeRef, time: f64) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_relative_high_resolution_time(document, time) }
+}
+
+/// Lets the event loop observe intersections in the layout in flight of `document`, if any, ahead of what asks about
+/// its boxes, which takes a frame in flight in.
+pub(crate) fn observe_intersections_in_layout_in_flight_of(document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_layout_step(document, DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight) };
 }
 
 pub(crate) fn is_temporary_document_for_fragment_parsing(document: NodeRef) -> bool {
@@ -323,7 +341,7 @@ pub(crate) fn create_element(
     }
 
     // 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
-    let is_html_document = this.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0;
+    let is_html_document = this.document_core().is_html_document();
     // NB: The parts of a qualified name are interned strings.
     let local_name = match is_html_document {
         true => {
@@ -561,6 +579,13 @@ pub(crate) fn serialized_document_url(document: NodeRef) -> ak::Utf16String {
     ak::Utf16String::from_ascii(document.document_core().url.get().as_str().as_bytes())
 }
 
+/// The range of the selection of `document`, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_selection_range(document: EntryNode<'_>) -> *mut RangeCell {
+    let (_, document) = document.enter();
+    selection_range_of(document).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
 /// The URL of `document`, lent until the document changes it.
 /// https://dom.spec.whatwg.org/#concept-document-url
 #[unsafe(no_mangle)]
@@ -569,11 +594,23 @@ pub extern "C" fn rust_dom_document_url(document: EntryNode<'_>) -> RustUrl {
     RustUrl::from_url(&document.document_core().url.get())
 }
 
+/// A new document of the class `class_id`, whose URL is `url`, with the page and the relevant global object of
+/// `associated_document`.
+pub(crate) fn create_document(
+    _: &mut MainThread<'_>,
+    associated_document: NodeRef,
+    class_id: NodeClassId,
+    url: &Url,
+) -> NodeRef {
+    // SAFETY: The associated document is live, and the URL is lent for the call.
+    let document = unsafe { web_dom_document_create(associated_document, class_id, &RustUrl::from_url(url)) };
+    Option::from(document).expect("a document was made")
+}
+
 /// https://dom.spec.whatwg.org/#concept-document-origin
 pub(crate) fn set_document_origin(_: &mut MainThread<'_>, document: NodeRef, origin: Rc<Origin>) {
     document.document_core().origin.set(origin);
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_origin_changed(document) };
+    document_origin_changed(document);
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-origin
@@ -676,6 +713,11 @@ pub(crate) fn set_the_url(main_thread: &mut MainThread<'_>, document: NodeRef, u
             &RustUrl::from_url(&new_document_url),
         );
     };
+    if content_blocker::has_cosmetic_rules() && old_document_url.serialized_host() != new_document_url.serialized_host()
+    {
+        content_blocker::forget_style_sheet(document);
+        document_origin_changed(document);
+    }
 
     // 2. Respond to base URL changes given document.
     respond_to_base_url_changes(main_thread, document, &old_document_url, &old_base_url);
@@ -784,7 +826,7 @@ fn record_changed_local_links(
         };
         let is_local_link = is_local_link(new_target_url.as_ref(), new_document_url);
         if was_local_link != is_local_link {
-            record_element_state_changed(node, FfiStateFact::LocalLink, is_local_link);
+            record_element_state_changed(node, StateFact::LocalLink, is_local_link);
         }
     }
 }
@@ -820,15 +862,6 @@ pub unsafe extern "C" fn rust_dom_document_about_base_url(
     // SAFETY: Guaranteed by the caller.
     unsafe { on_url(result, &RustUrl::from_url(&url)) };
     true
-}
-
-/// Sets the base URL override of `document` to `url`, which lives for the call.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_set_base_url_override(document: EntryNode<'_>, url: &RustUrl) {
-    let (_, document) = document.enter();
-    // SAFETY: The caller lends the URL for the call.
-    let url = unsafe { url.to_url() };
-    document.document_core().base_url_override.set(Some(Rc::new(url)));
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#cookie-averse-document-object
@@ -1079,9 +1112,7 @@ fn is_render_blocked(document: NodeRef) -> bool {
     //       Other browsers are willing to wait longer, but let's start with 30 seconds.
     const MAX_TIME_TO_BLOCK_RENDERING_IN_MS: f64 = 30000.0;
 
-    // SAFETY: The document is live.
-    let now = unsafe { web_dom_document_current_high_resolution_time(document) };
-    if now > MAX_TIME_TO_BLOCK_RENDERING_IN_MS {
+    if current_high_resolution_time(document) > MAX_TIME_TO_BLOCK_RENDERING_IN_MS {
         return false;
     }
 
@@ -1205,23 +1236,23 @@ pub extern "C" fn rust_dom_document_set_node_navigable(document: EntryNode<'_>, 
     let (main_thread, document) = document.enter();
     let navigable = Option::<NavigableRef>::from(navigable).and_then(NavigableRef::as_local);
     let previous_navigable = node_navigable(document);
-    if previous_navigable == navigable {
-        return;
+    if previous_navigable != navigable {
+        let core = document.document_core();
+        core.node_navigable().set(&main_thread, navigable);
+        if navigable.is_some() {
+            core.navigable_awaiting_activation().set(&main_thread, None);
+        }
+        invalidate_full_activity();
+        // SAFETY: The document and the navigables are live.
+        unsafe {
+            web_dom_document_node_navigable_changed(
+                document,
+                previous_navigable.map(|navigable| *navigable).into(),
+                navigable.map(|navigable| *navigable).into(),
+            );
+        };
     }
-    let core = document.document_core();
-    core.node_navigable().set(&main_thread, navigable);
-    if navigable.is_some() {
-        core.navigable_awaiting_activation().set(&main_thread, None);
-    }
-    invalidate_full_activity();
-    // SAFETY: The document and the navigables are live.
-    unsafe {
-        web_dom_document_node_navigable_changed(
-            document,
-            previous_navigable.map(|navigable| *navigable).into(),
-            navigable.map(|navigable| *navigable).into(),
-        );
-    };
+    content_blocker::refresh_removals(document);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#ancestor-navigables
@@ -1572,35 +1603,20 @@ pub struct DocumentLayoutState {
     pub has_layout_node_arena: bool,
 }
 
-/// The scroll containers that wait to be re-snapped after the next layout update of a document.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DocumentPendingWork {
-    pub needs_scroll_container_resnap: bool,
-    pub may_have_scroll_snap_areas: bool,
-}
-
 /// A step of bringing the style or layout of a document up to date.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentLayoutStep {
     ObserveIntersectionsInLayoutInFlight,
     NoteStyleReadBetweenRenderingUpdates,
-    EnsureStyleEngineTracksTree,
     PrepareElementsForStyleComputation,
-    EvaluateMediaRules,
-    /// Records the user-agent and user sheets of the document with its style engine.
-    RecordNonAuthorStyleSheets,
-    /// Answers whether they are the ones recorded, in order.
-    NonAuthorStyleSheetsAreRecorded,
     DidDrainStyleUpdateBesideRenderingUpdate,
     /// Answers whether a read of an element's style wanted any, which may be there by now.
     RequestFontFacesWantedByStyleRead,
     RequestWantedFontFaces,
-    /// Answers whether an image or a font face that the last layout update went without may be there by now.
-    TakeOwedImageOrFontFace,
+    /// Answers whether a font face that the last layout update went without may be there by now.
+    TakeRequestedFontFace,
     HandSvgRootNaturalSizeToContainer,
-    ReSnapScrollContainers,
     FlushPendingDomMutations,
 }
 
@@ -1609,13 +1625,6 @@ fn layout_state(document: NodeRef) -> DocumentLayoutState {
     // SAFETY: The document is live.
     unsafe { web_dom_document_layout_state(document, &mut state) };
     state
-}
-
-fn pending_work(document: NodeRef) -> DocumentPendingWork {
-    let mut work = DocumentPendingWork::default();
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_pending_work(document, &mut work) };
-    work
 }
 
 /// Can allocate. Runs no script.
@@ -1847,11 +1856,7 @@ impl GeometryReadConcerns {
 }
 
 /// The work `document` has pending, without that of the documents that embed it.
-fn pending_work_concerns(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    work: &DocumentPendingWork,
-) -> GeometryReadConcerns {
+fn pending_work_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -> GeometryReadConcerns {
     use GeometryReadConcern as Concern;
     let core = document.document_core();
     let (host, read) = begin_layout_read(document);
@@ -1894,7 +1899,7 @@ fn pending_work_concerns(
     // NB: A re-snap is scheduled after every layout change, but only one with snap areas to re-snap can move a scroll
     //     offset.
     concerns.note(
-        work.needs_scroll_container_resnap && work.may_have_scroll_snap_areas,
+        core.needs_scroll_container_resnap.get() && core.may_have_scroll_snap_areas.get(),
         Concern::ScrollContainerResnap,
     );
     concerns
@@ -1902,8 +1907,7 @@ fn pending_work_concerns(
 
 /// Everything that may stop a geometry read of `document` from answering without the pending work.
 fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -> GeometryReadConcerns {
-    let work = pending_work(document);
-    let mut concerns = pending_work_concerns(main_thread, document, &work);
+    let mut concerns = pending_work_concerns(main_thread, document);
     // OPTIMIZATION: Where the concerns so far stop every path already, the rest adds nothing.
     if concerns.stop_every_read() {
         return concerns;
@@ -1915,9 +1919,7 @@ fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -
         .map(NodeRef::document)
         .filter(|&embedding_document| embedding_document != embedded_document)
     {
-        if pending_work_concerns(main_thread, embedding_document, &pending_work(embedding_document))
-            .stop_read(GeometryReadPath::EmbedReadDocument)
-        {
+        if pending_work_concerns(main_thread, embedding_document).stop_read(GeometryReadPath::EmbedReadDocument) {
             concerns.note(true, GeometryReadConcern::EmbeddingDocument);
             break;
         }
@@ -1962,7 +1964,7 @@ fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -
         GeometryReadConcern::StylesDecidedBySizeContainers,
     );
     // NB: The viewport takes its snap type from the style of the document element.
-    let viewport_snaps = work.may_have_scroll_snap_areas
+    let viewport_snaps = document.document_core().may_have_scroll_snap_areas.get()
         && document_element
             .and_then(|element| as_element(main_thread, element).installed_style())
             .is_some_and(|style| {
@@ -2371,7 +2373,9 @@ fn update_layout_sampling(
     // update reached before can leave one behind again, so this settles.
     let update_style_and_layout = |main_thread: &mut MainThread<'_>| {
         update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
-        while layout_step(main_thread, document, DocumentLayoutStep::TakeOwedImageOrFontFace) {
+        while document.document_core().owed_image_arrived.take()
+            || layout_step(main_thread, document, DocumentLayoutStep::TakeRequestedFontFace)
+        {
             update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
         }
     };
@@ -2421,13 +2425,10 @@ fn update_style_and_layout_once(
     style_engine_begin_style_record_view_epoch(host);
 
     run_layout_update(
-        &main_thread.with_host(host),
+        &mut main_thread.with_host(host),
         host,
         begin_layout_read(document).1,
-        &FfiLayoutUpdateInputs {
-            reason_is_inspect_devtools_layout_data: reason == UpdateLayoutReason::InspectDevToolsLayoutData,
-            is_template_contents_document: document.document_core().created_for_appropriate_template_contents(),
-        },
+        reason == UpdateLayoutReason::InspectDevToolsLayoutData,
     );
     // A pass that reached a web face still waiting on its load cannot start the fetch itself: the fetch, the
     // font-display timer and the load-event delayer are all document state. It leaves the face's number behind instead,
@@ -2438,8 +2439,8 @@ fn update_style_and_layout_once(
     layout_step(main_thread, document, Step::HandSvgRootNaturalSizeToContainer);
 
     style_engine_end_style_record_view_epoch(host);
-    if pending_work(document).needs_scroll_container_resnap && is_active(document) {
-        layout_step(main_thread, document, Step::ReSnapScrollContainers);
+    if document.document_core().needs_scroll_container_resnap.get() && is_active(document) {
+        (super::scroll_hooks::hooks().re_snap_scroll_containers)(document.cell());
     }
     layout_step(main_thread, document, Step::FlushPendingDomMutations);
     end_style_stabilization_epoch(document);

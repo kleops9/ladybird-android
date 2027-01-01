@@ -16,6 +16,7 @@
 #include <LibWebView/ExtensionToolbarIcons.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
+#include <LibWebView/ProcessSnapshot.h>
 
 namespace Hub {
 
@@ -52,11 +53,14 @@ public:
     // Puts the toolbar button of the extension with the ID in the toolbar, or takes it off, as the user asked.
     void set_extension_pinned(StringView extension_id, bool pinned);
 
+    // What the task manager shows for the extension that the URL belongs to, if it belongs to one.
+    Optional<WebView::ProcessExtensionSnapshot> extension_snapshot_for_url(URL::URL const&);
+
 private:
     Application();
     View* create_view(View::InitialState, WebView::CanonicalTraversable*);
 
-    Optional<Gfx::ShareableBitmap> extension_action_icon(WebView::Extension const&, WebView::ExtensionActionState const&, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use);
+    Optional<Gfx::ShareableBitmap> extension_action_icon(WebView::Extension const&, WebView::ExtensionButton, WebView::ExtensionActionState const&, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use);
 
     // ^WebView::Application
     virtual void create_platform_arguments(Core::ArgsParser&) override;
@@ -88,7 +92,7 @@ private:
     virtual void read_clipboard_text(ClipboardType, Function<void(Utf16String)>) const override;
     virtual void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)>) const override;
     virtual void update_tabs_display() const override;
-    virtual void did_clear_history_since(UnixDateTime) const override;
+    virtual void clear_history_since(UnixDateTime, Function<void(bool)> on_complete) const override;
     virtual void quit_for_signal() override;
     virtual NonnullOwnPtr<WebView::DefaultBrowser> create_default_browser() override;
     virtual NonnullOwnPtr<WebView::CaptureAuthorizer> create_capture_authorizer() override;
@@ -106,7 +110,7 @@ private:
     virtual bool supports_picture_in_picture() const override;
     virtual OwnPtr<WebView::PictureInPictureWindow> create_picture_in_picture_window(WebView::WebContentPage& requesting_page, WebView::CanonicalTraversable& canonical_traversable, Gfx::IntSize video_size) override;
     virtual OwnPtr<WebView::ExtensionSidebar> create_extension_sidebar(WebView::ViewImplementation&, u64 window_id, String extension_id) override;
-    virtual OwnPtr<WebView::ExtensionPopup> create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id) override;
+    virtual OwnPtr<WebView::ExtensionPopup> create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id, WebView::ExtensionButton) override;
     virtual Vector<String> browser_shortcuts() const override;
     void send_extension_actions_to_ui();
     void send_extension_shortcuts_to_ui();

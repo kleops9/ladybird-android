@@ -15,7 +15,6 @@ use super::DIRECT_CALL_TEMPS;
 use super::SlowPathCall;
 use super::call::PROXY_GET_RECORD_BYTES;
 use super::elements::store_takes_temp;
-use super::probes::PUT_BY_ID_RECORD_BYTES;
 use super::slow_path_call;
 use crate::asm::Gpr;
 use crate::asm::PortableMacroAssembler;
@@ -465,6 +464,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CheckTypedArray | Op::CheckDate => plain.with_temps(1),
         Op::CheckPropertyAbsenceCacheable => plain.with_temps(1),
         Op::CheckNonNegativeInt32
+        | Op::CheckTypedArrayLength
         | Op::CheckUint32IsInt32
         | Op::LoadTypedArrayLength
         | Op::LoadTypedArrayDataOffset
@@ -479,7 +479,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain.with_immediate(0)
         },
         Op::CheckTypedArrayStorage => plain,
-        Op::CheckBounds => plain.with_immediate(0).with_immediate(1),
+        Op::CheckBounds | Op::CheckLoopLimit => plain.with_immediate(0).with_immediate(1),
         Op::CheckBothBounds => plain.with_immediate(0),
         Op::LoadElementAt { kind } => plain.with_immediate(1).keeping_typed_array_alive(*kind),
         // The elements or the element address. Stores of integer and tagged constants store immediates.
@@ -529,7 +529,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::CheckNoAlias => plain,
         Op::CheckIdentityComparable => plain,
-        Op::CheckObject | Op::CheckObjectOrNull => plain,
+        Op::CheckString | Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
         Op::LoadFunctionEnvironment { .. } | Op::CheckValue { .. } => plain,
@@ -623,6 +623,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CallFloat64Function { .. } | Op::Float64Compare { .. } => plain,
         Op::Float64ToInt32 | Op::Float64ToUint8Clamped | Op::CheckFloat64Int32 => plain,
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
+        // A wide string can need the first unit and its address at once.
+        Op::LoadStringCodePoint => plain.with_temps(1),
         Op::SingleCharacterString => plain,
         Op::SameValue | Op::StrictlyEquals { .. } | Op::StringOrder => plain.saving_registers(),
         // Both string addresses, then their storage words.
@@ -648,21 +650,11 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain
         },
         // The object, its shape and the cache entry.
-        Op::ProbePropertyCache { .. } => plain.with_temps(3).saving_registers(),
-        // The object, its shape and the cache entry.
-        Op::ProbeKeyedCache { .. } => plain.with_temps(3),
+        Op::ProbePropertyCache { .. } | Op::ProbeKeyedCache { .. } => plain.with_temps(3),
         // The object, its shape, the cache entry and the named property storage of property additions.
-        // NB: It calls no runtime function: the stub that grows named property storage keeps every register
-        //     but the scratch register, and takes its inputs in the saves area.
-        Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => LoweringInfo {
-            uses_saves_area: true,
-            ..plain.with_temps(4)
-        },
-        // The object, its shape, the cache entry and the named property storage of property additions.
-        Op::ProbePropertyStore { .. } => LoweringInfo {
-            record: Record::Bytes(PUT_BY_ID_RECORD_BYTES),
-            ..plain.with_temps(4).saving_registers()
-        },
+        Op::ProbePropertyStore { .. } | Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => {
+            plain.with_temps(4).saving_registers()
+        }
         // The cache, the global declarative environment, the global object
         // and a temp.
         Op::ProbeGlobalCache { .. } | Op::ProbeGlobalStore { .. } => plain.with_temps(4),
@@ -693,6 +685,7 @@ pub(super) fn zero_extends_int32_output(op: &Op) -> bool {
             | Op::LoadElementsCapacity
             | Op::LoadElementsLength
             | Op::LoadStringCodeUnit
+            | Op::LoadStringCodePoint
             | Op::LoadTypedArrayLength
             | Op::StringLength
             | Op::Uint32Min
@@ -716,7 +709,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
-        | BranchCondition::ArrayIterator
+        | BranchCondition::ArrayIterator(_)
         | BranchCondition::ProxyObject
         | BranchCondition::DataView
         | BranchCondition::TypedArray
@@ -724,11 +717,11 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::Shape(_)
         | BranchCondition::Float64(_)
         | BranchCondition::Int32Value
+        | BranchCondition::Int32Payload
         | BranchCondition::Int32OrBoolean
         | BranchCondition::Double
         | BranchCondition::String
-        | BranchCondition::HtmlDdaObject
-        | BranchCondition::ResolvedString => plain,
+        | BranchCondition::HtmlDdaObject => plain,
         // NB: Comparisons take a constant right-hand side as an immediate.
         BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } | BranchCondition::TaggedEquals { .. } => {
             plain.with_immediate(1)

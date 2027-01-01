@@ -19,6 +19,7 @@ use super::font_resolution::PublishedFontFaces;
 use super::scope_sheets::{FfiScopeSheets, for_each_sheet, style_engine_tree_scope};
 use super::sheet_input::host_of;
 use super::tree::TreeScopeID;
+use crate::bindings_hooks::bindings_hooks;
 use crate::css::custom_properties::Utf16SliceExt;
 use crate::css::font_palette_values::DeclaredFontPaletteValues;
 use crate::css::rule::{FfiRuleTraversalOrder, NativeRuleType};
@@ -28,14 +29,28 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::layout_changes::relayout_users_of_font_lists;
 use crate::render_state::ArenaChange;
-use crate::stage::OnMainThread;
+use crate::stage::{MainThread, OnMainThread};
 use ak::Utf16FlyString;
 use libgfx_rust::font::{FrozenFontFills, FrozenFontList};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-unsafe extern "C" {}
+/// What the bindings do with the font computer of a document, which they keep. None of it runs script.
+pub struct FontComputerHooks {
+    /// Gives the style engine the table and the cascades, where they moved since it was last given them.
+    pub publish: fn(document: &NodeCell),
+    /// Takes in the fonts passes resolved against a table older than the document's.
+    pub take_in_resolutions_against_older_tables: fn(document: &NodeCell),
+    /// Has the elements whose styles use a font that resolves differently since the transaction flew styled again.
+    pub did_end_flown_style_drain: fn(document: &NodeCell),
+    /// The generation of the font environment, which moves as what a font resolution would answer changes.
+    pub environment_generation: fn(document: &NodeCell) -> u64,
+}
+
+pub(crate) fn font_computer_hooks(_main_thread: &mut MainThread<'_>) -> &'static FontComputerHooks {
+    &bindings_hooks().font_computers
+}
 
 /// Adds the faces of a font computer to the table that it publishes.
 pub type AddFontFaces<'a> = &'a dyn Fn(&mut FontFaceTable);
@@ -113,7 +128,12 @@ impl FontComputerState {
 
     // Every change to what a font resolution would answer passes through here. Nothing else may touch
     // environment_generation.
-    fn bump_environment_generation(&self) -> u64 {
+    fn bump_environment_generation(&self, document: Option<NodeRef>) -> u64 {
+        if let Some(document) = document
+            && let Some(host) = document.document_core().style_engine_host()
+        {
+            host.engine_memo().needs_pass_for_read.set(true);
+        }
         let generation = next_environment_generation();
         self.environment_generation.set(generation);
         self.has_published_font_faces.set(false);
@@ -205,7 +225,7 @@ impl FontComputerState {
 
     /// Forgets the cascades of the requests that name a family, and has the elements that use them resolve again.
     fn clear_computed_font_cache(&self, document: NodeRef, family: &Utf16FlyString) {
-        let generation = self.bump_environment_generation();
+        let generation = self.bump_environment_generation(Some(document));
         // The forgotten cascades of the requests that only name the family through a generic one.
         let mut font_lists = Vec::new();
         self.memo().forget_matching(generation, |request, font_list| {
@@ -281,7 +301,7 @@ impl FontComputerState {
         add_faces: AddFontFaces<'_>,
     ) {
         let document = document.map(|document| crate::dom::bindings::node(cx, document));
-        let generation = self.bump_environment_generation();
+        let generation = self.bump_environment_generation(document);
         let memo = self.memo();
         if !memo.begin_change(generation, families) {
             return;

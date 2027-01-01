@@ -13,6 +13,7 @@
 //! The a and area elements keep their url and their relList DOMTokenList in a payload. The SVG and MathML a elements,
 //! which are rare, keep their url in the rare extras of the node, as their classes have no payload that Rust defines.
 
+use crate::css::element_states::hyperlink_state_changed;
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::OnceCell;
@@ -37,14 +38,15 @@ use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::dispatch::mouse_event_facts;
+use crate::dom::dispatch::retarget_node;
 use crate::dom::document::is_fully_active;
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::element::Element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
+use crate::dom::element_steps::ActivationEventTarget;
 use crate::dom::event::EventRef;
-use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_interface::string_replace_all;
 use crate::dom::node_object_hooks;
@@ -61,7 +63,7 @@ use crate::dom::tree::for_each_shadow_including_descendant;
 use crate::html::environments::EnvironmentSettingsObjectCore;
 use crate::html::form::user_navigation_involvement;
 use crate::html::hover_link::update_hover_link;
-use crate::html::image::referrer_policy_attribute_state;
+use crate::html::image::{referrer_policy_attribute_state, repaint_images_associated_with_area};
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_list_of_floating_point_numbers;
 use crate::html::navigable::{
@@ -371,7 +373,7 @@ fn set_the_url(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // NB: Whether the element matches :local-link can follow its url.
     if invalidates_style && state.get() != old_url.as_ref() {
-        hooks::hyperlink_state_changed(main_thread, element);
+        hyperlink_state_changed(main_thread, element);
     }
 }
 
@@ -447,7 +449,7 @@ pub(crate) fn href_attribute_changed(main_thread: &mut MainThread<'_>, element: 
         state.invalidates_style_after_url_change.set(false);
     }
     update_hover_link(main_thread, element);
-    hooks::hyperlink_state_changed(main_thread, element);
+    hyperlink_state_changed(main_thread, element);
 }
 
 /// Runs `steps` with the url of `element`, an element that creates hyperlinks, once it is reinitialized, unless it is
@@ -843,7 +845,7 @@ pub(crate) fn attribute_change_steps(
         && (local_name == ak::fly_string_raw!("coords") || local_name == ak::fly_string_raw!("shape"))
     {
         if element.document_core().focused_area() == Some(element) {
-            hooks::repaint_images_associated_with_area(main_thread, element);
+            repaint_images_associated_with_area(main_thread, element);
         }
         element
             .read(main_thread)
@@ -1191,7 +1193,12 @@ pub(crate) fn has_activation_behavior(main_thread: &MainThread<'_>, element: Nod
 }
 
 /// The activation behavior of an a, area, SVG a or MathML a element.
-pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: NodeRef, event: EventRef, _: bool) {
+pub(crate) fn activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event: EventRef,
+    event_target: ActivationEventTarget,
+) {
     // INTEROP: Browsers do not follow a hyperlink that the user activates while it is being edited.
     if matches!(
         element.class_id(),
@@ -1202,11 +1209,16 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
         return;
     }
 
-    activate_the_hyperlink(main_thread, element, event);
+    activate_the_hyperlink(main_thread, element, event, event_target.node);
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#links-created-by-a-and-area-elements
-fn activate_the_hyperlink(main_thread: &mut MainThread<'_>, element: NodeRef, event: EventRef) {
+fn activate_the_hyperlink(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event: EventRef,
+    event_target: Option<NodeRef>,
+) {
     // The activation behavior of an a or area element element given an event event is:
 
     // 1. If element has no href attribute, then return.
@@ -1245,8 +1257,8 @@ fn activate_the_hyperlink(main_thread: &mut MainThread<'_>, element: NodeRef, ev
 
     // 3. If element is an a element, and event's target is an img with an ismap attribute specified:
     if element.class_id() == NodeClassId::HTMLAnchorElement
-        && event
-            .target_node()
+        && event_target
+            .map(|target| retarget_node(target, element))
             .filter(|target| target.class_id() == NodeClassId::HTMLImageElement)
             .is_some_and(|target| attribute(as_element(main_thread, target), ak::fly_string_raw!("ismap")).is_some())
     {
@@ -1369,15 +1381,14 @@ fn publish_image_map_areas_of_map(
 
 /// Publishes the areas of the image map the img element `img` is associated with onto `node`, the row of its box,
 /// where it is associated with one. A row starts out with no areas.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_publish_associated_image_map_areas(
+pub(crate) fn publish_associated_image_map_areas(
+    main_thread: &MainThread<'_>,
     host: &DocumentHost,
     node: NodeSlotId,
-    img: EntryNode<'_>,
+    img: NodeRef,
 ) {
-    let (main_thread, img) = img.enter();
-    if let Some(map) = crate::html::image::associated_map_element(&main_thread, img) {
-        publish_image_map_areas_of_map(&main_thread, host, node, Some(map));
+    if let Some(map) = crate::html::image::associated_map_element(main_thread, img) {
+        publish_image_map_areas_of_map(main_thread, host, node, Some(map));
     }
 }
 

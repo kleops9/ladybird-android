@@ -73,6 +73,7 @@
 #if defined(AK_OS_ANDROID)
 #    include <LibWebView/IsolatedProcessesAndroid.h>
 #endif
+#include <RustFFI.h>
 
 namespace WebView {
 
@@ -400,6 +401,35 @@ void WebContentClient::die()
     did_lose_process();
 }
 
+void WebContentClient::process_did_exit(Badge<Application>)
+{
+    did_lose_process();
+    finish_waiting_for_exit(true);
+}
+
+void WebContentClient::wait_for_exit(Function<void(bool exited)> on_finish)
+{
+    // The process monitor can have reaped the child before a pending IPC request reports its failure.
+    if (!Application::process_manager().find_child(child_id()).has_value())
+        return on_finish(true);
+
+    // The deadline bounds one wait for this process to exit. Overlapping cache clears
+    // share its result and the time left on the first timer. A retry after a timeout
+    // starts a new wait if the process is still alive.
+    m_exit_waiters.append(move(on_finish));
+    if (!m_exit_wait_timer) {
+        m_exit_wait_timer = Core::Timer::create_single_shot(helper_response_timeout, [this] { finish_waiting_for_exit(false); });
+        m_exit_wait_timer->start();
+    }
+}
+
+void WebContentClient::finish_waiting_for_exit(bool exited)
+{
+    m_exit_wait_timer = nullptr;
+    for (auto& waiter : exchange(m_exit_waiters, {}))
+        waiter(exited);
+}
+
 // A tab the user left is likely to stay in the background for long, and its process keeps much that only makes it
 // faster: compiled code, decoded images, caches. Once every tab of a process was hidden for this long, the process is
 // asked to let go of all that. The wait keeps a user who switches back and forth between tabs from paying for it.
@@ -417,6 +447,27 @@ bool WebContentClient::all_tabs_are_hidden() const
         has_open_page = true;
     }
     return has_open_page;
+}
+
+bool WebContentClient::shows_a_tab() const
+{
+    for (auto const& [page_id, page] : m_pages) {
+        if (page->is_open() && page->has_traversable() && page->traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
+            return true;
+    }
+    return false;
+}
+
+void WebContentClient::update_priority_of_frame_threads()
+{
+#if defined(AK_OS_LINUX)
+    if (!is_open())
+        return;
+    if (shows_a_tab())
+        FFI::frame_threads_raise_page_process(pid());
+    else
+        FFI::frame_threads_lower(pid());
+#endif
 }
 
 void WebContentClient::did_change_visibility_of_a_tab()
@@ -472,16 +523,6 @@ void WebContentClient::release_memory_of_hidden_tabs()
 static constexpr auto time_hidden_before_running_in_background = AK::Duration::from_seconds(1);
 static constexpr auto time_before_trying_to_run_in_background_again = AK::Duration::from_seconds(10);
 
-static ErrorOr<void> set_scheduled_in_background(pid_t process_id, Core::Platform::RunInBackground in_background)
-{
-#if defined(AK_OS_ANDROID)
-    // NB: Only the app can have Android schedule another of its processes differently.
-    return IsolatedProcesses::set_runs_in_background(process_id, in_background == Core::Platform::RunInBackground::Yes);
-#else
-    return Core::Platform::set_process_in_background(process_id, in_background);
-#endif
-}
-
 bool WebContentClient::may_run_in_background() const
 {
     if (!all_tabs_are_hidden())
@@ -530,16 +571,31 @@ bool WebContentClient::may_run_in_background() const
     return true;
 }
 
+static ErrorOr<void> move_process_to_or_from_background(pid_t process_id, Core::Platform::RunInBackground in_background)
+{
+#if defined(AK_OS_ANDROID)
+    // NB: Only the app can have Android schedule another of its processes differently.
+    return IsolatedProcesses::set_runs_in_background(process_id, in_background == Core::Platform::RunInBackground::Yes);
+#elif defined(AK_OS_LINUX)
+    FFI::background_processes_move(process_id, in_background == Core::Platform::RunInBackground::Yes);
+    return {};
+#else
+    return Core::Platform::set_process_in_background(process_id, in_background);
+#endif
+}
+
 void WebContentClient::did_change_activity()
 {
     // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
     if (m_runs_in_background && is_open()) {
         // NB: If this fails, the next change tries again.
-        if (auto result = set_scheduled_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
+        if (auto result = move_process_to_or_from_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
             warnln("Could not take WebContent process {} out of the background: {}", pid(), result.error());
         else
             m_runs_in_background = false;
     }
+
+    update_priority_of_frame_threads();
 
     if (!all_tabs_are_hidden()) {
         if (m_run_in_background_timer)
@@ -570,7 +626,7 @@ void WebContentClient::run_in_background_if_possible()
     }
     // NB: Where this fails, it may still have done a part of its work, which has to be undone later.
     m_runs_in_background = true;
-    if (auto result = set_scheduled_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
+    if (auto result = move_process_to_or_from_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
         warnln("Could not put WebContent process {} in the background: {}", pid(), result.error());
 }
 
@@ -1199,8 +1255,8 @@ void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId 
         answer("The page has no view"_string);
         return;
     }
-    if (auto url = Application::the().extension_popup_url(*view, extension_id); url.is_error()) {
-        answer(url.release_error());
+    if (auto target = Application::the().extension_popup_target(*view, extension_id); target.is_error()) {
+        answer(target.release_error());
         return;
     }
     // NB: The popup's page may go to the process that waits for this answer, so it opens after the answer.
@@ -1268,6 +1324,11 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(ExtensionIdle::set_idle_time_for_testing(argument));
             return;
         }
+        if (action.is_one_of("pin-action"sv, "unpin-action"sv)) {
+            auto result = Application::extension_registry().set_pinned_to_toolbar(argument, action == "pin-action"sv);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
         if (action.is_one_of("click-action"sv, "action-state"sv, "omnibox"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
@@ -1299,7 +1360,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
-        if (action.is_one_of("history-visit"sv, "history-title"sv, "history-remove"sv, "bookmarks-set"sv, "bookmarks-change"sv, "bookmarks-edit-folder"sv, "bookmarks-last-modified"sv, "sessions-close"sv, "sessions-keep-values"sv, "sessions-release-values"sv)) {
+        if (action.is_one_of("history-visit"sv, "history-title"sv, "history-remove"sv, "history-hold-clear"sv, "history-finish-clear"sv, "bookmarks-set"sv, "bookmarks-import"sv, "bookmarks-change"sv, "bookmarks-edit-folder"sv, "bookmarks-last-modified"sv, "sessions-close"sv, "sessions-keep-values"sv, "sessions-release-values"sv)) {
             answer(ExtensionPlaces::play_ui_for_testing(action, argument));
             return;
         }
@@ -1788,6 +1849,14 @@ Messages::WebContentClient::DidLoseRequestServerConnectionResponse WebContentCli
         return { OptionalNone {}, -1 };
     }
     return { move(connection.value().end), connection.value().client_id };
+}
+
+Messages::WebContentClient::DidRequestConnectionForHostPermissionResponse WebContentClient::did_request_connection_for_host_permission(URL::URL url)
+{
+    auto connection = ExtensionWebRequests::connect_for_host_permission(m_request_server_site_bindings, url);
+    if (!connection.has_value())
+        return { OptionalNone {}, -1 };
+    return { move(connection->end), connection->client_id };
 }
 
 void WebContentClient::request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client)

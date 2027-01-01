@@ -4,7 +4,9 @@
     // An extension sees and acts in private windows only if the user lets it. Two copies of one extension differ only in
     // that: one is allowed, and sees the private tab, its requests and its cookie store, and runs its content script
     // there, which knows it is in a private window. The other sees none of it, and may not open a private window.
-    promiseTest(async () => {
+    promiseTest(() => httpTestServer().withLock("extension-download-history", runTest));
+
+    async function runTest() {
         const allowed = JSON.parse(await internals.loadTestExtension("private-windows"));
         const denied = JSON.parse(await internals.loadTestExtension("private-windows"));
         println(`allow: "${await internals.setExtensionPrivateBrowsingAllowed(allowed.id, true)}"`);
@@ -90,6 +92,17 @@
         }
         const privateWindow = JSON.parse(await call(allowedPage, "windowOf", privateTab));
         println(`window and tab titles: ${await call(allowedPage, "titles", privateWindow)}`);
+        println(`allowed private actions: ${await call(allowedPage, "actions", privateWindow)}`);
+        println(`denied private actions: ${await call(deniedPage, "actions", privateWindow)}`);
+        // Both extensions have a closed tab in the normal window. Only one sees the private window.
+        for (const [extension, page] of [[allowed, allowedPage], [denied, deniedPage]]) {
+            await internals.changeHistoryForTesting(
+                "sessions-close",
+                JSON.stringify({ extension: extension.id, url: target, window: normal.window })
+            );
+            const result = await call(page, "forgetClosedTab", privateWindow);
+            println(`forget in private window: ${result.replace(String(privateWindow), "<window>")}`);
+        }
         for (const [windowId, cookieStoreId] of [
             [normalWindow, "firefox-default"],
             [privateWindow, "firefox-private"],
@@ -136,11 +149,26 @@
             message => message.source === allowedPage && message.data.content?.options === false
         );
         println(`options page opened in a new tab: ${options.data.tabId !== privateTab}`);
+
+        // Put the normal tab back in the state it has before its first navigation commits.
+        // Opening the same page in private must not overwrite that pending normal tab.
+        await call(allowedPage, "blank", options.data.tabId);
+        await call(allowedPage, "update", { tabId: privateTab, url: optionsUrl + "?open" });
+        const privateOptions = await nextMessage(
+            message => message.source === allowedPage && message.data.content?.options === true
+        );
+        await call(allowedPage, "openOptionsPage");
+        const reopened = await nextMessage(
+            message => message.source === allowedPage && message.data.content?.options === false
+        );
+        println(`reused blank normal options tab after private open: ${reopened.data.tabId === options.data.tabId}`);
+        await call(allowedPage, "remove", privateOptions.data.tabId);
         await call(allowedPage, "remove", options.data.tabId);
 
         println(`deny: "${await internals.setExtensionPrivateBrowsingAllowed(allowed.id, false)}"`);
         const reloadedPage = await frame(allowed.uuid);
         println(`revoked private language: ${await language(reloadedPage)}`);
+        println(`revoked private actions: ${await call(reloadedPage, "actions", privateWindow)}`);
         // An extension that lost private access can still download in the normal store.
         for (const [label, page] of [
             ["denied", deniedPage],
@@ -158,5 +186,5 @@
         await internals.reportWindowForTesting(
             JSON.stringify({ window: normal.window, closing: true, tabs: [], close: [normalTab] })
         );
-    });
+    }
 </script>

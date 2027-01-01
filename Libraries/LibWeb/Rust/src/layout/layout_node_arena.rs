@@ -12,7 +12,7 @@ use super::tree_shape::{Chunk, PUBLISHED_ROWS_PER_CHUNK, ShapeWriter, ShapeWrite
 use crate::cow_column::{ColumnSnapshot, CowColumn, CowVec};
 use crate::cow_map::{CowMap, CowSet};
 use crate::css::computed_values::StyleGroupImageValues;
-use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::bridge::{REBUILD_LEVEL, RELAYOUT_LEVEL};
 use crate::css::style::element_map::ElementMap;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
@@ -843,21 +843,6 @@ pub const BOX_PRESENCE_HAS_LAYOUT_BOX: u8 = 1 << 0;
 /// The bound row has a committed box.
 pub const BOX_PRESENCE_HAS_COMMITTED_BOX: u8 = 1 << 1;
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiStyleRecordHostCallbacks {
-    pub context: *mut c_void,
-    pub shell_style_changed: unsafe extern "C" fn(
-        *mut c_void,
-        *mut c_void,
-        u64,
-        *const crate::css::computed_value_views::StyleRecordGroups,
-        bool,
-        bool,
-    ),
-    pub shell_style_damaged: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
-}
-
 /// Whether `a` and `b` hold equal payloads in the inherited groups, which are all an anonymous box inherits.
 fn style_payloads_equal_in_inherited_groups(a: Option<LayoutStyleRef>, b: Option<LayoutStyleRef>) -> bool {
     style_payloads_equal_in_groups(a, b, |group_index| {
@@ -1031,6 +1016,7 @@ impl FreedSubtree {
                 if let Some(shell) = shell {
                     crate::layout::tree_mutation::destroy_shell(main_thread, shell.as_ptr());
                 }
+                host_tables.shown_styles.borrow_mut().remove(&slot);
             }
             // OPTIMIZATION: Most documents have few rows with images or none, so a table without any is not looked at
             //               for each row.
@@ -1058,6 +1044,9 @@ impl FreedSubtree {
         }
     }
 }
+
+/// How many entries of the run cache a sweep drops at least before the pool frees them.
+const MINIMUM_ENTRIES_DROPPED_ON_ANOTHER_THREAD: usize = 32;
 
 const MAXIMUM_PRE_ORDER_LABEL_STRIDE: u64 = 1 << 32;
 
@@ -1567,6 +1556,7 @@ pub(crate) struct LayoutNodeArena {
     /// once it is over, or `None` while none runs.
     queued_box_presence: Option<Vec<BoundNode>>,
     pub(crate) suppresses_viewport_scrolling: bool,
+    pub(crate) force_dark_enabled: bool,
     /// Depth of synchronous layout passes, including their commits, on the stack.
     active_layout_pass_depth: u32,
     /// The viewport the last layout tree build placed, invalid once that box is freed.
@@ -1848,6 +1838,7 @@ impl LayoutNodeArena {
             box_presence_host: None,
             queued_box_presence: None,
             suppresses_viewport_scrolling: false,
+            force_dark_enabled: false,
             active_layout_pass_depth: 0,
             layout_root: (NodeSlotId::INVALID),
             pending_rebuilt_subtree_roots: Vec::new(),
@@ -2011,7 +2002,7 @@ impl LayoutNodeArena {
     /// previous sweep, or can still age out. Stale entries survive until commit so inline layout can reuse their
     /// undamaged line prefixes.
     pub(crate) fn sweep_stale_fc_run_cache_entries(&self, store: &mut super::fc_run_cache::FcRunCacheStore) {
-        store.sweep_pending_entries(
+        let dropped = store.sweep_pending_entries(
             |slot, validity| {
                 let Some(metadata) = self.slot_metadata.get(slot as usize) else {
                     return false;
@@ -2025,6 +2016,12 @@ impl LayoutNodeArena {
             |box_, entry| entry.holds_committed_fragments(self, box_),
             self.layout_pass_count(),
         );
+        // OPTIMIZATION: Freeing the entries takes longer than finding them, and nothing waits for their memory.
+        if dropped.len() >= MINIMUM_ENTRIES_DROPPED_ON_ANOTHER_THREAD
+            && let Some(pool) = self.with_style_store(crate::css::style::RetainedState::started_style_layout_pool)
+        {
+            pool.spawn(move || drop(dropped));
+        }
     }
 
     /// Checks that the calling thread may reach the arena: the Render thread, which the arena's render state lives
@@ -5879,6 +5876,10 @@ impl LayoutNodeArena {
             }
             Arc::make_mut(&mut self.replaced_paint_facts).insert(row, facts.clone());
             self.paint_fact_writes += 1;
+            if matches!(&facts, ReplacedPaintFacts::Image(image) if matches!(image.content, crate::painting::image_content::ImageContent::Captured(_)))
+            {
+                self.request_ink_overflow_recalculation(row);
+            }
             self.note_paint_change_for_repaint(row, paint_change);
         }
     }
@@ -5934,13 +5935,41 @@ impl LayoutNodeArena {
         let mut cursor = Some(id);
         while let Some(row) = cursor {
             cursor = self.next_row_sharing_dom_node_with(id, row);
-            if self.data(row).dom_paint_facts.get() == facts {
+            let changed_facts = self.data(row).dom_paint_facts.get() ^ facts;
+            if changed_facts == 0 {
                 continue;
             }
             self.write_shape(row).set_dom_paint_facts(facts);
             any_changed = true;
             use crate::painting::record::change_ticks::RowPaintChange;
             self.note_paint_change_for_repaint(row, RowPaintChange::HIT_TESTING | RowPaintChange::SCROLL_METADATA);
+            if changed_facts & DomPaintFact::CapturedInAViewTransition as u8 != 0 {
+                let mut captured_with_row = vec![row];
+                // The top layer is captured with the document element, so its boxes come and go with it. They are beside
+                // it, or beside the anonymous wrapper it is in.
+                if crate::painting::style_queries::is_document_element(self, row) {
+                    let mut beside = row;
+                    while let Some(parent) = self.node_parent_if_live(beside) {
+                        if self.node_kind_if_live(parent) == Some(NodeKind::Viewport) {
+                            captured_with_row.extend(PaintRead::children(self, parent).filter(|&child| child != row));
+                            break;
+                        }
+                        beside = parent;
+                    }
+                }
+                // NB: A captured element is a stacking context and a backdrop root, and flattens what is in it.
+                self.note_visual_context_box_dirty(
+                    row,
+                    crate::painting::visual_context::dirty::VisualContextBoxDirtyKind::StyleStructuralChange,
+                );
+                // NB: Whether a recording leaves out a stacking context is part of its plan, as its paint order is.
+                for captured in captured_with_row {
+                    self.note_paint_change_for_repaint(
+                        captured,
+                        RowPaintChange::ORDER | RowPaintChange::EVERYTHING_IT_PAINTS,
+                    );
+                }
+            }
         }
         any_changed
     }
@@ -8215,7 +8244,7 @@ impl LayoutNodeArena {
     /// needs the root element's box for. A row the build freed again is left out. Where no box was
     /// ever given a scroll snap type, none of them snaps, and the document has no snapped areas for
     /// them to forget, so it takes none.
-    pub(crate) fn take_built_scroll_containers(&mut self) -> Vec<super::formatting_context::FfiBuiltScrollContainer> {
+    pub(crate) fn take_built_scroll_containers(&mut self) -> Vec<super::formatting_context::BuiltScrollContainer> {
         let mut built = std::mem::take(&mut self.built_scroll_containers);
         if !self.may_have_scroll_snap_areas {
             built.clear();
@@ -8227,7 +8256,7 @@ impl LayoutNodeArena {
             .filter(|&slot| self.slot_is_live(slot))
             .map(|slot| {
                 let axes = crate::painting::scroll_snap::snap_axes_of_scroll_container(self, slot);
-                super::formatting_context::FfiBuiltScrollContainer {
+                super::formatting_context::BuiltScrollContainer {
                     slot,
                     is_scroll_snap_container: axes.x || axes.y,
                 }
@@ -8314,8 +8343,7 @@ pub(crate) struct NodeAllocation {
     pub(crate) slot: NodeSlotId,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_node_needs_compositor_animation_frame(
+pub(crate) fn set_node_needs_compositor_animation_frame(
     host: &DocumentHost,
     id: NodeSlotId,
     kind: super::node_data::CompositorAnimationFrameKind,
@@ -8325,32 +8353,6 @@ pub extern "C" fn render_state_set_node_needs_compositor_animation_frame(
         host,
         LayoutChange::SetNodeNeedsCompositorAnimationFrame { node: id, kind, value },
     );
-}
-
-/// What the row is scrolled to, as the document published it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_row_scroll_offset(host: &DocumentHost, slot: NodeSlotId, out: &mut FfiCssPixelPoint) {
-    *out = {
-        read_arena(host, node_read(), slot, |arena, slot| {
-            arena.row_scroll_offset(slot).into()
-        })
-    };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_node_style(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    style_record: u64,
-    payloads: *const c_void,
-) {
-    let change = LayoutChange::SetNodeStyle {
-        node: id,
-        record: style_record,
-        // SAFETY: The host keeps the record it names alive while the row holds it.
-        payloads: unsafe { LayoutStyleRef::from_raw(payloads) },
-    };
-    queue(host, change);
 }
 
 /// Prepares `row` for leaving the layout tree. A detached box is read until its row is freed, so
@@ -8382,18 +8384,6 @@ pub(crate) fn prepare_subtree_for_detach(host_calls: HostCalls<'_>, arena: &mut 
     for row in rows {
         prepare_row_for_detach(host_calls, arena, row);
     }
-}
-
-/// Pins the style record `record` for the host's readers of the row `slot`, until the host
-/// releases it or the row is freed.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_pin_node_style_record_for_host(host: &DocumentHost, slot: NodeSlotId, record: u64) {
-    queue(host, LayoutChange::PinNodeStyleRecordForHost { node: slot, record });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_release_node_style_record_pin_for_host(host: &DocumentHost, slot: NodeSlotId) {
-    queue(host, LayoutChange::ReleaseNodeStyleRecordPinForHost { node: slot });
 }
 
 #[unsafe(no_mangle)]
@@ -8435,14 +8425,6 @@ pub extern "C" fn document_host_clear_callbacks(host: &DocumentHost) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn document_host_attach_shell(host: &DocumentHost, id: NodeSlotId, shell: *mut c_void) {
     host.host_tables().attach_shell(id, shell);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_style_record_host_callbacks(
-    host: &DocumentHost,
-    callbacks: FfiStyleRecordHostCallbacks,
-) {
-    host.host_tables().style_record_host.set(Some(callbacks));
 }
 
 /// Whether the layout of `host`'s document is up to date, where the host knows it without asking and no frame brings
@@ -8906,7 +8888,7 @@ mod tests {
         let owed = LayoutChange::ForgetStyleNodes(smallvec::smallvec![element]).apply_owing(&mut arena);
         assert!(reports.is_empty(), "the change tells the host nothing while it applies");
         assert!(!owed.is_empty());
-        owed.pay(&crate::stage::MainThread::for_test());
+        owed.pay(&mut crate::stage::MainThread::for_test());
         arena.set_box_presence_host(None);
         assert_eq!(reports, [(element.raw(), 0)]);
 
@@ -8984,7 +8966,7 @@ mod tests {
         let work = OwedHostWork::default();
         arena.queue_box_presence();
         crate::layout::tree_builder::clear_synthetic_pseudo_element_boxes(HostCalls(&work), &mut arena, generator);
-        work.resolve(&mut arena).pay(&crate::stage::MainThread::for_test());
+        work.resolve(&mut arena).pay(&mut crate::stage::MainThread::for_test());
         arena.publish_rows().paintable_data(child);
     }
 
@@ -9233,7 +9215,7 @@ mod tests {
         arena.reset_layout_update_flags_in_subtree(cell);
         crate::layout::layout_changes::LayoutChange::RestampTableSpans { node: cell }
             .apply_owing(&mut arena)
-            .pay(&crate::stage::MainThread::for_test());
+            .pay(&mut crate::stage::MainThread::for_test());
         assert_eq!(arena.data(cell).table_column_span, 1);
         assert_eq!(arena.data(cell).table_row_span, 1);
         assert!(arena.node_needs_layout_update(cell));

@@ -8,7 +8,6 @@ use crate::layout::svg_formatting_context::FfiSvgNumberPercentage;
 use crate::layout::used_values;
 use crate::painting::display_list::commands::OptionalColor;
 use libgfx_rust::{AffineTransform, Color, IntRect, InterpolationColorSpace};
-use std::ffi::c_void;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -33,7 +32,6 @@ pub struct FfiRecordingInputs {
     pub canvas_fill_rect: used_values::OptionalIntRect,
     pub canvas_color: Color,
     pub opaque_canvas: bool,
-    pub background_color: Color,
     pub publishes_recording: bool,
     pub window_is_focused: bool,
     pub selection_background_from_palette: Color,
@@ -47,19 +45,12 @@ pub struct FfiRecordingInputs {
     pub image_fallback_color_scheme: u8,
     pub records_without_visual_contexts: bool,
     pub accessibility_focus_target: crate::layout::node_data::NodeSlotId,
-    pub has_inspector_highlight: bool,
-    pub inspector_highlight_paintable: crate::layout::node_data::NodeSlotId,
     pub tooltip_color: Color,
     pub tooltip_text_color: Color,
     pub tooltip_border_color: Color,
-    pub grid_overlays: *const FfiGridOverlayInput,
-    pub grid_overlay_count: usize,
-    pub flex_overlays: *const FfiFlexOverlayInput,
-    pub flex_overlay_count: usize,
     pub caret_debug_rect: used_values::OptionalCssPixelRect,
     // Per-document facts the host resolves once per recording.
     pub caret: FfiCaretPaint,
-    pub inspector_highlight_label: FfiInspectorHighlightLabel,
     pub dims_page_for_find_in_page: bool,
     pub find_in_page_dim_opacity: f32,
     pub find_in_page_current_match_scale: f32,
@@ -76,28 +67,14 @@ pub struct FfiTextFragmentIndicationRange {
 }
 
 impl FfiRecordingInputs {
-    /// The inputs of a recording, but for what the frame it records decides, which copy what they read of the arrays
-    /// and byte buffers.
-    ///
-    /// # Safety
-    ///
-    /// Nonempty arrays and byte buffers must be aligned, valid and immutable for this call.
-    pub(crate) unsafe fn recording_inputs(
+    /// The inputs of a recording, but for what the frame it records decides.
+    pub(crate) fn recording_inputs(
         &self,
         document_facts: crate::dom::highlight_states::DocumentRecordingFacts,
     ) -> crate::painting::record::inputs::UnframedRecordingInputs {
         use crate::painting::force_dark::ForceDarkSettings;
-        use crate::painting::record::inputs::{
-            CaretPaint, CaretTarget, InspectorHighlight, RecordingInputs, UnframedRecordingInputs,
-        };
+        use crate::painting::record::inputs::{CaretPaint, CaretTarget, RecordingInputs, UnframedRecordingInputs};
 
-        // SAFETY: The caller lends these arrays and buffers for this call.
-        let (grid_overlays, flex_overlays) = unsafe {
-            (
-                ak::slice_from_raw_parts(self.grid_overlays, self.grid_overlay_count),
-                ak::slice_from_raw_parts(self.flex_overlays, self.flex_overlay_count),
-            )
-        };
         let caret = self.caret;
         let caret_target = match caret.kind {
             FfiCaretPaintKind::None => None,
@@ -120,7 +97,7 @@ impl FfiRecordingInputs {
                     .middle_button_scroll_active
                     .then(|| self.middle_button_scroll_origin.into()),
                 canvas_color: self.canvas_color,
-                background_color: self.background_color,
+                background_color: Default::default(),
             },
             wheel_event_listener_state_generation: self.wheel_event_listener_state_generation,
             device_viewport_rect: self.device_viewport_rect,
@@ -136,6 +113,8 @@ impl FfiRecordingInputs {
             records_in_finest_runs: self.records_in_finest_runs,
             records_whole_document: self.records_whole_document,
             isolated_subtree: None,
+            captures_document_element: false,
+            shown_frames: None,
             notes_record_origins: self.notes_record_origins,
             canvas_fill_rect: self.canvas_fill_rect.has_value.then_some(self.canvas_fill_rect.value),
             opaque_canvas: self.opaque_canvas,
@@ -155,24 +134,10 @@ impl FfiRecordingInputs {
             records_without_visual_contexts: self.records_without_visual_contexts,
             accessibility_focus_target: (!self.accessibility_focus_target.is_invalid())
                 .then_some(self.accessibility_focus_target),
-            inspector_highlight: self.has_inspector_highlight.then(|| {
-                // SAFETY: The caller lends the label bytes for this overlay.
-                let text = unsafe {
-                    ak::slice_from_raw_parts(
-                        self.inspector_highlight_label.text,
-                        self.inspector_highlight_label.text_byte_count,
-                    )
-                };
-                InspectorHighlight {
-                    paintable: self.inspector_highlight_paintable,
-                    label: String::from_utf8_lossy(text).into_owned(),
-                }
-            }),
             tooltip_color: self.tooltip_color,
             tooltip_text_color: self.tooltip_text_color,
             tooltip_border_color: self.tooltip_border_color,
-            grid_overlays: grid_overlays.into(),
-            flex_overlays: flex_overlays.into(),
+            inspector_overlays: document_facts.inspector_overlays,
             caret_debug_rect: self
                 .caret_debug_rect
                 .has_value
@@ -218,33 +183,6 @@ pub struct FfiCaretPaint {
     pub should_blink: bool,
 }
 
-/// The inspector's box-model label for the highlighted node: UTF-8 text live for the recording call.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiInspectorHighlightLabel {
-    pub text: *const u8,
-    pub text_byte_count: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiGridOverlayInput {
-    pub paintable: crate::layout::node_data::NodeSlotId,
-    pub color: Color,
-    pub label_foreground_color: Color,
-    pub show_area_names: bool,
-    pub show_line_numbers: bool,
-    pub show_track_sizes: bool,
-    pub show_infinite_lines: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiFlexOverlayInput {
-    pub paintable: crate::layout::node_data::NodeSlotId,
-    pub color: Color,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct FfiNaturalSize {
@@ -253,38 +191,6 @@ pub struct FfiNaturalSize {
     pub has_aspect_ratio: bool,
     pub aspect_ratio_numerator: crate::css::css_pixels::CssPixels,
     pub aspect_ratio_denominator: crate::css::css_pixels::CssPixels,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiVideoRepresentation {
-    #[default]
-    VideoFrame,
-    PosterFrame,
-    TransparentBlack,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiReplacedImagePaintFacts {
-    pub natural: FfiNaturalSize,
-    /// The `Gfx::DecodedImageFrame` the image is drawn with, or null.
-    pub frame: *const c_void,
-    pub preserve_aspect_ratio_align: u8,
-    pub preserve_aspect_ratio_meet_or_slice: u8,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiVideoPaintFacts {
-    pub representation: FfiVideoRepresentation,
-    pub has_video_frame: bool,
-    pub video_src_width: i32,
-    pub video_src_height: i32,
-    pub video_sink_handle: u64,
-    /// The video element whose poster frame is shown, or null.
-    pub poster_video: *const c_void,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -384,10 +290,9 @@ pub struct FfiCanvasPaintFacts {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct FfiNavigableContainerPaintFacts {
-    pub has_composited_context: bool,
-    pub composited_context_id: u64,
+pub struct NavigableContainerPaintFacts {
+    /// The ID of the compositor context that the content navigable paints into, if that has something to show.
+    pub composited_context_id: Option<u64>,
     /// The natural size of the document the container shows, if it has one.
     pub natural_size: FfiNaturalSize,
 }

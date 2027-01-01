@@ -62,6 +62,7 @@ pub(crate) mod stage;
 pub(crate) mod stage_thread;
 pub(crate) mod style_layout_pool;
 pub(crate) mod svg;
+pub mod thread_pool;
 pub mod translation;
 mod unicode;
 pub mod webdriver;
@@ -73,19 +74,27 @@ pub use css::custom_property_registration;
 pub use css::declaration_block::{
     CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock, SharedDeclarationBlock,
 };
+pub use css::descriptor_metadata::at_rule_id;
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
+/// https://drafts.csswg.org/css-values-5/#request-url-modifiers
+pub mod request_url_modifiers {
+    pub use crate::css::css_enums::{cross_origin_modifier_value, referrer_policy_modifier_value};
+    pub use crate::css::style_value::RetainedRequestUrlModifier;
+}
+pub use css::parser::syntax_parser::ParsedStyleSheet;
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
 pub use css::parser::value_parser::{
     IntersectionObserverMargin, parse_an_intersection_observer_margin, serialize_intersection_observer_margins,
 };
+pub use css::property_metadata::property_id;
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
 pub use css::style::sheet_input::media_queries_match_document;
 /// The state and the steps of font faces and font computers that are not objects.
 pub mod fonts {
     pub use crate::css::media_features::FfiViewportSize;
-    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerState};
+    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerHooks, FontComputerState};
     pub use crate::css::style::font_face_descriptors::{FontDisplay, FontFaceDescriptor, FontFaceKey, FontFaceValues};
     pub use crate::css::style::font_face_snapshot::{FontFaceGroup, FontFaceTable, PublishedFontFace};
     pub use crate::css::style::font_face_sources::{FontLoadKey, LoadableFontSource, loadable_font_sources};
@@ -99,9 +108,14 @@ pub mod fonts {
 }
 pub use css::style::applied_rules;
 pub use css::style::computed_style_read;
+pub use css::style::environment_changes;
+pub use css::style::inspected_style;
 pub use css::style::scope_sheets;
+pub use css::style::sheet_imports::StyleSheetImport;
 pub use css::style::sheet_input;
-pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+pub use css::style::sheet_parsing::FetchedStyleSheet;
+pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
+pub use html::event_loop::task::run_in_decoded_svg_document;
 
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
@@ -109,17 +123,15 @@ pub use layout::text_chunker::for_each_font_run;
 pub use libweb_css_parser::ua_stylesheets;
 
 pub mod typed_om {
-    pub use crate::css::table_group_builder::transform_matrix;
+    pub use crate::css::table_group_builder::{parse_a_string_into_an_abstract_matrix, transform_matrix};
     pub use crate::css::typed_om::*;
 }
 
-/// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
-/// the ID of its property, as a Web::CSS::PropertyID.
-pub fn css_property_names() -> impl Iterator<Item = (&'static str, u16)> {
-    css::property_metadata::PROPERTY_NAME_LOOKUP.iter().copied()
-}
 pub use css::canvas_values;
 pub use css::image_resource_key;
+/// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
+/// the ID of its property, as a Web::CSS::PropertyID.
+pub use css::property_metadata::PROPERTY_NAME_LOOKUP as CSS_PROPERTY_NAMES;
 pub use css::serialize::TextSink;
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
@@ -127,8 +139,8 @@ pub use svg::animation as svg_animation;
 pub use svg::parse_svg_order;
 pub use svg::svg_length_value;
 pub use svg::svg_svg_element::{
-    current_translate_is_writable as svg_current_translate_is_writable,
-    set_current_translate as svg_set_current_translate,
+    current_scale as svg_current_scale, current_translate_is_writable as svg_current_translate_is_writable,
+    set_current_scale as svg_set_current_scale, set_current_translate as svg_set_current_translate,
 };
 pub use svg::{
     TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,

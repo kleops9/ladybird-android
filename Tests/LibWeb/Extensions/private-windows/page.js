@@ -37,13 +37,42 @@ const calls = {
         const window = await browser.windows.get(windowId, { populate: true });
         return [window.title, window.tabs.find(tab => tab.active).title];
     },
+    forgetClosedTab: async windowId => {
+        const [session] = await browser.sessions.getRecentlyClosed();
+        await browser.sessions.forgetClosedTab(windowId, session.tab.sessionId);
+    },
     windowOf: async tabId => (await browser.tabs.get(tabId)).windowId,
+    actions: async windowId => {
+        const changeTitle = async action => {
+            await action.setTitle({ windowId, title: "Private" });
+            return action.getTitle({ windowId });
+        };
+        const describe = error => error.message.replace(String(windowId), "<window>");
+        return [
+            await changeTitle(browser.browserAction).catch(describe),
+            await changeTitle(browser.sidebarAction).catch(describe),
+            await browser.sidebarAction.isOpen({ windowId }).catch(describe),
+        ];
+    },
     move: async ({ tabId, windowId }) => (await browser.tabs.move(tabId, { windowId, index: 0 })).length,
     download: async options => {
         const id = await browser.downloads.download({ url: "data:,test", ...options });
         const [item] = await browser.downloads.search({ id });
         await browser.downloads.erase({ id });
         return [item.incognito, item.cookieStoreId];
+    },
+    blank: async tabId => {
+        const blank = new Promise(resolve => {
+            const listener = (id, change, tab) => {
+                if (id !== tabId || tab.url !== "about:blank" || tab.status !== "complete") return;
+                browser.tabs.onUpdated.removeListener(listener);
+                resolve();
+            };
+            browser.tabs.onUpdated.addListener(listener);
+        });
+        await browser.tabs.update(tabId, { url: "about:blank" });
+        await blank;
+        return true;
     },
     openOptionsPage: async () => (await browser.runtime.openOptionsPage()) === undefined,
     remove: async tabId => (await browser.tabs.remove(tabId)) === undefined,

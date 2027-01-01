@@ -1,6 +1,6 @@
 // Calls of String builtins with inline paths for common arguments, and a cold slow path for the rest.
 
-// String.fromCodePoint of an ASCII code point is the VM's string of that character. Others, and the negative ones it
+// String.fromCodePoint of a Latin-1 code point is the VM's string of that character. Others, and the negative ones it
 // throws for, compare above it as unsigned numbers, and take the slow path.
 
 function fromCodePoint(code) {
@@ -13,7 +13,7 @@ jit.compile(fromCodePoint);
 // CHECK-FUNCTION: fromCodePoint
 // CHECK-PASS: graph building
 // CHECK: [[CODE:v[0-9]+]]:int32 = UnboxInt32
-// CHECK-NEXT: BranchInt32Below ([[CODE]], #i32:128)
+// CHECK-NEXT: BranchInt32Below ([[CODE]], #i32:256)
 // CHECK: SingleCharacterString
 // CHECK: CallSlowPath Call @
 
@@ -48,7 +48,7 @@ jit.compile(last);
 
 // CHECK-FUNCTION: last
 // CHECK-PASS: graph building
-// CHECK: [[LENGTH:v[0-9]+]]:int32 = RefineInt32GreaterThanEquals
+// CHECK: [[LENGTH:v[0-9]+]]:int32 = StringLength
 // CHECK-NEXT: [[SIGN:v[0-9]+]]:int32 = Int32RightShift ([[I:v[0-9]+]], #i32:31)
 // CHECK-NEXT: [[OFFSET:v[0-9]+]]:int32 = Int32BitwiseAnd ([[SIGN]], [[LENGTH]])
 // CHECK-NEXT: [[INDEX:v[0-9]+]]:int32 = Int32WrappingAdd ([[I]], [[OFFSET]])
@@ -75,3 +75,85 @@ jit.compile(box);
 // CHECK: CallSlowPath CallConstruct
 
 console.log(box("abc").length);
+
+// A first indexed read can encounter deferred storage. Keep the integer
+// result on that path too, with the bounds check before both reads.
+function readCodeUnit(string, index) {
+    return string.charCodeAt(index);
+}
+jit.prepare(readCodeUnit);
+for (let i = 0; i < 10; ++i) readCodeUnit("abc", i % 3);
+jit.compile(readCodeUnit);
+
+// CHECK-FUNCTION: readCodeUnit
+// CHECK-PASS: graph building
+// CHECK: StringLength
+// CHECK-NOT: BranchInt32GreaterThanEquals
+// CHECK: BranchIndexInBounds
+// CHECK: LoadStringCodeUnit
+// CHECK-NEXT: BranchInt32GreaterThanEquals
+// CHECK: CallIntrinsic StringCodeUnitAt
+
+console.log(readCodeUnit("abc".repeat(1024), 3001), readCodeUnit("x", -1));
+
+// The first code unit is also the default when no argument is passed.
+function firstCodeUnit(string) {
+    return string.charCodeAt();
+}
+jit.prepare(firstCodeUnit);
+for (let i = 0; i < 10; ++i) firstCodeUnit("abc");
+jit.compile(firstCodeUnit);
+
+// CHECK-FUNCTION: firstCodeUnit
+// CHECK-PASS: graph building
+// CHECK: BranchIndexInBounds (#i32:0,
+// CHECK: LoadStringCodeUnit
+
+console.log(
+    firstCodeUnit("hello"),
+    firstCodeUnit(""),
+    firstCodeUnit({
+        charCodeAt(...args) {
+            return args.length;
+        },
+    })
+);
+
+// A missing or non-trailing second unit returns the lead surrogate itself.
+function point(string, index) {
+    return string.codePointAt(index);
+}
+jit.prepare(point);
+for (let i = 0; i < 10; ++i) point("abc", i % 3);
+jit.compile(point);
+
+// CHECK-FUNCTION: point
+// CHECK-PASS: graph building
+// CHECK: BranchInt32Value
+// CHECK: BranchNullish
+// CHECK: BranchIndexInBounds
+// CHECK: LoadStringCodePoint
+// CHECK-NEXT: BranchInt32GreaterThanEquals
+// CHECK: CallIntrinsic StringCodePointAt
+// CHECK-COUNT-0: LoadStringCodeUnit
+// CHECK-COUNT-0: CallSlowPath
+
+console.log(point("\ud83d", 0), point("\ud83d!", 0), point("😀", 0), point("😀", 1), point("😀", 2));
+
+function stringLength(string) {
+    return string.length;
+}
+jit.prepare(stringLength);
+for (let i = 0; i < 10; ++i) stringLength("ab" + i);
+jit.compile(stringLength);
+if (stringLength("a😃") !== 3) throw new Error("wrong string length");
+
+// CHECK-FUNCTION: stringLength
+// CHECK-PASS: graph building
+// CHECK: CheckString
+// CHECK: StringLength
+// CHECK-COUNT-0: BranchMagicalLength
+// CHECK-COUNT-0: ProbePropertyCache
+// CHECK-COUNT-0: CallSlowPath GetLength
+
+if (stringLength([1, 2]) !== 2) throw new Error("wrong array length after string");

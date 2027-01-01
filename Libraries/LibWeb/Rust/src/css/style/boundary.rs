@@ -4,135 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The host's plain writes to a document's style engine, one row each in the table below. A row names the
-//! [`StyleChange`] its entry queues for the document's render state, which applies the change in the order the host made
-//! them. A row of `writes` is exported as `style_engine_` and its name, and does what the engine method of that name
-//! does unless the row says otherwise.
-//!
-//! cbindgen does not expand macros, so the C++ declarations of the entries are written by hand in
-//! `CSS/StyleEngineBridge.h`, and a test checks each against its row.
+//! The plain writes of the DOM to a document's style engine, one row each in the table below: the change that the
+//! document's render state queues, and what applying it does to the engine, in the order the changes were made.
 
 use super::ReplacedContentInput;
 use super::StyleEngine;
 use super::TransitionBaselines;
-use super::bridge::{ElementBoxKind, borrow};
 use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension};
 use super::index::StyleAtomID;
-use super::pipeline::rule_store::{CascadeLayerID, SheetID};
+use super::pipeline::rule_store::SheetID;
 use super::tree::{FrameSetLayout, StyleNodeID, TableSpans, TreeScopeID};
-use crate::abort_on_panic;
-use crate::css::css_string::CssString;
-use crate::render_state::{ArenaChange, DocumentHost};
-
-/// An array the host lends an entry for the call, as C++ passes an AK `Span`.
-#[repr(C)]
-pub struct FfiSpan<T> {
-    data: *const T,
-    size: usize,
-}
-
-/// A value of a row: what its entry takes, the C++ type the entry's declaration names, and what a change holds of it.
-pub(crate) trait Carried: Sized {
-    type Ffi;
-    type Held;
-    #[cfg(test)]
-    const CPP: &'static str;
-
-    /// # Safety
-    ///
-    /// An array the value names must be live for the call.
-    unsafe fn carry(value: Self::Ffi) -> Self::Held;
-
-    /// The value applying the change hands the engine, or none where the change has nothing to apply.
-    fn applied(held: Self::Held) -> Option<Self>;
-}
-
-macro_rules! carried {
-    ($($type:ty: $ffi:ty as $cpp:literal = |$value:ident| $carry:expr;)+) => {
-        $(impl Carried for $type {
-            type Ffi = $ffi;
-            type Held = Self;
-            #[cfg(test)]
-            const CPP: &'static str = $cpp;
-
-            unsafe fn carry($value: $ffi) -> Self {
-                $carry
-            }
-
-            fn applied(held: Self) -> Option<Self> {
-                Some(held)
-            }
-        })+
-    };
-}
-
-// SAFETY: An entry carries what its caller lends live for the call.
-carried! {
-    bool: bool as "bool" = |value| value;
-    u8: u8 as "u8" = |value| value;
-    u32: u32 as "u32" = |value| value;
-    u64: u64 as "u64" = |value| value;
-    i64: u64 as "u64" = |value| value as i64;
-    usize: usize as "size_t" = |value| value;
-    StyleAtomID: u32 as "StyleAtomID" = |atom| StyleAtomID(atom);
-    TreeScopeID: u32 as "TreeScopeID" = |tree_scope| TreeScopeID(tree_scope);
-    CascadeLayerID: u32 as "u32" = |layer| CascadeLayerID(layer);
-    ElementBoxKind: ElementBoxKind as "u8" = |box_kind| box_kind;
-    Option<StyleNodeID>: u32 as "StyleNodeID" = |node| StyleNodeID::from_raw(node);
-    Option<SheetID>: u32 as "SheetID" = |sheet| sheet.checked_sub(1).map(SheetID);
-    [u32; 4]: *const [u32; 4] as "u32 const*" = |values| unsafe { *values };
-    Box<[u16]>: FfiSpan<u16> as "ReadonlySpan<u16>" = |span| unsafe { borrow(span.data, span.size) }.into();
-    // The names of fly strings the host lends, as their raw identities, which a change copies.
-    Box<[CssString]>: FfiSpan<usize> as "ReadonlySpan<FlatPtr>" =
-        |span| unsafe { borrow(span.data, span.size) }.iter().map(|&raw| unsafe { CssString::from_borrowed_raw(raw) }).collect();
-    Box<[u32]>: FfiSpan<u32> as "ReadonlySpan<u32>" = |span| unsafe { borrow(span.data, span.size) }.into();
-    Box<[u64]>: FfiSpan<u64> as "ReadonlySpan<u64>" = |span| unsafe { borrow(span.data, span.size) }.into();
-    Box<[StyleAtomID]>: FfiSpan<u32> as "ReadonlySpan<StyleAtomID>" =
-        |span| unsafe { borrow(span.data, span.size) }.iter().copied().map(StyleAtomID).collect();
-    Box<[StyleNodeID]>: FfiSpan<u32> as "ReadonlySpan<StyleNodeID>" =
-        |span| unsafe { borrow(span.data, span.size) }.iter().copied().filter_map(StyleNodeID::from_raw).collect();
-    FfiSpan<u32>: FfiSpan<u32> as "ReadonlySpan<StyleNodeID>" = |span| span;
-}
-
-// A change whose style node or sheet the host names as none has nothing to apply.
-macro_rules! required {
-    ($($type:ty),+) => {
-        $(impl Carried for $type {
-            type Ffi = u32;
-            type Held = Option<Self>;
-            #[cfg(test)]
-            const CPP: &'static str = <Option<Self>>::CPP;
-
-            unsafe fn carry(value: u32) -> Option<Self> {
-                // SAFETY: An identity borrows nothing.
-                unsafe { <Option<Self>>::carry(value) }
-            }
-
-            fn applied(held: Option<Self>) -> Option<Self> {
-                held
-            }
-        })+
-    };
-}
-
-required!(StyleNodeID, SheetID);
-
-/// A record the host holds, which the change holds a reference to of its own. A change naming none has nothing to apply.
-impl Carried for std::sync::Arc<super::pipeline::Record> {
-    type Ffi = *const std::ffi::c_void;
-    type Held = Option<Self>;
-    #[cfg(test)]
-    const CPP: &'static str = "void const*";
-
-    unsafe fn carry(record: *const std::ffi::c_void) -> Option<Self> {
-        // SAFETY: The host holds a reference to the record for the call.
-        unsafe { super::bridge::retain_host_record(record) }
-    }
-
-    fn applied(held: Option<Self>) -> Option<Self> {
-        held
-    }
-}
 
 /// The record a host's element installed, or none, which the change holds a reference to of its own.
 pub(crate) struct HeldHostRecord(Option<std::sync::Arc<super::pipeline::Record>>);
@@ -149,22 +30,6 @@ impl From<Option<std::sync::Arc<super::pipeline::Record>>> for HeldHostRecord {
     }
 }
 
-impl Carried for HeldHostRecord {
-    type Ffi = *const std::ffi::c_void;
-    type Held = Self;
-    #[cfg(test)]
-    const CPP: &'static str = "void const*";
-
-    unsafe fn carry(record: *const std::ffi::c_void) -> Self {
-        // SAFETY: The host holds a reference to the record for the call.
-        Self(unsafe { super::bridge::retain_host_record(record) })
-    }
-
-    fn applied(held: Self) -> Option<Self> {
-        Some(held)
-    }
-}
-
 /// The record a host's pseudo-element let go of as it installed another, or none, which the change holds a reference
 /// to until it applies: what the render side reads of the pseudo-element by its identity until then, as the layout
 /// node's move, stays the record it names.
@@ -178,22 +43,6 @@ impl From<Option<std::sync::Arc<super::pipeline::Record>>> for ReleasedHostRecor
     }
 }
 
-impl Carried for ReleasedHostRecord {
-    type Ffi = *const std::ffi::c_void;
-    type Held = Self;
-    #[cfg(test)]
-    const CPP: &'static str = "void const*";
-
-    unsafe fn carry(record: *const std::ffi::c_void) -> Self {
-        // SAFETY: The host holds a reference to the record for the call.
-        Self(unsafe { super::bridge::retain_host_record(record) })
-    }
-
-    fn applied(held: Self) -> Option<Self> {
-        Some(held)
-    }
-}
-
 /// The fills of the faces that loaded into the frozen cascades that waited on them: what filling each cascade toward the
 /// one the newer @font-face table resolves its request to takes.
 pub(crate) struct LoadedFontFaceFills {
@@ -202,163 +51,117 @@ pub(crate) struct LoadedFontFaceFills {
     pub(crate) fills: Vec<libgfx_rust::font::FrozenFontFills>,
 }
 
-macro_rules! style_boundary {
-    (@apply $engine:ident $method:ident($($value:ident),*)) => {
-        $engine.$method($($value),*)
-    };
-    (@apply $engine:ident $method:ident($($value:ident),*) $apply:expr) => {
-        $apply
-    };
+macro_rules! style_changes {
     (
         |$engine:ident|
-        writes {
-            $($write:ident => $(@$published:ident)? $Change:ident $({ $($field:ident: $type:ty),+ })? $(=> $apply:expr)?;)+
-        }
-        rust_writes {
-            $($RustChange:ident $({ $($rust_field:ident: $rust_type:ty),+ })? => $rust_apply:expr;)*
-        }
+        $($Change:ident $({ $($field:ident: $type:ty),+ })? => $apply:expr;)*
     ) => {
-        /// A write of the host or of Rust to the document's style engine, which the render state applies to it.
+        /// A write to the document's style engine, which the render state applies to it.
         pub(crate) enum StyleChange {
-            $($Change $({ $($field: <$type as Carried>::Held),+ })?,)+
-            $($RustChange $({ $($rust_field: $rust_type),+ })?,)*
+            $($Change $({ $($field: $type),+ })?,)*
         }
 
         impl StyleChange {
             pub(crate) fn apply(self, $engine: &mut StyleEngine) {
                 match self {
-                    $(Self::$Change $({ $($field),+ })? => {
-                        $($(let Some($field) = <$type>::applied($field) else { return };)+)?
-                        style_boundary!(@apply $engine $write($($($field),+)?) $($apply)?);
-                    })+
-                    $(Self::$RustChange $({ $($rust_field),+ })? => $rust_apply,)*
+                    $(Self::$Change $({ $($field),+ })? => $apply,)*
                 }
             }
-        }
-
-        $(
-            #[unsafe(export_name = concat!("style_engine_", stringify!($write)))]
-            pub unsafe extern "C" fn $write(host: &DocumentHost $($(, $field: <$type as Carried>::Ffi)+)?) {
-                abort_on_panic(|| {
-                    // SAFETY: Guaranteed by the caller.
-                    let change = StyleChange::$Change $({ $($field: unsafe { <$type>::carry($field) }),+ })?;
-                    // NB: A change that reads the projection rows as the host wrote them takes what it wrote first.
-                    $(let _ = stringify!($published); host.publish_element_writes();)?
-                    host.queue_change(ArenaChange::Style(change));
-                });
-            }
-        )+
-
-        /// The C++ declaration of each entry.
-        #[cfg(test)]
-        fn cpp_declarations() -> impl Iterator<Item = String> {
-            let writes = [$((stringify!($write), vec![$($((<$type>::CPP, stringify!($field))),+)?])),+];
-            writes.into_iter().map(|(entry, parameters)| {
-                let parameters: String = parameters.iter().map(|(cpp, name)| format!(", {cpp} {name}")).collect();
-                format!("void style_engine_{entry}(DocumentHost const*{parameters});")
-            })
         }
     };
 }
 
-style_boundary! {
+style_changes! {
     |engine|
 
-    writes {
-        set_view_transition_classes => SetViewTransitionClasses {
-            document_element: Option<StyleNodeID>, names: Box<[StyleAtomID]>, classes: Box<[StyleAtomID]>
-        } => engine.set_view_transition_classes(document_element, &names, &classes);
-        set_fold_id_and_class_name_case => SetFoldIdAndClassNameCase { fold: bool };
-        mark_relation_only_style_node => MarkRelationOnlyStyleNode { node: StyleNodeID };
-        set_node_dom_paint_facts => SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 };
-        set_element_unique_node_id => SetElementUniqueNodeId { node: StyleNodeID, unique_node_id: i64 };
-        record_environment_change => RecordEnvironmentChange { changes: u8 };
-        flush => Flush => engine.flush_without_document_root();
-        record_derived_element_style_input => RecordDerivedElementStyleInput {
-            node: StyleNodeID, reaction: u8, inherited_style_groups: u8
+    SetFoldIdAndClassNameCase { fold: bool } => engine.set_fold_id_and_class_name_case(fold);
+    MarkRelationOnlyStyleNode { node: StyleNodeID } => engine.mark_relation_only_style_node(node);
+    SetElementUniqueNodeId { node: StyleNodeID, unique_node_id: i64 } =>
+        engine.set_element_unique_node_id(node, unique_node_id);
+    Flush => engine.flush_without_document_root();
+    RecordEnvironmentChange { changes: u8 } => engine.record_environment_change(changes);
+    RecordDerivedElementStyleInput { node: StyleNodeID, reaction: u8, inherited_style_groups: u8 } =>
+        engine.record_derived_element_style_input(node, reaction, inherited_style_groups);
+    EndDeferredGeometryTransactionFlush => engine.end_deferred_geometry_transaction_flush();
+    SetElementReplacedContentInput { node: StyleNodeID, input: ReplacedContentInput } =>
+        engine.set_element_replaced_content_input(node, input);
+    SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 } => engine.set_node_dom_paint_facts(node, facts);
+    RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
+    BeginStyleRecordViewEpoch => engine.begin_style_record_view_epoch();
+    EndStyleRecordViewEpoch => engine.end_style_record_view_epoch();
+    NoteSizeContainerNeedsEvaluationAfterLayout { node: StyleNodeID } =>
+        engine.note_size_container_needs_evaluation_after_layout(node);
+    EvaluateSizeContainersNeedingEvaluationAfterLayout =>
+        engine.evaluate_size_containers_needing_evaluation_after_layout();
+    RecordSizeContainerQueryDependents { container: StyleNodeID } =>
+        engine.record_size_container_query_dependents(container);
+    RecordContainerQueryInput { node: StyleNodeID } => engine.record_container_query_input(node);
+    RecordTransitionBaseline { node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord } =>
+        engine.record_transition_baseline(node, pseudo_kind, style_record.0);
+    RecordFirstPassTransitionBaselines { baselines: TransitionBaselines } =>
+        engine.record_first_pass_transition_baselines(&baselines);
+    ReleaseTransitionBaselines => engine.release_transition_baselines();
+    ReleaseStartingStyle { node: StyleNodeID } => engine.release_starting_style(node);
+    SetElementSizeContainerQueryFacts {
+        node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
+    } => engine.set_element_size_container_query_facts(node, is_queried_container, depends_on_size_container_query);
+    SetHeldStyleRecord { node: StyleNodeID, record: HeldHostRecord } => engine.set_held_style_record(node, record.0);
+    SetHeldPseudoStyleRecord {
+        node: StyleNodeID, pseudo_kind: u8, highlight_name: StyleAtomID, style_record: u64, released: ReleasedHostRecord
+    } => {
+        let target = super::pipeline::PseudoElementTarget {
+            kind: pseudo_kind,
+            name: highlight_name,
         };
-        set_element_replaced_content_input => SetElementReplacedContentInput {
-            node: StyleNodeID, kind: u8, present: u8, values: [u32; 4]
-        } => engine.set_element_replaced_content_input(node, ReplacedContentInput::from_raw(kind, present, values));
-        note_size_container_needs_evaluation_after_layout => NoteSizeContainerNeedsEvaluationAfterLayout {
-            node: StyleNodeID
-        };
-        record_size_container_query_dependents => RecordSizeContainerQueryDependents { container: StyleNodeID };
-        evaluate_size_containers_needing_evaluation_after_layout => @published
-            EvaluateSizeContainersNeedingEvaluationAfterLayout;
-    }
-
-    // NB: The writes that only Rust makes, which the host has no entry for.
-    rust_writes {
-        EndDeferredGeometryTransactionFlush => engine.end_deferred_geometry_transaction_flush();
-        RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
-        BeginStyleRecordViewEpoch => engine.begin_style_record_view_epoch();
-        EndStyleRecordViewEpoch => engine.end_style_record_view_epoch();
-        RecordContainerQueryInput { node: StyleNodeID } => engine.record_container_query_input(node);
-        RecordTransitionBaseline { node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord } =>
-            engine.record_transition_baseline(node, pseudo_kind, style_record.0);
-        RecordFirstPassTransitionBaselines { baselines: TransitionBaselines } =>
-            engine.record_first_pass_transition_baselines(&baselines);
-        ReleaseTransitionBaselines => engine.release_transition_baselines();
-        ReleaseStartingStyle { node: StyleNodeID } => engine.release_starting_style(node);
-        SetElementSizeContainerQueryFacts {
-            node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
-        } => engine.set_element_size_container_query_facts(node, is_queried_container, depends_on_size_container_query);
-        SetHeldStyleRecord { node: StyleNodeID, record: HeldHostRecord } => engine.set_held_style_record(node, record.0);
-        SetHeldPseudoStyleRecord {
-            node: StyleNodeID, pseudo_kind: u8, highlight_name: StyleAtomID, style_record: u64, released: ReleasedHostRecord
-        } => {
-            let target = super::pipeline::PseudoElementTarget {
-                kind: pseudo_kind,
-                name: highlight_name,
-            };
-            engine.set_held_pseudo_style_record(node, target, style_record);
-            drop(released);
-        };
-        SetHighlightObservingElements { kind: u8, nodes: Box<[StyleNodeID]> } =>
-            engine.set_highlight_observing_elements(kind, &nodes);
-        SetCustomHighlightObservingElements { nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]> } =>
-            engine.set_custom_highlight_observing_elements(&nodes, &names);
-        SetElementScrollState { node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8 } =>
-            engine.set_element_scroll_state(node, stuck, snapped, scrollable, scrolled);
-        SetHtmlElementNamespace { namespace_atom: StyleAtomID } => engine.set_html_element_namespace(namespace_atom);
-        SetCounterStyleEnvironmentIdentity { tree_scope: TreeScopeID, identity: u64 } =>
-            engine.set_counter_style_environment_identity(tree_scope, identity);
-        FinishSheetRulesReplacement { sheet: SheetID, declaration_block: u32 } =>
-            engine.finish_sheet_rules_replacement(sheet, declaration_block);
-        AttachSheet { sheet: SheetID, tree_scope: TreeScopeID, before_sheet: Option<SheetID> } =>
-            engine.attach_sheet_before_sheet(sheet, before_sheet, tree_scope);
-        AttachSheetOccurrence { sheet: SheetID, tree_scope: TreeScopeID, identity: u64, before: u64, conditions_hold: bool } =>
-            engine.attach_sheet_occurrence(sheet, tree_scope, identity, before, conditions_hold);
-        SetSheetOccurrenceConditions { tree_scope: TreeScopeID, identity: u64, conditions_hold: bool } =>
-            engine.set_sheet_occurrence_conditions(tree_scope, identity, conditions_hold);
-        DetachSheet { sheet: SheetID, tree_scope: TreeScopeID } => engine.detach_sheet(sheet, tree_scope);
-        DetachSheetOccurrence { tree_scope: TreeScopeID, identity: u64 } =>
-            engine.detach_sheet_occurrence(tree_scope, identity);
-        SetSheetConditionsHold { sheet: SheetID, conditions_hold: bool } =>
-            engine.set_sheet_conditions_hold(sheet, conditions_hold);
-        ConsumeElementStyleInput { node: StyleNodeID } => engine.consume_element_style_input(node);
-        SetElementTableSpans { node: StyleNodeID, spans: TableSpans } => engine.set_element_table_spans(node, spans);
-        SetTopLayerElements { members: Box<[StyleNodeID]> } => engine.set_top_layer_elements(&members);
-        UnlinkStyleNodeFromDomOrder { node: StyleNodeID, parent: Option<StyleNodeID> } =>
-            engine.unlink_style_node_from_dom_order(node, parent);
-        RecordFontInputChanges { families: Box<[Box<[u16]>]>, font_lists: Box<[u64]> } =>
-            engine.record_font_input_changes(&families, &font_lists);
-        FillLoadedFontFaces { fills: LoadedFontFaceFills } => engine.fill_loaded_font_faces(fills);
-        SetTreeScopeUsesDocumentSheets { tree_scope: TreeScopeID } =>
-            engine.set_tree_scope_uses_document_sheets(tree_scope);
-        SetElementFrameSetLayout {
-            node: StyleNodeID,
-            columns: Box<[FfiFrameSetDimension]>,
-            rows: Box<[FfiFrameSetDimension]>,
-            borders: Box<[FfiFrameSetBorder]>,
-            border_thickness: u32
-        } => {
-            let (column_borders, row_borders) = borders.split_at(columns.len());
-            let (column_borders, row_borders) = (column_borders.into(), row_borders.into());
-            engine.set_element_frameset_layout(node, FrameSetLayout { columns, rows, column_borders, row_borders, border_thickness });
-        };
-    }
+        engine.set_held_pseudo_style_record(node, target, style_record);
+        drop(released);
+    };
+    SetHighlightObservingElements { kind: u8, nodes: Box<[StyleNodeID]> } =>
+        engine.set_highlight_observing_elements(kind, &nodes);
+    SetCustomHighlightObservingElements { nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]> } =>
+        engine.set_custom_highlight_observing_elements(&nodes, &names);
+    SetViewTransitionClasses {
+        document_element: Option<StyleNodeID>, names: Box<[StyleAtomID]>, classes: Box<[StyleAtomID]>
+    } => engine.set_view_transition_classes(document_element, &names, &classes);
+    SetElementScrollState { node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8 } =>
+        engine.set_element_scroll_state(node, stuck, snapped, scrollable, scrolled);
+    SetHtmlElementNamespace { namespace_atom: StyleAtomID } => engine.set_html_element_namespace(namespace_atom);
+    SetCounterStyleEnvironmentIdentity { tree_scope: TreeScopeID, identity: u64 } =>
+        engine.set_counter_style_environment_identity(tree_scope, identity);
+    FinishSheetRulesReplacement { sheet: SheetID, declaration_block: u32 } =>
+        engine.finish_sheet_rules_replacement(sheet, declaration_block);
+    AttachSheet { sheet: SheetID, tree_scope: TreeScopeID, before_sheet: Option<SheetID> } =>
+        engine.attach_sheet_before_sheet(sheet, before_sheet, tree_scope);
+    AttachSheetOccurrence { sheet: SheetID, tree_scope: TreeScopeID, identity: u64, before: u64, conditions_hold: bool } =>
+        engine.attach_sheet_occurrence(sheet, tree_scope, identity, before, conditions_hold);
+    SetSheetOccurrenceConditions { tree_scope: TreeScopeID, identity: u64, conditions_hold: bool } =>
+        engine.set_sheet_occurrence_conditions(tree_scope, identity, conditions_hold);
+    DetachSheet { sheet: SheetID, tree_scope: TreeScopeID } => engine.detach_sheet(sheet, tree_scope);
+    DetachSheetOccurrence { tree_scope: TreeScopeID, identity: u64 } =>
+        engine.detach_sheet_occurrence(tree_scope, identity);
+    SetSheetConditionsHold { sheet: SheetID, conditions_hold: bool } =>
+        engine.set_sheet_conditions_hold(sheet, conditions_hold);
+    ConsumeElementStyleInput { node: StyleNodeID } => engine.consume_element_style_input(node);
+    SetElementTableSpans { node: StyleNodeID, spans: TableSpans } => engine.set_element_table_spans(node, spans);
+    SetTopLayerElements { members: Box<[StyleNodeID]> } => engine.set_top_layer_elements(&members);
+    UnlinkStyleNodeFromDomOrder { node: StyleNodeID, parent: Option<StyleNodeID> } =>
+        engine.unlink_style_node_from_dom_order(node, parent);
+    RecordFontInputChanges { families: Box<[Box<[u16]>]>, font_lists: Box<[u64]> } =>
+        engine.record_font_input_changes(&families, &font_lists);
+    FillLoadedFontFaces { fills: LoadedFontFaceFills } => engine.fill_loaded_font_faces(fills);
+    SetTreeScopeUsesDocumentSheets { tree_scope: TreeScopeID } =>
+        engine.set_tree_scope_uses_document_sheets(tree_scope);
+    SetElementFrameSetLayout {
+        node: StyleNodeID,
+        columns: Box<[FfiFrameSetDimension]>,
+        rows: Box<[FfiFrameSetDimension]>,
+        borders: Box<[FfiFrameSetBorder]>,
+        border_thickness: u32
+    } => {
+        let (column_borders, row_borders) = borders.split_at(columns.len());
+        let (column_borders, row_borders) = (column_borders.into(), row_borders.into());
+        engine.set_element_frameset_layout(node, FrameSetLayout { columns, rows, column_borders, row_borders, border_thickness });
+    };
 }
 
 impl StyleChange {
@@ -379,20 +182,5 @@ impl StyleChange {
     /// input or touches a layout box. The change to the style tree is published separately.
     pub(crate) fn may_move_facts(&self) -> bool {
         !self.only_keeps_records_alive() && !matches!(self, Self::UnlinkStyleNodeFromDomOrder { .. })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// cbindgen cannot see the entries a macro expands to, so their C++ declarations are written by hand.
-    #[test]
-    fn style_engine_bridge_declares_each_entry_as_its_row() {
-        let header = include_str!("../../../../CSS/StyleEngineBridge.h");
-        for declaration in super::cpp_declarations() {
-            assert!(
-                header.contains(&declaration),
-                "StyleEngineBridge.h must declare {declaration}"
-            );
-        }
     }
 }

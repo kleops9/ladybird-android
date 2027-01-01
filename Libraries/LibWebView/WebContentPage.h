@@ -98,7 +98,6 @@ public:
         Web::PageId page_id;
         NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> client_context;
         Optional<URL::URL> inherited_url;
-        String content_script_precursor;
         // https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
         Web::HTML::SandboxingFlagSet active_sandboxing_flag_set;
         Web::HTML::EmbedderPolicy embedder_policy;
@@ -302,6 +301,7 @@ public:
     void did_receive_frame_acquire_fence(i32 bitmap_id, IPC::File);
     void did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio, u64 generation);
     u64 presented_frame_generation() const { return m_presented_frame_generation; }
+    Optional<Gfx::Color> background_color() const { return m_background_color; }
     void did_present_backing_stores(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores);
     void did_add_backing_stores(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores);
     void did_retire_backing_stores(ReadonlySpan<i32> bitmap_ids);
@@ -590,6 +590,7 @@ private:
     HashTable<CaptureDevice> m_capturing_devices;
     Optional<PresentedBackingStores> m_presented_backing_stores;
     u64 m_presented_frame_generation { 0 };
+    Optional<Gfx::Color> m_background_color;
     bool m_needs_beforeunload_check { true };
     bool m_has_reported_needs_beforeunload_check { false };
     bool m_had_user_edits { false };

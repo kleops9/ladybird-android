@@ -206,17 +206,6 @@ fn adopt(host: &DocumentHost, lease: AtomLease) -> StyleAtomID {
     atom
 }
 
-/// Interns the name whose raw identity is `raw` for the document.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, and `raw` the raw identity of a live
-/// `AK::Utf16FlyString`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_intern_atom(host: &DocumentHost, raw: usize) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { intern(host, raw) }.0
-}
-
 /// How many times the engine reclaimed atoms the host interned, which tells apart what the host keyed by the atoms
 /// before and after.
 pub(crate) fn atom_generation(host: &DocumentHost) -> u64 {
@@ -407,8 +396,7 @@ pub(crate) fn document_host_learn_selector_requirements(host: &DocumentHost, rea
 /// Whether the host knows that no selector of the engine tests `:valid`, `:invalid`, `:user-valid`, `:user-invalid`,
 /// `:in-range` or `:out-of-range`, which spares it checking the constraints of a control as its value moves. Where it
 /// does, it notes that it withheld a control's validity from the engine.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_withholds_validity(host: &DocumentHost) -> bool {
+pub(crate) fn withholds_validity(host: &DocumentHost) -> bool {
     let is_known_untested = host.known_selectors_test_validity() == Some(false);
     if is_known_untested {
         host.engine_memo().validity_state_is_withheld.set(true);

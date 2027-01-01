@@ -24,9 +24,9 @@ use libjs_rust::api::{
     Attribute, DirectGetter, DirectGetterFunction, ErrorKind, ErrorType, FunctionObject, Gc, GcRefCell, HostFunction,
     HostObject, HostObjectAllocator, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR,
     JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_GLOBAL_OBJECT, JS_HOST_CLASS_OBJECT, JSCompletion, JSHostClass,
-    JSHostFunctionHooks, JSObject, JSVM, NativeIntrinsicAccessor, Object, PrimitiveString, PropertyAttributes,
-    PropertyKey, RawNativeFunction, RawNativeFunctionPointer, RawNativeFunctionResult, Realm, Shape, Trace, Value,
-    Visitor, Vm, completion_into_abi, host_class_of, object_from_abi, vm_from_abi,
+    JSHostFunctionHooks, JSObject, JSVM, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
+    RawNativeFunctionPointer, RawNativeFunctionResult, Realm, Shape, Trace, Value, Visitor, Vm, completion_into_abi,
+    host_class_of, object_from_abi, vm_from_abi,
 };
 
 use crate::bindings::cpp_cell::vm_of_cell;
@@ -316,9 +316,6 @@ pub(crate) struct LegacyFactoryFunctionDefinition {
 /// What the bindings generator writes for a namespace, https://webidl.spec.whatwg.org/#namespace-object
 pub(crate) struct NamespaceDefinition {
     pub(crate) initialize: InitializeObject,
-    /// The identifiers of the interfaces whose [LegacyNamespace] is the namespace, with their interface objects'
-    /// accessors.
-    pub(crate) interfaces: &'static [(&'static str, NativeIntrinsicAccessor)],
 }
 
 /// What the bindings generator writes for the iterator prototype object of an interface, whose [[Prototype]] is
@@ -358,13 +355,6 @@ pub(crate) struct InterfaceExposure {
     pub(crate) conditions: ExposureConditions,
 }
 
-/// A property of a global object that holds an interface object, a legacy factory function or a namespace object.
-pub(crate) struct ExposedInterface {
-    pub(crate) name: &'static str,
-    pub(crate) accessor: NativeIntrinsicAccessor,
-    pub(crate) conditions: &'static ExposureConditions,
-}
-
 #[cfg(web_idl_bindings)]
 fn intrinsic_definition(interface_name: u16) -> &'static IntrinsicDefinition {
     &crate::bindings::generated::interface_objects::INTRINSIC_DEFINITIONS[usize::from(interface_name)]
@@ -384,22 +374,12 @@ pub(crate) fn initialize_global_object(vm: &Vm, realm: Gc<Realm>) {
     crate::bindings::generated::interface_objects::initialize_global_object(vm, realm, global, interface_name);
 }
 
-/// Sets up the global object of the realm, a wrapper of a window, except for the interfaces exposed on it.
+/// Sets up the global object of the realm, a wrapper of a window: the members of the window and the interfaces exposed
+/// on it.
 #[cfg(web_idl_bindings)]
 pub(crate) fn initialize_window_global_object(vm: &Vm, realm: Gc<Realm>) {
     let global = realm.global_object();
     crate::bindings::generated::interface_objects::initialize_window_global_object(vm, realm, global);
-}
-
-/// Defines the interfaces exposed on a window on the global object of the realm, a wrapper of a window.
-#[cfg(web_idl_bindings)]
-pub(crate) fn define_interfaces_exposed_on_window(vm: &Vm, realm: Gc<Realm>) {
-    define_exposed_interfaces(
-        vm,
-        realm,
-        realm.global_object(),
-        &crate::bindings::generated::interface_objects::WINDOW_EXPOSED_INTERFACES,
-    );
 }
 
 /// https://webidl.spec.whatwg.org/#dfn-exposed
@@ -467,11 +447,6 @@ pub(crate) fn initialize_global_object(_: &Vm, _: Gc<Realm>) {
 }
 
 #[cfg(not(web_idl_bindings))]
-pub(crate) fn define_interfaces_exposed_on_window(_: &Vm, _: Gc<Realm>) {
-    unreachable!("a window has no interfaces without its bindings")
-}
-
-#[cfg(not(web_idl_bindings))]
 pub(crate) fn initialize_window_global_object(_: &Vm, _: Gc<Realm>) {
     unreachable!("a window has no interfaces without its bindings")
 }
@@ -511,24 +486,16 @@ fn set_intrinsic(vm: &Vm, realm: Gc<Realm>, kind: IntrinsicKind, interface_name:
         .insert(IntrinsicKey(kind, interface_name), object);
 }
 
-/// The interface prototype object of the interface in the realm, which the first call for it creates, with the
-/// interface object.
+/// The interface prototype object of the interface in the realm, which the first call for it creates.
 pub(crate) fn ensure_interface_prototype_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
-    if let Some(prototype) = intrinsic(vm, realm, IntrinsicKind::Prototype, interface_name) {
-        return prototype;
-    }
-    create_interface_prototype_object_and_interface_object(vm, realm, interface_name);
-    intrinsic(vm, realm, IntrinsicKind::Prototype, interface_name).expect("the bindings created the prototype")
+    intrinsic(vm, realm, IntrinsicKind::Prototype, interface_name)
+        .unwrap_or_else(|| create_interface_prototype_object(vm, realm, interface_name))
 }
 
-/// The interface object of the interface in the realm, which the first call for it creates, with the interface
-/// prototype object.
+/// The interface object of the interface in the realm, which the first call for it creates.
 pub(crate) fn ensure_interface_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
-    if let Some(constructor) = intrinsic(vm, realm, IntrinsicKind::Constructor, interface_name) {
-        return constructor;
-    }
-    create_interface_prototype_object_and_interface_object(vm, realm, interface_name);
-    intrinsic(vm, realm, IntrinsicKind::Constructor, interface_name).expect("the bindings created the interface object")
+    intrinsic(vm, realm, IntrinsicKind::Constructor, interface_name)
+        .unwrap_or_else(|| create_interface_object(vm, realm, interface_name))
 }
 
 /// The legacy factory function of the interface in the realm, which the first call for it creates.
@@ -536,9 +503,19 @@ pub(crate) fn ensure_legacy_factory_function(vm: &Vm, realm: Gc<Realm>, interfac
     if let Some(function) = intrinsic(vm, realm, IntrinsicKind::LegacyFactoryFunction, interface_name) {
         return function;
     }
-    create_interface_prototype_object_and_interface_object(vm, realm, interface_name);
-    intrinsic(vm, realm, IntrinsicKind::LegacyFactoryFunction, interface_name)
-        .expect("the bindings created the legacy factory function")
+    let definition = interface_definition(interface_name)
+        .legacy_factory_function
+        .expect("the bindings ask for the legacy factory function of an interface that has one");
+    let prototype = ensure_interface_prototype_object(vm, realm, interface_name);
+    let function = create_legacy_factory_function(vm, realm, definition, prototype);
+    set_intrinsic(
+        vm,
+        realm,
+        IntrinsicKind::LegacyFactoryFunction,
+        interface_name,
+        function,
+    );
+    function
 }
 
 /// The namespace object of the namespace in the realm, which the first call for it creates,
@@ -554,10 +531,6 @@ pub(crate) fn ensure_namespace_object(vm: &Vm, realm: Gc<Realm>, interface_name:
     let object = Object::create(vm, realm, Some(object_prototype));
     (definition.initialize)(vm, realm, object);
     set_intrinsic(vm, realm, IntrinsicKind::Namespace, interface_name, object);
-    let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-    for (name, accessor) in definition.interfaces {
-        object.define_intrinsic_accessor(vm, &PropertyKey::from_utf8(name), attributes, *accessor);
-    }
     object
 }
 
@@ -592,43 +565,6 @@ pub(crate) fn legacy_factory_function_accessor<const INTERFACE_NAME: u16>(vm: &V
 /// The accessor of the property of a global object that holds the namespace object of a namespace.
 pub(crate) fn namespace_object_accessor<const INTERFACE_NAME: u16>(vm: &Vm, realm: Gc<Realm>) -> Value {
     Value::from_object(ensure_namespace_object(vm, realm, INTERFACE_NAME))
-}
-
-/// Defines the properties of the global object of the realm that hold the interfaces and the namespaces exposed on it,
-/// which create their objects on the first get. The conditions are what the settings object of the realm has, which is
-/// the same in every world.
-pub(crate) fn define_exposed_interfaces(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    global: Gc<Object>,
-    interfaces: &[ExposedInterface],
-) {
-    let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-    let is_secure_context = realm_is_secure_context(realm);
-    let navigator_compatibility_mode = navigator_compatibility_mode();
-    for interface in interfaces {
-        let conditions = interface.conditions;
-        if conditions.secure_context && !is_secure_context {
-            continue;
-        }
-        if let Some(name) = conditions.experimental_name
-            && !realm_exposes_experimental_member(realm, name)
-        {
-            continue;
-        }
-        if conditions
-            .navigator_compatibility_mode
-            .is_some_and(|mode| mode != navigator_compatibility_mode)
-        {
-            continue;
-        }
-        global.define_intrinsic_accessor(
-            vm,
-            &PropertyKey::from_utf8(interface.name),
-            attributes,
-            interface.accessor,
-        );
-    }
 }
 
 /// The accessor function of the type of the [LegacyUnforgeable] attribute of the interface in the realm, which every
@@ -809,9 +745,9 @@ pub(crate) unsafe fn create_wrapper_of_cpp_interface(
     wrapper
 }
 
-/// Creates the interface prototype object and the interface object of the interface in the realm, then its legacy
-/// factory function if it has one, and remembers them in the realm.
-fn create_interface_prototype_object_and_interface_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) {
+/// Creates the interface prototype object of the interface in the realm, and remembers it in the realm. Its interface
+/// object comes to be when something first asks for it, such as a lookup of "constructor".
+fn create_interface_prototype_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
     let definition = interface_definition(interface_name);
 
     // https://webidl.spec.whatwg.org/#named-properties-object
@@ -832,7 +768,12 @@ fn create_interface_prototype_object_and_interface_object(vm: &Vm, realm: Gc<Rea
         unsafe { HostObject::create(vm, realm, definition.prototype_host_class, None, None, None) }.upcast::<Object>();
     (definition.initialize_prototype)(vm, realm, prototype);
     set_intrinsic(vm, realm, IntrinsicKind::Prototype, interface_name, prototype);
+    prototype
+}
 
+/// Creates the interface object of the interface in the realm, and remembers it in the realm.
+fn create_interface_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) -> Gc<Object> {
+    let definition = interface_definition(interface_name);
     // SAFETY: The class is of kind JS_HOST_CLASS_FUNCTION, and the function has no host data.
     let constructor = unsafe {
         HostFunction::create_without_own_properties(
@@ -847,24 +788,7 @@ fn create_interface_prototype_object_and_interface_object(vm: &Vm, realm: Gc<Rea
     .upcast::<Object>();
     (definition.initialize_constructor)(vm, realm, constructor);
     set_intrinsic(vm, realm, IntrinsicKind::Constructor, interface_name, constructor);
-
-    prototype.define_direct_property(
-        vm,
-        &NAMES.constructor,
-        Value::from_object(constructor),
-        PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
-    );
-
-    if let Some(legacy_factory_function) = definition.legacy_factory_function {
-        let function = create_legacy_factory_function(vm, realm, legacy_factory_function, prototype);
-        set_intrinsic(
-            vm,
-            realm,
-            IntrinsicKind::LegacyFactoryFunction,
-            interface_name,
-            function,
-        );
-    }
+    constructor
 }
 
 /// The named properties object of the interface in the realm, which the bindings create before its interface prototype

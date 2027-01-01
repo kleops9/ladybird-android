@@ -1,16 +1,6 @@
 function (generate_css_implementation)
     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
 
-
-    invoke_py_generator(
-        "DescriptorID.cpp"
-        "generate_libweb_css_descriptors.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/Descriptors.json"
-        "CSS/DescriptorID.h"
-        "CSS/DescriptorID.cpp"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/Descriptors.json"
-    )
-
     invoke_py_header_generator(
         "Enums.h"
         "generate_libweb_css_enums.py"
@@ -32,14 +22,6 @@ function (generate_css_implementation)
                      "${LADYBIRD_SOURCE_DIR}/Meta/Utils/utils.py"
     )
 
-    invoke_py_header_generator(
-        "PseudoClass.h"
-        "generate_libweb_css_pseudo_class.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/PseudoClasses.json"
-        "CSS/PseudoClass.h"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/PseudoClasses.json"
-    )
-
     invoke_py_generator(
         "PseudoElement.cpp"
         "generate_libweb_css_pseudo_element.py"
@@ -47,23 +29,6 @@ function (generate_css_implementation)
         "CSS/PseudoElement.h"
         "CSS/PseudoElement.cpp"
         arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/PseudoElements.json"
-    )
-
-    invoke_py_header_generator(
-        "TransformFunctions.h"
-        "generate_libweb_css_transform_functions.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/TransformFunctions.json"
-        "CSS/TransformFunctions.h"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/TransformFunctions.json"
-    )
-
-    invoke_py_header_generator(
-        "Keyword.h"
-        "generate_libweb_css_keyword.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/Keywords.json"
-        "CSS/Keyword.h"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/Keywords.json"
-        dependencies "${LADYBIRD_SOURCE_DIR}/Meta/Utils/utils.py"
     )
 
     invoke_py_idl_generator(
@@ -76,11 +41,8 @@ function (generate_css_implementation)
 
     set(CSS_GENERATED_HEADERS
        "CSS/Enums.h"
-       "CSS/Keyword.h"
        "CSS/PropertyID.h"
-       "CSS/PseudoClass.h"
        "CSS/PseudoElement.h"
-       "CSS/TransformFunctions.h"
     )
     list(TRANSFORM CSS_GENERATED_HEADERS PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
     if (ENABLE_INSTALL_HEADERS)
@@ -96,40 +58,6 @@ function (generate_css_implementation)
     set(LIBWEB_ALL_GENERATED_IDL ${LIBWEB_ALL_GENERATED_IDL} PARENT_SCOPE)
 endfunction()
 
-function (generate_html_implementation)
-    set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
-
-    invoke_py_generator(
-        "MediaControlsDOM.cpp"
-        "generate_dom_tree.py"
-        "${LIBWEB_INPUT_FOLDER}/HTML/MediaControls.html"
-        "HTML/MediaControlsDOM.h"
-        "HTML/MediaControlsDOM.cpp"
-        arguments -i "${LIBWEB_INPUT_FOLDER}/HTML/MediaControls.html"
-                  -s MediaControlsDOM
-                  -n "Web::HTML"
-                  --html-tags "${LIBWEB_INPUT_FOLDER}/HTML/TagNames.h"
-                  --html-attributes "${LIBWEB_INPUT_FOLDER}/HTML/AttributeNames.h"
-                  --svg-tags "${LIBWEB_INPUT_FOLDER}/SVG/TagNames.h"
-                  --svg-attributes "${LIBWEB_INPUT_FOLDER}/SVG/AttributeNames.h"
-        dependencies "${LIBWEB_INPUT_FOLDER}/HTML/TagNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/HTML/AttributeNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/SVG/TagNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/SVG/AttributeNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/HTML/MediaControls.css"
-    )
-
-    set(HTML_GENERATED_HEADERS
-       "HTML/MediaControlsDOM.h"
-    )
-    list(TRANSFORM HTML_GENERATED_HEADERS PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
-    if (ENABLE_INSTALL_HEADERS)
-        install(FILES ${HTML_GENERATED_HEADERS} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWeb/HTML")
-    endif()
-    list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${HTML_GENERATED_HEADERS})
-    set(LIBWEB_ALL_GENERATED_HEADERS ${LIBWEB_ALL_GENERATED_HEADERS} PARENT_SCOPE)
-endfunction()
-
 function (generate_web_extensions_implementation)
     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -140,40 +68,6 @@ function (generate_web_extensions_implementation)
         "extension_api_surface_script_source"
         NAMESPACE "Web::WebExtensions"
     )
-endfunction()
-
-function (generate_picture_in_picture_implementation)
-    set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
-
-    invoke_py_generator(
-        "PictureInPicturePlayerDOM.cpp"
-        "generate_dom_tree.py"
-        "${LIBWEB_INPUT_FOLDER}/PictureInPicture/PictureInPicturePlayer.html"
-        "PictureInPicture/PictureInPicturePlayerDOM.h"
-        "PictureInPicture/PictureInPicturePlayerDOM.cpp"
-        arguments -i "${LIBWEB_INPUT_FOLDER}/PictureInPicture/PictureInPicturePlayer.html"
-                  -s PictureInPicturePlayerDOM
-                  -n "Web::PictureInPicture"
-                  --html-tags "${LIBWEB_INPUT_FOLDER}/HTML/TagNames.h"
-                  --html-attributes "${LIBWEB_INPUT_FOLDER}/HTML/AttributeNames.h"
-                  --svg-tags "${LIBWEB_INPUT_FOLDER}/SVG/TagNames.h"
-                  --svg-attributes "${LIBWEB_INPUT_FOLDER}/SVG/AttributeNames.h"
-        dependencies "${LIBWEB_INPUT_FOLDER}/HTML/TagNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/HTML/AttributeNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/SVG/TagNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/SVG/AttributeNames.h"
-                     "${LIBWEB_INPUT_FOLDER}/PictureInPicture/PictureInPicturePlayer.css"
-    )
-
-    set(PICTURE_IN_PICTURE_GENERATED_HEADERS
-       "PictureInPicture/PictureInPicturePlayerDOM.h"
-    )
-    list(TRANSFORM PICTURE_IN_PICTURE_GENERATED_HEADERS PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
-    if (ENABLE_INSTALL_HEADERS)
-        install(FILES ${PICTURE_IN_PICTURE_GENERATED_HEADERS} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWeb/PictureInPicture")
-    endif()
-    list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${PICTURE_IN_PICTURE_GENERATED_HEADERS})
-    set(LIBWEB_ALL_GENERATED_HEADERS ${LIBWEB_ALL_GENERATED_HEADERS} PARENT_SCOPE)
 endfunction()
 
 function (generate_js_bindings target)
@@ -211,6 +105,7 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/constants.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/context.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/cpp_types.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/css_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/intrinsics.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/json_conversions.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/named_and_indexed_properties.py"
@@ -224,6 +119,7 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_names.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_overloads.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_reflection.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_static_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_structured_serialize.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_to_idl_value.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_to_js_value.py"
@@ -278,11 +174,12 @@ function (generate_js_bindings target)
         COMMAND "${Python3_EXECUTABLE}" "${bindings_generator}" -o "Bindings"
                 --common-output-path "${LIBWEB_COMMON_BINDINGS_DIRECTORY}"
                 --depfile "${LIBWEB_BINDINGS_DEPFILE}"
+                --css-properties "${LIBWEB_INPUT_FOLDER}/CSS/Properties.json"
                 ${LIBWEB_ALL_PARSED_IDL_FILES_ARGUMENT}
         VERBATIM
         COMMENT "Generating LibWeb bindings"
         DEPFILE "${LIBWEB_BINDINGS_DEPFILE}"
-        DEPENDS ${bindings_generator_dependencies} ${LIBWEB_ALL_IDL_FILES} ${LIBWEB_ALL_PARSED_IDL_FILES}
+        DEPENDS ${bindings_generator_dependencies} "${LIBWEB_INPUT_FOLDER}/CSS/Properties.json" ${LIBWEB_ALL_IDL_FILES} ${LIBWEB_ALL_PARSED_IDL_FILES}
     )
 
     add_custom_target(generate_bindings DEPENDS ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${rust_bindings_source})

@@ -63,23 +63,27 @@ jit.compile(characters);
 // CHECK: AssumeValid
 // CHECK: BranchInt32Value ([[I:v[0-9]+]])
 // CHECK: [[INTEGER:v[0-9]+]] = RefineInt32Value ([[I]])
-// CHECK-NEXT: [[INDEX:v[0-9]+]]:int32 = UnboxInt32 ([[INTEGER]])
-// CHECK-NEXT: BranchString ([[S:v[0-9]+]])
-// CHECK: [[STRING:v[0-9]+]] = RefineString ([[S]])
+// CHECK-NEXT: [[POSITION:v[0-9]+]]:int32 = UnboxInt32 ([[INTEGER]])
+// CHECK: BranchNullish ([[I]])
+// CHECK: [[INDEX:v[0-9]+]]:int32 = Phi ([[POSITION]], #i32:0)
+// CHECK-NEXT: [[STRING:v[0-9]+]] = CheckString ([[S:v[0-9]+]])
 // CHECK-NEXT: [[ADDRESS:v[0-9]+]]:pointer = StringAddress ([[STRING]])
-// CHECK-NEXT: BranchResolvedString ([[ADDRESS]])
-// CHECK: [[READABLE:v[0-9]+]]:pointer = RefineResolvedString ([[ADDRESS]])
 // CHECK-NEXT: [[LENGTH:v[0-9]+]]:int32 = StringLength ([[ADDRESS]])
-// CHECK-NEXT: BranchInt32GreaterThanEquals ([[LENGTH]], #i32:0)
-// CHECK: [[BOUND:v[0-9]+]]:int32 = RefineInt32GreaterThanEquals ([[LENGTH]], #i32:0)
-// CHECK-NEXT: BranchIndexInBounds ([[INDEX]], [[BOUND]])
-// CHECK: [[IN_BOUNDS:v[0-9]+]]:int32 = RefineIndexInBounds ([[INDEX]], [[BOUND]])
-// CHECK-NEXT: [[UNIT:v[0-9]+]]:int32 = LoadStringCodeUnit ([[READABLE]], [[IN_BOUNDS]])
-// CHECK-NEXT: BoxInt32 ([[UNIT]])
-// CHECK: [[CHARACTER:v[0-9]+]]:int32 = LoadStringCodeUnit
-// CHECK-NEXT: BranchInt32LessThan ([[CHARACTER]], #i32:128)
-// CHECK: [[ASCII:v[0-9]+]]:int32 = RefineInt32LessThan ([[CHARACTER]], #i32:128)
-// CHECK-NEXT: SingleCharacterString ([[ASCII]])
+// CHECK-NEXT: BranchIndexInBounds ([[INDEX]], [[LENGTH]])
+// CHECK: [[IN_BOUNDS:v[0-9]+]]:int32 = RefineIndexInBounds ([[INDEX]], [[LENGTH]])
+// CHECK-NEXT: [[LOADED:v[0-9]+]]:int32 = LoadStringCodeUnit ([[ADDRESS]], [[IN_BOUNDS]])
+// CHECK-NEXT: BranchInt32GreaterThanEquals ([[LOADED]], #i32:0)
+// CHECK: [[UNIT:v[0-9]+]]:int32 = RefineInt32GreaterThanEquals ([[LOADED]], #i32:0)
+// CHECK: [[OTHER:v[0-9]+]]:int32 = CallIntrinsic StringCodeUnitAt
+// CHECK: [[NUMBER:v[0-9]+]]:int32 = Phi ([[UNIT]], [[OTHER]])
+// CHECK-NEXT: BoxInt32 ([[NUMBER]])
+// CHECK: LoadStringCodeUnit
+// CHECK: [[HOT:v[0-9]+]]:int32 = RefineInt32GreaterThanEquals
+// CHECK: [[COLD:v[0-9]+]]:int32 = CallIntrinsic StringCodeUnitAt
+// CHECK: [[CHARACTER:v[0-9]+]]:int32 = Phi ([[HOT]], [[COLD]])
+// CHECK-NEXT: BranchInt32LessThan ([[CHARACTER]], #i32:256)
+// CHECK: [[LATIN1:v[0-9]+]]:int32 = RefineInt32LessThan ([[CHARACTER]], #i32:256)
+// CHECK-NEXT: SingleCharacterString ([[LATIN1]])
 
 console.log(floorPlusAbs(-2.5), floorOf(-2.5), characters("abc", 1), characters("abc", 9));
 

@@ -8,17 +8,14 @@
 //! name it by.
 
 use super::bindings::html_uppercased_qualified_name;
-use super::node::NodeCell;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
-use crate::dom::entry_node::EntryHost;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::row_reads::RowSnapshot;
 use crate::painting::paint_read::PaintRow;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use libcompositing_rust::scrolling::{AsyncScrollNodeKind, AsyncScrollNodeStableID};
-use std::ffi::c_void;
 
 /// The DOM node of `document` the row `row` of its layout stands for, if any. Runs no script.
 pub(crate) fn dom_node_of_row(
@@ -88,30 +85,6 @@ pub(crate) fn describe_node(main_thread: &MainThread<'_>, node: NodeRef) -> Stri
     description
 }
 
-/// Hands the description of the box of the row `id` of the layout of `document` to `append` as UTF-8, for a debug
-/// log. Runs no script.
-///
-/// # Safety
-///
-/// `host` must be the host of the live document `document`, the row must be live, `append` must copy the bytes it is
-/// handed before it returns, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_layout_row_describe(
-    document: &NodeCell,
-    host: EntryHost<'_>,
-    read: &BegunRead,
-    id: NodeSlotId,
-    sink: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-) {
-    let (main_thread, host) = host.enter();
-    let document = NodeRef::from_cell(document, &main_thread);
-    let rows = host.fresh_rows(read);
-    let description = describe_row(&main_thread, document, &rows, id);
-    // SAFETY: Guaranteed by the caller.
-    unsafe { append(sink, description.as_ptr(), description.len()) };
-}
-
 /// What names the scroll node of a box across layouts: the unique ID of the element or document it stands for, or of
 /// the element that generates its pseudo-element, the kind of scroll node, and the pseudo-element as
 /// CSS::PseudoElement numbers it, or 0. Laid out as Web::AsyncScrollNodeStableID.
@@ -158,25 +131,6 @@ impl From<FfiAsyncScrollNodeStableId> for AsyncScrollNodeStableID {
             pseudo_element_type: id.pseudo_element_type,
         }
     }
-}
-
-/// Writes what names the scroll node of the box of the row `id` of the layout of `document` to `out`, and answers
-/// whether it has one: a box of no element, document or generating element has none. Runs no script.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_layout_row_async_scroll_node_stable_id(
-    document: &NodeCell,
-    host: EntryHost<'_>,
-    read: &BegunRead,
-    id: NodeSlotId,
-    out: &mut FfiAsyncScrollNodeStableId,
-) -> bool {
-    let (mut main_thread, host) = host.enter();
-    let document = NodeRef::from_cell(document, &main_thread);
-    let Some(id) = async_scroll_node_stable_id(&mut main_thread, document, host, read, id) else {
-        return false;
-    };
-    *out = id;
-    true
 }
 
 /// What names the scroll node of the box of the row `id` of the layout of `document`, if it has one: a box of no

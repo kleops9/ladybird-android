@@ -42,6 +42,7 @@ use crate::css::style::custom_property_cascade::{
 };
 use crate::css::style::memory_report::{MemoryOwner, MemoryReport};
 use crate::fork::ForkReset;
+use ak::{SmallGeneration, SmallGenerationAdvance, SmallGenerationCounter};
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
@@ -411,8 +412,6 @@ fn record_animation_names(record: &Record) -> impl Iterator<Item = &crate::css::
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InitialStyleInputs {
     device_pixels_per_css_pixel: u64,
-    initial_font_size_raw: i32,
-    default_font_size_raw: i32,
     font_environment_generation: u64,
 }
 
@@ -420,8 +419,6 @@ impl InitialStyleInputs {
     fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs) -> Self {
         Self {
             device_pixels_per_css_pixel: inputs.device_pixels_per_css_pixel.to_bits(),
-            initial_font_size_raw: inputs.initial_font_size_raw,
-            default_font_size_raw: inputs.default_font_size_raw,
             font_environment_generation: inputs.font_environment_generation,
         }
     }
@@ -2918,12 +2915,12 @@ struct FollowScratch {
 /// a compound's own tests separately from the walk to its left, so compounds with
 /// different tests can still share the result of that walk.
 struct CompoundMemo {
-    /// The stamp of the element whose answers each slot holds: starting the next element is a new
-    /// stamp, not a clearing.
-    stamps: Vec<u16>,
+    /// The generation of the element whose answers each slot holds: starting the next element is a
+    /// new generation, not a clearing.
+    generations: Vec<SmallGeneration<u16>>,
     /// The answers of each slot, two bits per kind: none yet, unknown, false or true.
     answers: Vec<u8>,
-    stamp: u16,
+    generation: SmallGenerationCounter<u16>,
 }
 
 /// Which part of the selector was matched and on which side of the transaction.
@@ -2954,9 +2951,9 @@ impl MemoKind {
 impl Default for CompoundMemo {
     fn default() -> Self {
         Self {
-            stamps: Vec::new(),
+            generations: Vec::new(),
             answers: Vec::new(),
-            stamp: 1,
+            generation: SmallGenerationCounter::new(),
         }
     }
 }
@@ -2977,25 +2974,23 @@ impl FollowScratch {
 impl CompoundMemo {
     fn heap_size(&self) -> usize {
         use crate::heap_size::vec_bytes;
-        vec_bytes(&self.stamps) + vec_bytes(&self.answers)
+        vec_bytes(&self.generations) + vec_bytes(&self.answers)
     }
 
     /// Forget every answer, for the next element, holding a slot for each of `slots`.
     fn start(&mut self, slots: usize) {
-        if self.stamps.len() < slots {
-            self.stamps.resize(slots, 0);
+        if self.generations.len() < slots {
+            self.generations.resize(slots, SmallGeneration::NEVER);
             self.answers.resize(slots, 0);
         }
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
-            self.stamps.fill(0);
-            self.stamp = 1;
+        if self.generation.advance() == SmallGenerationAdvance::StartedOver {
+            self.generations.fill(SmallGeneration::NEVER);
         }
     }
 
     fn get(&self, slot: u32, kind: MemoKind) -> MemoAnswer {
         let slot = slot as usize;
-        if self.stamps[slot] != self.stamp {
+        if self.generations[slot] != self.generation.current() {
             return MemoAnswer::Unasked;
         }
         match (self.answers[slot] >> kind.shift()) & 0b11 {
@@ -3007,8 +3002,8 @@ impl CompoundMemo {
 
     fn set(&mut self, slot: u32, kind: MemoKind, answer: Option<bool>) {
         let slot = slot as usize;
-        if self.stamps[slot] != self.stamp {
-            self.stamps[slot] = self.stamp;
+        if self.generations[slot] != self.generation.current() {
+            self.generations[slot] = self.generation.current();
             self.answers[slot] = 0;
         }
         let bits = match answer {
@@ -5115,14 +5110,14 @@ mod tests {
     }
 
     #[test]
-    fn compound_memo_forgets_answers_when_the_stamp_wraps() {
+    fn compound_memo_forgets_answers_when_the_generations_start_over() {
         let mut memo = CompoundMemo::default();
         let kind = MemoKind::Own { before: false };
         memo.start(1);
-        memo.stamp = 1;
+        memo.generation = SmallGenerationCounter::new();
         memo.set(0, kind, Some(true));
 
-        memo.stamp = u16::MAX;
+        memo.generation.skip_to_last_for_test();
         memo.start(1);
         assert!(matches!(memo.get(0, kind), MemoAnswer::Unasked));
     }

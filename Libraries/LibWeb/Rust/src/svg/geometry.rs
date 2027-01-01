@@ -95,14 +95,8 @@ pub(crate) fn shape_points(element: Element<'_>) -> Box<[FfiFloatPoint]> {
 }
 
 /// What the attributes of the shape element `element` give its geometry, and its points.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn shape_of(element: NodeRef) -> (SvgAttributeFacts, Box<[FfiFloatPoint]>) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    let element = element.read(&main_thread).as_element().expect("a shape is an element");
+pub(crate) fn shape_of(main_thread: &MainThread<'_>, element: NodeRef) -> (SvgAttributeFacts, Box<[FfiFloatPoint]>) {
+    let element = element.read(main_thread).as_element().expect("a shape is an element");
     let mut facts = SvgAttributeFacts::default();
     write_geometry_facts(element, &mut facts);
     (facts, shape_points(element))
@@ -137,7 +131,6 @@ pub(crate) fn republish_attribute_facts(main_thread: &mut MainThread<'_>, elemen
 /// See rust_svg_publish_attribute_facts().
 pub(crate) fn publish_attribute_facts(main_thread: &mut MainThread<'_>, host: &DocumentHost, element: NodeRef) {
     let mut facts = SvgAttributeFacts::default();
-    write_viewport_facts(main_thread, element, &mut facts);
     let class_id = element.class_id();
     facts.is_graphics_element = class_id.is_a(NodeClassId::SVGGraphicsElement);
     facts.is_use_element = class_id.is_a(NodeClassId::SVGUseElement);
@@ -145,6 +138,7 @@ pub(crate) fn publish_attribute_facts(main_thread: &mut MainThread<'_>, host: &D
     write_pattern_facts(main_thread, element, &mut facts);
     write_text_facts(main_thread, host, element, &mut facts);
     crate::svg::style_references::write_style_reference_facts(main_thread, host, element, &mut facts);
+    let node_ref = element;
     let node = element.read(main_thread);
     let style_node = node
         .core()
@@ -154,5 +148,7 @@ pub(crate) fn publish_attribute_facts(main_thread: &mut MainThread<'_>, host: &D
     write_geometry_facts(element, &mut facts);
     write_resource_facts(element, &mut facts);
     write_view_box_facts(element, &mut facts);
+    // NB: The active SVG view of an <svg> replaces some of what its attributes set.
+    write_viewport_facts(main_thread, node_ref, &mut facts);
     set_svg_attribute_facts(host, style_node, facts, shape_points(element), text_positions(element));
 }

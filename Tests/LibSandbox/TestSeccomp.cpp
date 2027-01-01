@@ -327,6 +327,20 @@ TEST_CASE(runtime_policy_allows_thread_self_signals)
         EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+TEST_CASE(runtime_policy_answers_scheduling_queries_and_refuses_changes)
+{
+    auto body = [] {
+        int policy = -1;
+        sched_param parameters {};
+        VERIFY(pthread_getschedparam(pthread_self(), &policy, &parameters) == 0);
+        VERIFY(pthread_setschedparam(pthread_self(), policy | SCHED_RESET_ON_FORK, &parameters) == EPERM);
+    };
+    auto status = run_with_policy([](auto&) { }, body);
+    EXPECT(WIFEXITED(status));
+    if (WIFEXITED(status))
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 #ifdef __NR_tkill
 static Atomic<int> s_signals_received;
 

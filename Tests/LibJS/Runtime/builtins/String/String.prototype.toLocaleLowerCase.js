@@ -49,3 +49,21 @@ test("special case folding", () => {
     expect("\u012e\u0300".toLocaleLowerCase(["en", "lt"])).toBe("\u012f\u0300");
     expect("\u012e\u0300".toLocaleLowerCase(["lt", "en"])).toBe("\u012f\u0307\u0300");
 });
+
+test("Turkic ASCII casing at different positions and lengths", () => {
+    for (const locale of ["tr-TR", "az-Latn", "TR"]) {
+        for (const length of [0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 63, 64, 128]) {
+            const prefix = "-".repeat(length);
+            expect((prefix + "AIZi I").toLocaleLowerCase(locale)).toBe(prefix + "aızi ı");
+        }
+    }
+});
+
+test("case mapping that shrinks or expands the text", () => {
+    for (const count of [1, 16, 1024]) {
+        expect("I\u0307ü".repeat(count).toLocaleLowerCase("tr")).toBe("iü".repeat(count));
+        expect("I\u0301".repeat(count).toLocaleLowerCase("lt")).toBe("i\u0307\u0301".repeat(count));
+        expect("J\u0307\u0301".repeat(count).toLocaleUpperCase("lt")).toBe("J\u0307\u0301".repeat(count));
+        expect("j\u0307\u0301".repeat(count).toLocaleUpperCase("lt")).toBe("J\u0301".repeat(count));
+    }
+});

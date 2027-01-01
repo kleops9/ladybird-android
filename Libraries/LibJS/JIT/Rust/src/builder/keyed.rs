@@ -13,7 +13,7 @@
 //! elements a check for a hole, each a node of its own. Sites that saw
 //! holes or indices past the end read undefined there, where the prototype
 //! chain has no indexed properties. Strings give the
-//! strings of their ASCII characters. Other keys probe the property lookup
+//! strings of their Latin-1 characters. Other keys probe the property lookup
 //! caches. Everything else takes the instruction's slow path, and all paths
 //! join after the instruction. `PutByValue` is built the same way, and
 //! fills holes of arrays where that runs no code.
@@ -22,6 +22,7 @@ use super::Flow;
 use super::GenericInfo;
 use super::GraphBuilder;
 use super::checks::SlowPaths;
+use super::intrinsics::{StringCharacter, StringIndex};
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
@@ -149,8 +150,8 @@ impl<'a> GraphBuilder<'a, '_> {
         (storage, index)
     }
 
-    /// `index`, refined to be in the bounds of the packed elements of the
-    /// array `object` (at `address`), taking a slow path where it is not,
+    /// `index`, refined to be in the allocated dense elements of `object`
+    /// (at `address`), taking a slow path where it is not,
     /// except for the index of the next element: there, `value` becomes the
     /// next element like `Array.prototype.push` would append it, growing
     /// the elements where they have no room for it, and the access is done.
@@ -205,9 +206,61 @@ impl<'a> GraphBuilder<'a, '_> {
     /// prototype chain has no indexed properties. Takes the slow path
     /// otherwise.
     fn read_missing_element(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) {
-        self.branch_to_slow_path(slow_paths, BranchCondition::PlainArrayPrototypeChain, &[address], true);
+        self.branch_unless_plain_array_prototype_chain(slow_paths, address);
         let undefined = self.constant(value::UNDEFINED);
         self.end_hot_path(slow_paths, &[undefined]);
+    }
+
+    /// A keyed lookup followed by a call of the builtin string iterator
+    /// can use the watched method. Both the receiver and the symbol are
+    /// still dynamic, so guard them before the property access.
+    fn try_build_string_iterator_method(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        key: Operand,
+    ) -> Result<bool, CompileFailure> {
+        let Some(iteration) = self.runtime.string_iteration else {
+            return Ok(false);
+        };
+        let Some(Instruction::Call {
+            call_feedback,
+            callee,
+            this_value,
+            ..
+        }) = self.following_instruction(1)
+        else {
+            return Ok(false);
+        };
+        if callee != dst
+            || this_value != base
+            || self.calling_realm() != self.runtime.realm
+            || self
+                .call_feedback(call_feedback)
+                .and_then(|site| site.monomorphic_intrinsic())
+                != Some((iteration.method, Intrinsic::GetStringIterator))
+            || !self.may_speculate(ExitKind::BadType)
+            || !self.may_speculate(ExitKind::UnexpectedValue)
+        {
+            return Ok(false);
+        }
+        let receiver = self.read(base)?;
+        let key = self.read(key)?;
+        self.emit_checked(Op::CheckString, &[receiver], None);
+        self.embed_value(iteration.symbol);
+        self.emit_checked(
+            Op::CheckValue {
+                expected: iteration.symbol,
+                kind: ExitKind::UnexpectedValue,
+            },
+            &[key],
+            None,
+        );
+        self.embed(iteration.method);
+        self.assume_watchpoint_set_valid(iteration.watchpoint);
+        let function = self.constant(self.boxed_object(iteration.method));
+        self.write(dst, function)?;
+        Ok(true)
     }
 
     /// Builds `GetByValue` (`Handling::Expanded`) for the keys and elements
@@ -228,9 +281,12 @@ impl<'a> GraphBuilder<'a, '_> {
             unreachable!("only GetByValue is built here");
         };
         let bits = self.keyed_access_bits(instruction);
+        if bits & KEY_KINDS_MASK == SYMBOL_KEY && self.try_build_string_iterator_method(dst, base, property)? {
+            return Ok(Flow::Continue);
+        }
         let kinds = self.elements_kinds_seen(bits);
         let host_objects = bits & DIRECT_INDEXED_GETTER != 0;
-        let strings = bits & OTHER_KEY != 0 && self.runtime.layout.single_ascii_character_strings != 0;
+        let strings = bits & OTHER_KEY != 0 && self.runtime.layout.single_latin1_character_strings != 0;
         let indexed = !kinds.is_empty() || strings || host_objects;
         let named = bits & (STRING_KEY | SYMBOL_KEY) != 0;
         // NB: Holes and indices past the end read undefined where the
@@ -239,10 +295,7 @@ impl<'a> GraphBuilder<'a, '_> {
         //     whose prototype's prototype is the realm's %Object.prototype%.
         //     Sites that saw any are built to read them.
         let reads_missing_elements = bits & OUT_OF_BOUNDS != 0;
-        if reads_missing_elements && !kinds.is_empty() {
-            self.embed(self.runtime.array_prototype);
-        }
-        if reads_missing_elements && (!kinds.is_empty() || host_objects) {
+        if reads_missing_elements && host_objects {
             self.embed(self.runtime.object_prototype);
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
@@ -259,6 +312,23 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         let object = self.read(base)?;
         let key = self.read(property)?;
+        if strings
+            && !named
+            && !host_objects
+            && kinds.is_empty()
+            && let Some(number) = self.following_code_unit_read(dst)?
+        {
+            self.exit_instead_of_slow_path(&mut slow_paths);
+            let index = self.int32_or_slow_path(&mut slow_paths, key);
+            let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[object], true);
+            let unit = self.read_string_character(
+                &mut slow_paths,
+                string,
+                StringIndex::Absolute(index),
+                Some(StringCharacter::CodeUnit),
+            );
+            return self.finish(slow_paths, unit, number);
+        }
         let Some(paths) = self.split_key(&mut slow_paths, key, indexed, named) else {
             return self.build_generic(instruction, info);
         };
@@ -333,8 +403,8 @@ impl<'a> GraphBuilder<'a, '_> {
                     self.block = block;
                 }
                 // NB: The feedback counts the characters of strings as other keys.
-                let code_unit = self.string_code_unit(&mut slow_paths, object, index, false);
-                let character = self.ascii_character_string(&mut slow_paths, code_unit);
+                let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[object], true);
+                let character = self.read_string_character(&mut slow_paths, string, StringIndex::Absolute(index), None);
                 self.end_hot_path(&mut slow_paths, &[character]);
             }
         }

@@ -19,7 +19,6 @@ use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
 use crate::bytecode::PUT_KIND_NORMAL;
-use crate::code::Dependency;
 use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::AccessorPart;
@@ -97,7 +96,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let stored = self.emit(
             Op::ProbePropertyStore {
                 executable,
-                pc: self.function.pc,
                 cache,
                 property,
             },
@@ -127,10 +125,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let value = self.read(value)?;
         let executable = self.function.index;
         let defined = if has_fixed_name {
-            let pc = self.function.pc;
             let op = Op::ProbePropertyStore {
                 executable,
-                pc,
                 cache,
                 property: u32::MAX,
             };
@@ -151,13 +147,30 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// exception, the next instruction throws it.
     pub(super) fn build_iterator_close(&mut self, instruction: &Instruction) -> Result<Flow, CompileFailure> {
         let Instruction::IteratorClose {
-            iterator_object, cache, ..
+            iterator_object,
+            iterator_next,
+            cache,
+            ..
         } = *instruction
         else {
             unreachable!("only IteratorClose is built here");
         };
         let mut slow_paths = self.start_slow_paths(None)?;
         let iterator = self.read(iterator_object)?;
+
+        // A string and a non-negative index stand in for the iterator.
+        // Check the return method at the close, since it can change during iteration.
+        let next = self.read(iterator_next)?;
+        if let Some(set) = self.runtime.string_iterator_return_watchpoint_set {
+            let (string, other) = self.branch_both_ways(BranchCondition::String, &[next]);
+            self.block = string;
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::NonNegativeInt32, &[iterator], true);
+            self.assume_watchpoint_set_valid(set);
+            self.end_hot_path(&mut slow_paths, &[]);
+            self.block = other;
+        } else {
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[next], false);
+        }
 
         // NB: In fast array mode, the iterator operand holds the index of the
         //     next element (see `try_build_get_iterator()`), and a watchpoint
@@ -166,8 +179,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             let (fast_array_mode, iterator_object) =
                 self.branch_both_ways(BranchCondition::NonNegativeInt32, &[iterator]);
             self.block = fast_array_mode;
-            self.embed(return_watchpoint_set);
-            self.assume(Dependency::WatchpointSetValid(return_watchpoint_set));
+            self.assume_watchpoint_set_valid(return_watchpoint_set);
             self.end_hot_path(&mut slow_paths, &[]);
             self.block = iterator_object;
         }
@@ -332,14 +344,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     builder.block = magical;
                     let array = builder.refine(BranchCondition::MagicalLength, true, &[address]);
                     let length = builder.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
-                    builder.end_with_length(slow_paths, length);
+                    let length = builder.guard_int32_length(slow_paths, length);
+                    let length = builder.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+                    builder.end_hot_path(slow_paths, &[length]);
                     builder.block = named;
                     let length = builder.probe_property_cache(slow_paths, value, cache, u32::MAX, None);
                     builder.end_hot_path(slow_paths, &[length]);
                 } else {
                     let address = builder.emit(Op::StringAddress, &[value], Some(Repr::Pointer));
-                    let length = builder.emit(Op::StringLength, &[address], Some(Repr::Int32));
-                    builder.end_with_length(slow_paths, length);
+                    let length = builder.int32_string_length(slow_paths, address);
+                    let length = builder.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+                    builder.end_hot_path(slow_paths, &[length]);
                 }
             },
         );
@@ -348,18 +363,25 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Ok(Flow::Continue)
     }
 
-    /// Ends a path of `GetLength` with the `Repr::Int32` `length`, which
-    /// takes a slow path where it is no int32, an unsigned length above
-    /// `i32::MAX`.
-    fn end_with_length(&mut self, slow_paths: &mut SlowPaths<'a>, length: NodeId) {
+    /// The nonnegative int32 length of the string at `address`. The bound also
+    /// makes an unsigned index comparison reject every negative int32 index.
+    pub(super) fn int32_string_length(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) -> NodeId {
+        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        // OPTIMIZATION: The runtime already enforces a length limit on all strings.
+        //               Keep the guard if the snapshot doesn't provide that guarantee.
+        if (1..=i32::MAX as u32).contains(&self.runtime.rope_allocation.max_length) {
+            return length;
+        }
+        self.guard_int32_length(slow_paths, length)
+    }
+
+    fn guard_int32_length(&mut self, slow_paths: &mut SlowPaths<'a>, length: NodeId) -> NodeId {
         let zero = self.int32_constant(0);
-        let length = self.branch_to_slow_path(
+        self.branch_to_slow_path(
             slow_paths,
             BranchCondition::Int32(Comparison::GreaterThanEquals),
             &[length, zero],
             true,
-        );
-        let length = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
-        self.end_hot_path(slow_paths, &[length]);
+        )
     }
 }

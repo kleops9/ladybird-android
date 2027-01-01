@@ -160,11 +160,7 @@ pub(crate) fn hit_test_facts(arena: &impl PaintRead, paintable: NodeSlotId) -> H
         } else {
             0
         },
-        svg_path_winding_rule: if svg_path && svg.fill_rule == css_enums::fill_rule::EVENODD {
-            WindingRule::EvenOdd
-        } else {
-            WindingRule::Nonzero
-        },
+        svg_path_winding_rule: node_painting::svg_winding_rule(row.kind(), svg.fill_rule),
     }
 }
 
@@ -173,9 +169,8 @@ pub(crate) trait HitTestItemSink {
     /// The facts of a row, which a sink that visits a row in several phases may keep.
     fn hit_test_facts(&mut self, paintable: NodeSlotId) -> HitTestFacts;
 
-    /// The scale from the space of the paintable's own box to the screen, which a stroke that does not scale is
-    /// measured against.
-    fn own_accumulated_2d_scale(&self, paintable: NodeSlotId) -> libgfx_rust::FloatSize;
+    /// The transform from the user space of `paintable` to the space that a stroke that does not scale is outlined in.
+    fn svg_user_space_to_host(&self, paintable: NodeSlotId) -> libgfx_rust::AffineTransform;
 
     /// Whether an item of this kind over this rect is worth building. The item of a text fragment resolves a font
     /// and measures the fragment, which a sink that only wants what lies under a point can save.
@@ -258,10 +253,14 @@ impl<'a, R: PaintRead, S: HitTestItemSink> HitTestItems<'a, R, S> {
             if self.is_anonymous(paintable) && !self.is_generated_for_pseudo_element(paintable) {
                 return;
             }
-            // Column and column group boxes only exist to paint their backgrounds under the cells of their columns;
+            // The boxes of columns, rows and groups of them only paint their backgrounds under the cells of the table;
             // they are not hit-tested, as in other engines.
             let display = style_queries::display(self.rows, paintable);
-            if display.is_table_column() || display.is_table_column_group() {
+            if display.is_table_column()
+                || display.is_table_column_group()
+                || display.is_table_row()
+                || display.is_table_row_group_kind()
+            {
                 return;
             }
             let context = PlacedContext::of_box(self.rows, paintable);
@@ -460,11 +459,8 @@ impl<'a, R: PaintRead, S: HitTestItemSink> HitTestItems<'a, R, S> {
         }
         // https://svgwg.org/svg2-draft/interact.html#PointerEventsProperty
         // For text elements, hit-testing is performed on a character cell basis
-        let mut winding_rule = facts.svg_path_winding_rule;
         if let Some(cells_path) = self.svg_text_character_cells_path(paintable) {
             path = std::sync::Arc::new(crate::layout::fragment_tree::CommittedSvgPath::new(cells_path));
-            // NB: Every point of a cell is in it, even where cells overlap, whatever the text's fill-rule.
-            winding_rule = WindingRule::Nonzero;
         }
         if facts.svg_hit_areas == 0 {
             return;
@@ -511,7 +507,7 @@ impl<'a, R: PaintRead, S: HitTestItemSink> HitTestItems<'a, R, S> {
         let item = HitTestItem {
             rect: bounding_box,
             path: Some(path),
-            winding_rule,
+            winding_rule: facts.svg_path_winding_rule,
             svg_hit_areas: facts.svg_hit_areas,
             svg_stroke: stroke,
             ..self.base_hit_test_item(HitTestItemKind::SvgPath, paintable, context)
@@ -592,33 +588,31 @@ impl<'a, R: PaintRead, S: HitTestItemSink> HitTestItems<'a, R, S> {
     fn svg_stroke_hit_region(&self, paintable: NodeSlotId) -> Option<SvgStrokeHitRegion> {
         let style = self.rows.node_style_if_live(paintable)?;
         let stroke = crate::painting::record::paint::svg::svg_stroke_style(self.rows, paintable, &style);
-        let mut thickness = stroke.width;
-        let mut dash_array = stroke.dash_array;
-        let mut dash_offset = stroke.dash_offset;
+        if stroke.width.is_nan() || stroke.width <= 0.0 {
+            return None;
+        }
         // https://svgwg.org/svg2-draft/painting.html#PaintingVectorEffects
         // With the non-scaling-stroke vector effect, stroke outline shall be calculated in the "host" coordinate
         // space instead of user coordinate system.
-        if stroke.non_scaling_stroke {
-            let accumulated_scale = self.sink.own_accumulated_2d_scale(paintable);
-            let accumulated_scale_area = accumulated_scale.width * accumulated_scale.height;
-            if accumulated_scale_area > 0.0 {
-                let scale = accumulated_scale_area.sqrt();
-                thickness /= scale;
-                dash_array.iter_mut().for_each(|value| *value /= scale);
-                dash_offset /= scale;
-            }
-        }
-        if thickness.is_nan() || thickness <= 0.0 {
-            return None;
-        }
-        Some(SvgStrokeHitRegion::new(libgfx_rust::path::StrokeStyle {
-            thickness,
-            cap_style: stroke.cap_style,
-            join_style: stroke.join_style,
-            miter_limit: stroke.miter_limit,
-            dash_array,
-            dash_offset,
-        }))
+        let space = if stroke.non_scaling_stroke {
+            StrokeSpace::of_non_scaling_stroke(
+                self.sink.svg_user_space_to_host(paintable),
+                paintable_geometry::outermost_svg_zoom(self.rows, paintable),
+            )
+        } else {
+            StrokeSpace::USER
+        };
+        Some(SvgStrokeHitRegion {
+            style: libgfx_rust::path::StrokeStyle {
+                thickness: stroke.width,
+                cap_style: stroke.cap_style,
+                join_style: stroke.join_style,
+                miter_limit: stroke.miter_limit,
+                dash_array: stroke.dash_array,
+                dash_offset: stroke.dash_offset,
+            },
+            space,
+        })
     }
 
     fn empty_editable_item(&mut self, paintable: NodeSlotId) {

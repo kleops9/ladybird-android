@@ -1,8 +1,9 @@
 eval() in the worklet: EvalError
 events at the document: 0
 document-uri: ""
-referrer: null
-blocked_uri: "eval"
+referrer: ""
+blocked-uri: "eval"
 effective-directive: "script-src"
 disposition: "enforce"
+status-code: 0
 script-sample: "'the source'"

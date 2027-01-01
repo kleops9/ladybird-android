@@ -577,6 +577,7 @@ impl Client {
         self.keep_lookup_web_request(websocket_id, pending.web_request.take());
         let (this, server) = (self.this.clone(), server.clone());
         tokio::task::spawn_local(async move {
+            server.wait_for_newest_system_certificates().await;
             let proxy_result = server.resolve_proxy_host(proxy.as_ref()).await;
             // NB: A client that went away told the UI process that the WebSocket stopped.
             let Some(client) = this.upgrade() else {
@@ -847,7 +848,8 @@ impl Client {
         if let Some(certificate_path) = &server.options.certificate_path {
             tls::trust_root_certificates_in(&easy, certificate_path);
         }
-        let result = tls::configure_tls_handshake(&easy);
+        // The fetch itself is over plain HTTP, but it can go through an HTTPS proxy.
+        let result = tls::configure_tls_without_certificate_verification(&easy);
         if result != CURLE_OK {
             ak::warnln!("RequestServer: AIA fetch failed to configure its TLS handshake: {result}");
         }

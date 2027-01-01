@@ -6,11 +6,12 @@
 
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/Hex.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
-#include <LibWebCommon/UIEvents/KeyCode.h>
+#include <LibGfx/Bitmap.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -20,6 +21,7 @@
 #include <LibWebView/ExtensionMenus.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionToolbarIcons.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -29,6 +31,7 @@ namespace WebView::ExtensionMenus {
 struct ShownItem {
     u64 extension_load_serial;
     String item_id_json;
+    Optional<String> icon_path;
 };
 
 // The last context menu of a view: what it is for, as JSON, and the items of extensions in it, by their IDs.
@@ -57,7 +60,14 @@ void hide(ViewImplementation const& view, Optional<u64> request_id)
     if (shown->notified_extensions.is_empty() || !Application::has_extension_registry())
         return;
 
-    // The UI can hide the menu before telling us which item was clicked. Keep the items for that click.
+    // The UI can hide the menu before telling us which item was clicked. Keep the IDs for that
+    // click, but release the images and paths rather than retaining them for every visited tab.
+    for (auto& menu : shown->menus) {
+        for (auto& item : menu.items)
+            item.icon_rgba.clear();
+    }
+    for (auto& entry : shown->items)
+        entry.value.icon_path.clear();
     auto notified = move(shown->notified_extensions);
     for (auto const& extension : Application::extension_registry().extensions()) {
         if (!extension->is_loaded() || !extension->may_run_in(view.is_private()) || !notified.contains(extension->load_serial()))
@@ -138,6 +148,29 @@ static void append_document_urls(ViewImplementation& view, WebContentPage const&
     });
 }
 
+static bool fill_icon(ExtensionMenuItem& item, Extension const& extension, String const& path)
+{
+    auto icon = extension.menu_icons().icon_for_path(extension, path, Application::the().interface_color_scheme());
+    if (!icon.has_value())
+        return false;
+
+    auto const& bitmap = *icon->bitmap();
+    item.icon_size = bitmap.size();
+    item.icon_is_premultiplied = bitmap.alpha_type() == Gfx::AlphaType::Premultiplied;
+    item.icon_rgba = MUST(ByteBuffer::create_uninitialized(static_cast<size_t>(bitmap.width()) * bitmap.height() * 4));
+    size_t offset = 0;
+    for (int y = 0; y < bitmap.height(); ++y) {
+        for (int x = 0; x < bitmap.width(); ++x) {
+            auto color = bitmap.get_pixel(x, y);
+            item.icon_rgba[offset++] = color.red();
+            item.icon_rgba[offset++] = color.green();
+            item.icon_rgba[offset++] = color.blue();
+            item.icon_rgba[offset++] = color.alpha();
+        }
+    }
+    return true;
+}
+
 static ExtensionMenu make_menu(ShownMenu& shown, Extension const& extension, String const& items_json, HashMap<String, u64> const& previous_ids = {})
 {
     static u64 s_next_item_id = 1;
@@ -146,6 +179,7 @@ static ExtensionMenu make_menu(ShownMenu& shown, Extension const& extension, Str
     if (items.is_error() || !items.value().is_array())
         return menu;
     HashMap<String, u64> ids;
+    size_t icon_count = 0;
     for (auto const& value : items.value().as_array().values()) {
         if (!value.is_object())
             continue;
@@ -162,7 +196,6 @@ static ExtensionMenu make_menu(ShownMenu& shown, Extension const& extension, Str
         auto previous_id = previous_ids.get(item_id_json);
         auto id = previous_id.has_value() ? *previous_id : s_next_item_id++;
         ids.set(item_id_json, id);
-        shown.items.set(id, { .extension_load_serial = extension.load_serial(), .item_id_json = move(item_id_json) });
         menu.items.append({
             .id = id,
             .parent_id = parent_id,
@@ -171,8 +204,45 @@ static ExtensionMenu make_menu(ShownMenu& shown, Extension const& extension, Str
             .enabled = item.get_bool("enabled"sv).value_or(true),
             .checked = item.get_bool("checked"sv).value_or(false),
         });
+        Optional<String> icon_path;
+        if (icon_count < ExtensionToolbarIcons::maximum_menu_icons && menu.items.last().type != "separator"sv)
+            icon_path = item.get_string("iconPath"sv).copy();
+        if (icon_path.has_value()) {
+            if (icon_count++ == 0)
+                extension.menu_icons().prepare_for_menu();
+            fill_icon(menu.items.last(), extension, *icon_path);
+        }
+        shown.items.set(id, { .extension_load_serial = extension.load_serial(), .item_id_json = move(item_id_json), .icon_path = move(icon_path) });
     }
     return menu;
+}
+
+void icons_did_change(Extension const& extension)
+{
+    for (auto& [view_id, shown] : shown_menus()) {
+        if (!shown.notified_extensions.contains(extension.load_serial()))
+            continue;
+        auto view = ViewImplementation::find_view_by_id(view_id);
+        if (!view.has_value() || !extension.may_run_in(view->is_private()))
+            continue;
+
+        // Only fill in icons from this snapshot. The extension may have changed the underlying
+        // items without calling menus.refresh(), or the user may have opened a different menu.
+        for (auto& menu : shown.menus) {
+            if (menu.extension_id != extension.id())
+                continue;
+            ExtensionMenu icons { .extension_id = extension.id(), .extension_name = extension.name(), .items = {}, .icons_only = true };
+            for (auto& item : menu.items) {
+                auto source = shown.items.get(item.id);
+                if (!source.has_value() || !source->icon_path.has_value() || !item.icon_rgba.is_empty())
+                    continue;
+                if (fill_icon(item, extension, *source->icon_path))
+                    icons.items.append(item);
+            }
+            if (!icons.items.is_empty() && view->on_refresh_extension_menu)
+                view->on_refresh_extension_menu(shown.request_id, icons);
+        }
+    }
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/refresh
@@ -387,9 +457,14 @@ static Vector<ExtensionMenu> browser_menu_for(ViewImplementation& view, u64 requ
     return build(view, context, request_id, only_extension_id);
 }
 
-Vector<ExtensionMenu> tab_menu_for(ViewImplementation& view, u64 request_id, Optional<StringView> button_of)
+Vector<ExtensionMenu> tab_menu_for(ViewImplementation& view, u64 request_id)
 {
-    return browser_menu_for(view, request_id, button_of.has_value() ? "button"sv : "tab"sv, button_of);
+    return browser_menu_for(view, request_id, "tab"sv, {});
+}
+
+Vector<ExtensionMenu> button_menu_for(ViewImplementation& view, u64 request_id, StringView extension_id, ExtensionButton button)
+{
+    return browser_menu_for(view, request_id, button == ExtensionButton::PageAction ? "page_action"sv : "button"sv, extension_id);
 }
 
 Vector<ExtensionMenu> tools_menu_for(ViewImplementation& view, u64 request_id)
@@ -405,26 +480,6 @@ Vector<ExtensionMenu> bookmark_menu_for(ViewImplementation& view, u64 request_id
     JsonObject context;
     context.set("bookmarkId"sv, bookmark_id);
     return build(view, context, request_id);
-}
-
-// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/OnClickData
-// NB: The names and their order are those of other browsers, which also name the Control key of macOS MacCtrl.
-static JsonArray modifier_names(u32 modifiers)
-{
-    JsonArray names;
-    if (modifiers & Web::UIEvents::Mod_Shift)
-        names.must_append("Shift"sv);
-    if (modifiers & Web::UIEvents::Mod_Alt)
-        names.must_append("Alt"sv);
-    if (modifiers & Web::UIEvents::Mod_Super)
-        names.must_append("Command"sv);
-    if (modifiers & Web::UIEvents::Mod_Ctrl) {
-        names.must_append("Ctrl"sv);
-#if defined(AK_OS_MACOS)
-        names.must_append("MacCtrl"sv);
-#endif
-    }
-    return names;
 }
 
 static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u32 modifiers)
@@ -456,7 +511,7 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onClicked
     // NB: The click is a left click, as the UI tells of no other.
     auto object = answer.value().as_array().at(0).as_object();
-    object.set("modifiers"sv, modifier_names(modifiers));
+    object.set("modifiers"sv, ExtensionActions::modifier_names(modifiers));
     object.set("button"sv, 0);
     auto tab_json = object.has("bookmarkId"sv) ? Optional<String> {} : ExtensionTabs::tab_json(*extension, *subject);
     // NB: The third argument tells the document whose onclick of the item runs, as the pages keep their own.
@@ -496,7 +551,11 @@ String items_for_testing(ViewImplementation& view, StringView context_json)
         if (parsed.is_error() || !parsed.value().is_object())
             return "The context is not an object"_string;
         if (auto extension_id = parsed.value().as_object().get_string("buttonOf"sv); extension_id.has_value()) {
-            menus = tab_menu_for(view, 0, *extension_id);
+            auto extension = Application::extension_registry().find_by_id(*extension_id);
+            auto button = extension ? extension->primary_button() : ExtensionButton::Action;
+            if (parsed.value().as_object().get_bool("pageAction"sv).value_or(false))
+                button = ExtensionButton::PageAction;
+            menus = button_menu_for(view, 0, *extension_id, button);
         } else if (auto bookmark_id = parsed.value().as_object().get_string("bookmarkId"sv); bookmark_id.has_value()) {
             menus = bookmark_menu_for(view, 0, *bookmark_id);
         } else if (parsed.value().as_object().get_bool("tabMenu"sv).value_or(false)) {
@@ -529,6 +588,14 @@ String items_for_testing(ViewImplementation& view, StringView context_json)
             object.set("title"sv, item.title);
             object.set("enabled"sv, item.enabled);
             object.set("checked"sv, item.checked);
+            if (!item.icon_rgba.is_empty()) {
+                JsonObject icon;
+                icon.set("width"sv, item.icon_size.width());
+                icon.set("height"sv, item.icon_size.height());
+                auto data = encode_hex(item.icon_rgba.bytes());
+                icon.set("data"sv, data.view());
+                object.set("icon"sv, move(icon));
+            }
             list.must_append(move(object));
         }
     }

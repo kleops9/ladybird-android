@@ -11,7 +11,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Value, Visitor, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Visitor, Vm};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
@@ -24,6 +24,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{Exception, MustNotThrow};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
+use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::CppRequest;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::fetch::infrastructure::http::responses::{BodyBytes, ImmutableBytes};
@@ -39,25 +40,112 @@ use crate::streams::transform_stream::TransformStream;
 use crate::streams::underlying_source::ReadableStreamController;
 
 unsafe extern "C" {
+    fn web_resource_loader_is_initialized() -> bool;
+
     /// Cancels the reading of a Fetch::Fetching::BodyStreamPullSource, and returns the fetch controller that its
     /// cancelAlgorithm aborts, or null.
     fn web_fetch_body_stream_pull_source_cancel(pull_source: *mut c_void) -> *mut c_void;
 
-    /// Returns the fetch controller. The cells are those of a ProcessResponseSteps and of a
-    /// ProcessResponseConsumeBodySteps, or null.
+    /// Returns the fetch controller.
     fn web_fetch_fetch(
         settings_object: *mut c_void,
         request: *mut c_void,
-        body_intent: BodyIntent,
-        process_response: *mut c_void,
-        process_response_consume_body: *mut c_void,
+        algorithms: &FfiFetchAlgorithms,
         use_parallel_queue: bool,
     ) -> *mut c_void;
 }
 
-/// https://fetch.spec.whatwg.org/#process-response
+/// The algorithms of a fetch as LibWeb takes them, whose cells are null where there is none.
+#[repr(C)]
+struct FfiFetchAlgorithms {
+    body_intent: BodyIntent,
+    /// The cell of a ProcessRequestBodySteps.
+    process_request_body: *mut c_void,
+    /// The cell of a ProcessResponseSteps.
+    process_response: *mut c_void,
+    /// The cell of a ProcessResponseSteps.
+    process_response_end_of_body: *mut c_void,
+    /// The cell of a ProcessResponseConsumeBodySteps.
+    process_response_consume_body: *mut c_void,
+    /// A Fetch::Infrastructure::Body.
+    request_body: *mut c_void,
+    /// The realm that web_fetch_create_body_stream() is given.
+    body_stream_realm: *mut c_void,
+}
+
+/// What follows the transmission of the body of a request.
+pub(crate) trait ProcessRequestBody: Trace + 'static {
+    /// https://fetch.spec.whatwg.org/#process-request-body
+    fn process_request_body_chunk_length(&self, vm: &Vm, bytes_length: u64);
+
+    /// https://fetch.spec.whatwg.org/#process-request-end-of-body
+    fn process_request_end_of_body(&self, vm: &Vm);
+}
+
+struct ProcessRequestBodyCell(Box<dyn ProcessRequestBody>);
+
+// SAFETY: The algorithms are all this holds.
+unsafe impl Trace for ProcessRequestBodyCell {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.0.trace(visitor);
+    }
+}
+
+static PROCESS_REQUEST_BODY_CLASS: EmbedderClass<ProcessRequestBodyCell> =
+    EmbedderClass::new("FetchProcessRequestBody");
+
+impl EmbedderValue for ProcessRequestBodyCell {
+    const CLASS: &'static EmbedderClass<Self> = &PROCESS_REQUEST_BODY_CLASS;
+}
+
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct ProcessRequestBodySteps(Gc<EmbedderCell<ProcessRequestBodyCell>>);
+
+impl ProcessRequestBodySteps {
+    pub(crate) fn new(vm: &Vm, steps: impl ProcessRequestBody) -> Self {
+        Self(PROCESS_REQUEST_BODY_CLASS.allocate(vm, |_| ProcessRequestBodyCell(Box::new(steps))))
+    }
+
+    /// # Safety
+    ///
+    /// `cell` must be the live cell of a ProcessRequestBodySteps.
+    unsafe fn from_raw(cell: NonNull<c_void>) -> Self {
+        // SAFETY: Guaranteed by the caller.
+        Self(unsafe { Gc::from_non_null(cell.cast()) })
+    }
+}
+
+/// # Safety
+///
+/// `process_request_body` must be the live cell of a ProcessRequestBodySteps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_fetch_process_request_body_chunk_length(
+    process_request_body: NonNull<c_void>,
+    bytes_length: u64,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let steps = unsafe { ProcessRequestBodySteps::from_raw(process_request_body) };
+    steps
+        .0
+        .0
+        .process_request_body_chunk_length(Vm::of_this_thread(), bytes_length);
+}
+
+/// # Safety
+///
+/// `process_request_body` must be the live cell of a ProcessRequestBodySteps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_fetch_process_request_end_of_body(process_request_body: NonNull<c_void>) {
+    // SAFETY: Guaranteed by the caller.
+    let steps = unsafe { ProcessRequestBodySteps::from_raw(process_request_body) };
+    steps.0.0.process_request_end_of_body(Vm::of_this_thread());
+}
+
+/// An algorithm that is given a response: https://fetch.spec.whatwg.org/#process-response, or
+/// https://fetch.spec.whatwg.org/#fetch-processresponseendofbody
 pub(crate) trait ProcessResponse: Trace + 'static {
-    /// Runs once the headers of the response have arrived. Its body may still be on its way.
+    /// As the process response, this runs once the headers of the response have arrived. Its body may still be on its
+    /// way.
     fn process_response(&self, vm: &Vm, response: &CppResponseView);
 }
 
@@ -201,6 +289,7 @@ pub extern "C" fn web_fetch_process_response_consume_body(
 #[repr(u8)]
 #[derive(Clone, Copy)]
 pub(crate) enum BodyIntent {
+    DeliverStreamToConsumerAgent = 0,
     ConsumeForCallback = 1,
     DrainAndDiscard = 2,
     SyncAccumulate = 3,
@@ -209,14 +298,45 @@ pub(crate) enum BodyIntent {
 /// The algorithms that a fetch is given.
 pub(crate) struct FetchAlgorithms {
     pub(crate) body_intent: BodyIntent,
+    pub(crate) process_request_body: Option<ProcessRequestBodySteps>,
     pub(crate) process_response: Option<ProcessResponseSteps>,
+    pub(crate) process_response_end_of_body: Option<ProcessResponseSteps>,
     pub(crate) process_response_consume_body: Option<ProcessResponseConsumeBodySteps>,
+    /// AD-HOC: The body of the request, whose stream fetching reads, as the request holds no more than its source and
+    ///         length. Its reader is acquired as the fetch starts, not when fetching reads the stream, so that script
+    ///         cannot lock the stream first.
+    pub(crate) request_body: Option<CppBody>,
+    /// The realm that script sees the response in, which its body streams are created in. That may be the realm of
+    /// another world than the main one, which a settings object does not tell apart. Without one, it is the principal
+    /// realm of the settings object.
+    pub(crate) body_stream_realm: Option<Gc<Realm>>,
+}
+
+impl FetchAlgorithms {
+    /// Algorithms that are all null.
+    pub(crate) fn new(body_intent: BodyIntent) -> Self {
+        Self {
+            body_intent,
+            process_request_body: None,
+            process_response: None,
+            process_response_end_of_body: None,
+            process_response_consume_body: None,
+            request_body: None,
+            body_stream_realm: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UseParallelQueue {
     Yes,
     No,
+}
+
+/// Whether the process has a resource loader. A utility that only parses documents has none, and cannot fetch.
+pub(crate) fn has_resource_loader() -> bool {
+    // SAFETY: This only reads whether there is one.
+    unsafe { web_resource_loader_is_initialized() }
 }
 
 /// https://fetch.spec.whatwg.org/#concept-fetch
@@ -226,21 +346,43 @@ pub(crate) fn fetch(
     algorithms: &FetchAlgorithms,
     use_parallel_queue: UseParallelQueue,
 ) -> CppFetchController {
+    let null = core::ptr::null_mut();
+    let ffi_algorithms = FfiFetchAlgorithms {
+        body_intent: algorithms.body_intent,
+        process_request_body: algorithms
+            .process_request_body
+            .map_or(null, |steps| steps.0.as_ptr().cast()),
+        process_response: algorithms.process_response.map_or(null, ProcessResponseSteps::as_ptr),
+        process_response_end_of_body: algorithms
+            .process_response_end_of_body
+            .map_or(null, ProcessResponseSteps::as_ptr),
+        process_response_consume_body: algorithms
+            .process_response_consume_body
+            .map_or(null, ProcessResponseConsumeBodySteps::as_ptr),
+        request_body: algorithms.request_body.as_ref().map_or(null, CppBody::as_ptr),
+        body_stream_realm: algorithms.body_stream_realm.map_or(null, |realm| realm.as_ptr().cast()),
+    };
     // SAFETY: The settings object, the request and the cells are live, and LibWeb returns a live fetch controller.
     unsafe {
         CppFetchController::from_raw(web_fetch_fetch(
             settings_object.as_ptr(),
             request.as_ptr(),
-            algorithms.body_intent,
-            algorithms
-                .process_response
-                .map_or(core::ptr::null_mut(), ProcessResponseSteps::as_ptr),
-            algorithms
-                .process_response_consume_body
-                .map_or(core::ptr::null_mut(), ProcessResponseConsumeBodySteps::as_ptr),
+            &ffi_algorithms,
             use_parallel_queue == UseParallelQueue::Yes,
         ))
     }
+}
+
+/// A new ReadableStream in the realm, for a body of the response of a fetch.
+///
+/// # Safety
+///
+/// `realm` must be the live body_stream_realm of a fetch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_fetch_create_body_stream(realm: NonNull<c_void>) -> *mut c_void {
+    // SAFETY: Guaranteed by the caller.
+    let realm = unsafe { Gc::<Realm>::from_non_null(realm.cast()) };
+    cell_into_abi(allocate(Vm::of_this_thread(), |_| ReadableStream::new(realm)))
 }
 
 /// The source of the chunks of the body stream of an HTTP-network fetch, a Fetch::Fetching::BodyStreamPullSource.

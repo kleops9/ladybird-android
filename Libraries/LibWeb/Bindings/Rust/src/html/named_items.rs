@@ -7,12 +7,11 @@
 //! The named items of a Window, a Document and a form element, as JS values in the realm of the named properties lookup.
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{Gc, Realm, Value, Vm};
 
-use libweb_rust::dom::bindings::{self as dom_bindings, CollectionNames, FormNamedItem, NamedElement};
+use libweb_rust::dom::bindings::{self as dom_bindings, FormNamedItem, NamedElement};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::html::navigable_container::active_window_proxy_of_content_navigable;
@@ -20,6 +19,7 @@ use libweb_rust::html::navigable_container::active_window_proxy_of_content_navig
 use crate::bindings::conversions::{ToJs, window_proxy_in_realm};
 use crate::bindings::dom_node::{DomNode, wrap_node};
 use crate::bindings::global_object::CppWindow;
+use crate::bindings::interface::{Ref, cell_from_abi};
 use crate::bindings::world::{BrandedCallContext, with_call_context};
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node::node_of;
@@ -41,17 +41,12 @@ fn named_element_value(
 ) -> Value {
     match element {
         NamedElement::One(element) => Value::from_object(wrap_node(cx, node_of(element))),
-        NamedElement::Collection(filter) => HTMLCollection::create(
-            cx.vm(),
-            document,
-            filter,
-            CollectionNames {
-                name: Some(name.clone()),
-                ..CollectionNames::default()
-            },
-        )
-        .to_js(cx)
-        .expect("wrapping an object does not throw"),
+        NamedElement::Collection(filter) => {
+            let collection = dom_bindings::named_elements_collection(cx, document, filter, name);
+            // SAFETY: The cell is that of a live HTMLCollection, which the caller holds as it is wrapped.
+            let collection: Ref<HTMLCollection> = unsafe { cell_from_abi(collection.as_ptr()) };
+            collection.to_js(cx).expect("wrapping an object does not throw")
+        }
     }
 }
 
@@ -100,9 +95,7 @@ pub(crate) fn document_named_item_value(realm: Gc<Realm>, document: &NodeCell, n
         //    then return the active WindowProxy of the element's content navigable.
         if let NamedElement::One(element) = element {
             let iframe = node_of(element);
-            // SAFETY: The element is live.
-            let class_id = unsafe { dom_bindings::node_class_id_of_wrappable(NonNull::from(element.cell()).cast()) };
-            if class_id.is_a(NodeClassId::HTMLIFrameElement)
+            if iframe.class_id().is_a(NodeClassId::HTMLIFrameElement)
                 && let Some(window_proxy) = active_window_proxy_of_content_navigable(cx, iframe.cell())
             {
                 return window_proxy_value(cx, window_proxy, Value::NULL);

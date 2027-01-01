@@ -300,8 +300,7 @@ fn write_marks(host: &DocumentHost, write: LayoutTreeUpdateMarkWrite) -> bool {
 
 /// Whether a node of `host`'s document was marked for a layout tree update since the build took the marks last, see
 /// [`LayoutTreeUpdateMarks::need_build`].
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_tree_update_marks_need_build(host: &DocumentHost) -> bool {
+pub(crate) fn render_state_layout_tree_update_marks_need_build(host: &DocumentHost) -> bool {
     host.read_marks(LayoutTreeUpdateMarks::need_build)
 }
 
@@ -329,11 +328,7 @@ pub(crate) fn render_state_merge_layout_tree_update_mark(
 
 /// Retires the layout tree update marks the node `style_node` names holds. An identity handed to a node holds none,
 /// whatever the node that held it before left behind.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_layout_tree_update_marks(host: &DocumentHost, style_node: u32) {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return;
-    };
+pub(crate) fn render_state_clear_layout_tree_update_marks(host: &DocumentHost, style_node: StyleNodeID) {
     write_marks(host, LayoutTreeUpdateMarkWrite::Clear(style_node));
 }
 
@@ -887,8 +882,7 @@ pub(crate) fn render_state_mark_node_box(host: &DocumentHost, style_node: u32, m
 }
 
 /// Marks the box bound to the pseudo-element of kind `generated_for` on the element with `generator`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_mark_pseudo_element_box(
+pub(crate) fn render_state_mark_pseudo_element_box(
     host: &DocumentHost,
     generator: u32,
     generated_for: u8,
@@ -905,8 +899,7 @@ pub extern "C" fn render_state_mark_pseudo_element_box(
 }
 
 /// Marks the box of the row `row`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_mark_row_box(host: &DocumentHost, row: NodeSlotId, marks: FfiBoxMarks) {
+pub(crate) fn render_state_mark_row_box(host: &DocumentHost, row: NodeSlotId, marks: FfiBoxMarks) {
     let target = MarkedBox::Row(row);
     queue_marks(host, target, marks);
 }

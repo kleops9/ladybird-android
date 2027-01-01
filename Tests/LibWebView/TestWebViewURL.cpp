@@ -16,6 +16,7 @@
 #include <LibWebCommon/WebView/HostDisplay.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/AutocompleteMuxer.h>
+#include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/URL.h>
 
@@ -486,6 +487,19 @@ TEST_CASE(abbreviated_ipv4_user_input)
     expect_url_equals_sanitized_url("http://0x7f.example/"sv, "0x7f.example"sv);
 }
 
+TEST_CASE(text_naming_a_network_share_is_not_a_file)
+{
+    for (auto text : { R"(\\server\share)"sv, R"(\\server\share\file.html)"sv }) {
+        EXPECT(!URL::create_with_file_scheme(text).has_value());
+        EXPECT(!URL::create_with_url_or_path(text).has_value());
+        auto url = WebView::classify_user_input(text).url;
+        EXPECT(!url.has_value() || url->scheme() != "file"sv);
+    }
+#if defined(AK_OS_WINDOWS)
+    EXPECT(!URL::create_with_url_or_path("//server/share/file.html"sv).has_value());
+#endif
+}
+
 TEST_CASE(classify_user_input)
 {
     using enum WebView::UserInputClassification;
@@ -510,6 +524,20 @@ TEST_CASE(classify_user_input)
     expect_user_input_classification("hello"sv, Search);
     expect_user_input_classification("hello world"sv, Search);
     expect_user_input_classification("javascript:alert(1)"sv, Search);
+}
+
+TEST_CASE(host_named_like_a_denied_scheme)
+{
+    for (auto name : { "applescript"sv, "htp"sv, "htps"sv, "iehistory"sv, "ierss"sv, "ile"sv, "le"sv, "moz-icon"sv, "ms-cxh"sv, "ms-cxh-full"sv, "ms-msdt"sv, "ps"sv, "search"sv, "search-ms"sv, "tps"sv, "ttp"sv, "ttps"sv }) {
+        EXPECT(WebView::ExternalURLRequestPolicy::is_denied_scheme(name));
+        auto input = WebView::classify_user_input(ByteString::formatted("{}:8080/path", name));
+        EXPECT_EQ(input.classification, WebView::UserInputClassification::InternalURL);
+        EXPECT_EQ(input.url->serialized_host(), name);
+        EXPECT_EQ(input.url->port(), 8080);
+
+        EXPECT_EQ(WebView::classify_user_input(ByteString::formatted("{}:path", name)).classification, WebView::UserInputClassification::Search);
+        EXPECT_EQ(WebView::classify_user_input(ByteString::formatted("{}:65536", name)).classification, WebView::UserInputClassification::Search);
+    }
 }
 
 TEST_CASE(only_command_line_arguments_name_files_in_the_working_directory)

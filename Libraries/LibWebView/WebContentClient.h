@@ -72,6 +72,7 @@
 #include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/IsolationKey.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/WebContentPage.h>
@@ -182,6 +183,15 @@ public:
     // Connects a client to the ImageDecoder of this process, for its main thread or for a worker on a thread of it.
     void connect_new_image_decoder_client(IPC::ChannelEnd<ImageDecoderServerEndpoint> client, Optional<u64>& client_generation);
 
+    Optional<IsolationKey> const& isolation_key() const { return m_isolation_key; }
+    [[nodiscard]] bool ensure_isolation_key(IsolationKey const& key)
+    {
+        if (m_isolation_key.has_value())
+            return m_isolation_key == key;
+        m_isolation_key = key;
+        return true;
+    }
+
     // A process that has hosted local file content may read local files. Site isolation gives such content processes
     // of its own, which host nothing else.
     bool has_hosted_local_file_content() const { return m_has_hosted_local_file_content; }
@@ -241,7 +251,8 @@ public:
     Vector<u64> performance_owners() const;
     Optional<u64> exclusive_performance_owner() const;
 
-    void did_lose_process();
+    void process_did_exit(Badge<Application>);
+    void wait_for_exit(Function<void(bool exited)>);
     void did_save_crash_report(ByteString const& report_name);
     ErrorOr<void> reconnect_to_compositor_process(Badge<Application>);
     ErrorOr<void> recreate_compositor_contexts(Badge<Application>);
@@ -295,6 +306,7 @@ public:
     Web::CompositorContextId compositor_context_id_for_page(WebContentPage const&);
     Web::CompositorContextId allocate_compositor_context(Web::PageId page_id, Web::PagePresentationRegistration);
     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
+    bool owns_compositor_context(Web::CompositorContextId context_id) const { return m_compositor_contexts.contains(context_id); }
     bool has_requested_close() const { return m_requested_close; }
     void close_server_if_unused();
     void render_svg_icon(Core::AnonymousBuffer const&, Gfx::IntSize, Web::CSS::PreferredColorScheme, IPC::ReplyCallback<Optional<Gfx::ShareableBitmap>>);
@@ -311,6 +323,8 @@ private:
     virtual WebContentClientPageStub* page_stub(Web::PageId const& page_id) override { return page(page_id); }
 
     virtual void die() override;
+    void did_lose_process();
+    void finish_waiting_for_exit(bool exited);
 
     virtual Messages::WebContentClient::AllocateCompositorContextIdResponse allocate_compositor_context_id(Web::PageId page_id, Web::PagePresentationRegistration) override;
     virtual void did_destroy_compositor_context(Web::CompositorContextId) override;
@@ -353,6 +367,7 @@ private:
     virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
+    virtual Messages::WebContentClient::DidRequestConnectionForHostPermissionResponse did_request_connection_for_host_permission(URL::URL url) override;
     virtual void request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) override;
     virtual void request_audio_server_connection(IPC::ChannelEnd<AudioServerEndpoint> client) override;
     virtual void request_camera_server_connection(IPC::ChannelEnd<CameraServerEndpoint> client) override;
@@ -387,6 +402,7 @@ private:
     Optional<Utf16String> m_site_of_hosted_documents;
     Optional<u64> m_image_decoder_client_generation;
     bool m_has_hosted_documents_of_several_sites { false };
+    Optional<IsolationKey> m_isolation_key;
     bool m_has_hosted_local_file_content { false };
     Optional<String> m_hosted_web_ui;
     Optional<String> m_hosted_extension_uuid;
@@ -497,8 +513,12 @@ private:
     // what it captures, and it rules on nothing itself.
     RefPtr<ScreenCaptureServerControlClient> m_screen_capture_server_client;
     RefPtr<Core::Timer> m_detached_page_close_timer;
+    RefPtr<Core::Timer> m_exit_wait_timer;
+    Vector<Function<void(bool exited)>> m_exit_waiters;
 
     bool all_tabs_are_hidden() const;
+    bool shows_a_tab() const;
+    void update_priority_of_frame_threads();
     void release_memory_of_hidden_tabs();
     RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
 

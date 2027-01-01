@@ -47,12 +47,9 @@ pub(super) fn hosted_engine() -> StyleEngine {
     engine.share_the_process_style_for_test();
     engine.host.font_resolver = Some(FontResolverHost::answering_with(resolve_font));
     engine.retained.font_resolution = Some(Default::default());
-    // NB: CSS pixels count in 64ths of a pixel raw.
     engine.retained.document_style_computation_inputs = FfiDocumentStyleComputationInputs {
         viewport_width: 800.0,
         viewport_height: 600.0,
-        initial_font_size_raw: 16 << 6,
-        default_font_size_raw: 16 << 6,
         device_pixels_per_css_pixel: 1.0,
         ..Default::default()
     };
@@ -276,7 +273,7 @@ pub(super) struct ParsedRule {
 pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
     use crate::css::css_tokenizer::TokenizerInput;
     use crate::css::parser::syntax_parser::parse_shared_stylesheet;
-    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count};
+    use crate::css::rule::{NativeRuleList, NativeRuleType};
     let units: Vec<_> = source.encode_utf16().collect();
     // NB: A random function parses only where its declaration is numbered, as the host numbers
     //     those of a sheet.
@@ -286,7 +283,7 @@ pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
         ..Default::default()
     };
     let rules = NativeRuleList::from_parsed(parse_shared_stylesheet(TokenizerInput::Utf16(&units), Some(&context)));
-    let count = rust_rule_list_count(&rules);
+    let count = rules.len();
     assert_ne!(count, 0, "no rule parses from {source:?}");
     (0..count)
         .map(|index| {
@@ -688,7 +685,7 @@ pub(crate) fn declaration_block(
                 },
             )
             .collect(),
-        custom_properties: Vec::new(),
+        custom_properties: Default::default(),
     }
     .finish()
 }

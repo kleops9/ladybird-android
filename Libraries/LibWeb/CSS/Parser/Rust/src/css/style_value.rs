@@ -16,7 +16,6 @@ use std::hash::{Hash, Hasher};
 
 use crate::css::css_tokenizer::{ParserSource, ParserTokenKind, SourcePosition, TokenizerInput};
 use crate::css::parser::arbitrary_substitution::{SubstitutionFunctionsPresence, may_substitute_an_attribute_value};
-use crate::css::parser::color_parser::make_legacy_color;
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
 };
@@ -1078,50 +1077,14 @@ impl Drop for RetainedString {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_url_text_view(text: &RetainedString) -> crate::css::ffi_support::FfiUtf16View<'_> {
-    crate::css::ffi_support::FfiUtf16View::from_input(text.units())
-}
-
-/// A retained CSS request URL modifier: the modifier type and either an enum value or a retained
-/// string value (raw 0 when the value is an enum). All enums are C++ `enum class ... : u8`
-/// values, opaque to Rust.
-#[repr(C)]
+/// https://drafts.csswg.org/css-values-5/#request-url-modifiers
 #[derive(Clone, PartialEq)]
-pub struct RetainedRequestUrlModifier {
-    modifier_type: u8,
-    enum_value: u8,
-    string_value: CssString,
-}
-
-impl RetainedRequestUrlModifier {
-    pub fn from_enum(modifier_type: u8, enum_value: u8) -> Self {
-        Self {
-            modifier_type,
-            enum_value,
-            string_value: CssString::none(),
-        }
-    }
-
-    pub fn from_string(modifier_type: u8, string_value: CssString) -> Self {
-        Self {
-            modifier_type,
-            enum_value: 0,
-            string_value,
-        }
-    }
-
-    pub fn modifier_type(&self) -> u8 {
-        self.modifier_type
-    }
-
-    pub fn enum_value(&self) -> u8 {
-        self.enum_value
-    }
-
-    pub fn string_value(&self) -> &CssString {
-        &self.string_value
-    }
+pub enum RetainedRequestUrlModifier {
+    /// One of the values of `cross_origin_modifier_value`.
+    CrossOrigin(u8),
+    Integrity(CssString),
+    /// One of the values of `referrer_policy_modifier_value`.
+    ReferrerPolicy(u8),
 }
 
 /// A Rust-owned array of retained request URL modifiers.
@@ -1835,7 +1798,7 @@ pub(crate) const COUNTER_FUNCTION_COUNTERS: u8 = 1;
 // NB: Some payload fields are only read by C++, through the exposed layout.
 #[derive(Clone, PartialEq)]
 pub enum StyleValueData {
-    /// A CSS keyword. The value is the generated C++ `enum class Keyword : u16`, opaque to Rust.
+    /// A CSS keyword, as its code in the generated `keyword` module.
     Keyword { keyword: u16 },
     /// A CSS `<number>`.
     Number { value: f64 },
@@ -3599,17 +3562,6 @@ pub(crate) fn style_value_grid_track_size_list_single_size(data: &StyleValueData
         [entry] if entry.kind == GridTrackEntryKind::Size => entry.size_value.pointer(),
         _ => std::ptr::null(),
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_legacy_color(argb: u32) -> *const StyleValueData {
-    let [alpha, red, green, blue] = argb.to_be_bytes();
-    StyleValueArc::into_raw(StyleValueArc::new(make_legacy_color([red, green, blue, alpha], None)))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_guaranteed_invalid() -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::GuaranteedInvalid))
 }
 
 /// An unresolved value of the borrowed token source, which keeps its text as it is written.

@@ -34,6 +34,8 @@ if (sum([4, 5]) !== 9) throw new Error("wrong sum");
 // CHECK: [[INDEX:v\d+]]:int32 = UnboxInt32
 // CHECK: LoadElementAt Holey ({{v\d+}}, [[INDEX]])
 // CHECK: BoxInt32
+// CHECK-NOT: BranchTruthy
+// CHECK: BranchBool
 
 // An inlined method with a for-of loop over an array starts the loop without
 // a call, every time.
@@ -86,3 +88,43 @@ if (countHoles([1, , , 4]) !== 2) {
 // CHECK-PASS: graph building
 // CHECK: LoadElementAt Holey
 // CHECK: BranchPlainArrayPrototypeChain
+
+function sumKeys(array) {
+    let sum = 0;
+    for (const key of array.keys()) sum += key;
+    return sum;
+}
+jit.prepare(sumKeys);
+for (let i = 0; i < 10; ++i) sumKeys([1, , 3]);
+jit.compile(sumKeys);
+const sparse = new Array(11);
+Object.defineProperty(sparse, 3, {
+    get() {
+        throw new Error("keys must not read elements");
+    },
+});
+if (sumKeys(sparse) !== 55) throw new Error("wrong sum of keys");
+
+// CHECK-FUNCTION: sumKeys
+// CHECK-PASS: graph building
+// CHECK-NOT: OpenArrayIteration
+// CHECK-NOT: LoadElementAt
+// CHECK: BranchArrayKeyIterator
+// CHECK-NOT: BranchElementsKind
+// CHECK: LoadArrayIteratorIndex
+// CHECK: StoreArrayIteratorIndex
+
+function lastEntry(array) {
+    let last;
+    for (const entry of array.entries()) last = entry;
+    return last;
+}
+jit.prepare(lastEntry);
+for (let i = 0; i < 10; ++i) lastEntry([1, , 3]);
+jit.compile(lastEntry);
+
+// CHECK-FUNCTION: lastEntry
+// CHECK-PASS: graph building
+// CHECK: BranchArrayEntryIterator
+// CHECK: AllocateArray with 2 elements
+// CHECK: StoreArrayIteratorIndex

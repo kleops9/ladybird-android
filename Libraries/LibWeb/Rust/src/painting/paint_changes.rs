@@ -8,10 +8,7 @@
 //! user scrolled, what is selected, and the state of the chrome the host draws.
 
 use super::ffi::ScrollDirection;
-use super::host::{
-    FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts,
-    FfiReplacedImagePaintFacts, FfiVideoPaintFacts,
-};
+use super::host::{FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, NavigableContainerPaintFacts};
 use super::image_map_areas::PublishedImageMapArea;
 use super::layer_image_paint_facts::LayerImagePaintFactsEntry;
 use super::paint_read::GeometryRead;
@@ -25,19 +22,28 @@ use super::selection::HighlightStyleRecords;
 use super::visual_context::dirty::VisualContextBoxDirtyKind;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::node::NodeCell;
+use crate::dom::node_class::NodeClassId;
+use crate::dom::node_ref::NodeRef;
+use crate::dom::view_transition_tree::view_transition_image_paint_facts;
 use crate::html::decoded_image::DecodedImageDataRef;
+use crate::html::form_controls::queue_form_control_paint_facts;
+use crate::html::html_canvas_element;
 use crate::html::html_video_element;
+use crate::html::hyperlink::publish_associated_image_map_areas;
 use crate::html::image_provider;
+use crate::html::media_presentation::queue_video_paint_facts;
 use crate::layout::LayoutNodeArena;
+use crate::layout::document_of;
 use crate::layout::generated_image::GeneratedImage;
-use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::replaced_sizing::SizeWithAspectRatio;
 use crate::layout::tree_update_marks::MarkedBox;
 use crate::painting::image_content::ImageContent;
 use crate::render_state::{ArenaChange, DocumentHost};
+use crate::stage::MainThread;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::sync::Arc;
@@ -407,13 +413,7 @@ pub(crate) fn render_state_sync_highlight_pseudo_styles(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_scrollbar_hidden(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    direction: ScrollDirection,
-    hidden: bool,
-) {
+pub(crate) fn set_scrollbar_hidden(host: &DocumentHost, node: NodeSlotId, direction: ScrollDirection, hidden: bool) {
     let change = PaintChange::SetScrollbarHidden {
         node,
         direction,
@@ -446,67 +446,46 @@ fn queue_replaced_paint_facts(host: &DocumentHost, target: MarkedBox, facts: Rep
     queue(host, PaintChange::SetReplacedPaintFacts { target, facts });
 }
 
-/// Queues `facts`, read off the element with `element`, for the box bound to it, which the render state finds as it
-/// applies them: the element may change beside a frame in flight, which holds the boxes.
-fn queue_element_paint_facts(host: &DocumentHost, element: u32, facts: ReplacedPaintFacts) {
-    if let Some(element) = StyleNodeID::from_raw(element) {
-        queue_replaced_paint_facts(host, MarkedBox::Node(Some(element)), facts);
-    }
-}
-
 /// The checkbox or radio button with `element` paints by `facts` now.
-pub(crate) fn set_form_control_paint_facts(host: &DocumentHost, element: u32, facts: FfiFormControlPaintFacts) {
-    queue_element_paint_facts(host, element, ReplacedPaintFacts::FormControl(facts));
+pub(crate) fn set_form_control_paint_facts(host: &DocumentHost, element: StyleNodeID, facts: FfiFormControlPaintFacts) {
+    queue_replaced_paint_facts(
+        host,
+        MarkedBox::Node(Some(element)),
+        ReplacedPaintFacts::FormControl(facts),
+    );
 }
 
 /// The canvas paints its surface's content of this size and generation now: where that changed, so does what its box
 /// paints.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_canvas_paint_facts(host: &DocumentHost, element: u32, facts: FfiCanvasPaintFacts) {
-    queue_element_paint_facts(host, element, ReplacedPaintFacts::Canvas(facts));
+pub(crate) fn set_canvas_paint_facts(host: &DocumentHost, element: StyleNodeID, facts: FfiCanvasPaintFacts) {
+    queue_replaced_paint_facts(host, MarkedBox::Node(Some(element)), ReplacedPaintFacts::Canvas(facts));
 }
 
 /// The navigable container paints the compositor context of its content, if it has one: where that changed, so does
 /// what its row paints.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_navigable_container_paint_facts(
+pub(crate) fn set_navigable_container_paint_facts(
     host: &DocumentHost,
     node: NodeSlotId,
-    facts: FfiNavigableContainerPaintFacts,
+    facts: NavigableContainerPaintFacts,
 ) {
     let facts = ReplacedPaintFacts::NavigableContainer(facts);
     queue_replaced_paint_facts(host, MarkedBox::Row(node), facts);
 }
 
-/// The image of the element with `element` is the one `facts` describes, which its box shows unless the box owns the
-/// provider of an image of its own.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and the image `facts` names must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_element_image_paint_facts(
-    host: &DocumentHost,
-    element: u32,
-    facts: FfiReplacedImagePaintFacts,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let facts = unsafe { ImagePaintFacts::from_ffi(&facts) };
-    queue_element_paint_facts(host, element, ReplacedPaintFacts::Image(facts));
+/// The element with `element` shows the image that `facts` describes in its image box now.
+pub(crate) fn set_element_image_paint_facts(host: &DocumentHost, element: StyleNodeID, facts: ImagePaintFacts) {
+    queue_replaced_paint_facts(host, MarkedBox::Node(Some(element)), ReplacedPaintFacts::Image(facts));
 }
 
 /// The facts of the image the element `element` shows in its image box, or none for an element that shows no image
 /// there.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts> {
-    // SAFETY: Guaranteed by the caller.
-    let (image_data, natural_size) = unsafe { image_provider::shown_image_of(element) }?;
-    // SAFETY: Guaranteed by the caller.
+fn shown_image_paint_facts(element: NodeRef) -> Option<ImagePaintFacts> {
+    if let Some(facts) = view_transition_image_paint_facts(element) {
+        return Some(facts);
+    }
+    let (image_data, natural_size) = image_provider::shown_image(element)?;
     let (preserve_aspect_ratio_align, preserve_aspect_ratio_meet_or_slice) =
-        unsafe { image_provider::shown_image_preserve_aspect_ratio(element) };
+        image_provider::shown_image_preserve_aspect_ratio(element);
     Some(ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&natural_size),
         content: image_data.map_or(ImageContent::None, DecodedImageDataRef::content),
@@ -515,22 +494,11 @@ unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts>
     })
 }
 
-/// The image of the element `element`, with `element_style_node`, is the one it shows in its image box, which its box
+/// The image of the element `element`, whose style node is `node`, is the one it shows in its image box, which its box
 /// shows unless the box owns the provider of an image of its own.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `element` a live element that shows an image in
-/// an image box.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_element_shown_image_paint_facts(
-    host: &DocumentHost,
-    element_style_node: u32,
-    element: &NodeCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let facts = unsafe { shown_image_paint_facts(element) }.expect("the element shows an image in an image box");
-    queue_element_paint_facts(host, element_style_node, ReplacedPaintFacts::Image(facts));
+pub(crate) fn queue_shown_image_paint_facts(host: &DocumentHost, node: StyleNodeID, element: NodeRef) {
+    let facts = shown_image_paint_facts(element).expect("the element shows an image in an image box");
+    queue_replaced_paint_facts(host, MarkedBox::Node(Some(node)), ReplacedPaintFacts::Image(facts));
 }
 
 /// The facts of the image of generated content `image` that a box shows.
@@ -553,23 +521,39 @@ pub(crate) fn queue_generated_image_paint_facts(host: &DocumentHost, node: NodeS
     );
 }
 
-/// The image box `node` shows the image of generated content it owns, if any, or else the image its element `element`,
-/// which may be null, shows, if that is one that shows an image in an image box.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_row_shown_image_paint_facts(
+/// Has the box `row` of `kind` paint what the node `node` it stands for, if any, shows beside its style.
+// NB: A box a layout built beside the removal of its element has no DOM node left to take facts from. It paints from
+//     its style until the removal takes it away.
+pub(crate) fn queue_paint_facts_of_node(
+    main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
-    node: NodeSlotId,
-    element: Option<&NodeCell>,
+    row: NodeSlotId,
+    kind: NodeKind,
+    node: Option<NodeRef>,
 ) {
-    let generated = host.host_tables().with_owned_image(node, generated_image_paint_facts);
-    // SAFETY: Guaranteed by the caller.
-    let facts = generated.or_else(|| element.and_then(|element| unsafe { shown_image_paint_facts(element) }));
-    if let Some(facts) = facts {
-        queue_replaced_paint_facts(host, MarkedBox::Row(node), ReplacedPaintFacts::Image(facts));
+    // NB: An image with no map has no image map areas to write: a row starts out with no areas, and when an image loses
+    //     its map, the document's publication pass clears what its row had.
+    if let Some(image) = node.filter(|node| node.class_id() == NodeClassId::HTMLImageElement) {
+        publish_associated_image_map_areas(main_thread, host, row, image);
+    }
+    // NB: kind_takes_paint_facts_from_element() lists these kinds, and the two must stay in sync.
+    match (kind, node) {
+        (NodeKind::CheckBox | NodeKind::RadioButton, Some(input)) => queue_form_control_paint_facts(main_thread, input),
+        (NodeKind::CanvasBox, Some(canvas)) => html_canvas_element::queue_paint_facts(main_thread, canvas),
+        (NodeKind::ImageBox | NodeKind::SVGImageBox, _) => {
+            // The box shows the image of generated content it owns, or else the one its element shows.
+            let generated = host.host_tables().with_owned_image(row, generated_image_paint_facts);
+            let element = node.filter(|node| node.is_element());
+            if let Some(facts) = generated.or_else(|| shown_image_paint_facts(element?)) {
+                queue_replaced_paint_facts(host, MarkedBox::Row(row), ReplacedPaintFacts::Image(facts));
+            }
+            request_document_repaint(main_thread, document_of(host), DisplayListInvalidation::PaintCommands);
+        }
+        (NodeKind::VideoBox, Some(video)) => {
+            queue_video_paint_facts(main_thread, video);
+            request_document_repaint(main_thread, document_of(host), DisplayListInvalidation::PaintCommands);
+        }
+        _ => {}
     }
 }
 
@@ -591,12 +575,8 @@ pub unsafe extern "C" fn rust_image_data_natural_size(
 
 /// The facts of the poster frame of the video element `video`, if it has one.
 ///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn poster_frame_paint_facts(video: &NodeCell) -> Option<ImagePaintFacts> {
-    // SAFETY: Guaranteed by the caller.
-    let image_data = unsafe { image_provider::poster_frame_of(video) }?;
+pub(crate) fn poster_frame_paint_facts(video: NodeRef) -> Option<ImagePaintFacts> {
+    let image_data = html_video_element::poster_frame(video)?;
     Some(ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&image_data.natural_size()),
         content: image_data.content(),
@@ -604,27 +584,15 @@ pub(crate) unsafe fn poster_frame_paint_facts(video: &NodeCell) -> Option<ImageP
     })
 }
 
-/// Writes the natural size of the playback area of the video element `video`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_video_element_natural_size(video: EntryNode<'_>, natural_size: &mut FfiNaturalSize) {
-    let (_, video) = video.enter();
-    *natural_size = html_video_element::natural_size(video);
-}
-
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, with the natural size it
 /// shows it at in `natural_size`. Answers in `shows_image` whether the element shows an image in an image box at all.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_element_shown_image(
-    element: &NodeCell,
+pub extern "C" fn rust_html_element_shown_image(
+    element: EntryNode<'_>,
     natural_size: &mut FfiNaturalSize,
     shows_image: &mut bool,
 ) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let Some((image_data, shown_natural_size)) = (unsafe { image_provider::shown_image_of(element) }) else {
+    let Some((image_data, shown_natural_size)) = image_provider::shown_image(element.enter().1) else {
         *shows_image = false;
         return core::ptr::null_mut();
     };
@@ -633,19 +601,9 @@ pub unsafe extern "C" fn rust_html_element_shown_image(
     image_data.map_or(core::ptr::null_mut(), |image_data| image_data.cell().as_ptr())
 }
 
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and the video element `facts` names, if any, must be
-/// live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_video_paint_facts(
-    host: &DocumentHost,
-    element: u32,
-    facts: FfiVideoPaintFacts,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let facts = unsafe { VideoPaintFacts::from_ffi(&facts) };
-    queue_element_paint_facts(host, element, ReplacedPaintFacts::Video(facts));
+/// The video with `element` paints by `facts` now.
+pub(crate) fn set_video_paint_facts(host: &DocumentHost, element: StyleNodeID, facts: VideoPaintFacts) {
+    queue_replaced_paint_facts(host, MarkedBox::Node(Some(element)), ReplacedPaintFacts::Video(facts));
 }
 
 /// Publishes `areas`, the areas of the image map the image `node` is associated with.
@@ -660,8 +618,7 @@ pub(crate) fn publish_image_map_areas(host: &DocumentHost, node: NodeSlotId, are
 }
 
 /// Notes a style change of `node` for its visual contexts: one that changes their structure, or only their values.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_note_visual_context_style_change(
+pub(crate) fn render_state_note_visual_context_style_change(
     host: &DocumentHost,
     node: NodeSlotId,
     changes_structure: bool,

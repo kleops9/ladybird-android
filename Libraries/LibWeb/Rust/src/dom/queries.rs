@@ -234,6 +234,14 @@ pub unsafe extern "C" fn rust_dom_shadow_including_root(node: EntryNode<'_>) -> 
     unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
 }
 
+/// The element that the mouse hovers with `node`: a node that is no element hovers the element it is inside of.
+pub(crate) fn hovered_element_of(node: NodeRef) -> Option<NodeRef> {
+    if node.is_element() {
+        return Some(node);
+    }
+    node.parent().filter(|parent| parent.is_element())
+}
+
 /// The parent of `node` in the flat tree, as the flat tree is built from the steps below: the node that appends it to
 /// the pending nodes, if any.
 /// https://drafts.csswg.org/css-shadow-1/#flat-tree
@@ -355,15 +363,6 @@ pub(crate) fn is_closed_shadow_hidden_from(a: NodeRef, b: NodeRef) -> bool {
         };
         a = host;
     }
-}
-
-/// Whether `a` is closed-shadow-hidden from `b`, for DOM::Node.
-/// https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_is_closed_shadow_hidden_from(a: EntryNode<'_>, b: &NodeCell) -> bool {
-    let (main_thread, a) = a.enter();
-    let b = NodeRef::from_cell(b, &main_thread);
-    is_closed_shadow_hidden_from(a, b)
 }
 
 /// https://html.spec.whatwg.org/multipage/infrastructure.html#browsing-context-connected

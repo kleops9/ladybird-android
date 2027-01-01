@@ -373,10 +373,11 @@ fn keyword_of(value: &StyleValueData) -> u16 {
 }
 
 fn edge_offset(value: &StyleValueData) -> LengthPercentageRef<'_> {
-    let StyleValueData::Edge { offset, .. } = value else {
-        unreachable!("computed position component is an edge value");
-    };
-    LengthPercentageRef::over(offset.data())
+    match value {
+        StyleValueData::Edge { offset, .. } => LengthPercentageRef::over(offset.data()),
+        // NB: The parser makes an edge value of an offset, but the typed OM sets values that are just the offset.
+        offset => LengthPercentageRef::over(offset),
+    }
 }
 
 fn length_percentage_or_auto(value: &StyleValueData) -> Option<LengthPercentageRef<'_>> {
@@ -398,7 +399,13 @@ fn computed_layer_size(size_item: &StyleValueData) -> ComputedLayerSize<'_> {
                 y: length_percentage_or_auto(size_y.data()),
             }
         }
-        _ => unreachable!("computed background-size holds an unknown value"),
+        // https://drafts.csswg.org/css-backgrounds-3/#background-size
+        // If only one value is given the second is assumed to be auto.
+        // NB: The parser fills in the second value, but the typed OM sets values that are just the first one.
+        size_x => ComputedLayerSize::LengthPercentage {
+            x: length_percentage_or_auto(size_x),
+            y: None,
+        },
     }
 }
 
@@ -415,6 +422,29 @@ fn layer_image_source(
         computed_index,
         selected_image_value: None,
     })
+}
+
+/// The size of an image that `background-size: contain` or, where it `covers`, `cover` fits to `area`.
+/// https://drafts.csswg.org/css-backgrounds-3/#the-background-size
+fn contained_or_covering_size(natural: &SizeWithAspectRatio, area: CssPixelSize, covers: bool) -> CssPixelSize {
+    // NB: An image without an area shows nothing, however large it is made.
+    if [natural.width, natural.height].contains(&Some(CssPixels::default())) {
+        return CssPixelSize::default();
+    }
+    // If the image has no natural aspect ratio, then it is rendered at the size of the background positioning area.
+    let aspect_ratio = natural
+        .aspect_ratio
+        .map_or(0.0, |ratio| ratio.numerator.to_double() / ratio.denominator.to_double());
+    if !aspect_ratio.is_normal() {
+        return area;
+    }
+    let (area_width, area_height) = (area.width.to_double(), area.height.to_double());
+    let fills_width = (aspect_ratio >= area_width / area_height) != covers;
+    if fills_width {
+        CssPixelSize::new(area.width, CssPixels::nearest_value_for(area_width / aspect_ratio))
+    } else {
+        CssPixelSize::new(CssPixels::nearest_value_for(area_height * aspect_ratio), area.height)
+    }
 }
 
 // The clip boxes nest, so the outermost clip of any non-empty image layer covers their union.
@@ -803,45 +833,21 @@ fn resolve_layers<'a, O: Observer>(
                 specified_height = Some(y.to_px(background_positioning_area.height));
             }
         }
-        let concrete_image_size = run_default_sizing_algorithm(
-            specified_width,
-            specified_height,
-            &intrinsics.natural,
-            background_positioning_area.size(),
-        );
-
-        // If the image has no size, there's nothing to paint.
-        if concrete_image_size.is_empty() {
-            transparent_mask_layer(&mut resolved_layers);
-            continue;
-        }
-
-        // Size
-        let mut image_rect_size = match &layer.size {
+        let concrete_image_size = match &layer.size {
             ComputedLayerSize::Contain => {
-                let max_width_ratio =
-                    background_positioning_area.width.to_double() / concrete_image_size.width.to_double();
-                let max_height_ratio =
-                    background_positioning_area.height.to_double() / concrete_image_size.height.to_double();
-                let ratio = max_width_ratio.min(max_height_ratio);
-                CssPixelSize::new(
-                    concrete_image_size.width.scaled(ratio),
-                    concrete_image_size.height.scaled(ratio),
-                )
+                contained_or_covering_size(&intrinsics.natural, background_positioning_area.size(), false)
             }
             ComputedLayerSize::Cover => {
-                let max_width_ratio =
-                    background_positioning_area.width.to_double() / concrete_image_size.width.to_double();
-                let max_height_ratio =
-                    background_positioning_area.height.to_double() / concrete_image_size.height.to_double();
-                let ratio = max_width_ratio.max(max_height_ratio);
-                CssPixelSize::new(
-                    concrete_image_size.width.scaled(ratio),
-                    concrete_image_size.height.scaled(ratio),
-                )
+                contained_or_covering_size(&intrinsics.natural, background_positioning_area.size(), true)
             }
-            ComputedLayerSize::LengthPercentage { .. } => concrete_image_size,
+            ComputedLayerSize::LengthPercentage { .. } => run_default_sizing_algorithm(
+                specified_width,
+                specified_height,
+                &intrinsics.natural,
+                background_positioning_area.size(),
+            ),
         };
+        let mut image_rect_size = concrete_image_size;
 
         // If after sizing we have a 0px image, we're done. Attempting to paint this would be an infinite loop.
         if image_rect_size.is_empty() {
@@ -886,7 +892,7 @@ fn resolve_layers<'a, O: Observer>(
                     ComputedLayerSize::LengthPercentage { x, y } => (x.is_none(), y.is_none()),
                     _ => (false, false),
                 };
-                if size_x_is_auto {
+                if size_x_is_auto && layer.repeat_y == repetition::ROUND {
                     image_rect_size.width =
                         image_rect_size
                             .height
@@ -895,7 +901,7 @@ fn resolve_layers<'a, O: Observer>(
                                 concrete_image_size.height,
                             ));
                 }
-                if size_y_is_auto {
+                if size_y_is_auto && layer.repeat_x == repetition::ROUND {
                     image_rect_size.height =
                         image_rect_size
                             .width
@@ -1062,6 +1068,26 @@ pub(super) fn background_color_animation_effect<O: Observer>(
         )
         .then_some(recorder.recorder.accumulated_visual_context().effect)
         .filter(|effect| !effect.is_none())
+}
+
+/// The color of the background of the canvas, on top of the canvas's own color.
+pub(crate) fn canvas_background_color(
+    arena: &impl PaintRead,
+    root_background_source: RootBackgroundSource,
+) -> libgfx_rust::Color {
+    if !style_queries::node_is_root_element(arena, root_background_source.root_layout_node) {
+        return libgfx_rust::Color::TRANSPARENT;
+    }
+    let source = if root_background_source.use_body_background_properties {
+        root_background_source.body_layout_node
+    } else {
+        root_background_source.root_layout_node
+    };
+    arena
+        .node_style_if_live(source)
+        .map_or(libgfx_rust::Color::TRANSPARENT, |style| {
+            libgfx_rust::Color(style.background_color())
+        })
 }
 
 pub(crate) fn has_background_to_paint(

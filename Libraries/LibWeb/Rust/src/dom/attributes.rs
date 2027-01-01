@@ -17,11 +17,11 @@
 
 use crate::dom::entry_node::EntryNode;
 use crate::stage::OnMainThread;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 use smallvec::SmallVec;
+use std::rc::Rc;
 
-use super::attr;
 use super::collection::collection_attributes_changed;
 use super::element;
 use super::element_core::Attribute;
@@ -30,11 +30,13 @@ use super::element_core::ELEMENT_EXTRA_HAS_REFLECTED_TOKEN_LISTS;
 use super::element_core::ELEMENT_EXTRA_HAS_SVG_REFLECTED_OBJECTS;
 use super::element_core::ELEMENT_IS_CUSTOM;
 use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
+use super::element_core::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY;
 use super::element_core::ElementCore;
 use super::element_core::SharedElementData;
 use super::element_steps;
 use super::hooks;
 use super::id_map;
+use super::inline_style::style_attribute_index;
 use super::mutation_observers::MutationRecordFacts;
 use super::mutation_observers::MutationRecordType;
 use super::mutation_observers::queue_a_mutation_record;
@@ -45,7 +47,6 @@ use super::node_class::NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
-use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_ref::NodeRef;
 use super::qualified_name;
 use super::qualified_name::LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES;
@@ -73,8 +74,11 @@ use super::strings::units_equal_ascii;
 use super::strings::units_equal_ascii_lowercased;
 use super::strings::{is_short_raw, is_unique_raw};
 use super::tree_version::bump_dom_tree_version;
-use crate::css::declaration_block::DeclarationBlock;
+use super::weak_node::{NodeTimer, Repeats};
+use super::{attr, content_blocker};
+use crate::css::serialize::{serialize_a_css_declaration_block, sink_into_string};
 use crate::css::style::dom_inputs;
+use crate::css::style::dom_inputs::record_element_attribute_changed;
 use crate::dom::element::as_element;
 use crate::editing::history;
 use crate::html::attr_associated::aria_attribute_change_steps;
@@ -161,7 +165,7 @@ impl<'a> LookupName<'a> {
 /// look an attribute up by is first put in ASCII lowercase.
 #[inline(always)]
 pub(super) fn lowercases_qualified_names(element: NodeRef) -> bool {
-    if element.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT == 0 {
+    if !element.document_core().is_html_document() {
         return false;
     }
     let core = element.element_core().expect("only an element has attributes");
@@ -182,8 +186,48 @@ pub(crate) fn synchronize_attribute(
 ) {
     let core = element.element_core().expect("only an element has attributes");
     if core.style_attribute_is_dirty() && is_style_attribute() {
-        hooks::synchronize_style_attribute(main_thread, element);
+        synchronize_style_attribute(main_thread, element);
     }
+}
+
+/// Writes the declarations of the inline style of `element` to its style attribute, where script changed them since,
+/// and has the style engine hear of its value.
+pub(crate) fn synchronize_style_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let core = element.element_core().expect("only an element has attributes");
+    if !core.style_attribute_is_dirty() {
+        return;
+    }
+    core.set_state_flag(ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY, false);
+
+    let style = const { BorrowedString::constant("style") };
+    let index = style_attribute_index(core);
+    let declarations = element::inline_style_declarations(main_thread, element)
+        .expect("an element with a dirty style attribute has an inline style");
+    let value = sink_into_string(serialize_a_css_declaration_block(&declarations));
+    match index {
+        // SAFETY: Nothing borrows the attribute's value.
+        Some(index) => drop(unsafe { core.data().replace_value(index, value.clone()) }),
+        None => {
+            // SAFETY: A constant fly string is always live.
+            let name = unsafe { qualified_name::ensure(main_thread, style.raw(), 0, 0) };
+            append_to_attribute_list(element, name, value.clone());
+        }
+    }
+    record_element_attribute_changed(
+        main_thread,
+        element,
+        style,
+        None,
+        index.is_some(),
+        Some(BorrowedString::of(&value)),
+    );
+}
+
+/// See [`synchronize_style_attribute`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_element_synchronize_style_attribute(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
+    synchronize_style_attribute(&mut main_thread, element);
 }
 
 /// The index of the first attribute in the element's attribute list whose qualified name is `name`.
@@ -469,18 +513,14 @@ fn append_named_to_list(
     if key == 0 {
         return append();
     }
-    let lists = super::document::shared_element_data_cache(element.document()).cast::<SharedElementDataCache>();
-    // SAFETY: No script runs and no other code borrows the cache during the append.
-    let Some(lists) = (unsafe { lists.as_mut() }) else {
-        return append();
-    };
-    if let Some((list, filter_bits, _)) = lists.find(key, attributes) {
+    let shared = shared_element_data(element.document());
+    if let Some((list, filter_bits, _)) = shared.lists.borrow().find(key, attributes) {
         // SAFETY: Nothing borrows the attributes through this element across the append.
         unsafe { core.data().replace_shared(main_thread, list) };
         add_to_subtree_name_filter(element, filter_bits);
     } else {
         append();
-        lists.remember(
+        shared.lists.borrow_mut().remember(
             main_thread,
             key,
             core,
@@ -774,7 +814,7 @@ fn handle_attribute_changes_of(
     }
 
     if value_changed {
-        element::queue_content_blocker_removals_if_observed(element);
+        content_blocker::queue_removals_if_observed(element);
     }
 
     if !has_namespace
@@ -807,7 +847,13 @@ fn handle_attribute_changes_of(
             value_changed,
         );
     } else if value_changed && style_engine_hears {
-        element::tell_style_engine_of_attribute_change(element, parts, borrowed_old_value, borrowed_new_value);
+        element::tell_style_engine_of_attribute_change(
+            main_thread,
+            element,
+            parts,
+            borrowed_old_value,
+            borrowed_new_value,
+        );
     }
     // OPTIMIZATION: Only a class with attribute change steps of its own can have some in Rust, as every form-associated
     //               class does, and a form-associated custom element.
@@ -893,7 +939,7 @@ fn run_core_attribute_change_steps(element: NodeRef, name_facts: u16) -> bool {
 
 /// The interned string with the code units of the string `string`.
 #[inline(always)]
-pub(super) fn fly_string_of(string: BorrowedString) -> ak::Utf16FlyString {
+pub(crate) fn fly_string_of(string: BorrowedString) -> ak::Utf16FlyString {
     if is_unique_raw(string.raw()) {
         // SAFETY: A short string and a static string are their own interned strings, and own no storage.
         return unsafe { ak::Utf16FlyString::from_raw_owned(string.raw()) };
@@ -1021,8 +1067,7 @@ fn for_each_ascii_whitespace_separated_token<T: Copy + Into<u32>>(units: &[T], m
     }
 }
 
-/// The bit of the subtree name filters for the interned string whose raw word is `name`, as DOM::Element's
-/// name_filter_bit() works it out.
+/// The bit of the subtree name filters for the interned string whose raw word is `name`.
 #[inline(always)]
 ///
 /// # Safety
@@ -1038,8 +1083,7 @@ pub(crate) const fn literal_name_filter_bit(name: &str) -> u64 {
     1 << (ascii_literal_hash(name) % 64)
 }
 
-/// Adds `bits` to the subtree name filter of the element and of its inclusive ancestor elements, as DOM::Element's
-/// add_to_subtree_name_filter() does.
+/// Adds `bits` to the subtree name filter of the element and of its inclusive ancestor elements.
 pub(super) fn add_to_subtree_name_filter(element: NodeRef, bits: u64) {
     // NB: An element's filter holds those of its children, so the walk up ends at the first that has the bits.
     let mut current = Some(element);
@@ -1465,12 +1509,11 @@ pub(crate) fn can_batch_parser_attributes(element: NodeRef) -> bool {
 ///
 /// The element must be disconnected, without a parent, children, attribute storage or style node and not
 /// custom. The caller must hold each qualified name for the call and no script may run during it.
-/// `shared_lists` must be null or the cache of the element's document. No one else may borrow it.
 pub(crate) unsafe fn append_initial_attributes(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     attributes: &[ParserAttribute],
-    shared_lists: *mut core::ffi::c_void,
+    shared_lists: &RefCell<SharedElementDataCache>,
     repeated_run: Option<(u32, &mut Option<RepeatedAttributes>)>,
 ) {
     let count = attributes.len();
@@ -1480,7 +1523,6 @@ pub(crate) unsafe fn append_initial_attributes(
     //               the classes that the values give them, so only the first of them makes a list, interns an ID and
     //               splits a class value.
     // NB: The lists are borrowed for each look at them alone, and never across the attribute change steps.
-    let shared_lists = shared_lists.cast::<SharedElementDataCache>();
     // A new, disconnected element has no style node or children. The steps common to
     // all elements and HTML elements read only the attribute being appended, so it
     // doesn't matter if the rest of the list is visible to them.
@@ -1506,15 +1548,11 @@ pub(crate) unsafe fn append_initial_attributes(
         }
         return;
     }
-    let key = if shared_lists.is_null() {
-        0
-    } else {
-        shared_element_data_key(attributes)
-    };
+    let key = shared_element_data_key(attributes);
     let adopted = (key != 0)
         .then(|| {
-            // SAFETY: Guaranteed by the caller.
-            let (shared, filter_bits, names_need_no_changes) = unsafe { (*shared_lists).find(key, attributes) }?;
+            let shared_lists = shared_lists.borrow();
+            let (shared, filter_bits, names_need_no_changes) = shared_lists.find(key, attributes)?;
             core.data().adopt(shared);
             Some((filter_bits, names_need_no_changes))
         })
@@ -1584,8 +1622,9 @@ pub(crate) unsafe fn append_initial_attributes(
     }
 
     if key != 0 {
-        // SAFETY: A nonzero key means we have a cache. The caller guarantees exclusive access.
-        unsafe { &mut *shared_lists }.remember(main_thread, key, core, attributes, names_need_no_changes);
+        shared_lists
+            .borrow_mut()
+            .remember(main_thread, key, core, attributes, names_need_no_changes);
     }
 }
 
@@ -1691,34 +1730,78 @@ fn adoption_is_unobserved(element: NodeRef) -> bool {
             == 0
 }
 
-/// Create the cache of initial attribute lists shared by elements of a document.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_shared_element_data_cache_create() -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(SharedElementDataCache::new())).cast()
+/// The initial attribute lists that a document keeps for its elements to share, as they repeat in markup or on elements
+/// created by script. They are dropped after a period of disuse. The elements themselves keep their lists.
+pub(crate) struct SharedElementDataOfDocument {
+    pub(crate) lists: RefCell<SharedElementDataCache>,
+    /// Whether the lists were used since the timer last timed out.
+    were_used: Cell<bool>,
+    _timer: NodeTimer,
 }
 
-/// Drops the lists that rust_dom_shared_element_data_cache_create() made. The elements that share one of them keep it.
-///
-/// # Safety
-///
-/// `shared_lists` must be lists that rust_dom_shared_element_data_cache_create() made, which are not used again, and
-/// the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_shared_element_data_cache_destroy(shared_lists: *mut core::ffi::c_void) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let SharedElementDataCache { entries } = *unsafe { Box::from_raw(shared_lists.cast::<SharedElementDataCache>()) };
-    for entry in entries {
-        if let Some(list) = entry.list {
-            list.release(&mut main_thread);
+#[derive(Default)]
+pub(super) struct SharedElementDataField(Cell<Option<Rc<SharedElementDataOfDocument>>>);
+
+impl SharedElementDataField {
+    fn get(&self) -> Option<Rc<SharedElementDataOfDocument>> {
+        let shared = self.0.take();
+        self.0.set(shared.clone());
+        shared
+    }
+
+    /// Lets go of the lists. The elements that share one of them keep it.
+    pub(crate) fn release(&self, main_thread: &mut MainThread<'_>) {
+        let Some(shared) = self.0.take() else {
+            return;
+        };
+        let entries = shared.lists.borrow_mut().entries.take();
+        for list in (entries.into_iter())
+            .flat_map(|entries| *entries)
+            .filter_map(|entry| entry.list)
+        {
+            list.release(main_thread);
         }
     }
 }
 
+/// The initial attribute lists that `document` keeps for its elements to share.
+pub(crate) fn shared_element_data(document: NodeRef) -> Rc<SharedElementDataOfDocument> {
+    const TIME_TO_KEEP_UNUSED_LISTS_MS: i64 = 10_000;
+    let field = &document.document_core().shared_element_data;
+    if let Some(shared) = field.get() {
+        shared.were_used.set(true);
+        return shared;
+    }
+    let timer = NodeTimer::new(
+        document,
+        TIME_TO_KEEP_UNUSED_LISTS_MS,
+        Repeats::Yes,
+        |main_thread, document| {
+            let field = &document.document_core().shared_element_data;
+            if field.get().is_some_and(|shared| !shared.were_used.replace(false)) {
+                field.release(main_thread);
+            }
+        },
+    );
+    timer.timer.start();
+    let shared = Rc::new(SharedElementDataOfDocument {
+        lists: RefCell::default(),
+        were_used: Cell::new(true),
+        _timer: timer,
+    });
+    field.0.set(Some(shared.clone()));
+    shared
+}
+
+/// Lets go of the attribute lists that new elements of `document` could share.
+pub(crate) fn drop_shared_element_data(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    document.document_core().shared_element_data.release(main_thread);
+}
+
 /// Shared initial attribute lists, indexed by a hash of the names and values of their attributes.
-struct SharedElementDataCache {
-    entries: [SharedElementDataEntry; SHARED_ELEMENT_DATA_COUNT],
+#[derive(Default)]
+pub(crate) struct SharedElementDataCache {
+    entries: Option<Box<[SharedElementDataEntry; SHARED_ELEMENT_DATA_COUNT]>>,
 }
 
 /// The number of attribute lists that are kept for new elements to share.
@@ -1751,18 +1834,21 @@ struct SharedElementDataEntry {
 }
 
 impl SharedElementDataCache {
-    const fn new() -> Self {
-        Self {
-            entries: [const {
-                SharedElementDataEntry {
-                    key: 0,
-                    challenger: Cell::new(0),
-                    list: None,
-                    filter_bits: 0,
-                    names_need_no_changes: false,
-                }
-            }; SHARED_ELEMENT_DATA_COUNT],
-        }
+    fn entry(&mut self, key: u64) -> &mut SharedElementDataEntry {
+        let entries = self.entries.get_or_insert_with(|| {
+            Box::new(
+                [const {
+                    SharedElementDataEntry {
+                        key: 0,
+                        challenger: Cell::new(0),
+                        list: None,
+                        filter_bits: 0,
+                        names_need_no_changes: false,
+                    }
+                }; SHARED_ELEMENT_DATA_COUNT],
+            )
+        });
+        &mut entries[Self::entry_index(key)]
     }
 
     /// The index of the entry for the attributes whose key is `key`.
@@ -1778,7 +1864,7 @@ impl SharedElementDataCache {
     /// name passes name_needs_no_attribute_changes_on_adoption().
     #[inline(always)]
     fn find(&self, key: u64, attributes: &[ParserAttribute]) -> Option<(&SharedElementData, u64, bool)> {
-        let entry = &self.entries[Self::entry_index(key)];
+        let entry = &self.entries.as_ref()?[Self::entry_index(key)];
         if entry.key != key {
             return None;
         }
@@ -1823,7 +1909,7 @@ impl SharedElementDataCache {
         if key == 0 {
             return false;
         }
-        let entry = &mut self.entries[Self::entry_index(key)];
+        let entry = self.entry(key);
         if entry.key == key {
             return true;
         }
@@ -1844,7 +1930,7 @@ impl SharedElementDataCache {
         filter_bits: u64,
         names_need_no_changes: bool,
     ) -> Option<SharedElementData> {
-        let entry = &mut self.entries[Self::entry_index(key)];
+        let entry = self.entry(key);
         entry.key = key;
         entry.challenger.set(0);
         entry.filter_bits = filter_bits;
@@ -1922,84 +2008,6 @@ fn units_key_hash(units: Utf16StringUnits<'_>) -> u64 {
                 .enumerate()
                 .fold(0u64, |word, (index, &unit)| word | u64::from(unit) << (16 * index));
             mix_into_key(hash, rest)
-        }
-    }
-}
-
-/// Makes `declarations`, a block whose ownership passes to the call, or null, the declarations of `element`'s style
-/// attribute, which its data keeps, and drops those it had. `are_shareable` says whether every element of the
-/// element's node document whose style attribute has the value the element's has gets the same block from it.
-///
-/// # Safety
-///
-/// The element must be live, `declarations` null or a block that nothing else owns, nothing may borrow the declarations
-/// the element had, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
-    element: EntryNode<'_>,
-    declarations: *mut DeclarationBlock,
-    are_shareable: bool,
-) {
-    let (_, element) = element.enter();
-    let data = element
-        .element_core()
-        .expect("only an element has a style attribute")
-        .data();
-    // SAFETY: Guaranteed by the caller.
-    unsafe { data.set_inline_declarations(declarations, are_shareable) };
-}
-
-/// Replaces what the declarations of `element`'s style attribute hold with what `source` holds, where the element has
-/// declarations. Elements that share the element's data keep theirs.
-///
-/// # Safety
-///
-/// The element must be live, nothing may borrow its declarations, `source` must be a live block that is not the
-/// element's, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_replace_inline_declarations(
-    element: EntryNode<'_>,
-    source: &DeclarationBlock,
-) {
-    let (_, element) = element.enter();
-    let data = element
-        .element_core()
-        .expect("only an element has a style attribute")
-        .data();
-    // SAFETY: Guaranteed by the caller.
-    unsafe { data.replace_inline_declarations(source) };
-}
-
-/// Sets the value of `element`'s attribute without a namespace whose local name is `local_name`, an interned string,
-/// to the string `value` gives a reference to, which passes to the call, appending the attribute where the element has
-/// none, without handling the change. C++ writes the declarations of an element's inline style to its style attribute
-/// this way, and tells the style engine of it itself.
-///
-/// # Safety
-///
-/// The element must be live, `local_name` the raw word of a live interned string, `value` a reference to a string, and
-/// the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_write_attribute_value_without_change_steps(
-    element: EntryNode<'_>,
-    local_name: usize,
-    value: usize,
-) {
-    let (mut main_thread, element) = element.enter();
-    // SAFETY: The caller passes its reference to the value.
-    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
-    let core = element.element_core().expect("only an element has attributes");
-    let index = core.attributes().iter().position(|attribute| {
-        let name = attribute.name();
-        name.namespace().is_none() && name.local_name().raw_identity() == local_name
-    });
-    match index {
-        // SAFETY: Nothing borrows the attribute's value.
-        Some(index) => drop(unsafe { core.data().replace_value(index, value) }),
-        None => {
-            // SAFETY: The caller lends the local name for the call.
-            let name = unsafe { qualified_name::ensure(&mut main_thread, local_name, 0, 0) };
-            append_to_attribute_list(element, name, value);
         }
     }
 }

@@ -27,23 +27,19 @@
 use super::engine_calls::with_engine;
 use super::rule_writes::RuleWrite;
 use crate::render_state::DocumentHost;
-pub use libweb_css_parser::css::style::input_types::{FfiStateFact, decode_state_fact};
 use std::ffi::c_void;
 
 use crate::abort_on_panic;
 use crate::css::custom_properties::CustomPropertyRegistry;
-use crate::css::declaration_block::{DeclarationBlockBuilder, DeclaredProperty};
 use crate::css::host_shared::HostShared;
-use crate::css::selector::SelectorListRef;
+use crate::css::selector::{PseudoElementType, SelectorListRef};
 use crate::css::style_compute::FfiFontMetrics;
 use crate::css::style_value::RetainedStyleValueData;
-use crate::dom::entry_node::EntryNode;
 
 use super::compiler::ImplicitScopeRoot;
 use super::index::FeatureValue;
 use super::index::LocalFeatureKey;
 use super::index::StyleAtomID;
-use super::pipeline::rule_store::CascadeOrigin;
 use super::pipeline::rule_store::CustomDeclaration;
 use super::pipeline::rule_store::DeclarationBlockID;
 
@@ -95,7 +91,7 @@ pub enum FfiStyleInvalidationField {
     BackgroundVisibilityChanged = 1 << 27,
 }
 
-/// The `InvalidationLevel` of a style move at which its box is painted again, the one at which it lays out again, and
+/// The level of a style move at which its box is painted again, the one at which it lays out again, and
 /// the one at which the layout tree is built again.
 pub(crate) const REPAINT_LEVEL: u32 = 1;
 pub(crate) const RELAYOUT_LEVEL: u32 = 2;
@@ -229,8 +225,6 @@ pub struct FfiDocumentStyleComputationInputs {
     pub in_quirks_mode: bool,
     pub viewport_width: f64,
     pub viewport_height: f64,
-    pub initial_font_size_raw: i32,
-    pub default_font_size_raw: i32,
     pub device_pixels_per_css_pixel: f64,
     pub font_environment_generation: u64,
     /// The page's preferred color scheme and the document's supported schemes, as
@@ -266,7 +260,7 @@ pub struct FfiDocumentStyleComputationInputs {
     pub has_starting_style_rules: bool,
 }
 
-/// One `@function` rule of a scope (a `StyleScope`'s identity), or, with no function, a scope that
+/// One `@function` rule of a scope (a style scope's identity), or, with no function, a scope that
 /// holds none: the scope a name the scope does not define is looked up in next, none for the
 /// document's, the scope's tree scope, and of the rule, the interned name of its cascade layer and
 /// the precedence of its cascade origin (user agent, user, then author).
@@ -319,8 +313,6 @@ impl Default for FfiDocumentStyleComputationInputs {
             in_quirks_mode: false,
             viewport_width: 0.0,
             viewport_height: 0.0,
-            initial_font_size_raw: 0,
-            default_font_size_raw: 0,
             device_pixels_per_css_pixel: 0.0,
             font_environment_generation: 0,
             preferred_color_scheme: 0,
@@ -495,69 +487,6 @@ impl ResolvedFont {
     }
 }
 
-/// A synchronous borrowed view of one final style record.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiStyleRecordView {
-    /// The record's groups, a `StyleGroups`, composed with its animation overlay where it carries
-    /// one, which the host reads through `CSS::style_record_group`.
-    pub groups: *const crate::css::computed_value_views::StyleRecordGroups,
-    /// The style record that makes a table for each reader asking for one, which holds the
-    /// payloads beneath the animation overlay where the view carries one.
-    pub longhand_table_record: *const super::pipeline::Record,
-    /// The record's animation overlay, which only the record of an element animating carries.
-    pub animated_overlay: *const c_void,
-    pub dependency_flags: u8,
-    pub present: bool,
-}
-
-// NB: Every styled element and pseudo-element holds one of these.
-const _: () = assert!(size_of::<FfiStyleRecordView>() == 32);
-
-impl FfiStyleRecordView {
-    /// The view of `record`, a record the host holds: an installed record, or the sample of the
-    /// animations over one, whose view reads the longhands of the base.
-    pub(super) fn of_record(record: &super::pipeline::Record) -> Self {
-        match record.sample_of_animations() {
-            Some(sample) => Self {
-                groups: crate::css::computed_value_views::StyleRecordGroups::of(&record.payloads),
-                longhand_table_record: std::sync::Arc::as_ptr(&sample.base),
-                animated_overlay: std::sync::Arc::as_ptr(&sample.animated_overlay).cast(),
-                dependency_flags: sample.dependency_flags,
-                present: true,
-            },
-            None => Self {
-                groups: crate::css::computed_value_views::StyleRecordGroups::of(&record.payloads),
-                longhand_table_record: std::ptr::from_ref(record),
-                animated_overlay: std::ptr::null(),
-                dependency_flags: record.view_dependency_flags(),
-                present: true,
-            },
-        }
-    }
-
-    /// The group payloads beneath the record's animation overlay, which are its own payloads where
-    /// it carries none, or null where the view is missing.
-    ///
-    /// # Safety
-    ///
-    /// The view must name a record that stays live for as long as the borrow.
-    pub(crate) unsafe fn base_groups(&self) -> Option<&crate::css::computed_values::StyleGroups> {
-        // SAFETY: Guaranteed by the caller.
-        match unsafe { self.longhand_table_record.as_ref() } {
-            Some(record) => Some(&record.payloads),
-            // SAFETY: Guaranteed by the caller.
-            None => unsafe { self.groups().as_ref() },
-        }
-    }
-
-    /// The record's groups, composed with its animation overlay where it carries one, or null
-    /// where the view is missing.
-    pub(crate) fn groups(&self) -> *const crate::css::computed_values::StyleGroups {
-        self.groups.cast()
-    }
-}
-
 /// The tree relations of one style node on one side of a mutation. Zero means "no such relation".
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -599,7 +528,7 @@ pub struct FfiTreeDelta {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiElementArrival {
-    /// The element's states, a bit per `FfiStateFact`.
+    /// The element's states, a bit per `StateFact`.
     pub states: u64,
     pub node: u32,
     pub language_atom: u32,
@@ -619,8 +548,10 @@ pub struct FfiElementArrival {
     pub construction_facts: u32,
 }
 
-pub const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = 11;
-pub const LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = 19;
+pub(crate) const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = PseudoElementType::FIRST_ELEMENT_REFERENCE as u8;
+pub(crate) const LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = PseudoElementType::LAST_ELEMENT_REFERENCE as u8;
+// NB: Sets of pseudo-elements are the bits of a u64.
+const _: () = assert!(PseudoElementType::UnknownWebKit as u8 <= 64);
 
 /// The element facts the style computation's box-type transformation and element style
 /// adjustments read. C++ `ElementStyleAdjustmentFact` mirrors those it publishes, and
@@ -741,7 +672,7 @@ impl MainEffects {
     }
 }
 
-/// Where a layout tree rebuild starts, as the host's `CSS::LayoutTreeRebuildRoot` names it, ordered by how much of the
+/// Where a layout tree rebuild starts, ordered by how much of the
 /// tree it rebuilds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -893,41 +824,6 @@ pub struct FfiFrameSetBorder {
     pub color: u32,
 }
 
-/// Which element the values of a replaced content input are of. See
-/// `inputs::ReplacedContentInput`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiReplacedContentInputKind {
-    None = 0,
-    /// A `<textarea>`: `first` is its `cols`, and `second` its `rows`.
-    TextArea = 1,
-    /// An `<input>` whose type makes it no text entry widget: `first` is its `size`.
-    Input = 2,
-    /// A text entry `<input>`: `first` is its preferred character count. For a number input, a nonzero
-    /// `second` reserves its stepper beside an explicit or range-derived count.
-    TextEntryInput = 3,
-    /// A `<canvas>`: `first` is its `width`, and `second` its `height`.
-    Canvas = 4,
-    /// The natural size of what an element has loaded, such as a video's, in raw fixed-point CSS
-    /// pixels: `first` is its width, `second` its height, and `third` and `fourth` the numerator
-    /// and denominator of its aspect ratio. `present` says which of them it has.
-    NaturalSize = 5,
-    /// An SVG `<image>` whose image has decoded: its natural size, as `NaturalSize`.
-    DecodedSvgImage = 6,
-    /// An `<input>` in the Range state, which has no values.
-    RangeInput = 7,
-}
-
-/// The bits of a replaced content input's `present`, for the kinds whose values can be missing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiReplacedContentInputPresent {
-    First = 1 << 0,
-    Second = 1 << 1,
-    ThirdAndFourth = 1 << 2,
-}
-
 /// Which local fact a feature delta describes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -975,25 +871,6 @@ pub struct FfiLocalFeatureDelta {
     pub new_atom: u32,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiStateDelta {
-    pub node: u32,
-    pub fact: FfiStateFact,
-    pub new_value: bool,
-}
-
-/// Which element-sourced declaration block changed. Each kind keeps its language-defined cascade
-/// placement; a presentational hint is not inline style wearing a different name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiElementDeclarationKind {
-    InlineStyle = 0,
-    PresentationalHint = 1,
-    SvgPresentationAttribute = 2,
-}
-
 /// One change to a declaration block sourced from a style node. Zero means "no block".
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -1011,27 +888,6 @@ pub struct FfiElementStyleInput {
     pub style_node: u32,
     pub reaction: u8,
     pub inherited_style_groups: u8,
-}
-
-/// Cascade origin of a sheet, as the boundary names it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiCascadeOrigin {
-    Author = 0,
-    AuthorPresentationalHint = 1,
-    User = 2,
-    UserAgent = 3,
-}
-
-impl FfiCascadeOrigin {
-    pub(super) fn decode(self) -> CascadeOrigin {
-        match self {
-            Self::Author => CascadeOrigin::Author,
-            Self::AuthorPresentationalHint => CascadeOrigin::AuthorPresentationalHint,
-            Self::User => CascadeOrigin::User,
-            Self::UserAgent => CascadeOrigin::UserAgent,
-        }
-    }
 }
 
 fn decode_feature_key(delta: &FfiLocalFeatureDelta) -> LocalFeatureKey {
@@ -1107,22 +963,6 @@ impl super::projection_writes::ProjectionWrites<'_> {
             decode_feature_value(delta.new_kind, delta.new_atom),
         );
     }
-
-    /// Write the state the host published as `delta`.
-    pub(crate) fn record_ffi_state(&mut self, delta: &FfiStateDelta) {
-        let Some(node) = StyleNodeID::from_raw(delta.node) else {
-            return;
-        };
-        self.record_state(node, decode_state_fact(delta.fact), delta.new_value);
-    }
-}
-
-fn decode_element_declaration_kind(kind: FfiElementDeclarationKind) -> ElementDeclarationKind {
-    match kind {
-        FfiElementDeclarationKind::InlineStyle => ElementDeclarationKind::InlineStyle,
-        FfiElementDeclarationKind::PresentationalHint => ElementDeclarationKind::PresentationalHint,
-        FfiElementDeclarationKind::SvgPresentationAttribute => ElementDeclarationKind::SvgPresentationAttribute,
-    }
 }
 
 /// An element's arrival as a test publishes it: what the host gathers, and the facts read from the element itself, whose
@@ -1150,7 +990,7 @@ impl StyleEngine {
         tree_deltas: &[FfiTreeDelta],
         arrival_columns: (&[TestElementArrival], &[u32]),
         local_feature_deltas: &[FfiLocalFeatureDelta],
-        state_deltas: &[FfiStateDelta],
+        new_states: &[(StyleNodeID, super::input_types::StateFact, bool)],
         element_declaration_deltas: &[FfiElementDeclarationDelta],
         element_style_inputs: &[FfiElementStyleInput],
     ) {
@@ -1165,8 +1005,8 @@ impl StyleEngine {
             for delta in local_feature_deltas {
                 writes.record_ffi_local_feature(delta);
             }
-            for delta in state_deltas {
-                writes.record_ffi_state(delta);
+            for &(node, fact, new_value) in new_states {
+                writes.record_state(node, fact, new_value);
             }
         });
         for TestElementArrival { arrival, .. } in element_arrivals {
@@ -1313,17 +1153,6 @@ fn collect_native_custom_declarations(
         .collect()
 }
 
-pub(super) fn register_element_declared_properties<'a>(
-    engine: &mut StyleEngine,
-    node: StyleNodeID,
-    kind: FfiElementDeclarationKind,
-    declarations: impl ExactSizeIterator<Item = crate::css::declaration_block::DeclarationRef<'a>>,
-) {
-    let declarations = super::specified_value::element_declared_properties(declarations);
-    engine.set_element_declared_properties(node, decode_element_declaration_kind(kind), declarations);
-    // The engine holds the declarations as they were published.
-}
-
 /// Records the custom properties an element's inline declaration block declares.
 pub(super) fn register_element_custom_properties(
     engine: &mut StyleEngine,
@@ -1344,18 +1173,40 @@ pub(crate) fn declares_transitions<'a>(
         .any(|declaration| property_defines_a_css_transition(declaration.property_id))
 }
 
+/// Whether `declarations` may have the document's style follow its scroll containers: An animation on a scroll
+/// timeline, or a `scroll-state()` container.
+pub(crate) fn style_may_follow_scrolling<'a>(
+    declarations: impl IntoIterator<Item = crate::css::declaration_block::DeclarationRef<'a>>,
+) -> bool {
+    use crate::css::property_metadata::property_id::{ANIMATION_TIMELINE, CONTAINER_TYPE};
+    declarations.into_iter().any(|declaration| {
+        matches!(declaration.property_id, ANIMATION_TIMELINE | CONTAINER_TYPE)
+            && value_may_follow_scrolling(declaration.property_id, declaration.value)
+    })
+}
+
+fn value_may_follow_scrolling(property_id: u16, value: &crate::css::style_value::StyleValueData) -> bool {
+    use crate::css::{property_metadata::property_id::ANIMATION_TIMELINE, style_value::StyleValueData};
+    match value {
+        StyleValueData::Keyword { keyword } => *keyword == crate::css::css_enums::keyword::SCROLL_STATE,
+        // NB: The `animation` shorthand only resets `animation-timeline`.
+        StyleValueData::PendingSubstitution { .. } => property_id != ANIMATION_TIMELINE,
+        StyleValueData::ValueList { values, .. } => values
+            .as_slice()
+            .iter()
+            .any(|value| value_may_follow_scrolling(property_id, value.data())),
+        _ => true,
+    }
+}
+
 /// Registers an element's native inline declaration block, or clears it when null.
 /// Returns whether the declarations can define transitions.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_set_element_inline_style_properties(
+pub(crate) fn set_element_inline_style_properties(
     host: &DocumentHost,
-    node: u32,
+    node: StyleNodeID,
     block: Option<&crate::css::declaration_block::DeclarationBlock>,
 ) {
     use crate::css::declaration_block::DeclarationBlock;
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
     let reads_attributes = block.is_some_and(DeclarationBlock::reads_attributes);
     let declares_custom = block.is_some_and(DeclarationBlock::has_custom_properties);
     let memo = host.engine_memo();
@@ -1375,10 +1226,11 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
 
     memo.unpublished.borrow_mut().inline_declarations.remove(&node);
     let data = block.map(DeclarationBlock::data).filter(|data| !data.is_empty());
-    if let Some(data) = &data
-        && data.reads_attributes()
-    {
-        super::host_atoms::note_attr_names_read_by_block(host, data);
+    if let Some(data) = &data {
+        memo.note_style_that_may_follow_scrolling(data);
+        if data.reads_attributes() {
+            super::host_atoms::note_attr_names_read_by_block(host, data);
+        }
     }
     let previous = memo
         .projection
@@ -1390,82 +1242,6 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
             super::engine_calls::EngineWrite::InlineCustomProperties { node, data },
         );
     }
-}
-
-/// Registers borrowed presentation hints.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread. `properties` must borrow `count`
-/// `FfiDeclaredProperty` entries whose values point at live, Arc-backed `StyleValueData` roots.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_element_presentational_hint_properties(
-    host: &DocumentHost,
-    node: u32,
-    kind: FfiElementDeclarationKind,
-    properties: *const c_void,
-    count: usize,
-) {
-    use crate::css::declaration_block::{FfiDeclaredProperty, declaration_from_view};
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
-    let properties = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { ak::slice_from_raw_parts(properties.cast::<FfiDeclaredProperty>(), count) }
-    };
-    // A hint may name a shorthand. Expanded as any declaration block is, it declares every longhand it decides, and so
-    // do all declarations the engine is given.
-    let hints = DeclarationBlockBuilder::from_specified_properties(
-        // SAFETY: Guaranteed by the caller.
-        properties
-            .iter()
-            .map(|property| unsafe { declaration_from_view(property) }),
-    );
-    queue_presentational_hints(host, node, kind, hints);
-}
-
-/// Publishes the presentation attributes of an SVG element whose hints all come from its own attributes.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_publish_svg_presentation_attributes(host: &DocumentHost, element: EntryNode<'_>) {
-    let (main_thread, element) = element.enter();
-    let node = element
-        .style_node_id()
-        .expect("a published element has a style node identity");
-    let element = element
-        .read(&main_thread)
-        .as_element()
-        .expect("an SVG element is an element");
-    // NB: Each attribute maps to a distinct property on a given element. Only one of transform,
-    //     gradientTransform and patternTransform applies to any one class.
-    let hints = crate::svg::svg_element::with_presentation_attribute_style(element, |style| {
-        DeclarationBlockBuilder::from_specified_properties(style.iter().map(|(property_id, value)| DeclaredProperty {
-            property_id: *property_id,
-            important: false,
-            value: value.clone(),
-        }))
-    });
-    queue_presentational_hints(host, node, FfiElementDeclarationKind::SvgPresentationAttribute, hints);
-}
-
-fn queue_presentational_hints(
-    host: &DocumentHost,
-    node: StyleNodeID,
-    kind: FfiElementDeclarationKind,
-    hints: DeclarationBlockBuilder,
-) {
-    if declares_transitions(hints.properties.iter().map(DeclaredProperty::borrowed)) {
-        host.engine_memo().css_transitions_may_observe_style_changes.set(true);
-    }
-    super::engine_calls::queue(
-        host,
-        super::engine_calls::EngineWrite::PresentationalHints {
-            node,
-            kind,
-            properties: hints.properties.into_boxed_slice(),
-        },
-    );
 }
 
 /// The record of the document's own style, whose computed values are `values`, with the flags
@@ -1610,14 +1386,6 @@ pub(super) unsafe fn run_style_update(
         rows: engine.run_style_update(root),
         reclaimed_style_atoms: std::mem::take(&mut engine.host.reclaimed_style_atoms),
     }
-}
-
-pub(crate) unsafe fn borrow<'a, T>(pointer: *const T, count: usize) -> &'a [T] {
-    if count == 0 {
-        return &[];
-    }
-    assert!(!pointer.is_null(), "a non-empty delta array must not be null");
-    unsafe { ak::slice_from_raw_parts(pointer, count) }
 }
 
 #[cfg(test)]
@@ -1986,11 +1754,7 @@ mod tests {
             new_kind: FfiFeatureValueKind::Present,
             new_atom: 0,
         }];
-        let states = [FfiStateDelta {
-            node: nodes[1],
-            fact: FfiStateFact::Hover,
-            new_value: true,
-        }];
+        let states = [(StyleNodeID::from_raw(nodes[1]).unwrap(), StateFact::Hover, true)];
         let declarations = [FfiElementDeclarationDelta {
             node: nodes[1],
             old_block: 0,

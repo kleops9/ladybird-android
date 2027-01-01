@@ -7,7 +7,6 @@
 
 #pragma once
 
-#include <AK/Array.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Optional.h>
@@ -30,8 +29,12 @@
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/CompositorLayerPicker.h>
 #include <UI/Qt/PageHost.h>
+#include <UI/Qt/PageOverlays.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/ScreenshotSelectionOverlay.h>
+#ifndef AK_OS_MACOS
+#    include <UI/Qt/SwipeNavigation.h>
+#endif
 
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 #include <QColor>
@@ -102,6 +105,7 @@ struct WebContentViewInitialState {
     // The page host that the Hub makes the view in, which is the one that the view is added to afterwards.
     Optional<u64> id_of_page_host_in_hub;
     bool is_tab { true };
+    bool wait_for_window_report { false };
     Optional<u64> restore_extension_values_from {};
     Optional<Hub::TabToDuplicate> duplicate {};
 };
@@ -119,8 +123,14 @@ public:
 
     // Shows an image over the page, at a position in the view, where the window system can stack it above the page
     // itself. Returns false where it cannot, and Qt has to show the image some other way.
-    bool show_image_over_page(QImage const&, QPoint position);
-    void hide_image_over_page();
+    bool show_image_over_page(ImageOverPage, QImage const&, QPoint position);
+    void hide_image_over_page(ImageOverPage);
+
+#ifndef AK_OS_MACOS
+    bool is_swiping() const { return m_swipe_tracker.is_swiping(); }
+    // Also keeps a gesture that the page has yet to answer for from turning into a swipe.
+    void cancel_swipe();
+#endif
 
     // Tells the pages which widget gets a key, from when it is pressed until it is released.
     static void did_press_key(QKeyEvent const&, QWidget& receiver);
@@ -156,6 +166,7 @@ public:
     PageHost* page_host() const { return m_page_host; }
     void set_page_host(Badge<PageHost>, PageHost* page_host) { m_page_host = page_host; }
     bool is_shown_by_page_host() const;
+    PageWindowPresentation page_window_presentation() const { return overlays().page_window_presentation(); }
     // Gives the view a page host that shows nothing but the view.
     void show_in_page_host_of_its_own();
 
@@ -296,8 +307,8 @@ private:
     QPointer<QWidget> show_transient_overlay(QWidget&);
     void close_transient_overlay(QWidget&, QPointer<QWidget> const& focus_to_restore);
 
-    Array<QWidget*, 4> overlays() const;
-    bool is_page_covered_by_overlay() const;
+    PageOverlays overlays() const;
+    bool is_page_covered_by_overlay() const { return page_window_presentation() != PageWindowPresentation::Shown; }
     bool has_floating_surface_over_page() const;
     bool presents_from_cpu_memory_while_covered() const;
 
@@ -413,9 +424,11 @@ private:
     // Tells a lock from the ones before it.
     u64 m_pointer_lock_number { 0 };
 
-#ifdef AK_OS_MACOS
-    void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 appkit_gesture);
+    // The page let go of the first step of this gesture, which no scroller could take, so the gesture may navigate.
+    void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 gesture);
+    void end_scroll_gesture_for_swipe(Web::MouseEvent const&);
 
+#ifdef AK_OS_MACOS
     NativeTextEditingBindings m_native_text_editing_bindings;
 
     void hold_cursor_for_pointer_lock();
@@ -427,6 +440,11 @@ private:
     std::unique_ptr<QWheelEvent> m_wheel_end_awaiting_momentum;
     Qt::ScrollPhase m_last_wheel_event_phase { Qt::NoScrollPhase };
     quint64 m_last_wheel_event_timestamp { 0 };
+#else
+    bool take_wheel_event_for_swipe(QWheelEvent const&);
+
+    SwipeTracker m_swipe_tracker;
+    OwnPtr<SwipeIndicator> m_swipe_indicator;
 #endif
 
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER

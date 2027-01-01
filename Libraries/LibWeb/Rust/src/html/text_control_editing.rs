@@ -18,19 +18,20 @@ use crate::dom::character_data::word_segmenter;
 use crate::dom::cssom_view::{self, LayoutMetric, ScrollBox, host_of};
 use crate::dom::dispatch;
 use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
+use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
-use crate::dom::hooks::TextControlStep;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
 use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::queries::descendant_text_content;
 use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
 use crate::editing::command_table::EditingCommand;
 use crate::editing::deletion::backspace_start;
 use crate::editing::document_editing::{
-    EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_WRITING_SUGGESTIONS, did_user_edit,
+    EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_WRITING_SUGGESTIONS, did_make_user_edit, did_user_edit,
 };
 use crate::editing::exec_command::is_mutable;
 use crate::editing::history;
@@ -41,6 +42,7 @@ use crate::html::html_text_area_element;
 use crate::html::input::has_newline;
 use crate::html::input_shadow_tree;
 use crate::html::key_input::{InputEventsTarget, InputEventsTargetMovement};
+use crate::html::parser::{ParserScriptingMode, parse_html_fragment};
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
 use crate::html::text_control::SELECTION_DIRECTION_BACKWARD;
 use crate::html::text_control::SELECTION_DIRECTION_FORWARD;
@@ -99,7 +101,7 @@ pub(crate) fn user_interacted_with_web_authentication_field(main_thread: &mut Ma
     if !credential_type_is_webauthn(main_thread, control) {
         return;
     }
-    hooks::text_control_step(main_thread, control, TextControlStep::DidFocusWebAuthenticationField);
+    hooks::did_focus_web_authentication_field(main_thread, control.document());
 }
 
 /// Notes that `control` got the focus, and whether the user gave it with the pointer or the keyboard.
@@ -459,7 +461,7 @@ fn did_edit_text_node(
 /// `data_changed` says so, that come before its input event fires.
 pub(crate) fn will_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: NodeRef, data_changed: bool) {
     if data_changed {
-        hooks::did_make_user_edit(main_thread, control.document());
+        did_make_user_edit(main_thread, control.document());
     }
 
     // AD-HOC: Editing the value may change which validity pseudo-classes match.
@@ -469,7 +471,7 @@ pub(crate) fn will_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, 
 /// Finishes a user edit of the text control `control` after its input event fired.
 fn did_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: NodeRef) {
     let document = control.document();
-    let services = hooks::editing_services(main_thread, document);
+    let services = page::editing_services(document);
     // OPTIMIZATION: Neither service does anything while the page can neither check spelling nor suggest text.
     if services & (EDITING_SERVICE_SPELL_CHECKING | EDITING_SERVICE_WRITING_SUGGESTIONS) != 0 {
         let tasks = did_user_edit(main_thread, document, control, services);
@@ -499,7 +501,17 @@ pub(crate) fn edit_text_control(
         EditingCommand::InsertHTML => {
             // NB: A text control can only contain text, so insert the text of the HTML. Parse it with a div as the
             //     context element, since a textarea as the context element would parse it as text.
-            let text = hooks::text_content_of_html_fragment(main_thread, control.document(), value);
+            let context = create_element_in_html_namespace(main_thread, control.document(), &ak::fly_string!("div"));
+            let fragment = parse_html_fragment(
+                main_thread,
+                context,
+                value.as_units().into(),
+                false,
+                ParserScriptingMode::Inert,
+                true,
+                None,
+            );
+            let text = descendant_text_content(main_thread, fragment);
             handle_insert(main_thread, control, &ak::fly_string!("insertText"), &text);
         }
         EditingCommand::InsertLineBreak => handle_insert(
@@ -521,8 +533,7 @@ pub(crate) fn edit_text_control(
     text_control_core(&control).set(TEXT_CONTROL_CURSOR_REVEAL_IN_NEXT_RENDERING_UPDATE, false);
 }
 
-/// The affinity of a selection end that renders on the edge of the text that comes before it, as C++'s TextAffinity
-/// has it.
+/// The affinity of a selection end that renders on the edge of the text that comes before it.
 const TEXT_AFFINITY_UPSTREAM: u8 = 1;
 
 /// Moves the selection end of `control` to `offset`, with the affinity `affinity`, a TEXT_AFFINITY_*, and its start

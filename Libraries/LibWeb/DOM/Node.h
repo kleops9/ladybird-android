@@ -24,7 +24,6 @@
 #include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/TraversalDecision.h>
 #include <LibWeb/TreeNode.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -38,14 +37,7 @@ class Document;
 
 namespace Web::CSS {
 
-class StyleScope;
 enum class UserSelect : u8;
-
-}
-
-namespace Web::Layout::RustFFI {
-
-struct FfiBoxMarks;
 
 }
 
@@ -118,8 +110,6 @@ public:
     ParentNode* parent_or_shadow_host();
     ParentNode const* parent_or_shadow_host() const { return const_cast<Node*>(this)->parent_or_shadow_host(); }
     Node const* parent_or_shadow_host_node() const;
-    Element* parent_or_shadow_host_element();
-    Element const* parent_or_shadow_host_element() const { return const_cast<Node*>(this)->parent_or_shadow_host_element(); }
     ParentNode* flat_tree_parent();
     ParentNode const* flat_tree_parent() const { return const_cast<Node*>(this)->flat_tree_parent(); }
     Element* flat_tree_parent_element();
@@ -137,7 +127,6 @@ public:
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
-    bool is_svg_geometry_element() const { return fast_is<SVG::SVGGeometryElement>(); }
     bool is_mathml_anchor_element() const { return fast_is<MathML::MathMLAnchorElement>(); }
 
     // NOTE: This is intended for the JS bindings.
@@ -149,7 +138,6 @@ public:
 
     bool in_editable_subtree() const { return m_core.flags & RustFFI::NODE_IN_EDITABLE_SUBTREE; }
 
-    bool is_html_element() const { return fast_is<HTML::HTMLElement>(); }
     bool is_html_html_element() const { return fast_is<HTML::HTMLHtmlElement>(); }
     bool is_html_anchor_element() const { return fast_is<HTML::HTMLAnchorElement>(); }
     bool is_html_area_element() const { return fast_is<HTML::HTMLAreaElement>(); }
@@ -227,10 +215,6 @@ public:
     Node& root() { return *m_core.root; }
     Node const& root() const { return *m_core.root; }
 
-    // https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    bool is_closed_shadow_hidden_from(Node const& other) const { return RustFFI::rust_dom_is_closed_shadow_hidden_from(this, &other); }
-
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
 
     // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
@@ -271,12 +255,6 @@ public:
         m_core.cpp_flags.has_layout_box = has_layout_box;
         m_core.cpp_flags.has_committed_box = has_committed_box;
     }
-    void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
-    // Queues `marks` for the node's box, which the render state finds as it applies them: the marks may be made beside a
-    // frame in flight, which holds the boxes.
-    void mark_box(Layout::RustFFI::FfiBoxMarks);
-    // The facts about this node that a box built for it paints (inertness, editability, and so on) may have changed.
-    void publish_dom_paint_facts();
     void set_needs_layout_update(RustFFI::LayoutUpdateReason);
 
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
@@ -285,15 +263,12 @@ public:
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
     [[nodiscard]] bool needs_layout_tree_update() const;
-    void set_needs_layout_tree_update(RustFFI::LayoutTreeUpdateReason);
 
     // The number of animations associated with this node's shadow-including inclusive subtree. A
     // synchronous read of layout geometry has to catch up the style of a throttled animation that
     // could change what it sees, and this count answers "there is none in here" for a whole subtree
     // at once, so a read far away from the page's animations never looks at an animation.
     [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
-
-    CSS::StyleScope style_scope() const;
 
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
@@ -319,10 +294,6 @@ public:
     bool is_scripting_enabled() const;
     bool is_scripting_disabled() const;
 
-    // Used for dumping the DOM Tree
-    void serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>&) const;
-    IterationDecision serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const;
-
     bool is_shadow_including_inclusive_descendant_of(Node const&) const;
     bool is_shadow_including_inclusive_ancestor_of(Node const&) const;
 
@@ -331,8 +302,6 @@ public:
 
     // NB: Empty if the steps threw.
     Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
-
-    bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
 
@@ -350,8 +319,6 @@ public:
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
-
-    bool is_inert() const;
 
     GC::Ptr<ShadowRoot> containing_shadow_root();
     GC::Ptr<ShadowRoot const> containing_shadow_root() const

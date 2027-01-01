@@ -8,17 +8,21 @@
 //! attribute states, https://html.spec.whatwg.org/multipage/input.html
 //!
 //! An input element keeps its value and its flags in the TextControlCore of html/text_control.rs, and what applies to
-//! it in each type attribute state is ladybird_input_type_facts, which C++ reads too.
+//! it in each type attribute state is INPUT_TYPE_FACTS.
 
 use crate::css::state_invalidation::invalidate_after_validity_change;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
+use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
+use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
+use crate::dom::element_core::INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME;
+use crate::dom::element_core::INPUT_TYPE_STATE_MONTH;
 use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
@@ -26,6 +30,9 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SEARCH;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
+use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
+use crate::dom::element_core::INPUT_TYPE_STATE_URL;
+use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::strings::BorrowedString;
@@ -45,7 +52,7 @@ use crate::html::input_attributes::TYPE_KEYWORDS;
 use crate::html::input_interaction;
 use crate::html::input_interaction::UserInputValue;
 use crate::html::input_shadow_tree;
-use crate::html::microsyntaxes::parse_floating_point_number;
+use crate::html::microsyntaxes::parse_typed_number;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
@@ -57,6 +64,7 @@ use crate::html::text_control::INPUT_PICKER_IS_OPEN;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
 use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
+use crate::html::text_control::relevant_value;
 use crate::html::text_control::relevant_value_was_changed;
 use crate::html::text_control::set_text_node_data;
 use crate::html::text_control::set_value_was_last_changed_by_user_edit;
@@ -67,7 +75,7 @@ use crate::stage::MainThread;
 /// The number of type attribute states of an input element, see INPUT_TYPE_STATE_*.
 pub const INPUT_TYPE_STATE_COUNT: usize = 22;
 
-// What applies to an input element in a type attribute state, as the bits of ladybird_input_type_facts.
+// What applies to an input element in a type attribute state, as the bits of INPUT_TYPE_FACTS.
 
 /// The value IDL attribute is in mode value.
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value-value
@@ -164,8 +172,7 @@ const CHECKABLE: u32 = INPUT_FACT_VALUE_MODE_DEFAULT_ON
 
 /// What applies to an input element in each type attribute state, as INPUT_FACT_* bits, by INPUT_TYPE_STATE_*.
 /// https://html.spec.whatwg.org/multipage/input.html#do-not-apply
-#[unsafe(no_mangle)]
-pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
+static INPUT_TYPE_FACTS: [u32; INPUT_TYPE_STATE_COUNT] = [
     // Hidden
     INPUT_FACT_VALUE_MODE_DEFAULT,
     // Text
@@ -249,7 +256,7 @@ pub(crate) fn type_state(input: NodeRef) -> u8 {
 /// What applies to an input element in the type attribute state `type_state`, as INPUT_FACT_* bits.
 #[inline(always)]
 pub(crate) fn facts(type_state: u8) -> u32 {
-    ladybird_input_type_facts[usize::from(type_state)]
+    INPUT_TYPE_FACTS[usize::from(type_state)]
 }
 
 pub(crate) fn supports_a_picker(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
@@ -272,7 +279,7 @@ pub(crate) fn set_is_open(input: NodeRef, open: bool) {
         return;
     }
     text_control_core(&input).set(INPUT_PICKER_IS_OPEN, open);
-    record_element_state_changed(input, FfiStateFact::Open, open);
+    record_element_state_changed(input, StateFact::Open, open);
 }
 
 /// The value of the value content attribute of `input` in no namespace, or the empty string where it has none.
@@ -417,12 +424,9 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
     let old_value = core.replace_value(ak::Utf16String::default());
     let type_state = type_state(input);
     let new_value = if type_state == INPUT_TYPE_STATE_NUMBER {
-        match parse_floating_point_number(&value.to_utf16()) {
-            Some(parsed) if parsed.is_finite() => {
-                ak::Utf16String::from_ascii(input::convert_number_to_string(type_state, parsed).as_bytes())
-            }
-            _ => ak::Utf16String::default(),
-        }
+        parse_typed_number(&value.to_utf16()).map_or_else(ak::Utf16String::default, |number| {
+            ak::Utf16String::from_ascii(input::convert_number_to_string(type_state, number).as_bytes())
+        })
     } else {
         sanitize_value(main_thread, input, value)
     };
@@ -483,7 +487,8 @@ fn set_value_impl(
         let changed = core.value != old_value;
         drop(old_value);
         // INTEROP: Browsers forget the undo history of a text control when a script changes its value.
-        if changed && matches!(setter, ValueSetter::Binding) {
+        // NB: The history has offsets into what the user typed, which the value replaces even if it stays the same.
+        if matches!(setter, ValueSetter::Binding) && (changed || relevant_value(main_thread, input) != core.value()) {
             forget_steps_for(main_thread, input);
         }
         if !changed && date_time_fields::has_fields(input) {
@@ -814,4 +819,33 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wante
 /// The keyword of the type attribute state of `input`.
 pub(crate) fn type_keyword(input: NodeRef) -> ak::Utf16FlyString {
     ak::Utf16FlyString::from_utf8(TYPE_KEYWORDS[usize::from(type_state(input))])
+}
+
+/// Whether an input element in the type attribute state `type_state` is a devolvable widget.
+pub(super) fn is_devolvable_widget(type_state: u8) -> bool {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+        // An input element whose type attribute is in the Text, Telephone, URL, or Email state, is a devolvable widget.
+        INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_TELEPHONE | INPUT_TYPE_STATE_URL | INPUT_TYPE_STATE_EMAIL
+        // An input element whose type attribute is in the Search state is a devolvable widget.
+        | INPUT_TYPE_STATE_SEARCH
+        // An input element whose type attribute is in the Password state is a devolvable widget.
+        | INPUT_TYPE_STATE_PASSWORD
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-domain-specific-widgets
+        // An input element whose type attribute is in the Date state is a devolvable widget [...]
+        // An input element whose type attribute is in the Month state is a devolvable widget [...]
+        // An input element whose type attribute is in the Week state is a devolvable widget [...]
+        // An input element whose type attribute is in the Time state is a devolvable widget [...]
+        // An input element whose type attribute is in the Local Date and Time state is a devolvable widget [...]
+        // An input element whose type attribute is in the Number state is a devolvable widget [...]
+        | INPUT_TYPE_STATE_DATE | INPUT_TYPE_STATE_MONTH | INPUT_TYPE_STATE_WEEK | INPUT_TYPE_STATE_TIME
+        | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME | INPUT_TYPE_STATE_NUMBER => true,
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control
+        // NB: Only the button of a file upload control uses button layout, so the control itself is not a devolvable
+        //     widget.
+        INPUT_TYPE_STATE_FILE_UPLOAD => false,
+        // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
+        // When an element uses button layout, it is a devolvable widget [...]
+        _ => facts(type_state) & INPUT_FACT_USES_BUTTON_LAYOUT != 0,
+    }
 }

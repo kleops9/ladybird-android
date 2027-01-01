@@ -18,9 +18,8 @@ use libjs_jit::snapshot::{HelperCall, HelperOperand, HelperResult, Intrinsic};
 use libjs_jit::snapshot::{RegExpFlag, TemporalField};
 use libjs_runtime_macros::{jit_abi, jit_function_address, jit_function_signature};
 
-use crate::bytecode::property_access::{keyed_cache_applies, keyed_cache_property_value};
+use crate::bytecode::property_access::keyed_cache_property_value;
 use crate::gc::class::{Extends, GcCell};
-use crate::interpreter::slow_paths::property_access::try_get_indexed_element_without_lookup;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::NativeFunction;
@@ -29,7 +28,7 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     can_be_held_weakly, clamp_relative_index, preserve_identity_of_value_held_weakly,
 };
-use crate::runtime::array::Array;
+use crate::runtime::array::{Array, ArraySearch};
 use crate::runtime::array_buffer::Order;
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Shared, construct_array_buffer_of_length};
 use crate::runtime::array_buffer_constructor::{ArrayBufferConstructor, is_view};
@@ -41,7 +40,7 @@ use crate::runtime::big_int_algorithms;
 use crate::runtime::big_int_constructor::BigIntConstructor;
 use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::Must;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::data_view::DataView;
 use crate::runtime::data_view_prototype::{
     data_view_byte_length_value, data_view_byte_offset_value, get_view_value_at, set_view_value_at,
@@ -67,6 +66,7 @@ use crate::runtime::object::PropertyKind;
 use crate::runtime::object_constructor::ObjectConstructor;
 use crate::runtime::object_constructor::{OwnPropertyKeyTypes, try_own_property_keys_without_running_code};
 use crate::runtime::object_prototype::ObjectPrototype;
+use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{FastPathCaller, as_promise, try_promise_resolve};
 use crate::runtime::promise_prototype::{try_catch, try_finally, try_then};
 use crate::runtime::proxy_constructor::{ProxyConstructor, proxy_create};
@@ -85,7 +85,8 @@ use crate::runtime::shared_array_buffer_prototype::shared_array_buffer_byte_leng
 use crate::runtime::string_constructor::StringConstructor;
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::string_prototype::{
-    PadPlacement, StringPrototype, TargetCase, pad_string, transform_case_string, trim_primitive_string,
+    PadPlacement, StringPrototype, TargetCase, is_string_well_formed_unicode, pad_string,
+    primitive_string_code_point_at, transform_case_string, trim_primitive_string,
 };
 use crate::runtime::symbol_constructor::SymbolConstructor;
 use crate::runtime::symbol_prototype::SymbolPrototype;
@@ -213,6 +214,12 @@ struct EntryResult(u64);
 
 impl ValueResult {
     const DECLINED: Self = Self(Value::EMPTY.0);
+}
+
+impl From<ThrowCompletionOr<Value>> for ValueResult {
+    fn from(result: ThrowCompletionOr<Value>) -> Self {
+        Self(result.unwrap_or(Value::EMPTY).0)
+    }
 }
 
 impl LookupResult {
@@ -401,6 +408,9 @@ jit_intrinsics! {
         MathMax: native(math_object::MAX_FUNCTION);
         MathMin: native(math_object::MIN_FUNCTION);
         MathImul: native(math_object::IMUL_FUNCTION);
+        StringCodeUnitAt: helper(string_code_unit_at);
+        StringCodePointAt: helper(string_code_point_at);
+        StringFromWideCodeUnit: helper(string_from_wide_code_unit);
         StringPrototypeIndexOf: native(string_prototype::INDEX_OF_FUNCTION) helper(string_index_of);
         StringPrototypeToLowerCase: native(string_prototype::TO_LOWERCASE_FUNCTION) helper(string_to_lowercase);
         StringPrototypeToUpperCase: native(string_prototype::TO_UPPERCASE_FUNCTION) helper(string_to_uppercase);
@@ -417,6 +427,10 @@ jit_intrinsics! {
         StringPrototypeValueOf: native(string_prototype::VALUE_OF_FUNCTION)
             native(string_prototype::TO_STRING_FUNCTION);
         StringPrototypeConcat: native(string_prototype::CONCAT_FUNCTION);
+        StringPrototypeIsWellFormed: native(string_prototype::IS_WELL_FORMED_FUNCTION) helper(string_is_well_formed);
+        StringPrototypeToWellFormed: native(string_prototype::TO_WELL_FORMED_FUNCTION) helper(string_to_well_formed);
+        StringPrototypeNormalize: native(string_prototype::NORMALIZE_FUNCTION) helper(string_normalize);
+        StringPrototypeRepeat: native(string_prototype::REPEAT_FUNCTION) helper(string_repeat);
         StringPrototypePadStart: native(string_prototype::PAD_START_FUNCTION) helper(string_pad_start);
         StringPrototypePadEnd: native(string_prototype::PAD_END_FUNCTION) helper(string_pad_end);
         StringPrototypeLocaleCompare: native(string_prototype::LOCALE_COMPARE_FUNCTION) helper(string_locale_compare);
@@ -496,7 +510,8 @@ jit_intrinsics! {
         MapIteratorStep: helper(map_iterator_step);
         SetIteratorStep: helper(set_iterator_step);
         StringIteratorStep: helper(string_iterator_step);
-        GetStringIterator: helper(get_string_iterator);
+        StringIteratorFirst: helper(string_iterator_first);
+        GetStringIterator: native(string_prototype::SYMBOL_ITERATOR_FUNCTION) helper(get_string_iterator);
         GetMapIterator: helper(get_map_iterator);
         GetSetIterator: helper(get_set_iterator);
         GetArrayIterator: helper(get_array_iterator);
@@ -599,20 +614,10 @@ extern "C" fn number_constructor(vm: &Vm, _receiver: u64, argument: u64) -> Valu
     ValueResult(argument.to_number(vm).must().0)
 }
 
-/// Object.keys(argument) when enumeration only needs the shape. The builder checks
-/// that the builtin belongs to the calling realm, which supplies the array prototype.
+/// `Object.keys(argument)`, or the empty value (see `own_property_keys()`).
 #[jit_abi]
 extern "C" fn object_keys(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    let argument = Value::from_bits(argument);
-    if !argument.is_object() {
-        return ValueResult::DECLINED;
-    }
-    let realm = vm.current_realm().expect("JIT code runs in a realm");
-    ValueResult(
-        crate::runtime::object_constructor::try_keys_from_shape(vm, realm, argument.as_object())
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    ValueResult(own_property_keys(vm, argument, OwnPropertyKeyTypes::EnumerableString))
 }
 
 /// `Object.values(argument)` or `Object.entries(argument)` (by `kind`) of an object whose shape and storage hold its
@@ -622,7 +627,7 @@ fn object_values_or_entries(vm: &Vm, argument: u64, kind: PropertyKind) -> u64 {
     if !argument.is_object() {
         return Value::EMPTY.0;
     }
-    crate::runtime::object_constructor::try_values_from_shape(vm, argument.as_object(), kind)
+    crate::runtime::object_constructor::try_values_from_storage(vm, argument.as_object(), kind)
         .unwrap_or(Value::EMPTY)
         .0
 }
@@ -875,14 +880,17 @@ extern "C" fn function_prototype_to_string(vm: &Vm, receiver: u64) -> ValueResul
 }
 
 /// Reflect.get(target, key) and Reflect.get(target, key, receiver) of a data property (or a missing one) that the VM's
-/// keyed property lookup cache knows for an object and a string key, or of an element that indexed storage alone
+/// keyed property lookup cache knows for an object and a string or symbol key, or of an element that indexed storage alone
 /// decides for an index, as keyed gets read them, or the empty value.
 #[jit_abi]
 extern "C" fn reflect_get(vm: &Vm, _receiver: u64, target: u64, key: u64) -> LookupResult {
     let (target, key) = (Value::from_bits(target), Value::from_bits(key));
     // NB: The calls the helper declines return before the frame of the lookup. The VM's caches know nothing of
     //     proxies, whose [[Get]] runs their handlers.
-    if !target.is_object() || !(key.is_string() || key.is_int32()) || target.as_object().is_proxy_object() {
+    if !target.is_object()
+        || !(key.is_string() || key.is_symbol() || key.is_int32())
+        || target.as_object().is_proxy_object()
+    {
         return LookupResult::DECLINED;
     }
     LookupResult(reflect_get_of_object(vm, target.as_object(), key))
@@ -895,15 +903,17 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
         if key.as_i32() < 0 {
             return Value::EMPTY.0;
         }
-        return try_get_indexed_element_without_lookup(target, key.as_i32() as u32)
+        return target
+            .try_get_indexed_property(key.as_i32() as u32)
             .unwrap_or(Value::EMPTY)
             .0;
     }
-    // NB: ToPropertyKey of a string makes no cell and runs no code.
+    // NB: ToPropertyKey of a string or symbol makes no cell and runs no code.
     let key = key.to_property_key(vm).must();
     // NB: A string that is an array index names an element, like the int32 of the index.
     if key.is_number() {
-        return try_get_indexed_element_without_lookup(target, key.as_number())
+        return target
+            .try_get_indexed_property(key.as_number())
             .unwrap_or(Value::EMPTY)
             .0;
     }
@@ -912,9 +922,6 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
         && let Some(array) = target.downcast::<Array>()
     {
         return Value::from_f64(f64::from(array.indexed_array_like_size())).0;
-    }
-    if !keyed_cache_applies(&target, &key) {
-        return Value::EMPTY.0;
     }
     match keyed_cache_property_value(vm, target, &key) {
         Some((value, _)) if !value.is_accessor() => value.0,
@@ -993,6 +1000,31 @@ fn string(value: u64) -> Value {
 fn int32(value: Value) -> u64 {
     // NB: Strings are shorter than 2^31 code units, so their indices are int32 values.
     u64::from(value.as_i32() as u32)
+}
+
+#[jit_abi]
+extern "C" fn string_iterator_first(vm: &Vm, string_value: u64) -> StringResult {
+    let (value, _) = StringIterator::step_at(vm, string(string_value).as_string(), 0).expect("a nonempty string");
+    StringResult(value.0)
+}
+
+#[jit_abi]
+extern "C" fn string_from_wide_code_unit(vm: &Vm, unit: i32) -> StringResult {
+    let unit = u16::try_from(unit).expect("a string code unit fits in u16");
+    StringResult(Value::from_string(PrimitiveString::create_from_code_unit(vm, unit)).0)
+}
+
+#[jit_abi]
+extern "C" fn string_code_unit_at(_vm: &Vm, string_value: u64, index: i32) -> Int32Result {
+    let string = string(string_value).as_string();
+    assert!((index as usize) < string.length_in_utf16_code_units());
+    Int32Result(u64::from(string.code_unit_at(index as usize)))
+}
+
+#[jit_abi]
+extern "C" fn string_code_point_at(_vm: &Vm, string_value: u64, index: i32) -> Int32Result {
+    let string = string(string_value).as_string();
+    Int32Result(u64::from(primitive_string_code_point_at(&string, index as usize)))
 }
 
 /// `string.indexOf(search_string, position)`.
@@ -1197,7 +1229,7 @@ extern "C" fn get_string_iterator(vm: &Vm, string_value: u64) -> ValueResult {
     if !realm_watchpoints::strings_are_iterated_with_builtin_iterators(vm, realm) {
         return ValueResult::DECLINED;
     }
-    let string = string(string_value).as_string().utf16_string();
+    let string = string(string_value).as_string();
     ValueResult(Value::from_object(StringIterator::create(vm, realm, string).upcast::<Object>()).0)
 }
 
@@ -1237,21 +1269,13 @@ extern "C" fn get_array_iterator(vm: &Vm, value: u64) -> ValueResult {
 /// `string.toLowerCase()`.
 #[jit_abi]
 extern "C" fn string_to_lowercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        StringPrototype::to_lowercase_string(vm, string(string_value).as_string())
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    StringPrototype::to_lowercase_string(vm, string(string_value).as_string()).into()
 }
 
 /// `string.toUpperCase()`.
 #[jit_abi]
 extern "C" fn string_to_uppercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        StringPrototype::to_uppercase_string(vm, string(string_value).as_string())
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    StringPrototype::to_uppercase_string(vm, string(string_value).as_string()).into()
 }
 
 /// `string.lastIndexOf(search_string, position)`.
@@ -1313,15 +1337,33 @@ extern "C" fn string_substring(vm: &Vm, string_value: u64, start: i32, end: i32)
 /// `string.substr(start, length)`.
 #[jit_abi]
 extern "C" fn string_substr(vm: &Vm, string_value: u64, start: i32, length: i32) -> StringResult {
-    StringResult(
-        StringPrototype::substr_string(
-            vm,
-            string(string_value).as_string(),
-            f64::from(start),
-            Some(f64::from(length)),
-        )
-        .0,
-    )
+    StringResult(StringPrototype::substr_string(vm, string(string_value).as_string(), start, length).0)
+}
+
+#[jit_abi]
+extern "C" fn string_is_well_formed(_vm: &Vm, string_value: u64) -> BoolResult {
+    let string = string(string_value).as_string();
+    BoolResult(u64::from(is_string_well_formed_unicode(&string)))
+}
+
+#[jit_abi]
+extern "C" fn string_to_well_formed(vm: &Vm, string_value: u64) -> StringResult {
+    StringResult(StringPrototype::to_well_formed_string(vm, string(string_value).as_string()).0)
+}
+
+#[jit_abi]
+extern "C" fn string_normalize(vm: &Vm, string_value: u64, form: u64) -> ValueResult {
+    let form = argument_or_undefined(form);
+    if !form.is_string() && !form.is_undefined() {
+        return ValueResult::DECLINED;
+    }
+
+    StringPrototype::normalize_string(vm, string(string_value).as_string(), form).into()
+}
+
+#[jit_abi]
+extern "C" fn string_repeat(vm: &Vm, string_value: u64, count: i32) -> ValueResult {
+    StringPrototype::repeat_string(vm, string(string_value).as_string(), f64::from(count)).into()
 }
 
 /// `string.trim()`.
@@ -1457,42 +1499,35 @@ extern "C" fn string_locale_compare(vm: &Vm, string_value: u64, that_value: u64)
 /// `string.toLocaleLowerCase()`, which maps the case for the default locale.
 #[jit_abi]
 extern "C" fn string_to_locale_lowercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        transform_case_string(
-            vm,
-            string(string_value).as_string(),
-            Value::UNDEFINED,
-            TargetCase::Lower,
-        )
-        .unwrap_or(Value::EMPTY)
-        .0,
+    transform_case_string(
+        vm,
+        string(string_value).as_string(),
+        Value::UNDEFINED,
+        TargetCase::Lower,
     )
+    .into()
 }
 
 /// `string.toLocaleUpperCase()`, which maps the case for the default locale.
 #[jit_abi]
 extern "C" fn string_to_locale_uppercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        transform_case_string(
-            vm,
-            string(string_value).as_string(),
-            Value::UNDEFINED,
-            TargetCase::Upper,
-        )
-        .unwrap_or(Value::EMPTY)
-        .0,
+    transform_case_string(
+        vm,
+        string(string_value).as_string(),
+        Value::UNDEFINED,
+        TargetCase::Upper,
     )
+    .into()
 }
 
 /// StringPad(string, max_length, fill_string, placement), for a fill string that is absent (the empty value) or no
 /// object, or the empty value for objects, whose conversion may run code, and where the builtin throws: for symbols,
 /// and where the result is too long for a string.
-fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement: PadPlacement) -> u64 {
-    let fill_string = match Value::from_bits(fill_string) {
-        absent if absent == Value::EMPTY => Value::UNDEFINED,
-        object if object.is_object() => return Value::EMPTY.0,
-        fill_string => fill_string,
-    };
+fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement: PadPlacement) -> ValueResult {
+    let fill_string = argument_or_undefined(fill_string);
+    if fill_string.is_object() {
+        return ValueResult::DECLINED;
+    }
     pad_string(
         vm,
         string(string_value).as_string(),
@@ -1500,20 +1535,19 @@ fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement:
         fill_string,
         placement,
     )
-    .unwrap_or(Value::EMPTY)
-    .0
+    .into()
 }
 
 /// `string.padStart(max_length, fill_string)`, or the empty value (see `pad()`).
 #[jit_abi]
 extern "C" fn string_pad_start(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64) -> ValueResult {
-    ValueResult(pad(vm, string_value, max_length, fill_string, PadPlacement::Start))
+    pad(vm, string_value, max_length, fill_string, PadPlacement::Start)
 }
 
 /// `string.padEnd(max_length, fill_string)`, or the empty value (see `pad()`).
 #[jit_abi]
 extern "C" fn string_pad_end(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64) -> ValueResult {
-    ValueResult(pad(vm, string_value, max_length, fill_string, PadPlacement::End))
+    pad(vm, string_value, max_length, fill_string, PadPlacement::End)
 }
 
 /// `Symbol(description)`, for a description that is a string or absent (the empty value) or undefined, or the empty
@@ -1725,11 +1759,9 @@ define_getters! {
 /// `array.concat(argument)`, or the empty value where the call needs the ordinary path.
 #[jit_abi]
 extern "C" fn array_concat(vm: &Vm, receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(
-        crate::runtime::array_prototype::try_concat_arrays(vm, Value::from_bits(receiver), Value::from_bits(argument))
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    let arguments = core::iter::once(Value::from_bits(argument));
+    let result = array_prototype::try_concat_arrays(vm, Value::from_bits(receiver), arguments);
+    ValueResult(result.unwrap_or(Value::EMPTY).0)
 }
 
 /// `ArraySpeciesCreate(originalArray, length)` of the builtins written in JavaScript, where it is ArrayCreate(length)
@@ -1751,35 +1783,32 @@ extern "C" fn array_species_create(vm: &Vm, _receiver: u64, original_array: u64,
     ValueResult(Value::from_object(array).0)
 }
 
-/// `array.includes(search_element, from_index)` of a simple packed array, or the empty value.
+/// `array.includes(search_element, from_index)` if no user code can run, or the empty value.
 #[jit_abi]
 extern "C" fn array_includes(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> ValueResult {
-    ValueResult(search_array(receiver, search_element, from_index, true))
+    search_array(receiver, search_element, from_index, ArraySearch::Includes)
 }
 
-/// `array.indexOf(search_element, from_index)` of a simple packed array, or the empty value.
+/// `array.indexOf(search_element, from_index)` if no user code can run, or the empty value.
 #[jit_abi]
 extern "C" fn array_index_of(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> ValueResult {
-    ValueResult(search_array(receiver, search_element, from_index, false))
+    search_array(receiver, search_element, from_index, ArraySearch::IndexOf)
 }
 
-fn search_array(receiver: u64, search_element: u64, from_index: i32, includes: bool) -> u64 {
+fn search_array(receiver: u64, search_element: u64, from_index: i32, search: ArraySearch) -> ValueResult {
     let receiver = Value::from_bits(receiver);
     if !receiver.is_object() {
-        return Value::EMPTY.0;
+        return ValueResult::DECLINED;
     }
-    crate::runtime::array_prototype::try_search_array(
-        receiver.as_object(),
-        Value::from_bits(search_element),
-        from_index,
-        includes,
-    )
-    .unwrap_or(Value::EMPTY)
-    .0
+    let array = receiver.as_object();
+    let length = array.indexed_array_like_size();
+    let from = array_prototype::clamp_array_index(from_index, length);
+    let needle = Value::from_bits(search_element);
+    let result = search.try_search(&array, u64::from(length), needle, u64::from(from));
+    ValueResult(result.unwrap_or(Value::EMPTY).0)
 }
 
-/// `array.join(separator)` of a simple packed array of primitives that convert without running code, for an
-/// undefined or string separator, or the empty value.
+/// `array.join(separator)` with a string or undefined separator, or the empty value if it could run code or throw.
 #[jit_abi]
 extern "C" fn array_join(vm: &Vm, receiver: u64, separator: u64) -> ValueResult {
     let receiver = Value::from_bits(receiver);
@@ -1869,7 +1898,7 @@ extern "C" fn array_slice(vm: &Vm, receiver: u64, start: i32, end: i32) -> Value
     }
     let realm = vm.current_realm().expect("JIT code runs in a realm");
     ValueResult(
-        crate::runtime::array_prototype::try_slice_packed_array(vm, realm, receiver.as_object(), start, end)
+        crate::runtime::array_prototype::try_slice_array(vm, realm, receiver.as_object(), start, end)
             .unwrap_or(Value::EMPTY)
             .0,
     )

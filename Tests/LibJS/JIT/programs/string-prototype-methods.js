@@ -82,6 +82,15 @@ check("valueOf.call", s => String.prototype.valueOf.call(s));
 check("valueOf with arguments", s => s.valueOf(1, 2));
 check("valueOf or toString", s => (s.length & 1 ? s.valueOf() : s.toString()));
 
+check("isWellFormed", s => s.isWellFormed());
+check("toWellFormed", s => s.toWellFormed());
+check("normalize", s => s.normalize());
+check("normalize(NFD)", s => s.normalize("NFD"));
+check("repeat", s => s.repeat(3));
+check("iterator", s => s[Symbol.iterator]().next().value);
+check("isWellFormed on surrogates", s => s.isWellFormed(), ["\ud800", "\ud800\udc00"]);
+check("toWellFormed on surrogates", s => s.toWellFormed(), ["\udc00", "\ud800\udc00"]);
+
 check("trimLeft", s => s.trimLeft(), [" ab", "cd "]);
 check("trimRight", s => s.trimRight(), [" ab", "cd "]);
 console.log(
@@ -373,4 +382,437 @@ replacing(
     for (let i = 0; i < 2000; ++i) result = "abc".replace("b", "x") + " " + "abc".replace(new String("b"), "y");
     delete String.prototype[Symbol.replace];
     console.log("String.prototype[@@replace]", result, "abc".replace(new String("b"), "z"));
+}
+
+function readCodeUnit(string, index) {
+    return string.charCodeAt(index);
+}
+for (let i = 0; i < 1000; ++i) {
+    const pattern = i & 1 ? "ab" : "雪\udc00";
+    const repeated = pattern.repeat(2048);
+    const rope = pattern.concat(repeated);
+    if (readCodeUnit(repeated, i) !== pattern.charCodeAt(i % 2)) throw new Error("repetition");
+    if (readCodeUnit(rope, i) !== pattern.charCodeAt(i % 2)) throw new Error("rope");
+    if (readCodeUnit(rope, 4097) !== pattern.charCodeAt(1)) throw new Error("last");
+}
+console.log(readCodeUnit("", 0), readCodeUnit("a", -1), readCodeUnit("hello", 2));
+
+function iterateCharacters(string) {
+    let count = 0;
+    for (const character of string) {
+        count += character.length;
+        if (character.charCodeAt(0) !== string.charCodeAt(count - character.length)) throw new Error("character");
+    }
+    return count;
+}
+for (const string of [
+    "hello",
+    "éÆ",
+    "雪",
+    "\ud800",
+    "😃a\udc00é",
+    "雪\ud83d😃\udc00\uffff".repeat(12),
+    "a".repeat(2048),
+]) {
+    for (let i = 0; i < 100; ++i) {
+        if (iterateCharacters(string) !== string.length) throw new Error("length");
+    }
+}
+
+function readCharacter(string, index) {
+    const expected = String.fromCharCode(string.charCodeAt(index));
+    if (
+        string.at(index - string.length) !== expected ||
+        string[index] !== expected ||
+        string.charAt(index) !== expected
+    )
+        throw new Error("character at index");
+}
+for (const string of ["\u0100\ud800\uffff\udfff😃éx", "Tokyo雪".repeat(256)]) {
+    for (let i = 0; i < 2048; ++i) readCharacter(string, i % string.length);
+}
+
+// Character methods have fixed results out of bounds. A keyed load can
+// instead see an inherited property, even after warming up on characters.
+function outOfBounds(string, index) {
+    return [string.charAt(index), string.charCodeAt(index), string.codePointAt(index), string.at(index), string[index]];
+}
+for (let i = 0; i < 5000; ++i) {
+    const s = i & 1 ? "ab" : "😀";
+    const index = [0, 1, -1, 2, -3, 0x7fffffff, -0x80000000][i % 7];
+    const [character, unit, point, relative, property] = outOfBounds(s, index);
+    if (index >= 0 && index < 2) {
+        if (
+            character !== s[index] ||
+            relative !== character ||
+            unit !== s.charCodeAt(index) ||
+            point !== s.codePointAt(index) ||
+            property !== character
+        )
+            throw new Error("in range");
+    } else if (
+        character !== "" ||
+        !Number.isNaN(unit) ||
+        point !== undefined ||
+        relative !== (index === -1 ? s[1] : undefined) ||
+        property !== undefined
+    ) {
+        throw new Error("out of range");
+    }
+}
+String.prototype[2] = "inherited";
+console.log(outOfBounds("ab", 2).join(":"));
+delete String.prototype[2];
+
+function initialCharacter(string) {
+    return [
+        string.at(),
+        string.charAt(),
+        string.charCodeAt(),
+        string.codePointAt(),
+        string.at(undefined),
+        string.charAt(undefined),
+        string.charCodeAt(undefined),
+        string.codePointAt(undefined),
+    ];
+}
+for (const string of ["hello", "é", "😃", "\ud800", ""]) {
+    for (let i = 0; i < 1000; ++i) {
+        const results = initialCharacter(string);
+        for (let j = 0; j < 4; ++j) {
+            if (!Object.is(results[j], results[j + 4])) throw new Error("default index");
+        }
+    }
+    console.log(initialCharacter(string).join(":"));
+}
+function argumentCount(...args) {
+    return args.length;
+}
+console.log(
+    initialCharacter({
+        at: argumentCount,
+        charAt: argumentCount,
+        charCodeAt: argumentCount,
+        codePointAt: argumentCount,
+    }).join(":")
+);
+
+function unchangedString(s) {
+    return s.slice(0).substring().substr(0).padStart(0).padEnd(-1).repeat(1);
+}
+function emptyParts(s) {
+    return s.slice(-1, -1) + s.substring(3, 3) + s.substr(2, 0) + s.repeat(0);
+}
+for (const s of ["", "abc", "😀", "長い".repeat(1024)]) {
+    for (let i = 0; i < 1024; ++i) {
+        if (unchangedString(s) !== s || emptyParts(s) !== "") throw new Error("string range");
+    }
+}
+console.log(
+    unchangedString({
+        slice() {
+            return "custom";
+        },
+    })
+);
+console.log(
+    emptyParts({
+        slice() {
+            return "a";
+        },
+        substring() {
+            return "b";
+        },
+        substr() {
+            return "c";
+        },
+        repeat() {
+            return "d";
+        },
+    })
+);
+
+function charactersAtPosition(string, position) {
+    return [
+        string.at(position),
+        string.charAt(position),
+        string.charCodeAt(position),
+        string.codePointAt(position),
+    ].join("/");
+}
+for (const index of [0, null, 2, undefined, -1, 1, 6, "1", { valueOf: () => 1 }]) {
+    const expected = charactersAtPosition("😀abc", Number(index ?? 0));
+    for (let i = 0; i < 128; ++i) {
+        if (charactersAtPosition("😀abc", index) !== expected) throw new Error("index conversion");
+    }
+}
+
+function singleUnitRanges(string) {
+    return [
+        string.slice(0, 1),
+        string.slice(1, 2),
+        string.slice(-2, -1),
+        string.slice(-1),
+        string.slice(-1, 0),
+        string.substring(1, 0),
+        string.substring(-2, 1),
+        string.substring(1, 2),
+        string.substr(0, 1),
+        string.substr(-1),
+        string.substr(-2, 1),
+        string.substr(-1, 0),
+    ];
+}
+for (const string of ["", "a", "ab", "😃", "a雪水", "é".repeat(4096)]) {
+    const expected = [
+        string.charAt(0),
+        string.charAt(1),
+        string.charAt(string.length - 2),
+        string.charAt(string.length - 1),
+        "",
+        string.charAt(0),
+        string.charAt(0),
+        string.charAt(1),
+        string.charAt(0),
+        string.charAt(string.length - 1),
+        string.charAt(Math.max(0, string.length - 2)),
+        "",
+    ];
+    for (let i = 0; i < 256; ++i) {
+        const parts = singleUnitRanges(string);
+        for (let j = 0; j < parts.length; ++j) {
+            if (parts[j] !== expected[j]) throw new Error("single unit at " + j);
+        }
+    }
+}
+
+function readCharacters(string, index) {
+    return string.at(index) + string.charAt(index) + string[index];
+}
+for (const part of ["abc", "é", "雪", "😀"]) {
+    for (let i = 0; i < 128; ++i) {
+        const string = part.repeat(2048).slice(3, -2);
+        const index = i & 31;
+        const expected = part[(index + 3) % part.length];
+        if (readCharacters(string, index) !== expected.repeat(3)) throw new Error("deferred characters");
+    }
+}
+
+function nextCharacter(iterator) {
+    return iterator.next().value;
+}
+function nextCharacterAndResult(iterator) {
+    const result = iterator.next();
+    return [result.value, result];
+}
+for (let i = 0; i < 1024; ++i) {
+    const iterator = "aé雪😃"[Symbol.iterator]();
+    if (nextCharacter(iterator) !== "a" || nextCharacter(iterator) !== "é") throw new Error("step");
+    const [character, result] = nextCharacterAndResult(iterator);
+    if (character !== "雪" || result.value !== character || result.done) throw new Error("result");
+    if (nextCharacter(iterator) !== "😃") throw new Error("pair");
+}
+const exhausted = ""[Symbol.iterator]();
+console.log(nextCharacter(exhausted), nextCharacter(exhausted));
+let calls = 0;
+console.log(
+    nextCharacter({
+        next() {
+            return {
+                get value() {
+                    return ++calls;
+                },
+            };
+        },
+    }),
+    calls
+);
+try {
+    nextCharacter({ next: exhausted.next });
+} catch (error) {
+    console.log(error.name);
+}
+
+function readAfterFlattening(string) {
+    const low = string.charCodeAt(1);
+    const unit = string.charCodeAt(2);
+    return low === 0xde03 && unit === 97 && string.codePointAt(0) === 0x1f603;
+}
+for (let i = 0; i < 256; ++i) {
+    if (!readAfterFlattening("😃a".repeat(512))) throw new Error("pair after flattening");
+}
+
+function readPossiblySplitPair(text, start, end) {
+    const part = text.slice(start, end);
+    return part.codePointAt(42);
+}
+const pairText = "ab".repeat(26) + "😃" + "z".repeat(60);
+if (pairText.indexOf("😃z", 1) !== 52) throw new Error("flat input");
+for (let i = 0; i < 512; ++i) {
+    if (readPossiblySplitPair(pairText, 10, i & 1 ? 53 : 54) !== (i & 1 ? 0xd83d : 0x1f603))
+        throw new Error("code point crossing substring boundary");
+}
+
+function stringRanges(string, start, end, size) {
+    return [string.slice(start, end), string.substring(start, end), string.substr(start, size)];
+}
+
+const viewAlphabet = "aBcd0123雪😃";
+const viewInput = viewAlphabet.repeat(32);
+if (viewInput.indexOf("absent", 1) !== -1) throw new Error("flat range input");
+const savedRanges = [];
+for (let i = 0; i < 512; ++i) {
+    const start = i % 17;
+    const size = 32 + (i % 128);
+    const ranges = stringRanges(viewInput, start, start + size, size);
+    const [slice, substring, substr] = ranges;
+    if (
+        slice.length !== size ||
+        slice !== substring ||
+        slice !== substr ||
+        slice.charAt(0) !== viewInput.charAt(start) ||
+        slice.charAt(size - 1) !== viewInput.charAt(start + size - 1)
+    )
+        throw new Error("substring storage");
+    savedRanges.push(slice);
+}
+for (const part of savedRanges) {
+    if (!viewInput.includes(part)) throw new Error("lost substring source");
+}
+const [clipped, swapped, suffix] = stringRanges(viewInput, 100, 5, 2147483647);
+if (clipped !== "" || swapped !== viewInput.slice(5, 100) || suffix !== viewInput.slice(100))
+    throw new Error("range bounds");
+const [negativeSlice, negativeSubstring, negativeSubstr] = stringRanges(viewInput, -60, -8, 52);
+if (negativeSlice !== negativeSubstr || negativeSubstring !== "") throw new Error("negative range");
+
+function characterUnit(s, i) {
+    return s.charAt(i).charCodeAt(0);
+}
+function relativeUnit(s, i) {
+    return s.at(i).codePointAt();
+}
+function keyedUnit(s, i) {
+    return s[i].charCodeAt(0);
+}
+function characterAndUnit(s, i) {
+    const character = s.charAt(i);
+    const unit = character.charCodeAt(0);
+    return [character, unit];
+}
+for (let i = 0; i < 512; ++i) {
+    const position = i & 3;
+    const input = "a雪😃";
+    const unit = input.charCodeAt(position);
+    if (
+        characterUnit(input, position) !== unit ||
+        relativeUnit(input, position - 4) !== unit ||
+        keyedUnit(input, position) !== unit
+    )
+        throw new Error("read back a code unit");
+    const [character, value] = characterAndUnit(input, position);
+    if (character !== input[position] || value !== unit) throw new Error("retained character");
+}
+let indexConversions = 0;
+const characterIndex = {
+    valueOf() {
+        ++indexConversions;
+        return 1;
+    },
+};
+if (characterUnit("aB", characterIndex) !== 66 || indexConversions !== 1) throw new Error("character index conversion");
+if (!Number.isNaN(characterUnit("a", 1))) throw new Error("empty character");
+let missing = false;
+try {
+    relativeUnit("a", -2);
+} catch (error) {
+    missing = error instanceof TypeError;
+}
+if (!missing) throw new Error("undefined character");
+String.prototype[3] = "雪";
+try {
+    if (keyedUnit("a", 3) !== 0x96ea) throw new Error("inherited character");
+} finally {
+    delete String.prototype[3];
+}
+const savedCodeUnitMethod = String.prototype.charCodeAt;
+try {
+    String.prototype.charCodeAt = function (index) {
+        return this == "雪" && index === 0 ? -1 : -2;
+    };
+    if (characterUnit("a雪", 1) !== -1 || keyedUnit("ab", 1) !== -2) throw new Error("replaced charCodeAt");
+} finally {
+    String.prototype.charCodeAt = savedCodeUnitMethod;
+}
+
+function firstAndRest(string) {
+    const [first, , ...rest] = string;
+    return [first, rest.join("|")];
+}
+function firstThenClose(string, action) {
+    for (const first of string) {
+        action(first);
+        break;
+    }
+}
+const iteratorPrototype = Object.getPrototypeOf(""[Symbol.iterator]());
+const doNothing = () => {};
+for (let i = 0; i < 512; ++i) {
+    const [first, rest] = firstAndRest(i & 1 ? "x😃yz" : "x\udfffyz");
+    if (first !== "x" || rest !== "y|z") throw new Error("string iterator destructuring");
+    firstThenClose("abc", doNothing);
+}
+let closedIterator;
+try {
+    firstThenClose("😃xy", () => {
+        iteratorPrototype.return = function () {
+            closedIterator = this;
+            return {};
+        };
+    });
+} finally {
+    delete iteratorPrototype.return;
+}
+if (closedIterator.next().value !== "x" || closedIterator.next().value !== "y") throw new Error("iterator close index");
+
+function lengthAfterStrings(value) {
+    return value.length + 1;
+}
+let lengthReads = 0;
+const customizedLength = {
+    get length() {
+        ++lengthReads;
+        return 6;
+    },
+};
+for (let i = 0; i < 512; ++i) {
+    if (lengthAfterStrings(i & 1 ? "雪😀" : "abc") !== 4) throw new Error("string length");
+}
+if (lengthAfterStrings(customizedLength) !== 7 || lengthReads !== 1) throw new Error("observable length");
+if (lengthAfterStrings([0]) !== 2 || lengthAfterStrings(new String("😀")) !== 3) throw new Error("object length");
+if (lengthAfterStrings("xy") !== 3) throw new Error("string length after objects");
+
+function bySymbol(text, key) {
+    return text[key]();
+}
+for (let i = 0; i < 512; ++i) {
+    if (bySymbol("abc", Symbol.iterator).next().value !== "a") throw new Error("builtin string iterator");
+}
+const otherSymbol = Symbol("iterator");
+const savedStringIterator = String.prototype[Symbol.iterator];
+try {
+    String.prototype[otherSymbol] = () => 42;
+    if (bySymbol("abc", otherSymbol) !== 42) throw new Error("other symbol");
+    let getterCalls = 0;
+    const source = {
+        get [Symbol.iterator]() {
+            ++getterCalls;
+            return () => 123;
+        },
+    };
+    if (bySymbol(source, Symbol.iterator) !== 123 || getterCalls !== 1) throw new Error("other receiver");
+    String.prototype[Symbol.iterator] = () => 456;
+    if (bySymbol("abc", Symbol.iterator) !== 456) throw new Error("changed symbol method");
+} finally {
+    String.prototype[Symbol.iterator] = savedStringIterator;
+    delete String.prototype[otherSymbol];
 }

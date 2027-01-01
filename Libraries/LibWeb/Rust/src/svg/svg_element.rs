@@ -16,10 +16,10 @@ use crate::css::property_metadata::property_id;
 use crate::css::style::document_style::presentation_attribute_style_changed;
 use crate::css::style::pipeline::Record;
 use crate::css::style_value_arc::StyleValueArc;
+use crate::dom::abstract_element::AbstractElement;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_steps::{ChildrenChangeKind, PresentationalHints};
-use crate::dom::entry_node::{EntryNode, LentNode};
 use crate::dom::event_handlers::global_event_handler_attribute_change_steps;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::language::parent_or_shadow_host_element;
@@ -29,11 +29,12 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::fast_hash::FastMap;
 use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::in_quirks_mode;
+use crate::layout::node_style::schedule_accumulated_visual_context_update;
 use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use crate::svg::animation::matrix_value;
@@ -51,9 +52,6 @@ unsafe extern "C" {
     fn web_svg_note_paint_resources_changed(document: RawNodeRef);
     /// Has `document` painted again without a resource element that left it.
     fn web_svg_resource_element_removed(document: RawNodeRef);
-    /// Has the clip that `element` takes from a clip path worked out again.
-    #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
-    fn web_svg_schedule_clip_update(read: &BegunRead, element: RawNodeRef);
 }
 
 /// What an SVG element keeps after the prefix of DOM::Element.
@@ -236,7 +234,8 @@ pub(crate) fn parse_presentation_attribute(quirks: bool, property: u16, value: &
             .and_then(|path| path_value(path, 0))
             .map(StyleValueArc::new);
     }
-    // NB: The CSS transform property does not accept the SVG transform list grammar.
+    // NB: The CSS transform property does not accept the SVG transform list grammar, but as in CSS, an empty value is
+    //     invalid.
     if property == property_id::TRANSFORM {
         return parse_svg_transform_matrix(Utf16StringUnits::Utf16(value)).map(matrix_value);
     }
@@ -354,11 +353,15 @@ pub(crate) fn attribute_change_steps(
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGViewBoxChange);
     }
 
-    // NB: The width and height of an <svg> element give its box its natural size, also where author style overrides the
-    //     presentational hints they map to, so that no style changes.
+    // NB: The width and height of an <svg> element give its box its natural size, or its size where it is nested, as those
+    //     of a <symbol> do, also where author style overrides the presentational hints they map to, so that no style
+    //     changes.
     if !has_namespace
         && value_changed
-        && element.class_id() == NodeClassId::SVGSVGElement
+        && matches!(
+            element.class_id(),
+            NodeClassId::SVGSVGElement | NodeClassId::SVGSymbolElement
+        )
         && matches!(local_name, ak::fly_string_raw!("width") | ak::fly_string_raw!("height"))
     {
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGNaturalSizeChange);
@@ -448,7 +451,10 @@ fn layout_reads_attribute(class: NodeClassId, name: usize) -> bool {
         }
         ak::fly_string_raw!("width") | ak::fly_string_raw!("height") => matches!(
             class,
-            NodeClassId::SVGSVGElement | NodeClassId::SVGMaskElement | NodeClassId::SVGPatternElement
+            NodeClassId::SVGSVGElement
+                | NodeClassId::SVGSymbolElement
+                | NodeClassId::SVGMaskElement
+                | NodeClassId::SVGPatternElement
         ),
         _ => false,
     }
@@ -589,20 +595,8 @@ pub(crate) fn is_referenceable_in_display_none_subtree(element: NodeRef) -> bool
         .any(is_resource_element)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_is_referenceable_in_display_none_subtree(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
-    is_referenceable_in_display_none_subtree(element)
-}
-
 /// Notes that the layout subtree of `referencing_element` holds a resource box built from `element`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_register_resource_box_referencing_element(
-    element: EntryNode<'_>,
-    referencing_element: &LentNode,
-) {
-    let (main_thread, element) = element.enter();
-    let referencing_element = referencing_element.hold(&main_thread);
+pub(crate) fn register_resource_box_referencing_element(element: NodeRef, referencing_element: NodeRef) {
     let mut elements = state(&element)
         .resource_box_referencing_elements
         .get_or_init(Box::default)
@@ -628,7 +622,7 @@ pub(crate) fn rebuild_resource_boxes(main_thread: &mut MainThread<'_>, element: 
 /// Updates the boxes that a clip path with `element` in it clips, after the style of the element changed from `old` to
 /// `new`.
 pub(crate) fn update_boxes_clipped_by_enclosing_clip_path(
-    _: &mut MainThread<'_>,
+    main_thread: &mut MainThread<'_>,
     element: NodeRef,
     read: &BegunRead,
     old: Option<&Record>,
@@ -648,8 +642,8 @@ pub(crate) fn update_boxes_clipped_by_enclosing_clip_path(
         inclusive_svg_ancestors(element).filter(|element| element.class_id() == NodeClassId::SVGClipPathElement)
     {
         for referencing_element in resource_box_referencing_elements(clip_path) {
-            // SAFETY: The element is live, and C++ holds the read.
-            unsafe { web_svg_schedule_clip_update(read, referencing_element) };
+            let target = AbstractElement::of_element(referencing_element);
+            schedule_accumulated_visual_context_update(main_thread, read, target, true);
         }
     }
 }

@@ -62,6 +62,16 @@ pub(crate) struct SizeWithAspectRatio {
 }
 
 impl SizeWithAspectRatio {
+    /// The natural size of an image of `width` and `height`, with the aspect ratio of the two.
+    pub(crate) fn of_size(width: CssPixels, height: CssPixels) -> Self {
+        Self {
+            width: Some(width),
+            height: Some(height),
+            aspect_ratio: (width > CssPixels::default() && height > CssPixels::default())
+                .then(|| Fraction::of(width, height)),
+        }
+    }
+
     pub(crate) fn from_ffi(natural: &crate::painting::host::FfiNaturalSize) -> Self {
         Self {
             width: natural.width.has_value.then_some(natural.width.value),
@@ -81,6 +91,20 @@ impl SizeWithAspectRatio {
             height: self.height.map(zoomed),
             aspect_ratio: self.aspect_ratio,
         }
+    }
+
+    /// The natural size for fitting an object into a box by its aspect ratio alone. An SVG image can have one from its
+    /// view box while its width or height is zero.
+    pub(crate) fn without_empty_size(self) -> Self {
+        let zero = Some(CssPixels::default());
+        if self.aspect_ratio.is_some() && (self.width == zero || self.height == zero) {
+            return Self {
+                width: None,
+                height: None,
+                aspect_ratio: self.aspect_ratio,
+            };
+        }
+        self
     }
 }
 

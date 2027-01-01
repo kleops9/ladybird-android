@@ -35,8 +35,8 @@ pub(crate) struct ScopePlan {
 }
 
 /// A box phase in paint order is up to two producers: the scroll metadata recorded with the background, and its
-/// commands. An SVG root paints its background, border and then all of its content as one producer. What a box can
-/// be hit by is not recorded: hit testing walks the paint order over the rows.
+/// commands. An SVG root paints its background, border, all of its content and then its outline as one producer. What a
+/// box can be hit by is not recorded: hit testing walks the paint order over the rows.
 pub(crate) fn producer_kinds(producer: PaintProducer) -> impl Iterator<Item = ProducerKind> {
     use ProducerKind::*;
     let (numbered, others): (Option<ProducerKind>, &'static [ProducerKind]) = match producer {
@@ -46,7 +46,7 @@ pub(crate) fn producer_kinds(producer: PaintProducer) -> impl Iterator<Item = Pr
         PaintProducer::BoxPhase(PaintPhase::Foreground) => (None, &[DrawForeground]),
         PaintProducer::BoxPhase(PaintPhase::Outline) => (None, &[DrawOutline]),
         PaintProducer::BoxPhase(PaintPhase::Overlay) => (None, &[DrawOverlay]),
-        PaintProducer::SvgRoot => (None, &[ScrollMetadata, DrawBackground, DrawBorder, Svg]),
+        PaintProducer::SvgRoot => (None, &[ScrollMetadata, DrawBackground, DrawBorder, Svg, DrawOutline]),
         PaintProducer::SvgBoxForeground => (None, &[Svg]),
         PaintProducer::ScopePreamble => (None, &[ScopePreamble]),
         PaintProducer::ForegroundHitTest => (None, &[]),
@@ -166,6 +166,11 @@ pub(crate) trait AssemblyHost {
     /// Whether a box cuts off some of what it holds, as a scroller does. What bounds its scopes then bounds what
     /// shows of them, and what they paint may lie outside it.
     fn cuts_off_what_it_holds(&mut self, _owner: NodeSlotId) -> bool {
+        false
+    }
+
+    /// Whether each plan kept of the published recording is required to be the one the scope has now.
+    fn verifies_kept_plans(&self) -> bool {
         false
     }
 
@@ -389,6 +394,17 @@ impl<'a, H: AssemblyHost> Assembler<'a, H> {
         let published_plan = published
             .filter(|_| !owner_changes.order)
             .map(|published| &published.plan);
+        if let Some(kept) = published_plan
+            && self.host.verifies_kept_plans()
+        {
+            let planned = self.host.plan_scope(scope);
+            assert!(
+                kept.active == planned.active && *kept.items == *planned.items,
+                "A recording kept a plan of {scope:?} that is out of date: {:?} instead of {:?}",
+                kept.items,
+                planned.items
+            );
+        }
         let items_were_kept = published_plan.is_some();
         // Nothing changed of the owner or anything below it, and nothing moved it: every item is where it was.
         let cuts_were_kept = items_were_kept && !owner_changes.any() && !owner_moved;

@@ -20,6 +20,12 @@ const rejected = async operation => {
 const commands = {
     async values(tabId) {
         const lines = [];
+        const enabled = async () => `${await browser.action.isEnabled()}, ${await browser.action.isEnabled(tabId)}`;
+        lines.push(`default enabled: ${await enabled()}`);
+        await browser.action.enable(tabId);
+        lines.push(`enabled for this tab: ${await enabled()}`);
+        await browser.action.enable();
+        lines.push(`invalid disable rejected: ${await rejected(() => browser.action.disable({}))}`);
         lines.push(`title: ${await describe(browser.action.getTitle({}))}`);
         if (browser.pageAction) {
             await browser.pageAction.show(tabId);
@@ -32,11 +38,15 @@ const commands = {
         lines.push(
             `invalid window: ${await describe(browser.action.setTitle({ title: "Invalid", windowId: Infinity }))}`
         );
+        lines.push(`missing title: ${await describe(browser.action.setTitle({ tabId }))}`);
         lines.push(`title of the tab: ${await describe(browser.action.getTitle({ tabId }))}`);
         lines.push(`global title: ${await describe(browser.action.getTitle({}))}`);
         await browser.action.setBadgeText({ text: "7", tabId });
         await browser.action.setBadgeBackgroundColor({ color: "#ff0000", tabId });
         await browser.action.setBadgeTextColor({ color: [1, 2, 3, 255], tabId });
+        lines.push(`missing background: ${await describe(browser.action.setBadgeBackgroundColor({ tabId }))}`);
+        lines.push(`missing text color: ${await describe(browser.action.setBadgeTextColor({ tabId }))}`);
+        lines.push(`missing popup: ${await describe(browser.action.setPopup({ tabId }))}`);
         lines.push(`badge: ${await describe(browser.action.getBadgeText({ tabId }))}`);
         lines.push(
             `badge colors: ${await describe(browser.action.getBadgeBackgroundColor({ tabId }))}, ${await describe(browser.action.getBadgeTextColor({ tabId }))}`
@@ -68,9 +78,26 @@ const commands = {
             const extra = await rejected(() => action[name](properties, { tabId }));
             lines.push(`${name} rejected typo: ${typo}, extra argument: ${extra}`);
         }
+        // A tab or window ID can disappear in JSON and apply an edit to the default button.
+        const missing = { toJSON: () => undefined };
+        const empty = { toJSON: () => null };
+        const tab = await rejected(() => action.setTitle({ tabId: missing, title: "Wrong tab" }));
+        const badge = await rejected(() => action.setBadgeText({ windowId: empty, text: "Wrong window" }));
+        const disable = await rejected(() => action.disable(empty));
+        lines.push(`invalid IDs: tab ${tab}, window ${badge}, disable ${disable}, enabled ${await action.isEnabled()}`);
+        const title = await rejected(() => action.setTitle({ title: empty }));
+        const text = await rejected(() => action.setBadgeText({ text: missing }));
+        const popup = await rejected(() => action.setPopup({ popup: { toJSON: () => "/war/action-page.html" } }));
+        lines.push(`invalid values: title ${title}, text ${text}, popup ${popup}`);
         lines.push(
             `unchanged: ${await action.getTitle({})}, ${await action.getBadgeText({})}, popup ${JSON.stringify(await action.getPopup({}))}`
         );
+        const color = [10, 20, 30, 255];
+        color.toJSON = () => null;
+        await action.setBadgeBackgroundColor({ color });
+        const opaque = { toJSON: () => 255 };
+        const invalid = await rejected(() => action.setBadgeBackgroundColor({ color: [0, 0, 0, opaque] }));
+        lines.push(`invalid component: ${invalid}, kept color: ${await action.getBadgeBackgroundColor({})}`);
         lines.push(`invalid icon: ${await rejected(() => action.setIcon([]))}`);
         lines.push(`extra tab to disable: ${await rejected(() => action.disable(tabId, tabId))}`);
         lines.push(`extra tab to enable: ${await rejected(() => chrome.action.enable(tabId, tabId))}`);
@@ -91,6 +118,10 @@ const commands = {
             const missing = await rejected(() => action[name]());
             lines.push(`${name} rejected typo: ${typo}, extra argument: ${extra}, missing details: ${missing}`);
         }
+        const missing = { toJSON: () => undefined };
+        const getter = await rejected(() => action.getTitle({ tabId: missing }));
+        const enabled = await rejected(() => action.isEnabled({ windowId: missing }));
+        lines.push(`invalid query IDs: tab ${getter}, window ${enabled}`);
         lines.push(`invalid target: ${await rejected(() => action.isEnabled({ tabID: tabId }))}`);
         lines.push(`target for user settings: ${await rejected(() => chrome.action.getUserSettings({ tabId }))}`);
         lines.push(
@@ -149,6 +180,15 @@ const commands = {
             `outside: ${await describe(browser.action.setIcon({ path: "https://example.com/icon.png", tabId }))}`,
         ];
     },
+    async "data URL icon"(tabId) {
+        const svg =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#123456"/></svg>';
+        const path = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        return [
+            `data URL: ${await describe(browser.action.setIcon({ path, tabId }))}`,
+            `non-image data URL: ${await describe(browser.action.setIcon({ path: "data:text/plain,icon", tabId }))}`,
+        ];
+    },
     async "svg icon"(tabId) {
         return [`set: ${await describe(browser.action.setIcon({ path: "icon.svg", tabId }))}`];
     },
@@ -193,10 +233,15 @@ const commands = {
         return lines;
     },
     async listen(tabId) {
+        browser.action.onUserSettingsChanged.addListener(details => (details.isOnToolbar = "edited"));
+        chrome.action.onUserSettingsChanged.addListener(async details => {
+            const settings = await browser.action.getUserSettings();
+            parent.postMessage({ details, settings }, "*");
+        });
         const request = () => describe(browser.permissions.request({ permissions: ["cookies"] }));
         let first = true;
         browser.action.onClicked.addListener(async (tab, info) => {
-            const clicked = `tab ${tab.id === tabId}, button ${info.button}`;
+            const clicked = `tab ${tab.id === tabId}, button ${info.button}, modifiers ${JSON.stringify(info.modifiers)}`;
             if (first) {
                 first = false;
                 const results = await Promise.all([request(), request()]);
@@ -208,14 +253,43 @@ const commands = {
         });
         return [`without a click: ${await request()}`];
     },
+    async "window values"(tabId) {
+        const { windowId } = await browser.tabs.get(tabId);
+        const action = browser.action;
+        const error = await describe(action.setTitle({ windowId, title: "Window" }));
+        if (error) return [error];
+        await action.setBadgeText({ windowId, text: "9" });
+        await action.setPopup({ windowId, popup: "/war/action-page.html?window" });
+        const lines = [
+            `window title: ${await describe(action.getTitle({ windowId: browser.windows.WINDOW_ID_CURRENT }))}`,
+            `tab overrides window: ${await describe(action.getTitle({ tabId }))}`,
+            `global unchanged: ${await describe(action.getTitle({}))}`,
+            `both IDs: ${await describe(action.getBadgeText({ windowId, tabId }))}`,
+        ];
+        await action.setTitle({ tabId, title: null });
+        await action.setBadgeText({ tabId, text: null });
+        lines.push(`window badge in tab: ${await describe(action.getBadgeText({ tabId }))}`);
+        return lines;
+    },
+    async "reset window"(tabId) {
+        const windowId = browser.windows.WINDOW_ID_CURRENT;
+        const action = browser.action;
+        const error = await describe(action.setTitle({ windowId, title: null }));
+        if (error) return [error];
+        await action.setBadgeText({ windowId, text: null });
+        await action.setPopup({ windowId, popup: null });
+        return [`tab after clearing window: ${await describe(action.getTitle({ tabId }))}`];
+    },
     async popup(tabId) {
         const lines = [`popup: ${await describe(browser.action.getPopup({ tabId }))}`];
+        await browser.action.setPopup({ popup: "action-page.html?relative#test", tabId });
+        lines.push(`relative popup: ${await describe(browser.action.getPopup({ tabId }))}`);
         await browser.action.setPopup({ popup: browser.runtime.getURL("war/action-page.html?popup"), tabId });
         lines.push(`popup of the tab: ${await describe(browser.action.getPopup({ tabId }))}`);
         lines.push(`global popup: ${await describe(browser.action.getPopup({}))}`);
         lines.push(`outside popup: ${await describe(browser.action.setPopup({ popup: "https://example.com/" }))}`);
         lines.push(`missing tab: ${await describe(browser.action.setPopup({ popup: "", tabId: 1e9 }))}`);
-        lines.push(`window: ${await describe(browser.action.getPopup({ windowId: 1 }))}`);
+        lines.push(`missing window: ${await describe(browser.action.getPopup({ windowId: 1e9 }))}`);
         return lines.map(line => line.replaceAll(location.origin, "<base>"));
     },
     async "no popup"(tabId) {
@@ -238,7 +312,7 @@ const commands = {
         const first = loaded(firstUrl);
         const tab = await browser.tabs.create({ url: firstUrl, active: false });
         await first;
-        await browser.action.setPopup({ popup: "war/action-page.html?other", tabId: tab.id });
+        await browser.action.setPopup({ popup: "?other", tabId: tab.id });
         const lines = [`other tab: ${await describe(browser.action.getPopup({ tabId: tab.id }))}`];
         const navigatedUrl = browser.runtime.getURL("war/action-page.html?navigated");
         const navigated = loaded(navigatedUrl);

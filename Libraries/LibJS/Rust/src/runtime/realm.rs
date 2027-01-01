@@ -38,12 +38,24 @@ pub enum SharedArrayBufferBinding {
     Hidden,
 }
 
+/// Who gives the global object of a new realm the properties that SetDefaultGlobalBindings defines.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DefaultGlobalBindings {
+    /// The creation of the realm does, all of them.
+    DefinedWithRealm,
+    /// The embedder does before any script runs in the realm, with a table that global_property_table!() makes. The
+    /// global object then gets all of its properties at once.
+    LeftToEmbedder(SharedArrayBufferBinding),
+}
+
 /// The parts of a realm the interpreter does not read.
 #[derive(Default)]
 pub struct RealmStorage {
     /// The cell that an embedder written in Rust keeps its data of the realm in, next to [[HostDefined]], which an
     /// embedder written in C++ sets.
     embedder_data: ForeignCellSlot,
+    /// Whether the global object has no SharedArrayBuffer (see SharedArrayBufferBinding).
+    hides_shared_array_buffer: Cell<bool>,
     /// Whether %RegExp.prototype% and %RegExp% have the properties the fast paths of RegExp skip reading as the realm
     /// made them (see `runtime::realm_watchpoints`).
     pub(crate) regexp_primordial_properties: WatchedCondition,
@@ -66,6 +78,8 @@ pub struct RealmStorage {
     pub(crate) string_objects_convert_to_their_string_data: WatchedCondition,
     /// Whether strings are iterated with the builtin String iterators (see `runtime::realm_watchpoints`).
     pub(crate) string_iteration: WatchedCondition,
+    /// Whether String iterators have no `return` method (see `runtime::realm_watchpoints`).
+    pub(crate) string_iterator_return: WatchedCondition,
     /// Whether Maps and Map iterators are iterated with the builtin Map iterators (see `runtime::realm_watchpoints`).
     pub(crate) map_iteration: WatchedCondition,
     /// Whether Sets and Set iterators are iterated with the builtin Set iterators (see `runtime::realm_watchpoints`).
@@ -81,6 +95,8 @@ pub struct RealmStorage {
     pub(crate) stack_strings_of_objects_with_shared_error_data: RecordedCell<Option<Gc<WeakMap>>>,
     /// Whether this is the VM's empty realm, which nothing may fill (see `Vm::empty_realm()`).
     empty: bool,
+    /// The embedder gives realms whose scripts share no objects different groups, see `Realm::is_isolated_from()`.
+    isolation_group: Cell<u64>,
 }
 
 define_cell!(Realm, Other);
@@ -101,7 +117,7 @@ libgc_api::trace_fields!(unsafe Realm {
     random_number_generator_state,
 });
 
-// SAFETY: Whether the realm is empty is no cell.
+// SAFETY: Whether the realm is empty, whether it hides SharedArrayBuffer, and its isolation group are no cells.
 libgc_api::trace_fields!(unsafe RealmStorage {
     embedder_data,
     regexp_primordial_properties,
@@ -112,13 +128,14 @@ libgc_api::trace_fields!(unsafe RealmStorage {
     array_prototypes_without_is_concat_spreadable,
     string_objects_convert_to_their_string_data,
     string_iteration,
+    string_iterator_return,
     map_iteration,
     set_iteration,
     array_iterator_iteration,
     array_iterator_builtin_next,
     default_array_prototype_chain,
     stack_strings_of_objects_with_shared_error_data;
-    untraced: empty,
+    untraced: empty, hides_shared_array_buffer, isolation_group,
 });
 
 /// Accessors for the intrinsics CreateIntrinsics creates up front, which the object model asks the realm for.
@@ -155,9 +172,7 @@ realm_intrinsic_accessors! {
         mapped_arguments_object_shape: Shape,
         regexp_builtin_exec_array_shape: Shape,
         throw_type_error_accessor: Accessor,
-        array_prototype_values_function: FunctionObject,
         generator_prototype_next_function: FunctionObject,
-        eval_function: FunctionObject,
         array_iterator_prototype: Object,
     }
     offsets {
@@ -239,7 +254,7 @@ impl Realm {
             &new_context,
             create_global_object,
             create_global_this_value,
-            SharedArrayBufferBinding::Exposed,
+            DefaultGlobalBindings::DefinedWithRealm,
         )?;
         Ok(new_context)
     }
@@ -252,7 +267,7 @@ impl Realm {
         new_context: &ExecutionContext,
         create_global_object: Option<&dyn Fn(Gc<Realm>) -> Gc<Object>>,
         create_global_this_value: Option<&dyn Fn(Gc<Realm>) -> Gc<Object>>,
-        shared_array_buffer: SharedArrayBufferBinding,
+        default_global_bindings: DefaultGlobalBindings,
     ) -> ThrowCompletionOr<Gc<Realm>> {
         // 1. Let realm be a new Realm Record
         let realm = Realm::create(vm);
@@ -310,15 +325,18 @@ impl Realm {
         // 16. Set realm.[[GlobalObject]] to global.
         realm.global_object.set(Some(global));
 
-        // OPTIMIZATION: No other object has the properties of the global object, so it gets a shape of its own. The JIT
-        //               only treats global variables that are never assigned as constants in an object with such a shape.
-        global.start_with_dictionary_shape(vm);
-
         // 17. Set realm.[[GlobalEnv]] to NewGlobalEnvironment(global, thisValue).
         realm.set_global_environment(GlobalEnvironment::create(vm, global, this_value));
 
         // 18. Perform ? SetDefaultGlobalBindings(realm).
-        set_default_global_bindings(vm, realm, shared_array_buffer);
+        match default_global_bindings {
+            DefaultGlobalBindings::DefinedWithRealm => set_default_global_bindings(vm, realm),
+            // NB: The embedder performs it, see DefaultGlobalBindings.
+            DefaultGlobalBindings::LeftToEmbedder(shared_array_buffer) => {
+                let hides_shared_array_buffer = shared_array_buffer == SharedArrayBufferBinding::Hidden;
+                realm.storage.hides_shared_array_buffer.set(hides_shared_array_buffer);
+            }
+        }
 
         // 19. Create any host-defined global object properties on global.
         global.initialize(vm, realm);
@@ -335,27 +353,13 @@ impl Realm {
         object
     }
 
-    /// create_object() for a prototype object of the builtins.
-    ///
-    /// OPTIMIZATION: The object gets its properties in a dictionary shape and then the shape of a prototype, which
-    ///               are two shapes where a transition for each property makes one for each. No other object has
-    ///               either, so the functions of its methods are made when first used (see
-    ///               Object::define_native_function()).
-    pub fn create_prototype_object<T: GcCell + Extends<Object>>(
-        &self,
-        vm: &Vm,
-        build: impl FnOnce(&DeferGc<'_>) -> T,
-    ) -> Gc<T> {
-        let object = allocate_object(vm, build);
-        let base = object.upcast::<Object>();
-        base.start_with_dictionary_shape(vm);
-        base.initialize(vm, self.as_gc());
-        base.convert_to_prototype_if_needed(vm);
-        object
-    }
-
     fn as_gc(&self) -> Gc<Realm> {
         Gc::from_ref(self)
+    }
+
+    /// Whether the global object has the SharedArrayBuffer constructor.
+    pub fn exposes_shared_array_buffer(&self) -> bool {
+        !self.storage.hides_shared_array_buffer.get()
     }
 
     pub fn intrinsics(&self) -> Gc<Intrinsics> {
@@ -415,6 +419,16 @@ impl Realm {
         self.assert_not_empty();
         // SAFETY: The cell is a live cell of the heap that the realm is in.
         unsafe { self.storage.embedder_data.set(Some(data.as_non_null().cast())) };
+    }
+
+    /// Puts the realm in an isolation group. Every realm starts out in group 0.
+    pub fn set_isolation_group(&self, group: u64) {
+        self.storage.isolation_group.set(group);
+    }
+
+    /// Whether the scripts of the two realms share no objects, which the embedder decides.
+    pub fn is_isolated_from(&self, other: Gc<Realm>) -> bool {
+        self.storage.isolation_group.get() != other.storage.isolation_group.get()
     }
 
     pub(crate) fn assert_not_empty(&self) {

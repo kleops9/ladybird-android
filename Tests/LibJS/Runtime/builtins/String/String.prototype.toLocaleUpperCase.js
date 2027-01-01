@@ -45,3 +45,77 @@ test("special case folding", () => {
     expect("j\u0307".toLocaleUpperCase(["en", "lt"])).toBe("J\u0307");
     expect("j\u0307".toLocaleUpperCase(["lt", "en"])).toBe("J");
 });
+
+test("locale-specific mappings include language aliases and regional variants", () => {
+    expect("և".toLocaleUpperCase("hy-AM")).toBe("ԵՎ");
+    expect("և".toLocaleUpperCase("en")).toBe("ԵՒ");
+    expect("Αθήνα".toLocaleUpperCase("el-GR")).toBe("ΑΘΗΝΑ");
+    expect("i".toLocaleUpperCase("aze")).toBe("İ");
+    expect("i".toLocaleUpperCase("TR-latn-tr")).toBe("İ");
+    expect("i\u0307".toLocaleUpperCase("lt-LT")).toBe("I");
+});
+
+test("validate all requested locales even if the first uses default casing", () => {
+    const locales = ["en", "not_a_locale"];
+    expect(() => "".toLocaleUpperCase(locales)).toThrow(RangeError);
+    expect(() => "a".toLocaleUpperCase(locales)).toThrow(RangeError);
+    expect(() => "A".toLocaleLowerCase(locales)).toThrow(RangeError);
+
+    const events = [];
+    const receiver = {
+        toString() {
+            events.push("string");
+            return "AΣ";
+        },
+    };
+    const second = {
+        toString() {
+            events.push("locale");
+            return "tr";
+        },
+    };
+    expect(String.prototype.toLocaleLowerCase.call(receiver, ["en", second])).toBe("aς");
+    expect(events).toEqual(["string", "locale"]);
+});
+
+test("ASCII with and without a Turkic I", () => {
+    const prefix = "A".repeat(129);
+    for (const locale of ["tr", "tr-TR", "az", "az-Latn"]) {
+        expect(prefix.toLocaleLowerCase(locale)).toBe(prefix.toLowerCase());
+        expect((prefix + "I").toLocaleLowerCase(locale)).toBe(prefix.toLowerCase() + "ı");
+        expect((prefix + "i").toLocaleUpperCase(locale)).toBe(prefix + "İ");
+    }
+
+    expect("i".toLocaleUpperCase("en-US")).toBe("I");
+    expect("i".toLocaleUpperCase("EN-us")).toBe("I");
+    expect(() => "i".toLocaleUpperCase("en_US")).toThrow(RangeError);
+    expect(() => "i".toLocaleUpperCase("1a")).toThrow(RangeError);
+    expect(() => "i".toLocaleUpperCase("en-99")).toThrow(RangeError);
+});
+
+test("Turkic ASCII casing at different positions and lengths", () => {
+    for (const locale of ["tr-TR", "az-Latn", "TR"]) {
+        for (const length of [0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 63, 64, 128]) {
+            const prefix = "-".repeat(length);
+            expect((prefix + "aizI i").toLocaleUpperCase(locale)).toBe(prefix + "AİZI İ");
+        }
+    }
+});
+
+test("locale-specific casing with mixed scripts", () => {
+    for (const prefix of ["", "é".repeat(31), "雪".repeat(127), "a".repeat(128)]) {
+        const lower = prefix.toLowerCase();
+        const upper = prefix.toUpperCase();
+        expect((prefix + "İ").toLocaleLowerCase("az")).toBe(lower + "i");
+        expect((prefix + "I\u0323\u0307").toLocaleLowerCase("tr")).toBe(lower + "i\u0323");
+        expect((prefix + "ÍĮ\u0300").toLocaleLowerCase("lt")).toBe(lower + "i\u0307\u0301į\u0307\u0300");
+        expect((prefix + "j\u0307").toLocaleUpperCase("lt")).toBe(upper + "J");
+        expect((prefix + "և").toLocaleUpperCase("hy-AM")).toBe(upper + "ԵՎ");
+        expect((prefix + "Αθήνα").toLocaleUpperCase("el")).toBe(upper + "ΑΘΗΝΑ");
+        expect((prefix + "ΟΣ").toLocaleLowerCase("el")).toBe(lower + "ος");
+        for (const tag of ["az", "tr", "hy", "lt", "el"]) {
+            expect((prefix + "ÑÅËß").toLocaleUpperCase(tag)).toBe(upper + "ÑÅËSS");
+            expect((prefix + "ÑÅËß").toLocaleLowerCase(tag)).toBe(lower + "ñåëß");
+        }
+    }
+});

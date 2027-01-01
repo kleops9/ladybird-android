@@ -540,6 +540,26 @@ pub(crate) fn parse_valid_floating_point_number<T: Copy + Into<u16>>(input: &[T]
     convert_floating_point_number(input)
 }
 
+/// The number that the text a user typed into a number control stands for, if it is one.
+/// INTEROP: The specification leaves open how the text becomes a number. In other engines, all of it has to be a valid
+///          floating-point number, other than that the digits after a decimal point can be missing.
+pub(crate) fn parse_typed_number(text: &[u16]) -> Option<f64> {
+    let without_decimal_point = match text {
+        [integer @ .., last] if *last == u16::from(b'.') && integer.last().copied().is_some_and(is_ascii_digit) => {
+            integer
+        }
+        _ => text,
+    };
+    if without_decimal_point.len() != text.len()
+        && without_decimal_point
+            .iter()
+            .any(|&unit| unit == u16::from(b'.') || is_exponent_marker(unit))
+    {
+        return None;
+    }
+    parse_valid_floating_point_number(without_decimal_point)
+}
+
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-floating-point-number-values
 pub(crate) fn parse_floating_point_number<T: Copy + Into<u16>>(input: &[T]) -> Option<f64> {
     // 6. Skip ASCII whitespace within input given position.
@@ -965,32 +985,4 @@ mod tests {
         assert_eq!(parse_legacy_color_value(&units("  ")), Some([0, 0, 0, 0xff]));
         assert_eq!(parse_legacy_color_value(&units("\u{1D11E}1")), Some([0, 0, 1, 0xff]));
     }
-}
-
-/// Writes the color as 0xAARRGGBB.
-///
-/// # Safety
-/// `latin1` or `utf16` must point at `length` code units of a string that stays alive for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parse_legacy_color_value(
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-    argb: &mut u32,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let result = unsafe {
-        with_view(
-            latin1,
-            utf16,
-            length,
-            |units| parse_legacy_color_value(&units.iter().map(|&unit| u16::from(unit)).collect::<CodeUnits>()),
-            parse_legacy_color_value,
-        )
-    };
-    let Some([red, green, blue, alpha]) = result else {
-        return false;
-    };
-    *argb = u32::from_be_bytes([alpha, red, green, blue]);
-    true
 }

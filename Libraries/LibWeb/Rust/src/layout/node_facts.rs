@@ -1019,8 +1019,8 @@ pub(crate) fn kind_is_non_devolvable_widget(kind: NodeKind) -> bool {
 /// Whether the paint facts of a box of `kind` also follow its element's own state, such as a form control's or a media
 /// element's, beside its style.
 pub(crate) fn kind_takes_paint_facts_from_element(kind: NodeKind) -> bool {
-    // NB: These are the kinds whose paint facts push_paint_facts_after_style_attach() in Painting/PaintFacts.cpp takes
-    //     from their element, and the two must stay in sync.
+    // NB: These are the kinds whose paint facts queue_paint_facts_of_node() takes from their element, and the two must
+    //     stay in sync.
     matches!(
         kind,
         NodeKind::CheckBox
@@ -1732,6 +1732,20 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(crate) fn has_fieldset_content_wrapper(&self) -> bool {
         self.fieldset_content_wrapper().is_some()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+    /// The height of the rows that the display size of a list box asks for, whatever options it holds.
+    pub(crate) fn list_box_rows_height(&self) -> Option<CssPixels> {
+        if !self.is_select_box() || self.is_drop_down_select_box() {
+            return None;
+        }
+        // NB: The box that the options are in has this height as its explicit intrinsic inner size.
+        let options_box = self
+            .pass
+            .children(self.node)
+            .find(|&child| self.pass.node_data(child).generated_for.get() == 0)?;
+        NodeFacts::new(self.pass, options_box).explicit_intrinsic_inner_height()
     }
 
     pub(crate) fn fieldset_content_wrapper(&self) -> Option<Node> {

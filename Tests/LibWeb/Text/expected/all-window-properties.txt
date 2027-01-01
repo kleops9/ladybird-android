@@ -634,11 +634,14 @@ UserActivation
 VTTCue
 VTTRegion
 ValidityState
+VideoColorSpace
+VideoFrame
 VideoPlaybackQuality
 VideoTrack
 VideoTrackList
 ViewTimeline
 ViewTransition
+ViewTransitionTypeSet
 VisibilityStateEntry
 VisualViewport
 WaveShaperNode

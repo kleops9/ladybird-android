@@ -22,12 +22,11 @@ use core::ptr::NonNull;
 use ak::Utf16FlyString;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
-    Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, DirectGetterFunction, EmbedderCell, EmbedderClass,
-    EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
-    JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks,
-    NativeAccessorFunctions, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
-    RawNativeFunctionPointer, Realm, RecordedCell, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
-    get_function_realm, host_class_of, host_data_of, is_host_instance_of,
+    Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, EmbedderCell, EmbedderClass, EmbedderValue,
+    ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject, JS_HOST_OBJECT_HOST_DATA_OFFSET,
+    JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks, Object, PropertyAttributes, PropertyKey,
+    RawNativeFunction, RawNativeFunctionPointer, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Vm,
+    WrapperOffsets, get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
 use libweb_rust::dom::bindings::InterfaceObjectRef;
 
@@ -38,7 +37,7 @@ use libweb_rust::dom::node_class::NodeClassId;
 use crate::bindings::CallContext;
 use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::cpp_cell::vm_of_cell;
-use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::global_object_is_window;
 use crate::bindings::intrinsics::{
@@ -946,6 +945,13 @@ pub(crate) fn with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Re
     run_with_temporary_execution_context(realm, false, steps)
 }
 
+/// The relevant settings object of the node document of `node`.
+pub(crate) fn settings_object_of_node_document(node: &NodeCell) -> CppEnvironmentSettingsObject {
+    let node = core::ptr::from_ref(node).cast_mut().cast();
+    // SAFETY: The node is live, and so is the relevant settings object of its document.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(node)) }
+}
+
 /// The relevant realm of the node document of `node`.
 #[inline]
 pub(crate) fn realm_of_node_document(node: &NodeCell) -> Gc<Realm> {
@@ -972,7 +978,7 @@ fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, c
     if callbacks_enabled {
         prepare_to_run_a_callback(vm, &settings_object);
     }
-    let result = run_in_realm_of_world(vm, realm, &settings_object, ScriptOrModule::Empty, steps);
+    let result = run_in_realm_of_world(vm, realm, &settings_object, steps);
     // NB: In the reverse order of the preparation, so that the callback cleanup finds the topmost script-having
     //     execution context that its preparation found.
     if callbacks_enabled {
@@ -1085,25 +1091,6 @@ pub(crate) fn set_interface_prototype_object_prototype(
     prototype.set_prototype(vm, Some(parent));
 }
 
-/// Defines a regular attribute on the interface prototype object, https://webidl.spec.whatwg.org/#es-attributes
-pub(crate) fn define_attribute(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    prototype: Gc<Object>,
-    name: &'static str,
-    getter: RawNativeFunctionPointer,
-    setter: RawNativeFunctionPointer,
-) {
-    prototype.define_native_accessor(
-        vm,
-        realm,
-        &vm.static_property_key(name),
-        getter,
-        setter,
-        PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-    );
-}
-
 const WRAPPERS: WrapperOffsets = WrapperOffsets {
     main_world_wrapper: direct_getters::MAIN_WORLD_WRAPPER_OFFSET as u32,
     weak_impl_value: libgc_api::layout::WEAK_IMPL_POINTER_OFFSET as u32,
@@ -1133,6 +1120,7 @@ pub(crate) fn install_direct_indexed_getter(vm: &Vm) {
         current_generation: libweb_rust::dom::tree_version::last_stamp_address() as u64,
         length: CollectionCore::LENGTH_OFFSET as u32,
         items: CollectionCore::ITEMS_OFFSET as u32,
+        items_length: CollectionCore::ITEMS_LENGTH_OFFSET,
         cached_item: CollectionCore::CURSOR_OFFSET as u32,
         cached_index: CollectionCore::CURSOR_INDEX_OFFSET as u32,
         fixed: Some(FixedIndexedStorage {
@@ -1188,24 +1176,6 @@ pub(crate) fn rust_direct_getter<T: Interface>(mut field: Field, subclasses: boo
     }
 }
 
-/// Defines a [DirectGetter] attribute on the prototype, retaining its ordinary setter if it has one.
-pub(crate) fn define_direct_getter_attribute(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    prototype: Gc<Object>,
-    name: &'static str,
-    getter: fn() -> (RawNativeFunctionPointer, &'static DirectGetter),
-    setter: RawNativeFunctionPointer,
-) {
-    prototype.define_native_accessor_with_functions(
-        vm,
-        realm,
-        &vm.static_property_key(name),
-        NativeAccessorFunctions::Direct { getter, setter },
-        PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-    );
-}
-
 /// Defines a regular attribute that is read only and [CachedAccessor] on the interface prototype object: its getter
 /// returns the same value for as long as the object lives, so the engine keeps the value on the object after the first
 /// get and does not call the getter again, as LibWeb's C++ bindings define such an attribute.
@@ -1228,43 +1198,16 @@ pub(crate) fn define_cached_attribute(
     );
 }
 
-/// A zero-argument operation that reads a field like a direct getter.
-pub(crate) fn define_direct_getter_operation(
+/// Gives the interface object of an interface that inherits from another its [[Prototype]], the interface object of that
+/// interface, https://webidl.spec.whatwg.org/#interface-object
+pub(crate) fn set_interface_object_prototype(
     vm: &Vm,
     realm: Gc<Realm>,
-    prototype: Gc<Object>,
-    name: &'static str,
-    behaviour: RawNativeFunctionPointer,
-    descriptor: &'static DirectGetter,
+    constructor: Gc<Object>,
+    inherited_interface_name: u16,
 ) {
-    let key = vm.static_property_key(name);
-    let function = DirectGetterFunction::create(vm, realm, behaviour, 0, &key, descriptor, None);
-    prototype.define_direct_property(
-        vm,
-        &key,
-        Value::from_object(function),
-        PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-    );
-}
-
-/// Defines a regular operation on the interface prototype object, https://webidl.spec.whatwg.org/#es-operations
-pub(crate) fn define_operation(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    prototype: Gc<Object>,
-    name: &'static str,
-    behaviour: RawNativeFunctionPointer,
-    length: i32,
-) {
-    prototype.define_native_function(
-        vm,
-        realm,
-        &vm.static_property_key(name),
-        behaviour,
-        length,
-        PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-        None,
-    );
+    let parent = ensure_interface_object(vm, realm, inherited_interface_name);
+    constructor.set_prototype(vm, Some(parent));
 }
 
 /// Defines an unforgeable operation of an interface implemented in C++ on an object of the interface, which is not
@@ -1288,141 +1231,10 @@ pub(crate) fn define_unforgeable_operation(
     );
 }
 
-/// Defines the @@iterator property of the interface prototype object of an interface that supports indexed properties,
-/// which is %Array.prototype.values%, https://webidl.spec.whatwg.org/#es-iterator
-pub(crate) fn define_indexed_properties_iterator(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {
-    let array_prototype = realm.intrinsics().array_prototype(vm);
-    prototype.define_direct_property(
-        vm,
-        &PropertyKey::from(vm.well_known_symbols().iterator),
-        array_prototype.get_without_side_effects(vm, &NAMES.values),
-        PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
-    );
-}
-
-/// Defines the properties of a value iterator on the interface prototype object of an interface that supports indexed
-/// properties, which are those of %Array.prototype%, https://webidl.spec.whatwg.org/#define-the-iteration-methods
-pub(crate) fn define_value_iterator_properties(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {
-    let array_prototype = realm.intrinsics().array_prototype(vm);
-    let names = &NAMES;
-    for name in [&names.entries, &names.keys, &names.values, &names.forEach] {
-        prototype.define_direct_property(
-            vm,
-            name,
-            array_prototype.get_without_side_effects(vm, name),
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-        );
-    }
-}
-
 /// Records a regular attribute or operation that the interface does not implement on the interface prototype object,
 /// so that a read of it is reported, without the property being there for script.
 pub(crate) fn define_unimplemented_property(vm: &Vm, prototype: Gc<Object>, name: &str) {
     prototype.define_unimplemented_property(vm, Utf16FlyString::from_utf8(name));
-}
-
-/// Defines the constants of an interface on its interface object or its interface prototype object,
-/// https://webidl.spec.whatwg.org/#define-the-constants
-pub(crate) fn define_constants(vm: &Vm, target: Gc<Object>, constants: &[(&'static str, f64)]) {
-    // 1. For each constant const that is a member of definition:
-    for (identifier, value) in constants {
-        // 2. Let value be the result of converting const's IDL value to a JavaScript value.
-        // 3. Let desc be the PropertyDescriptor{[[Writable]]: false, [[Enumerable]]: true, [[Configurable]]: false,
-        //    [[Value]]: value}.
-        // 4. Let id be const's identifier.
-        // 5. Perform ! DefinePropertyOrThrow(target, id, desc).
-        target.define_direct_property(
-            vm,
-            &vm.static_property_key(identifier),
-            Value::from_f64(*value),
-            PropertyAttributes::new(Attribute::ENUMERABLE),
-        );
-    }
-}
-
-/// Defines @@unscopables on the interface prototype object, an object with a property of the value true for each name,
-/// https://webidl.spec.whatwg.org/#interface-prototype-object
-pub(crate) fn define_unscopables(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>, names: &[&str]) {
-    let unscopable_object = Object::create(vm, realm, None);
-    for name in names {
-        unscopable_object
-            .create_data_property(vm, &PropertyKey::from_utf8(name), Value::from_bool(true), None, None)
-            .expect("an ordinary object without a prototype accepts new data properties");
-    }
-    prototype.define_direct_property(
-        vm,
-        &PropertyKey::from(vm.well_known_symbols().unscopables),
-        Value::from_object(unscopable_object),
-        PropertyAttributes::new(Attribute::CONFIGURABLE),
-    );
-}
-
-/// Defines the "length" and "name" properties of the interface object of a callback interface,
-/// https://webidl.spec.whatwg.org/#legacy-callback-interface-object
-pub(crate) fn define_callback_interface_object_properties(vm: &Vm, constructor: Gc<Object>, name: &str) {
-    constructor.define_direct_property(
-        vm,
-        &NAMES.length,
-        Value::from_i32(0),
-        PropertyAttributes::new(Attribute::CONFIGURABLE),
-    );
-    constructor.define_direct_property(
-        vm,
-        &NAMES.name,
-        ascii_string(vm, name),
-        PropertyAttributes::new(Attribute::CONFIGURABLE),
-    );
-}
-
-/// Defines @@toStringTag on the interface prototype object, https://webidl.spec.whatwg.org/#es-interface-prototype-object
-pub(crate) fn define_to_string_tag(vm: &Vm, prototype: Gc<Object>, name: &str) {
-    prototype.define_direct_property(
-        vm,
-        &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-        ascii_string(vm, name),
-        PropertyAttributes::new(Attribute::CONFIGURABLE),
-    );
-}
-
-/// Gives the interface object its [[Prototype]], if the interface inherits from another: the interface object of that
-/// interface. Then defines the "length", "name" and "prototype" properties of the interface object,
-/// https://webidl.spec.whatwg.org/#interface-object
-pub(crate) fn define_interface_object_properties(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    constructor: Gc<Object>,
-    name: &str,
-    length: i32,
-    interface_name: u16,
-    inherited_interface_name: Option<u16>,
-) {
-    if let Some(inherited_interface_name) = inherited_interface_name {
-        let parent = ensure_interface_object(vm, realm, inherited_interface_name);
-        constructor.set_prototype(vm, Some(parent));
-    }
-    constructor.define_direct_property(
-        vm,
-        &NAMES.length,
-        Value::from_f64(f64::from(length)),
-        PropertyAttributes::new(Attribute::CONFIGURABLE),
-    );
-    constructor.define_direct_property(
-        vm,
-        &NAMES.name,
-        ascii_string(vm, name),
-        PropertyAttributes::new(Attribute::CONFIGURABLE),
-    );
-    let prototype = interface_prototype_object(realm, interface_name);
-    constructor.define_direct_property(
-        vm,
-        &NAMES.prototype,
-        Value::from_object(prototype),
-        PropertyAttributes::new(0),
-    );
-}
-
-fn ascii_string(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create_from_ascii(vm, string.as_bytes()))
 }
 
 /// A new object for a dictionary value, https://webidl.spec.whatwg.org/#js-dictionary

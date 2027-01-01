@@ -60,7 +60,7 @@ fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: usize) ->
     crate::html::presentational_hints::has_attribute(element, name)
 }
 
-fn is_document_element(element: NodeRef) -> bool {
+pub(crate) fn is_document_element(element: NodeRef) -> bool {
     element
         .parent()
         .is_some_and(|parent| parent.node_type() == NodeType::DOCUMENT_NODE)
@@ -346,17 +346,14 @@ pub(crate) fn record_element_facts(main_thread: &mut MainThread<'_>, element: No
             .borrow_mut()
             .writes()
             .set_element_backing_pseudo_kind(node, associated_pseudo_kind_plus_one);
-        if associated_pseudo_kind_plus_one != 0 {
+        // NB: The elements of a view transition tree keep the name they arrived with.
+        if associated_pseudo_kind_plus_one
+            .checked_sub(1)
+            .is_some_and(|kind| !super::publication::pseudo_kind::is_view_transition(kind))
+        {
             memo.note_backing_element(node);
         }
     }
-}
-
-/// Publishes the facts of `element` that `which` names, as ELEMENT_FACTS_* bits, once it has taken its identity.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_facts(element: EntryNode<'_>, which: u8) {
-    let (mut main_thread, element) = element.enter();
-    record_element_facts(&mut main_thread, element, which);
 }
 
 /// Whether `element` asks layout for an image box.
@@ -367,10 +364,7 @@ pub extern "C" fn style_engine_element_asks_for_image_box(element: EntryNode<'_>
 }
 
 /// The element style adjustment facts of `element` that the box type transformation reads.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_box_type_adjustment_facts(element: EntryNode<'_>) -> u32 {
-    let (mut main_thread, element) = element.enter();
-    let read = element.read(&main_thread).as_element().expect("the node is an element");
-    (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS)
-        | open_box_type_adjustment_facts(&mut main_thread, element)
+pub(super) fn box_type_adjustment_facts(main_thread: &mut MainThread<'_>, element: NodeRef) -> u32 {
+    let read = element.read(main_thread).as_element().expect("the node is an element");
+    (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS) | open_box_type_adjustment_facts(main_thread, element)
 }

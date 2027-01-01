@@ -17,7 +17,7 @@ use super::gl::recording;
 use super::host::{ContextOptions, ImageConversionOutcome};
 use super::replay::{ReplayError, has_only_pixel_data};
 use super::testing::{FakeHost, TestMemory, record, reset, take_calls};
-use super::{WebGLContexts, gl_constants::*};
+use super::{CHECKS_AFTER_LAST_USE, LostContext, WebGLContexts, gl_constants::*};
 use crate::host::WebContentClientId;
 
 const CLIENT: WebContentClientId = WebContentClientId(7);
@@ -330,7 +330,6 @@ unsafe extern "system" fn compressed_tex_image_2d_that_notes_where_its_data_is(
     _: i32,
     _: i32,
     _: i32,
-    _: i32,
     data: *const core::ffi::c_void,
 ) {
     // SAFETY: The replayer passes data that holds the bytes of the call.
@@ -360,7 +359,7 @@ fn contexts_that_note_where_data_is(host: &FakeHost) -> (WebGLContexts, CanvasId
     let mut gl = recording::functions();
     gl.buffer_data = buffer_data_that_notes_where_its_data_is;
     gl.uniform1iv = uniform1iv_that_notes_where_its_data_is;
-    gl.compressed_tex_image2d_robust_angle = compressed_tex_image_2d_that_notes_where_its_data_is;
+    gl.compressed_tex_image2d = compressed_tex_image_2d_that_notes_where_its_data_is;
     gl.tex_image2d_robust_angle = tex_image_2d_that_notes_where_its_data_is;
     let mut contexts = WebGLContexts::with_gl_functions(gl);
     let canvas_id = contexts.create(host, CLIENT, options(false)).unwrap().canvas_id;
@@ -398,12 +397,11 @@ fn uniform1iv_of(values: &[i32]) -> Vec<u8> {
 fn compressed_tex_image_2d_of(bytes: &[u8]) -> Vec<u8> {
     let data = InlineData::Bytes(bytes);
     record_of(
-        &commands::CompressedTexImage2DRobustANGLE {
+        &commands::CompressedTexImage2D {
             target: GL_TEXTURE_2D,
             image_size: bytes.len() as i32,
-            buf_size: bytes.len() as i32,
-            data: DataSpan::following::<commands::CompressedTexImage2DRobustANGLE>(data),
-            ..commands::CompressedTexImage2DRobustANGLE::ZEROED
+            data: DataSpan::following::<commands::CompressedTexImage2D>(data),
+            ..commands::CompressedTexImage2D::ZEROED
         },
         data,
     )
@@ -486,6 +484,155 @@ fn large_data_that_is_not_pixel_values_is_copied_before_gl_reads_it() {
         replay_and_take_data_placements(&mut contexts, &host, canvas_id, &records),
         [(7, false), (3, false), (5, false)]
     );
+}
+
+#[test]
+fn compressed_data_of_another_size_than_its_image_size_is_refused() {
+    let host = FakeHost::default();
+    let data = InlineData::Bytes(&[5; 16]);
+    for image_size in [-1, 0, 15, 17, i32::MAX] {
+        let records = [
+            record_of(
+                &commands::CompressedTexImage2D {
+                    image_size,
+                    data: DataSpan::following::<commands::CompressedTexImage2D>(data),
+                    ..commands::CompressedTexImage2D::ZEROED
+                },
+                data,
+            ),
+            record_of(
+                &commands::CompressedTexSubImage2D {
+                    image_size,
+                    data: DataSpan::following::<commands::CompressedTexSubImage2D>(data),
+                    ..commands::CompressedTexSubImage2D::ZEROED
+                },
+                data,
+            ),
+            record_of(
+                &commands::CompressedTexImage3D {
+                    image_size,
+                    data: DataSpan::following::<commands::CompressedTexImage3D>(data),
+                    ..commands::CompressedTexImage3D::ZEROED
+                },
+                data,
+            ),
+            record_of(
+                &commands::CompressedTexSubImage3D {
+                    image_size,
+                    data: DataSpan::following::<commands::CompressedTexSubImage3D>(data),
+                    ..commands::CompressedTexSubImage3D::ZEROED
+                },
+                data,
+            ),
+        ];
+        for record in records {
+            let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+            let commands = TestMemory::new(&record);
+            assert!(
+                contexts
+                    .execute_commands(&host, CLIENT, canvas_id, Some(&commands), record.len() as u64, &[])
+                    .is_err()
+            );
+            assert!(!take_calls().iter().any(|call| call.contains("glCompressedTex")));
+        }
+    }
+}
+
+fn compressed_uploads_from_pixel_unpack_buffer(offset: i64) -> [Vec<u8>; 4] {
+    [
+        record_of(
+            &commands::CompressedTexImage2DFromPixelUnpackBuffer {
+                offset,
+                ..commands::CompressedTexImage2DFromPixelUnpackBuffer::ZEROED
+            },
+            InlineData::NONE,
+        ),
+        record_of(
+            &commands::CompressedTexSubImage2DFromPixelUnpackBuffer {
+                offset,
+                ..commands::CompressedTexSubImage2DFromPixelUnpackBuffer::ZEROED
+            },
+            InlineData::NONE,
+        ),
+        record_of(
+            &commands::CompressedTexImage3DFromPixelUnpackBuffer {
+                offset,
+                ..commands::CompressedTexImage3DFromPixelUnpackBuffer::ZEROED
+            },
+            InlineData::NONE,
+        ),
+        record_of(
+            &commands::CompressedTexSubImage3DFromPixelUnpackBuffer {
+                offset,
+                ..commands::CompressedTexSubImage3DFromPixelUnpackBuffer::ZEROED
+            },
+            InlineData::NONE,
+        ),
+    ]
+}
+
+fn names_of_compressed_uploads(calls: &[String]) -> Vec<&str> {
+    calls
+        .iter()
+        .filter(|call| call.starts_with("glCompressedTex"))
+        .map(|call| call.split('(').next().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_compressed_upload_from_an_offset_without_a_bound_buffer_raises_an_error_and_never_reaches_gl() {
+    let host = FakeHost::default();
+    for webgl2 in [false, true] {
+        for record in compressed_uploads_from_pixel_unpack_buffer(16) {
+            let (mut contexts, canvas_id) = contexts_with_one(&host, webgl2);
+            replay(&mut contexts, &host, canvas_id, &[record.clone(), record], &[]).unwrap();
+            assert!(names_of_compressed_uploads(&take_calls()).is_empty());
+            let context = contexts.clients.get(&CLIENT).unwrap().get(&canvas_id).unwrap();
+            assert_eq!(context.stashed_errors, [GL_INVALID_OPERATION]);
+        }
+    }
+}
+
+unsafe extern "system" fn get_integerv_with_a_bound_pixel_unpack_buffer(
+    pname: u32,
+    _: i32,
+    _: *mut i32,
+    params: *mut i32,
+) {
+    if pname == GL_PIXEL_UNPACK_BUFFER_BINDING {
+        // SAFETY: The replayer passes room for the binding.
+        unsafe { params.write(1) };
+    }
+}
+
+#[test]
+fn a_compressed_upload_from_an_offset_into_the_bound_buffer_reaches_gl() {
+    let host = FakeHost::default();
+    reset();
+    let mut gl = recording::functions();
+    gl.get_integerv_robust_angle = get_integerv_with_a_bound_pixel_unpack_buffer;
+    let mut contexts = WebGLContexts::with_gl_functions(gl);
+    let canvas_id = contexts.create(&host, CLIENT, options(true)).unwrap().canvas_id;
+    take_calls();
+    replay(
+        &mut contexts,
+        &host,
+        canvas_id,
+        &compressed_uploads_from_pixel_unpack_buffer(16),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        names_of_compressed_uploads(&take_calls()),
+        [
+            "glCompressedTexImage2D",
+            "glCompressedTexSubImage2D",
+            "glCompressedTexImage3D",
+            "glCompressedTexSubImage3D",
+        ]
+    );
+    let context = contexts.clients.get(&CLIENT).unwrap().get(&canvas_id).unwrap();
+    assert!(context.stashed_errors.is_empty());
 }
 
 #[test]
@@ -1181,4 +1328,195 @@ fn copies_from_a_multisampled_default_framebuffer_read_its_resolved_copy() {
         take_calls(),
         ["host.make_current", "glCopyTexImage2D(3553, 0, 6408, 0, 0, 4, 4, 0)"]
     );
+}
+
+fn lost(client: WebContentClientId, canvas_id: CanvasId) -> LostContext {
+    LostContext { client, canvas_id }
+}
+
+#[test]
+fn a_lost_context_is_told_of_once_and_never_reaches_gl_again() {
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    let other_canvas_id = contexts.create(&host, CLIENT, options(true)).unwrap().canvas_id;
+    let enable = [record_of(&commands::Enable { cap: 1 }, InlineData::NONE)];
+    replay(&mut contexts, &host, canvas_id, &enable, &[]).unwrap();
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), []);
+
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    replay(&mut contexts, &host, canvas_id, &enable, &[]).unwrap();
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), [lost(CLIENT, canvas_id)]);
+    take_calls();
+
+    let pixels = TestMemory::new(&[0; 4]);
+    let rect = IntRect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    replay(&mut contexts, &host, canvas_id, &enable, &[]).unwrap();
+    contexts.clear_drawing_buffer(&host, CLIENT, canvas_id);
+    assert_eq!(contexts.present(&host, CLIENT, canvas_id, true), Ok(false));
+    let read = contexts
+        .read_pixels(
+            &host,
+            CLIENT,
+            canvas_id,
+            rect,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            4,
+            Some(&pixels),
+        )
+        .unwrap();
+    assert_eq!((read.length, read.columns, read.rows), (0, 0, 0));
+    assert_eq!(
+        contexts.read_buffer_sub_data(&host, CLIENT, canvas_id, GL_ARRAY_BUFFER, 0, 4, Some(&pixels)),
+        Ok(false)
+    );
+    assert_eq!(
+        contexts.read_back_drawing_buffer(&host, CLIENT, canvas_id, rect, Some(&pixels)),
+        Ok(IntSize::default())
+    );
+    let request = sync_calls::GetShaderInfoLogRequest { shader: 0, buf_size: 5 };
+    let reply = sync_call(&mut contexts, &host, canvas_id, &request, InlineData::NONE).unwrap();
+    assert!(reply.is_empty());
+    assert!(take_calls().is_empty());
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), []);
+
+    replay(&mut contexts, &host, other_canvas_id, &enable, &[]).unwrap();
+    assert_eq!(take_calls(), ["host.make_current", "glEnable(1)"]);
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), []);
+}
+
+#[test]
+fn a_loss_is_noticed_by_the_call_that_met_it() {
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    let request = sync_calls::GetShaderInfoLogRequest { shader: 0, buf_size: 5 };
+    let reply = sync_call(&mut contexts, &host, canvas_id, &request, InlineData::NONE).unwrap();
+    assert!(reply.is_empty());
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), [lost(CLIENT, canvas_id)]);
+
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    assert_eq!(contexts.present(&host, CLIENT, canvas_id, true), Ok(false));
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), [lost(CLIENT, canvas_id)]);
+}
+
+#[test]
+fn a_context_that_is_lost_while_it_is_created_is_none() {
+    let host = FakeHost::default();
+    reset();
+    host.lost_contexts
+        .borrow_mut()
+        .push(CanvasId(host.next_canvas_id.get()));
+    let mut contexts = WebGLContexts::with_gl_functions(recording::functions());
+    let without_antialiasing = ContextOptions {
+        antialias: false,
+        ..options(true)
+    };
+    assert!(contexts.create(&host, CLIENT, without_antialiasing).is_none());
+    assert_eq!(take_calls().last().unwrap(), "host.destroy(7, 1)");
+}
+
+#[test]
+fn contexts_lost_along_with_another_are_told_as_well_and_all_are_let_go_of() {
+    const OTHER_CLIENT: WebContentClientId = WebContentClientId(8);
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    let idle_canvas_id = contexts.create(&host, OTHER_CLIENT, options(true)).unwrap().canvas_id;
+    let healthy_canvas_id = contexts.create(&host, OTHER_CLIENT, options(true)).unwrap().canvas_id;
+    let enable = [record_of(&commands::Enable { cap: 1 }, InlineData::NONE)];
+
+    host.lost_contexts.borrow_mut().extend([canvas_id, idle_canvas_id]);
+    replay(&mut contexts, &host, canvas_id, &enable, &[]).unwrap();
+    let mut told = contexts.take_lost_contexts_to_tell(&host);
+    told.sort_by_key(|context| context.canvas_id.0);
+    assert_eq!(told, [lost(CLIENT, canvas_id), lost(OTHER_CLIENT, idle_canvas_id)]);
+    assert!(host.lost_contexts.borrow().is_empty());
+
+    take_calls();
+    contexts.destroy(&host, CLIENT, canvas_id);
+    assert!(take_calls().is_empty());
+    contexts.destroy(&host, OTHER_CLIENT, healthy_canvas_id);
+    assert_eq!(take_calls(), [format!("host.destroy(8, {})", healthy_canvas_id.0)]);
+}
+
+#[test]
+fn a_reset_of_the_gpu_loses_the_contexts_that_do_not_report_it() {
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    let other_canvas_id = contexts.create(&host, CLIENT, options(true)).unwrap().canvas_id;
+    host.gpu_was_reset.set(true);
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    contexts.clear_drawing_buffer(&host, CLIENT, canvas_id);
+    let mut told = contexts.take_lost_contexts_to_tell(&host);
+    told.sort_by_key(|context| context.canvas_id.0);
+    assert_eq!(told, [lost(CLIENT, canvas_id), lost(CLIENT, other_canvas_id)]);
+}
+
+#[test]
+fn a_context_is_checked_for_a_while_after_its_last_use() {
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    contexts.create(&host, CLIENT, options(true)).unwrap();
+    for _ in 1..CHECKS_AFTER_LAST_USE {
+        assert!(contexts.check_contexts_used_lately(&host));
+    }
+    assert!(!contexts.check_contexts_used_lately(&host));
+    let enable = [record_of(&commands::Enable { cap: 1 }, InlineData::NONE)];
+    replay(&mut contexts, &host, canvas_id, &enable, &[]).unwrap();
+    take_calls();
+
+    for _ in 1..CHECKS_AFTER_LAST_USE {
+        assert!(contexts.check_contexts_used_lately(&host));
+        assert_eq!(take_calls(), [format!("host.check_idle({})", canvas_id.0)]);
+    }
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    assert!(!contexts.check_contexts_used_lately(&host));
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), [lost(CLIENT, canvas_id)]);
+    take_calls();
+    assert!(!contexts.check_contexts_used_lately(&host));
+    assert!(take_calls().is_empty());
+}
+
+#[test]
+fn a_context_is_made_once_the_lost_ones_that_stood_in_its_way_are_gone() {
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    host.needs_lost_contexts_gone.set(true);
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    assert!(contexts.create(&host, CLIENT, options(true)).is_some());
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), [lost(CLIENT, canvas_id)]);
+}
+
+#[test]
+fn a_client_that_goes_away_is_not_told() {
+    const OTHER_CLIENT: WebContentClientId = WebContentClientId(8);
+    let host = FakeHost::default();
+    let (mut contexts, canvas_id) = contexts_with_one(&host, true);
+    let other_canvas_id = contexts.create(&host, OTHER_CLIENT, options(true)).unwrap().canvas_id;
+    let enable = [record_of(&commands::Enable { cap: 1 }, InlineData::NONE)];
+    replay(&mut contexts, &host, canvas_id, &enable, &[]).unwrap();
+    host.lost_contexts.borrow_mut().push(canvas_id);
+    contexts.forget_client(CLIENT);
+    assert!(contexts.check_contexts_used_lately(&host));
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), []);
+
+    host.lost_contexts.borrow_mut().push(other_canvas_id);
+    contexts.clear_drawing_buffer(&host, OTHER_CLIENT, other_canvas_id);
+    contexts.forget_client(OTHER_CLIENT);
+    assert_eq!(contexts.take_lost_contexts_to_tell(&host), []);
+}
+
+#[test]
+fn a_context_is_made_without_antialiasing_if_there_is_no_memory_for_it() {
+    let host = FakeHost::default();
+    reset();
+    host.can_antialias.set(false);
+    let mut contexts = WebGLContexts::with_gl_functions(recording::functions());
+    assert!(contexts.create(&host, CLIENT, options(true)).is_some());
 }

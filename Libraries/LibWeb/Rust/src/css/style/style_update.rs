@@ -10,7 +10,7 @@
 use super::arrival_walk::has_elements_awaiting_initial_style_work;
 use super::arrivals::{
     HiddenChildArrivals, note_waiting_arrivals_if_keys_moved, pending_arrivals_cannot_affect_chain,
-    subtree_arrivals_may_be_due, take_in_pending_style_arrivals,
+    subtree_arrivals_may_be_due, take_in_pending_style_arrivals, track_document_tree,
 };
 use super::computed_style_read::{has_inclusive_ancestor_hidden_by_display_none, is_in_display_none_subtree};
 use super::document_style::{
@@ -22,10 +22,14 @@ use super::engine_calls::{
     has_deferred_element_style_inputs, knows_engine_facts, record_deferred_validity_states,
     style_engine_has_recorded_input, unpublished_writes_may_affect_chain,
 };
-use super::reaction_application::{self, FfiStyleUpdateMode, TargetedStyleAnswer, first_element_of_inheritance_chain};
+use super::non_author_sheets::{non_author_sheets_are_recorded, record_non_author_sheets};
+use super::reaction_application::{
+    self, FfiStyleUpdateMode, TargetedStyleAnswer, first_element_of_inheritance_chain, set_needs_to_record_display_list,
+};
 use super::scope_sheets::{layout_node_arena_host, settle_counter_style_scopes};
 use super::sheet_input::host_of;
 use super::style_computer::{style_engine_begin_style_record_view_epoch, style_engine_end_style_record_view_epoch};
+use super::style_invalidation::StyleInvalidation;
 use super::style_job;
 use super::transaction;
 use crate::animations::animated_style_updates::{
@@ -38,6 +42,7 @@ use crate::css::custom_property_registration::{
     republish_custom_property_environments_if_needed, update_custom_property_registry,
 };
 use crate::css::ffi_stats::{begin_complete_style_update, end_complete_style_update};
+use crate::css::style::environment_changes::evaluate_media_rules;
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::cssom_view::{document_element, viewport_rect};
 use crate::dom::document::{
@@ -45,11 +50,11 @@ use crate::dom::document::{
     layout_step, update_layout,
 };
 use crate::dom::element::as_element;
-use crate::dom::element_core::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY;
+use crate::dom::element_style::style_depends_on_size_container_query;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::highlight_styles::{needs_highlight_style_update, update_styles_of_moved_highlights};
-use crate::dom::node::NodeCell;
 use crate::dom::node_core::CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING;
+use crate::dom::node_core::PageDarkness;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::pseudo_element::referenced_element;
 use crate::dom::slots::{
@@ -63,11 +68,6 @@ use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use smallvec::SmallVec;
 use std::time::Instant;
-
-unsafe extern "C" {
-    /// Has what `document` shows follow what a style update damaged of it, packed as FfiStyleInvalidationField names it.
-    fn web_css_apply_document_style_invalidation(document: &NodeCell, invalidation: u32);
-}
 
 /// These only attribute time and never choose style work, but for the pass guard hits.
 #[derive(Clone, Copy, Default)]
@@ -150,9 +150,18 @@ fn in_stabilization_epoch<R>(
     result
 }
 
-fn apply_document_style_invalidation(_: &mut MainThread<'_>, document: NodeRef, invalidation: u32) {
-    // SAFETY: The document is live, and the call is made on the main thread.
-    unsafe { web_css_apply_document_style_invalidation(document.cell(), invalidation) };
+/// Has what `document` shows follow what a style update damaged of it, packed as [`FfiStyleInvalidationField`] names
+/// it.
+fn apply_document_style_invalidation(main_thread: &mut MainThread<'_>, document: NodeRef, invalidation: u32) {
+    let invalidation = StyleInvalidation::unpack(invalidation);
+    let core = document.document_core();
+    if invalidation.cursor_changed {
+        core.cursor_may_be_stale.set(true);
+    }
+    if invalidation.background_visibility_changed {
+        core.page_darkness.set(PageDarkness::Unknown);
+    }
+    set_needs_to_record_display_list(main_thread, document, invalidation.display_list_invalidation());
 }
 
 fn current_viewport_rect(document: NodeRef) -> FfiCssPixelRect {
@@ -160,10 +169,13 @@ fn current_viewport_rect(document: NodeRef) -> FfiCssPixelRect {
 }
 
 fn update_viewport_rect(document: NodeRef) {
-    host_of(document)
-        .engine_memo()
-        .style_computer
-        .update_viewport_rect(current_viewport_rect(document));
+    let memo = host_of(document).engine_memo();
+    let previous = memo.style_computer.viewport_rect();
+    let viewport = current_viewport_rect(document);
+    if previous.width != viewport.width || previous.height != viewport.height {
+        memo.needs_pass_for_read.set(true);
+    }
+    memo.style_computer.update_viewport_rect(viewport);
     document.document_core().invalidated_viewport_axes().set(0);
 }
 
@@ -233,7 +245,7 @@ fn has_style_work_a_read_waits_for(main_thread: &mut MainThread<'_>, document: N
         || needs_animated_style_update(document)
         || core.counter_style_scopes_need_update()
         || !styles_resolve_against_current_viewport(document)
-        || !non_author_style_sheets_are_recorded(main_thread, document)
+        || !non_author_sheets_are_recorded(document)
         || transaction::has_pending(document, read)
         || has_deferred_element_style_inputs(host, read)
 }
@@ -254,14 +266,6 @@ pub(super) fn has_style_work(main_thread: &mut MainThread<'_>, document: NodeRef
 pub extern "C" fn rust_css_document_has_style_work(document: EntryNode<'_>, read: &BegunRead) -> bool {
     let (mut main_thread, document) = document.enter();
     has_style_work(&mut main_thread, document, read)
-}
-
-fn non_author_style_sheets_are_recorded(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
-    layout_step(
-        main_thread,
-        document,
-        DocumentLayoutStep::NonAuthorStyleSheetsAreRecorded,
-    )
 }
 
 /// Brings up to date and records what a style update of `document` runs against, once its container is laid out, and
@@ -292,7 +296,7 @@ fn begin_inputs(main_thread: &mut MainThread<'_>, document: NodeRef, read: &Begu
     // whether there is a transaction to take. Rendering opportunities update style even for quiescent documents, and
     // animation ticks do not themselves change selector or cascade inputs. Apply an animation-only update first, then
     // take a transaction only if the resulting inherited-style feedback requires one.
-    layout_step(main_thread, document, DocumentLayoutStep::RecordNonAuthorStyleSheets);
+    record_non_author_sheets(document);
     let host = host_of(document);
     if document.cpp_flags().has(CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING)
         && host.non_author_sheets().has_text_selectors.get()
@@ -317,7 +321,7 @@ fn begin_inputs(main_thread: &mut MainThread<'_>, document: NodeRef, read: &Begu
 
 fn evaluate_media_rules_if_needed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if document.document_core().needs_media_rule_evaluation() {
-        layout_step(main_thread, document, DocumentLayoutStep::EvaluateMediaRules);
+        evaluate_media_rules(main_thread, document);
     }
 }
 
@@ -426,22 +430,17 @@ fn take_transactions(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DocumentWithoutBrowsingContext {
-    Skip,
-    Update,
+enum StyleUpdateKind {
+    Document,
+    ElementRead,
 }
 
 /// Runs one style update, which may stop at its limit of passes with what they fed back still pending.
-fn update_style_once(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    read: &BegunRead,
-    without_browsing_context: DocumentWithoutBrowsingContext,
-) {
+fn update_style_once(main_thread: &mut MainThread<'_>, document: NodeRef, read: &BegunRead, kind: StyleUpdateKind) {
     measure_update(main_thread, document, |main_thread| {
         lay_out_container(main_thread, document);
         let core = document.document_core();
-        if !core.has_browsing_context() && without_browsing_context == DocumentWithoutBrowsingContext::Skip {
+        if !core.has_browsing_context() && kind == StyleUpdateKind::Document {
             return;
         }
 
@@ -457,7 +456,8 @@ fn update_style_once(
         // goes on, and the update must find that it has nothing to do: a source of style work that left no trace for the
         // check is a missing flag.
         let host = host_of(document);
-        let has_no_style_work = !has_style_work(main_thread, document, read);
+        let refresh_inputs = kind == StyleUpdateKind::ElementRead && host.engine_memo().needs_pass_for_read.get();
+        let has_no_style_work = !refresh_inputs && !has_style_work(main_thread, document, read);
         if has_no_style_work && !host.engine_memo().style_self_check.is_enabled() {
             return;
         }
@@ -468,7 +468,7 @@ fn update_style_once(
         update_styles_of_moved_highlights(main_thread, document);
         in_style_update(main_thread, document, |main_thread| {
             in_stabilization_epoch(main_thread, document, |main_thread| {
-                if !begin_inputs(main_thread, document, read) {
+                if !begin_inputs(main_thread, document, read) && !refresh_inputs {
                     self_check_flown_update(document, read);
                     return;
                 }
@@ -502,7 +502,7 @@ pub(crate) fn update_style(main_thread: &mut MainThread<'_>, document: NodeRef) 
     );
     let stopped_passes = || statistics(document).pass_guard_hits;
     let mut stopped_before = stopped_passes();
-    update_style_once(main_thread, document, read, DocumentWithoutBrowsingContext::Skip);
+    update_style_once(main_thread, document, read, StyleUpdateKind::Document);
     if stopped_passes() == stopped_before {
         return;
     }
@@ -513,7 +513,7 @@ pub(crate) fn update_style(main_thread: &mut MainThread<'_>, document: NodeRef) 
     in_stabilization_epoch(main_thread, document, |main_thread| {
         stopped_before = stopped_passes();
         while transaction::has_pending(document, read) && !is_at_style_stabilization_bound(document, read) {
-            update_style_once(main_thread, document, read, DocumentWithoutBrowsingContext::Skip);
+            update_style_once(main_thread, document, read, StyleUpdateKind::Document);
             if stopped_passes() == std::mem::replace(&mut stopped_before, stopped_passes()) {
                 break;
             }
@@ -654,12 +654,7 @@ pub(crate) fn container_query_style_awaits_layout(main_thread: &mut MainThread<'
     let depends_on_size_container_query = std::iter::successors(Some(target), |inheriting| {
         inheriting.element_to_inherit_style_from(main_thread)
     })
-    .any(|target| {
-        target
-            .element
-            .element_core()
-            .is_some_and(|core| core.style_flags() & ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY != 0)
-    });
+    .any(|target| style_depends_on_size_container_query(target.element));
     if !depends_on_size_container_query {
         return false;
     }
@@ -699,15 +694,23 @@ pub(crate) fn update_style_for_element(
     has_style
 }
 
+/// As [`update_style_for_element`] for a read of the style of `element` that a style update may have left stale, as it
+/// does below display: none.
+pub(crate) fn update_style_even_if_hidden(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let target = AbstractElement::of_element(element);
+    update_style_for_element(main_thread, target, FfiStyleUpdateMode::OnlyIfNeeded);
+    if target
+        .installed_style(main_thread)
+        .is_none_or(is_in_display_none_subtree)
+    {
+        update_style_for_element(main_thread, target, FfiStyleUpdateMode::Normal);
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_css_update_style_for_element(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-    mode: FfiStyleUpdateMode,
-) -> bool {
+pub extern "C" fn rust_css_update_style_even_if_hidden(element: EntryNode<'_>) {
     let (mut main_thread, element) = element.enter();
-    let target = AbstractElement::from_host(element, pseudo_element);
-    update_style_for_element(&mut main_thread, target, mode)
+    update_style_even_if_hidden(&mut main_thread, element);
 }
 
 fn has_style_after_read(main_thread: &MainThread<'_>, target: AbstractElement, answer: TargetedStyleAnswer) -> bool {
@@ -742,7 +745,7 @@ fn read_style_beside_pending_work(
     }
     let host = host_of(document);
     // A form or fieldset with deferred validity states holds no unpublished write yet for the check below to see.
-    record_deferred_validity_states(document);
+    record_deferred_validity_states(main_thread, document);
     if has_dirty_style_attributes_to_report(main_thread, document)
         || has_unreported_style_attributes_to_report(main_thread, document)
         || has_noted_assigned_slot_changes(document)
@@ -751,7 +754,7 @@ fn read_style_beside_pending_work(
         || needs_animated_style_update(document)
         || core.counter_style_scopes_need_update()
         || !styles_resolve_against_current_viewport(document)
-        || !non_author_style_sheets_are_recorded(main_thread, document)
+        || !non_author_sheets_are_recorded(document)
         || core.has_flown_style_update()
         || !embedding_chain_is_settled(main_thread, document)
     {
@@ -801,11 +804,12 @@ fn update_style_for_read(
     if !element.is_connected() {
         return false;
     }
-    if document.document_core().style_engine_host().is_none() {
-        layout_step(main_thread, document, DocumentLayoutStep::EnsureStyleEngineTracksTree);
-    }
+    track_document_tree(main_thread, document);
 
-    if mode != FfiStyleUpdateMode::Normal && (target.pseudo_element.is_none() || target.is_synthetic_pseudo_element()) {
+    if mode != FfiStyleUpdateMode::Normal
+        && (target.pseudo_element.is_none() || target.is_synthetic_pseudo_element())
+        && (!host_of(document).engine_memo().needs_pass_for_read.get() || is_running_update_layout(document))
+    {
         // OPTIMIZATION: When nothing style-related is pending anywhere that could affect this document, nothing below
         //               runs a style update, and the scan of the inheritance chain answers the read directly where the
         //               chain has style throughout, or a display:none element stops the read above every element without.
@@ -935,10 +939,12 @@ fn run_style_updates_of_read(main_thread: &mut MainThread<'_>, document: NodeRef
     //     property animations does that moves one level per pass. The read wants them all.
     let stopped_passes = || statistics(document).pass_guard_hits;
     let mut stopped_before = stopped_passes();
-    let mut update = can_run_style_update || (!is_running_update_layout && transaction::has_pending(document, read));
+    let mut update = can_run_style_update
+        || (!is_running_update_layout
+            && (transaction::has_pending(document, read) || host_of(document).engine_memo().needs_pass_for_read.get()));
     let ran_style_update = update;
     while update {
-        update_style_once(main_thread, document, read, DocumentWithoutBrowsingContext::Update);
+        update_style_once(main_thread, document, read, StyleUpdateKind::ElementRead);
         update = stopped_passes() != std::mem::replace(&mut stopped_before, stopped_passes())
             && transaction::has_pending(document, read)
             && !is_at_style_stabilization_bound(document, read);
@@ -1025,17 +1031,9 @@ fn read_style(
             answer = TargetedStyleAnswer::HeldStyle;
             break;
         }
-        update_style_once(main_thread, document, read, DocumentWithoutBrowsingContext::Update);
+        update_style_once(main_thread, document, read, StyleUpdateKind::ElementRead);
         answer = read_inheritance_chain(main_thread);
         round += 1;
     }
     has_style_after_read(main_thread, target, answer)
-}
-
-#[cfg(test)]
-mod ffi_test_stubs {
-    use super::*;
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_apply_document_style_invalidation(_: &NodeCell, _: u32) {}
 }

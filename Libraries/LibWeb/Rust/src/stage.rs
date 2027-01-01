@@ -201,12 +201,16 @@ macro_rules! ffi_entry {
 ffi_entry!(crate::layout::ArenaMainThreadFfiEntry);
 ffi_entry!(crate::svg::geometry::MainThreadFfiEntry);
 ffi_entry!(crate::svg::animation::MainThreadFfiEntry);
-ffi_entry!(crate::animations::compositor_update::MainThreadFfiEntry);
+ffi_entry!(crate::animations::effect_target::MainThreadFfiEntry);
+ffi_entry!(crate::animations::host_effects::MainThreadFfiEntry);
 ffi_entry!(crate::animations::named_timelines::MainThreadFfiEntry);
+ffi_entry!(crate::animations::timeline_host::MainThreadFfiEntry);
 ffi_entry!(crate::animations::timeline_source::MainThreadFfiEntry);
+ffi_entry!(crate::animations::style_observation::MainThreadFfiEntry);
 ffi_entry!(crate::svg::view_box::MainThreadFfiEntry);
 ffi_entry!(crate::layout::generated_image::MainThreadFfiEntry);
 ffi_entry!(crate::layout::style_images::MainThreadFfiEntry);
+ffi_entry!(crate::dom::weak_node::MainThreadFfiEntry);
 ffi_entry!(crate::painting::ffi::MainThreadFfiEntry);
 ffi_entry!(crate::render_state::OwedWorkPayment);
 ffi_entry!(crate::css::element_states::MainThreadFfiEntry);
@@ -231,9 +235,6 @@ ffi_entry!(crate::html::the_end::MainThreadFfiEntry);
 ffi_entry!(crate::html::key_input::MainThreadFfiEntry);
 ffi_entry!(crate::html::media::MainThreadFfiEntry);
 ffi_entry!(crate::html::parser::MainThreadFfiEntry);
-#[cfg(not(test))]
-#[cfg(not(test))]
-ffi_entry!(crate::incremental_document_parser::MainThreadFfiEntry);
 ffi_entry!(crate::html::navigable::MainThreadFfiEntry);
 ffi_entry!(crate::html::select_rendering::MainThreadFfiEntry);
 ffi_entry!(crate::dom::qualified_name::MainThreadFfiEntry);

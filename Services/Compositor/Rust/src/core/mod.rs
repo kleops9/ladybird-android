@@ -15,19 +15,25 @@ mod drag_images;
 pub mod image_decoders;
 mod input;
 pub mod messages;
+#[cfg(test)]
+mod messages_tests;
 mod placeholder_canvases;
 pub mod presenting;
 mod remote_layers;
 mod screenshots;
 pub mod still_images;
 mod testing;
+mod video_planes;
 pub mod video_sinks;
 pub mod web_content_connection;
+mod webgl_losses;
 mod wheel;
 
 use crate::client_work_queues::ClientWorkQueues;
 use crate::context_scene::PreparedVisualContextTree;
-use crate::context_state::{ContextState, ContextUpdateResult, FirstWheelStepRoute, PreparedDisplayListInstallation};
+use crate::context_state::{
+    ContextState, ContextUpdateResult, FirstWheelStepRoute, ParentLinkMaker, PreparedDisplayListInstallation,
+};
 use crate::display_list_chunk_stores::DisplayListChunkStores;
 use crate::host::{
     ContextTimer, DisplayTickInputs, DisplayTickResult, Host, PendingFrame, PresentRequest, PresentScheduling,
@@ -46,8 +52,7 @@ use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility, Compositing_ScreenshotRequestId as ScreenshotRequestId,
 };
 use libcompositing_rust::scrolling::{CompositorContextId, KeyboardScrollState, ScrollStateSnapshot};
-use libcore_rust::core_event_loop::CoreEventLoop;
-use libcore_rust::event_loop_handle::LoopBoundWeak;
+use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak};
 use libgfx_rust::{FloatPoint, IntSize};
 use placeholder_canvases::PlaceholderCanvases;
 use presenting::{PendingAsyncPresent, PresentationCapabilities};
@@ -91,6 +96,7 @@ pub struct CompositorCore {
     is_entered: Cell<bool>,
     wheel_gesture_id_allocator: Rc<WheelGestureIdAllocator>,
     scrollbars_always_shown: bool,
+    answers_testing_messages: bool,
     pub(crate) display_list_chunk_stores: Arc<DisplayListChunkStores>,
     client_work_queues: ClientWorkQueues<Result<PreparedWebContentMessage, libipc_rust::DecodeError>>,
     remote_layers: RefCell<RemoteLayers>,
@@ -99,6 +105,7 @@ pub struct CompositorCore {
     canvas_activity: RefCell<crate::canvas_activity::CanvasActivity>,
     pub(crate) canvas_captures: RefCell<crate::canvas_capture::CanvasCaptures>,
     canvases_coming_to_rest_timer_is_set: Cell<bool>,
+    check_of_webgl_contexts_is_scheduled: Cell<bool>,
     snapshots: RefCell<HashMap<WebContentClientId, HashMap<u64, Rc<PaintingSurface>>>>,
     screenshots: RefCell<HashMap<ScreenshotRequestId, screenshots::Screenshot>>,
 }
@@ -201,12 +208,14 @@ impl CompositorCore {
         host: Rc<Host>,
         raster: RasterHost,
         video_sinks: Rc<VideoSinks>,
+        event_loop: EventLoopHandle,
         scrollbars_always_shown: bool,
+        answers_testing_messages: bool,
         has_gpu: bool,
     ) -> *mut Self {
         let worker_count = (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 4);
         let address = Rc::new(Cell::new(std::ptr::null_mut::<Self>()));
-        let on_event_loop = CoreOnEventLoop(LoopBoundWeak::new(CoreEventLoop::current(), Rc::downgrade(&address)));
+        let on_event_loop = CoreOnEventLoop(LoopBoundWeak::new(event_loop, Rc::downgrade(&address)));
         let core = on_event_loop.clone();
         let has_message_prepared = move |client| {
             core.post(move |core| {
@@ -239,6 +248,7 @@ impl CompositorCore {
             is_entered: Cell::new(false),
             wheel_gesture_id_allocator: Rc::new(WheelGestureIdAllocator::default()),
             scrollbars_always_shown,
+            answers_testing_messages,
             display_list_chunk_stores: Arc::default(),
             client_work_queues,
             remote_layers: RefCell::default(),
@@ -247,6 +257,7 @@ impl CompositorCore {
             canvas_activity: RefCell::default(),
             canvas_captures: RefCell::default(),
             canvases_coming_to_rest_timer_is_set: Cell::new(false),
+            check_of_webgl_contexts_is_scheduled: Cell::new(false),
             snapshots: RefCell::default(),
             screenshots: RefCell::default(),
         }));
@@ -317,7 +328,9 @@ impl CompositorCore {
             }
             let parent_context_id = possible_child_context.borrow().parent_context_id();
             if parent_context_id == Some(context_id) {
-                possible_child_context.borrow_mut().set_parent_context(None);
+                possible_child_context
+                    .borrow_mut()
+                    .set_parent_context(None, ParentLinkMaker::ContextOwner);
             }
         }
         let client = self
@@ -386,6 +399,10 @@ impl CompositorCore {
         ContextOwnerCheckResult::OwnedByClient
     }
 
+    pub fn answers_testing_messages(&self) -> bool {
+        self.answers_testing_messages
+    }
+
     // What a client shows is rooted at the context presented to it, and no context is nested in itself.
     pub fn context_can_be_nested_in(
         &self,
@@ -402,11 +419,12 @@ impl CompositorCore {
         &self,
         context_id: CompositorContextId,
         parent_context_id: Option<CompositorContextId>,
+        maker: ParentLinkMaker,
         now: MonotonicTime,
     ) {
         let _entered = self.enter();
 
-        self.set_parent_context_inner(context_id, parent_context_id, now);
+        self.set_parent_context_inner(context_id, parent_context_id, maker, now);
         self.finish_entry(now);
     }
 
@@ -723,20 +741,27 @@ impl CompositorCore {
         else {
             return;
         };
-        context.borrow_mut().size_laid_out_by_page = IntSize {
-            width: viewport_rect.width,
-            height: viewport_rect.height,
-        };
-        {
-            let mut presenting = presenting.borrow_mut();
-            presenting.latest_page_generation = generation;
-            // The frame joins whatever is queued, so a frame queued earlier cannot be presented after it.
-            presenting.queue_present_frame(PendingFrame::within(viewport_rect));
-        }
+        Self::queue_frame_of_page(
+            &mut context.borrow_mut(),
+            &mut presenting.borrow_mut(),
+            viewport_rect,
+            generation,
+        );
         if !self.try_present_frame_during_resize(context_id, now) {
             self.schedule_pending_present_frame(context_id, now);
         }
         self.finish_entry(now);
+    }
+
+    pub(crate) fn queue_frame_of_page(
+        context: &mut ContextState,
+        presenting: &mut ContextPresenting,
+        viewport_rect: libgfx_rust::IntRect,
+        generation: u64,
+    ) {
+        context.did_receive_page_frame(viewport_rect);
+        presenting.latest_page_generation = generation;
+        presenting.queue_present_frame(PendingFrame::within(viewport_rect));
     }
 
     pub fn presented_store_released(&self, context_id: CompositorContextId, bitmap_id: i32, now: MonotonicTime) {
@@ -887,6 +912,7 @@ impl CompositorCore {
                 self.remote_layer_awaited_frame_too_long(remote_layer_id);
             }
             Some(Timer::CanvasesComeToRest) => self.canvases_coming_to_rest_timer_fired(now),
+            Some(Timer::CheckOfWebGLContexts) => self.check_webgl_contexts(),
             Some(Timer::CanvasFrameIsDueForCapture) => self.capture_due_canvas_frames(now),
             Some(Timer::UnpaintedVideoSinksAreDueForUpdate) => self.unpainted_video_sinks_are_due_for_update(now),
             Some(Timer::StillImagesAreDue) => self.still_images_are_due(),

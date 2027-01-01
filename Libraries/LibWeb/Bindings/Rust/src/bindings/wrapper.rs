@@ -63,13 +63,14 @@ use crate::bindings::world_realms::{is_window, realm_of_world_for_window, window
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::css::css_style_properties::{
     create_css_style_properties, css_style_properties_declarations, css_style_properties_is_updating,
+    set_css_style_property, with_css_style_properties_block,
 };
 use crate::css::style_property_map::create_style_property_map;
 use crate::dom::adopted_style_sheets::clear_adopted_style_sheets;
 use crate::dom::collection::new_collection;
 use crate::dom::dom_token_list::{create_dom_token_list, dom_token_list_attribute_changed};
 use crate::html::environments::agent_data;
-use crate::html::html_canvas_element::{canvas_dimensions_changed, finalize_canvas};
+use crate::html::html_canvas_element::{canvas_dimensions_changed, finalize_canvas, shown_canvas};
 use crate::html::text_track::{
     create_text_track_of_element, track_element_attribute_changed, track_element_inserted, track_element_parent_changed,
 };
@@ -188,6 +189,8 @@ pub(crate) const HOOKS: NodeObjectHooks = NodeObjectHooks {
     dom_token_list_attribute_changed,
     create_css_style_properties,
     css_style_properties_declarations,
+    with_css_style_properties_block,
+    set_css_style_property,
     css_style_properties_is_updating,
     create_style_property_map,
     create_text_track: create_text_track_of_element,
@@ -196,6 +199,7 @@ pub(crate) const HOOKS: NodeObjectHooks = NodeObjectHooks {
     track_element_parent_changed,
     clear_adopted_style_sheets,
     canvas_dimensions_changed,
+    shown_canvas,
     finalize_canvas,
     with_temporary_execution_context: |node, steps| {
         with_temporary_execution_context(realm_of_node_document(node), steps);

@@ -21,7 +21,7 @@ use libweb_rust::image_decoder;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_event_target::DomEventTarget;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::promise::{OnceSteps, TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
@@ -40,7 +40,7 @@ use crate::html::image_bitmap::{
 /// The Gfx::ScalingMode of a scaling of a bitmap, in its order.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum ScalingMode {
+pub(crate) enum ScalingMode {
     Bilinear = 1,
     BilinearMipmap = 2,
     NearestNeighbor = 3,
@@ -67,6 +67,23 @@ unsafe extern "C" {
     /// stands for the token.
     fn web_html_begin_image_decode_for_image_bitmap(settings: *mut c_void, token: *mut c_void);
     fn web_html_end_image_decode_for_image_bitmap(token: *mut c_void);
+}
+
+/// The frame scaled to the size by the Compositor of the page of the settings object, flipped vertically if `flip`, in
+/// its own color space. None if it cannot be scaled.
+pub(crate) fn scale_image_frame(
+    settings: &CppEnvironmentSettingsObject,
+    frame: &ImageFrameHandle,
+    width: i32,
+    height: i32,
+    scaling_mode: ScalingMode,
+    flip: bool,
+) -> Option<ImageFrameHandle> {
+    // SAFETY: The settings object and the frame are live, and LibWeb hands over a frame it allocated with new, or null.
+    unsafe {
+        let scaled = web_html_scale_image_frame(settings.as_ptr(), frame.as_raw(), width, height, scaling_mode, flip);
+        (!scaled.is_null()).then(|| ImageFrameHandle::adopt(scaled))
+    }
 }
 
 /// The four integers sx, sy, sw and sh, if they are given.
@@ -109,6 +126,7 @@ impl ImageBitmapSource {
             Self::SVGImageElement(source) => CanvasImageSource::SVGImageElement(*source),
             Self::HTMLVideoElement(source) => CanvasImageSource::HTMLVideoElement(*source),
             Self::HTMLCanvasElement(source) => CanvasImageSource::HTMLCanvasElement(*source),
+            Self::VideoFrame(source) => CanvasImageSource::VideoFrame(*source),
             Self::ImageBitmap(source) => CanvasImageSource::ImageBitmap(*source),
             Self::OffscreenCanvas(source) => CanvasImageSource::OffscreenCanvas(*source),
             Self::Blob(_) | Self::ImageData(_) => return None,
@@ -254,6 +272,19 @@ fn create_image_bitmap_steps(
             // 2. Set the origin-clean flag of the imageBitmap's bitmap to the same value as the origin-clean flag of
             //    image's bitmap.
             (bitmap_data, !canvas.is_not_origin_clean())
+        }
+        // -> VideoFrame
+        ImageBitmapSource::VideoFrame(source) => {
+            // 1. Set imageBitmap's bitmap data to a copy of image's visible pixel data, cropped to the source rectangle
+            //    with formatting.
+            let Some(frame) = source.frame() else {
+                reject(Exception::dom("InvalidStateError", "Video frame is unavailable"));
+                return;
+            };
+            (
+                crop(PixelView::of_frame(&frame), source_rectangle, &options, false),
+                true,
+            )
         }
         // -> ImageBitmap
         ImageBitmapSource::ImageBitmap(source_image_bitmap) => {
@@ -793,19 +824,7 @@ fn crop_to_the_source_rectangle_with_formatting(
     for (index, (scaling_mode, width, height)) in scaling_passes.into_iter().enumerate() {
         // OPTIMIZATION: The flip of step 8 is applied as the last pass writes the scaled pixels.
         let flip_pixels = flip && index + 1 == pass_count;
-        // SAFETY: The settings object and the frame are live, and LibWeb hands over a frame it allocated with new, or
-        //         null.
-        let scaled = unsafe {
-            web_html_scale_image_frame(
-                settings.as_ptr(),
-                output.as_raw(),
-                width,
-                height,
-                scaling_mode,
-                flip_pixels,
-            )
-        };
-        output = (!scaled.is_null()).then(|| unsafe { ImageFrameHandle::adopt(scaled) })?;
+        output = scale_image_frame(&settings, &output, width, height, scaling_mode, flip_pixels)?;
     }
 
     // NB: Steps 8 and 9 are above. Output is scaled if and only if a pass ran, which flipped it.

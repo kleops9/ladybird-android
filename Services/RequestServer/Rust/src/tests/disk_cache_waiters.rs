@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use libhttp_rust::cache::TEST_CACHE_ENABLED_HEADER;
 use libipc_rust::wire::ByteString;
+use tokio::sync::Notify;
 
 use super::harness::{
-    TemporaryDirectory, TestClient, TestService, create_test_disk_cache, default_options, header,
+    TIMEOUT, TemporaryDirectory, TestClient, TestService, create_test_disk_cache, default_options, header,
     network_isolation_key, run_test, start_request,
 };
 use super::scripted_http_server::{AfterLastPiece, ScriptedHttpServer, ServerResponse};
@@ -18,6 +20,7 @@ use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_CertificateError,
     request_server, request_server_control, request_server_control_client,
 };
+use crate::request::{BUFFERED_SIZE_AT_LAST_PAUSE, MAXIMUM_BUFFERED_RESPONSE_BODY_SIZE};
 use crate::server::Options;
 
 /// How long the service waits for a cache entry and for a background revalidation in a test, in place of what it waits
@@ -302,13 +305,17 @@ fn response_that_is_not_stored_stays_with_the_server_while_its_client_does_not_r
             Some(chunked_http_response("no-store", &body, 1024 * 1024, Duration::ZERO))
         });
 
+        BUFFERED_SIZE_AT_LAST_PAUSE.set(None);
         client.never_read_response_of(1);
         start(&client, 1, &http_server.url("/resource"));
         client.wait_for_headers(1).await;
 
-        // NB: Far longer than the server would need to send all of it.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(http_server.connection_count_when_finished(0), None);
+        // NB: How much the server has sent wouldn't tell, as the kernel can buffer any amount between the two.
+        client
+            .read_messages_until(|_| BUFFERED_SIZE_AT_LAST_PAUSE.get().is_some())
+            .await;
+        let buffered_size = BUFFERED_SIZE_AT_LAST_PAUSE.get().expect("the transfer is paused");
+        assert!(buffered_size < MAXIMUM_BUFFERED_RESPONSE_BODY_SIZE + 1024 * 1024);
 
         client.start_reading_response_of(1);
         assert!(client.read_whole_body(1).await == expected_body);
@@ -556,6 +563,43 @@ fn response_varying_on_revalidation_validators_is_stored_with_them() {
         start(&client, 2, &url);
         expect_finished_without_error(&mut client, 2, "written-to-cache").await;
 
+        start(&client, 3, &url);
+        expect_finished_without_error(&mut client, 3, "written-to-cache").await;
+        assert_eq!(http_server.connection_count(), 3);
+    });
+}
+
+#[test]
+fn clearing_the_cache_during_revalidation_keeps_the_replacement_out_of_it() {
+    run_cache_test(with_timeouts(UNHURRIED), async |mut service, mut client| {
+        let send_replacement = Rc::new(Notify::new());
+        let release = send_replacement.clone();
+        let http_server = ScriptedHttpServer::start(move |connection_index| {
+            let response = match connection_index {
+                0 => ServerResponse::at_once(http_response("no-cache", "original")),
+                1 => ServerResponse {
+                    send_after: Some(release.clone()),
+                    ..ServerResponse::at_once(http_response("max-age=3600", "replacement"))
+                },
+                _ => ServerResponse::at_once(http_response("max-age=3600", "new")),
+            };
+            Some(response)
+        });
+
+        let url = http_server.url("/resource");
+        start(&client, 1, &url);
+        expect_finished_without_error(&mut client, 1, "written-to-cache").await;
+
+        start(&client, 2, &url);
+        http_server.wait_for_requests(2).await;
+        let clear = request_server_control::messages::RemoveCacheEntriesAccessedSince {
+            since: ak::time::UnixDateTime::epoch(),
+        };
+        assert!(service.call(TIMEOUT, clear).await.success);
+        send_replacement.notify_one();
+
+        assert_eq!(client.wait_for_request_to_finish(2).await.network_error, None);
+        assert_eq!(client.read_whole_body(2).await, b"replacement");
         start(&client, 3, &url);
         expect_finished_without_error(&mut client, 3, "written-to-cache").await;
         assert_eq!(http_server.connection_count(), 3);

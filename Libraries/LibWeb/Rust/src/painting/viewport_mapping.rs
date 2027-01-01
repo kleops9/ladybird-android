@@ -322,6 +322,35 @@ impl<'a> ViewportMapping<'a> {
         }))
     }
 
+    /// The matrix that takes where the box `node` paints on the page into the viewport, both in CSS pixels, or the
+    /// identity where the mapping leaves every rect as it is.
+    pub(crate) fn css_matrix_to_viewport(
+        &self,
+        arena: &impl PaintRead,
+        node: NodeSlotId,
+        space: ViewportSpace,
+    ) -> FloatMatrix4x4 {
+        let Some(transforms) = &self.transforms else {
+            return FloatMatrix4x4::identity();
+        };
+        if !arena.paintable_row_is_populated(node) {
+            return FloatMatrix4x4::identity();
+        }
+        let scale = |factor: f32| {
+            let mut matrix = FloatMatrix4x4::identity();
+            matrix.elements[0][0] = factor;
+            matrix.elements[1][1] = factor;
+            matrix.elements[2][2] = factor;
+            matrix
+        };
+        let spatial = arena.paintable_data(node).accumulated_visual_context.spatial;
+        let pixel_ratio = transforms.device_pixels_per_css_pixel;
+        scale(1.0 / pixel_ratio)
+            .multiplied(self.matrix_to_viewport(spatial, space))
+            .multiplied(scale(pixel_ratio))
+            .multiplied(Space::inside(arena, node).matrix_from_page())
+    }
+
     /// The matrix that takes the local space of `spatial` into the viewport, both in device pixels, or the identity for
     /// a document that has no visual context tree.
     pub(crate) fn matrix_to_viewport(&self, spatial: SpatialNodeIndex, space: ViewportSpace) -> FloatMatrix4x4 {
@@ -411,33 +440,23 @@ impl ViewportMappingTrees {
     }
 }
 
-/// A [`ViewportMapping`] as C++ carries it for `'a`, which only [`render_state_viewport_mapping`] makes: C++ hands it
-/// back as it got it, or one it left zeroed, which leaves geometry as it is. Where the document is scrolled to, the
-/// tree the host keeps for its mappings, and the world transforms of that tree there, are read from `host` where the
-/// mapping is used.
-#[repr(C)]
-pub struct FfiViewportMapping<'a> {
+/// A [`ViewportMapping`] to keep while a document scrolls, which only [`viewport_mapping`] makes. Where the document is
+/// scrolled to, the tree the host keeps for its mappings, and the world transforms of that tree there, are read from
+/// `host` where the mapping is used. Without a host, it leaves geometry as it is.
+#[derive(Default)]
+pub(crate) struct LiveViewportMapping<'a> {
     host: Option<&'a DocumentHost>,
     device_pixels_per_css_pixel: f32,
-    samples_visual_animations: bool,
-    visual_animation_sample_time_ns: i64,
+    visual_animation_sample_time_ns: Option<i64>,
 }
 
-impl FfiViewportMapping<'_> {
-    fn visual_animation_sample_time_ns(&self) -> Option<i64> {
-        self.samples_visual_animations
-            .then_some(self.visual_animation_sample_time_ns)
-    }
-
-    /// What the mapping maps through as the host has it now, kept for as long as an entry point reads the mapping.
+impl LiveViewportMapping<'_> {
+    /// What the mapping maps through as the host has it now.
     pub(crate) fn resolve(&self) -> ResolvedViewportMapping {
         let Some(host) = self.host else {
             return ResolvedViewportMapping { transforms: None };
         };
-        let Some(tree) = host
-            .viewport_mapping_trees()
-            .tree(self.visual_animation_sample_time_ns())
-        else {
+        let Some(tree) = host.viewport_mapping_trees().tree(self.visual_animation_sample_time_ns) else {
             return ResolvedViewportMapping { transforms: None };
         };
         let tree = tree;
@@ -468,8 +487,7 @@ pub(crate) struct ResolvedViewportMapping {
 }
 
 impl ResolvedViewportMapping {
-    /// The mapping of a document without a tree, which leaves geometry as it is, as a zeroed [`FfiViewportMapping`]
-    /// resolves.
+    /// The mapping of a document without a tree, which leaves geometry as it is.
     pub(crate) fn unmapped() -> Self {
         Self { transforms: None }
     }
@@ -495,7 +513,7 @@ fn viewport_mapping_through(
     tree: Arc<VisualContextTree>,
     visual_animation_sample_time_ns: Option<i64>,
     device_pixels_per_css_pixel: f32,
-) -> FfiViewportMapping<'_> {
+) -> LiveViewportMapping<'_> {
     let mapped_tree = {
         let mut trees = host.viewport_mapping_trees();
         trees.set_main(tree);
@@ -504,16 +522,15 @@ fn viewport_mapping_through(
     if let Some(mapped_tree) = mapped_tree {
         host.scroll_state().world_transforms(&mapped_tree);
     }
-    FfiViewportMapping {
+    LiveViewportMapping {
         host: Some(host),
         device_pixels_per_css_pixel,
-        samples_visual_animations: visual_animation_sample_time_ns.is_some(),
-        visual_animation_sample_time_ns: visual_animation_sample_time_ns.unwrap_or_default(),
+        visual_animation_sample_time_ns,
     }
 }
 
 /// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
-/// as [`render_state_viewport_mapping`] makes it without sampling the compositor's animations, resolved for a read.
+/// as [`viewport_mapping`] makes it without sampling the compositor's animations, resolved for a read.
 pub(crate) fn resolved_viewport_mapping(
     main_thread: &crate::stage::MainThread<'_>,
     host: &DocumentHost,
@@ -524,7 +541,7 @@ pub(crate) fn resolved_viewport_mapping(
 }
 
 /// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
-/// as [`render_state_viewport_mapping`] makes it but with the compositor's animations sampled at
+/// as [`viewport_mapping`] makes it but with the compositor's animations sampled at
 /// `visual_animation_sample_time_ns` where it is some, resolved for a read.
 pub(crate) fn resolved_viewport_mapping_sampled_at(
     _: &crate::stage::MainThread<'_>,
@@ -542,23 +559,18 @@ pub(crate) fn resolved_viewport_mapping_sampled_at(
 
 /// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
 /// where the document's boxes are scrolled to as the host has it when the mapping is used. A document without a tree
-/// leaves the mapping zeroed.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_viewport_mapping<'a>(
+/// maps nothing.
+pub(crate) fn viewport_mapping<'a>(
+    _: &crate::stage::MainThread<'_>,
     host: &'a DocumentHost,
     read: &crate::render_state::BegunRead,
     device_pixels_per_css_pixel: f32,
-    out: &mut FfiViewportMapping<'a>,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let Some(tree) = (unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }) else {
-        return;
-    };
-    *out = viewport_mapping_through(host, tree, None, device_pixels_per_css_pixel);
+) -> LiveViewportMapping<'a> {
+    // SAFETY: The main thread token proves that the call is made on the thread of `host`'s document.
+    let tree = unsafe { crate::painting::ffi::main_visual_context_tree(host, read) };
+    tree.map_or_else(LiveViewportMapping::default, |tree| {
+        viewport_mapping_through(host, tree, None, device_pixels_per_css_pixel)
+    })
 }
 
 #[cfg(test)]
@@ -589,7 +601,7 @@ mod tests {
         let mapping_over = |tree: &Arc<VisualContextTree>| viewport_mapping_through(&host, tree.clone(), None, 1.0);
         let ten = CssPixels::from_integer(10);
         let rect = CssPixelRect::new(CssPixels::default(), CssPixels::default(), ten, ten);
-        let top_in_viewport = |mapping: &FfiViewportMapping<'_>| {
+        let top_in_viewport = |mapping: &LiveViewportMapping<'_>| {
             mapping
                 .resolve()
                 .mapping()

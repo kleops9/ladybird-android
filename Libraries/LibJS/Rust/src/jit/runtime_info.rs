@@ -23,11 +23,7 @@ use super::allocation::{AllocationInfos, FUNCTION_ENVIRONMENT_FREE_LIST_COUNT};
 use super::entry_table::{JIT_ENTRY_SLOT_MASK, JIT_ENTRY_TABLE_OWNERS_OFFSET};
 use super::offset;
 use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
-use crate::bytecode::executable::{
-    MAX_MEGAMORPHIC_VM_CACHE_LESSONS, MAX_NUMBER_OF_SHAPES_TO_REMEMBER, MEGAMORPHIC_DATA_TAG,
-    MEGAMORPHIC_HASH_MULTIPLIER, MEGAMORPHIC_INDEX_BITS, MEGAMORPHIC_PRIMARY_ENTRIES_OFFSET,
-    MEGAMORPHIC_SECONDARY_ENTRIES_OFFSET, MEGAMORPHIC_VM_CACHE_LESSONS_OFFSET,
-};
+use crate::bytecode::executable::MAX_NUMBER_OF_SHAPES_TO_REMEMBER;
 use crate::gc::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, Class, GcCell};
 use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::runtime_functions::runtime_function_addresses;
@@ -55,8 +51,8 @@ use crate::layout::object::{
 use crate::layout::primitive_string::{DEFERRED_KIND_MASK, DeferredKind, INTERNED_FLAG, InlineString, PrimitiveString};
 use crate::layout::property_lookup_cache::{
     GlobalVariableCache, ObjectPropertyIteratorCacheData, ObjectPropertyIteratorFastPath,
-    PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK, PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA,
-    PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG, PropertyLookupCacheEntry, PropertyLookupCacheEntryType,
+    PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK, PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG, PropertyLookupCacheEntry,
+    PropertyLookupCacheEntryType,
 };
 use crate::layout::realm::Realm;
 use crate::layout::shape::{Shape, WatchpointSet};
@@ -70,11 +66,10 @@ use crate::runtime::date::Date;
 use crate::runtime::function_environment::{
     FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET, FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET,
 };
-use crate::runtime::object::{ObjectMethods, PropertyKind};
+use crate::runtime::object::ObjectMethods;
 use crate::runtime::proxy_object::ProxyObject;
-use crate::runtime::shape::{
-    ROOM_FOR_MORE_PROPERTIES, SHAPE_EXTRA_PROPERTY_ITERATOR_CACHE_OFFSET, SHAPE_EXTRA_TAG, shape_flag,
-};
+use crate::runtime::shape::{SHAPE_EXTRA_PROPERTY_ITERATOR_CACHE_OFFSET, SHAPE_EXTRA_TAG};
+use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::value_storage;
 
 // JIT code compresses and decodes the compressed cell pointers of cells like the runtime does.
@@ -99,8 +94,6 @@ fn slow_path(opcode: OpCode, functions: &[(&'static str, usize)]) -> Option<Slow
 pub struct RuntimeFunctionAddresses {
     /// The slow path JIT code calls for each generic opcode, indexed by opcode.
     slow_paths: &'static [Option<SlowPath>],
-    try_get_by_id_cache: u64,
-    try_put_by_id_cache: u64,
     raw_native_exception: u64,
     to_boolean: u64,
     strictly_equals: u64,
@@ -127,8 +120,6 @@ impl RuntimeFunctionAddresses {
                     .map(|opcode| slow_path(opcode, &addresses))
                     .collect()
             }),
-            try_get_by_id_cache: address("asm_try_get_by_id_cache"),
-            try_put_by_id_cache: address("asm_try_put_by_id_cache"),
             raw_native_exception: address("asm_helper_handle_raw_native_exception"),
             to_boolean: address("asm_helper_to_boolean"),
             strictly_equals: address("asm_helper_strictly_equals"),
@@ -228,9 +219,6 @@ fn runtime_layout() -> RuntimeLayout {
         //     elements.
         named_properties_capacity: -(INDEXED_ELEMENTS_HEADER_SIZE as i32),
         shape_property_count: offset(offset_of!(Shape, property_count)),
-        shape_flags: offset(offset_of!(Shape, flags)),
-        shape_flag_objects_outgrow_storage: shape_flag::OBJECTS_OUTGROW_STORAGE,
-        room_for_more_properties: ROOM_FOR_MORE_PROPERTIES as u8,
         typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, window.cached_data_offset)),
         typed_array_cached_data_offset_invalid: TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64,
         typed_array_array_length: offset(offset_of!(TypedArrayBase, window.length)),
@@ -254,7 +242,11 @@ fn runtime_layout() -> RuntimeLayout {
         primitive_string_is_interned: offset(offset_of!(PrimitiveString, deferred_kind_and_flags)),
         primitive_string_interned_mask: INTERNED_FLAG,
         primitive_string_deferred_kind_mask: DEFERRED_KIND_MASK,
+        primitive_string_deferred_kind_substring: DeferredKind::Substring as u8,
+        substring_source: offset(crate::runtime::primitive_string::SUBSTRING_SOURCE_OFFSET),
+        substring_start: offset(crate::runtime::primitive_string::SUBSTRING_START_OFFSET),
         primitive_string_deferred_kind_inline: DeferredKind::Inline as u8,
+        primitive_string_deferred_kind_inline_utf16: DeferredKind::InlineUtf16 as u8,
         primitive_string_inline_storage: offset(offset_of!(InlineString, characters)),
         utf16_short_string_flag: ak::SHORT_STRING_FLAG as u8,
         utf16_short_string_length_shift: ak::SHORT_STRING_LENGTH_SHIFT as u8,
@@ -265,7 +257,7 @@ fn runtime_layout() -> RuntimeLayout {
         utf16_string_data_has_utf16_storage: ak::HAS_UTF16_STORAGE,
         utf16_string_data_storage: offset(size_of::<ak::Utf16StringDataHeader>()),
         // NB: Filled in by runtime_info().
-        single_ascii_character_strings: 0,
+        single_latin1_character_strings: 0,
         function_object_builtin: offset(offset_of!(Object, class_bits)),
         // NB: Filled in by runtime_info().
         empty_string: 0,
@@ -289,11 +281,13 @@ fn runtime_layout() -> RuntimeLayout {
         environment_outer: offset(offset_of!(Environment, outer)),
         native_function_realm: offset(offset_of!(NativeFunction, realm)),
         realm_random_number_generator_state: offset(offset_of!(Realm, random_number_generator_state)),
+        string_iterator_class: core::ptr::from_ref(StringIterator::CLASS) as u64,
+        string_iterator_string: offset(offset_of!(StringIterator, string)),
+        string_iterator_position: offset(offset_of!(StringIterator, position)),
         array_iterator_class: core::ptr::from_ref(ArrayIterator::CLASS) as u64,
         array_iterator_array: offset(offset_of!(ArrayIterator, array)),
         array_iterator_index: offset(offset_of!(ArrayIterator, index)),
         array_iterator_kind: offset(offset_of!(ArrayIterator, iteration_kind)),
-        array_iterator_kind_value: PropertyKind::Value as u8,
         proxy_object_class: core::ptr::from_ref(ProxyObject::CLASS) as u64,
         proxy_target: offset(ProxyObject::TARGET_OFFSET),
         proxy_handler: offset(ProxyObject::HANDLER_OFFSET),
@@ -354,10 +348,7 @@ fn runtime_layout() -> RuntimeLayout {
         property_iterator_property_offsets: offset(offset_of!(ObjectPropertyIteratorCacheData, property_offsets)),
         property_iterator_fast_path_plain_named: ObjectPropertyIteratorFastPath::PlainNamed as u8,
         property_iterator_fast_path_packed_indexed: ObjectPropertyIteratorFastPath::PackedIndexed as u8,
-        property_lookup_cache_data_pointer_mask: {
-            const { assert!(PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA & !PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK == 0) };
-            !(PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64)
-        },
+        property_lookup_cache_data_pointer_mask: !(PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64),
         property_lookup_cache_entry_type: offset(offset_of!(PropertyLookupCacheEntry, entry_type)),
         property_lookup_cache_entry_property_offset: offset(offset_of!(PropertyLookupCacheEntry, property_offset)),
         property_lookup_cache_entry_dictionary_generation: offset(offset_of!(
@@ -396,19 +387,8 @@ fn runtime_layout() -> RuntimeLayout {
         property_lookup_cache_entry_size: offset(size_of::<PropertyLookupCacheEntry>()),
         property_lookup_cache_entry_key: offset(offset_of!(PropertyLookupCacheEntry, key)),
         property_lookup_cache_entry_new_shape: offset(offset_of!(PropertyLookupCacheEntry, new_shape)),
-        property_lookup_cache_megamorphic_tag: MEGAMORPHIC_DATA_TAG as u64,
-        property_lookup_cache_megamorphic_primary_entries: offset(MEGAMORPHIC_PRIMARY_ENTRIES_OFFSET),
-        property_lookup_cache_megamorphic_secondary_entries: offset(MEGAMORPHIC_SECONDARY_ENTRIES_OFFSET),
-        property_lookup_cache_megamorphic_vm_cache_lessons: offset(MEGAMORPHIC_VM_CACHE_LESSONS_OFFSET),
-        property_lookup_cache_megamorphic_max_vm_cache_lessons: MAX_MEGAMORPHIC_VM_CACHE_LESSONS,
-        property_lookup_cache_megamorphic_index_bits: MEGAMORPHIC_INDEX_BITS,
-        property_lookup_cache_megamorphic_hash_multiplier: MEGAMORPHIC_HASH_MULTIPLIER,
-        // NB: Filled in by runtime_info().
-        try_get_by_id_cache: 0,
-        try_put_by_id_cache: 0,
         keyed_lookup_cache_entries: 0,
         keyed_store_cache_entries: 0,
-        keyed_lookup_cache_index_bits: 0,
         keyed_lookup_cache_name: 0,
     }
 }
@@ -426,14 +406,11 @@ pub fn runtime_info(
 ) -> RuntimeInfo {
     let addresses = vm.jit.runtime_function_addresses();
     let mut layout = runtime_layout();
-    layout.try_get_by_id_cache = addresses.try_get_by_id_cache;
-    layout.try_put_by_id_cache = addresses.try_put_by_id_cache;
     let keyed_lookup_cache = vm.keyed_property_lookup_cache().jit_layout();
     layout.keyed_lookup_cache_entries = keyed_lookup_cache.entries;
     layout.keyed_store_cache_entries = vm.keyed_property_store_cache().jit_layout().entries;
-    layout.keyed_lookup_cache_index_bits = keyed_lookup_cache.index_bits;
     layout.keyed_lookup_cache_name = keyed_lookup_cache.property_name;
-    layout.single_ascii_character_strings = vm.single_ascii_character_strings_address();
+    layout.single_latin1_character_strings = vm.single_latin1_character_strings_address();
     layout.utf16_static_string_data = ak::static_string_data_address().expose_provenance() as u64;
     layout.fly_string_cache = vm.fly_string_cache().as_ptr().expose_provenance() as u64;
     layout.key_concatenation_cache = vm.key_concatenation_cache().as_ptr().expose_provenance() as u64;
@@ -467,7 +444,7 @@ pub fn runtime_info(
         construct_stub: 0,
         register_dump_stub: 0,
         // NB: Filled in with the snapshot, whose lists it needs.
-        storage_growth_stub: 0,
+        grow_named_storage: jit_function_address!(super::calls::libjs_jit_grow_named_storage),
         construct_this: jit_function_address!(super::calls::libjs_jit_construct_this),
         throw_call_stack_size_exceeded: jit_function_address!(super::calls::libjs_jit_throw_call_stack_size_exceeded),
         raw_native_exception: addresses.raw_native_exception,
@@ -488,7 +465,8 @@ pub fn runtime_info(
         set_iterator_next: None,
         string_iterator_next: None,
         array_iterator_return_watchpoint_set: None,
-        string_iteration_watchpoint_set: None,
+        string_iterator_return_watchpoint_set: None,
+        string_iteration: None,
         map_iteration_watchpoint_set: None,
         set_iteration_watchpoint_set: None,
         array_iterator_iteration_watchpoint_set: None,
@@ -505,7 +483,6 @@ pub fn runtime_info(
         big_int_operations: BigIntOperationAddresses(super::big_int_operations::address),
         float64_functions: Float64FunctionAddresses(super::calls::float64_function_address),
         to_object: jit_function_address!(super::calls::libjs_jit_to_object),
-        remember_vm_cache_get: jit_function_address!(super::calls::libjs_jit_remember_vm_cache_get),
         array_create: jit_function_address!(super::calls::libjs_jit_array_create),
         intrinsic_helpers: IntrinsicHelpers {
             has_own_property: jit_function_address!(super::intrinsics::libjs_jit_has_own_property),
@@ -515,6 +492,7 @@ pub fn runtime_info(
         object_allocation: allocation.object,
         array_allocation: allocation.array,
         rope_allocation: allocation.rope,
+        substring_allocation: allocation.substring,
         function_allocation: allocation.function,
         create_lexical_environment: jit_function_address!(super::allocation::libjs_jit_create_lexical_environment),
         realm: CellId::from_address(realm.as_ptr() as u64),

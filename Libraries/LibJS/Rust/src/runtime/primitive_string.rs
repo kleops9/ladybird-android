@@ -19,10 +19,10 @@ use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::{CHARACTERS_TO_ATOM_CACHE_SIZE, StringToAtomCacheEntry, Vm};
 use crate::layout::cell::{CellHeaderTail, Gc};
 use crate::layout::member::Member;
-use crate::layout::primitive_string::{COMPARED_AS_ROPE_FLAG, DEFERRED_KIND_MASK, INTERNED_FLAG};
+use crate::layout::primitive_string::{ACCESSED_WHILE_DEFERRED_FLAG, DEFERRED_KIND_MASK, INTERNED_FLAG};
 pub use crate::layout::primitive_string::{DeferredKind, INLINE_STRING_CAPACITY, InlineString, PrimitiveString};
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::max_js_string_length;
+use crate::runtime::abstract_operations::{checked_js_string_length_sum, max_js_string_length};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
@@ -47,6 +47,12 @@ impl ExternalMemorySize for PrimitiveString {
     }
 }
 
+pub(super) enum CodeUnitAccess {
+    First,
+    /// The second unit belongs to the same read, even when it is in another leaf.
+    AfterLeadSurrogate,
+}
+
 #[repr(C)]
 struct RopeParts {
     lhs: Member<PrimitiveString>,
@@ -66,6 +72,7 @@ pub union StringStorage {
     resolved: ManuallyDrop<Utf16String>,
     rope: ManuallyDrop<RopeParts>,
     substring: ManuallyDrop<SubstringParts>,
+    repeated: ManuallyDrop<Member<PrimitiveString>>,
     inline: u64,
 }
 
@@ -77,6 +84,7 @@ const _: () = {
 enum DeferredString {
     Rope(RopeParts),
     Substring(SubstringParts),
+    Repeated(Member<PrimitiveString>),
     Inline(DeferredKind),
 }
 
@@ -90,7 +98,7 @@ impl Drop for PrimitiveString {
 }
 
 // SAFETY: The tag selects the active field. The collector visits the two halves of an unresolved
-//         rope or the source of a substring. Resolving the string drops both kinds of edges.
+//         rope, the source of a substring or the repeated pattern. Resolving a string drops its edges.
 unsafe impl Trace for PrimitiveString {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         match self.deferred_kind() {
@@ -103,6 +111,10 @@ unsafe impl Trace for PrimitiveString {
             DeferredKind::Substring => {
                 // SAFETY: As above, the tag and contents cannot change during marking.
                 unsafe { &(*self.storage.get()).substring }.source.trace(visitor);
+            }
+            DeferredKind::Repeated => {
+                // SAFETY: As above, the tag and contents cannot change during marking.
+                unsafe { &(*self.storage.get()).repeated }.trace(visitor);
             }
             DeferredKind::None | DeferredKind::Inline | DeferredKind::InlineLatin1 | DeferredKind::InlineUtf16 => {}
         }
@@ -140,6 +152,11 @@ pub struct Substring {
 }
 
 const _: () = assert!(size_of::<Substring>() == 16);
+
+pub(crate) const SUBSTRING_SOURCE_OFFSET: usize =
+    core::mem::offset_of!(Substring, base.storage) + core::mem::offset_of!(SubstringParts, source);
+pub(crate) const SUBSTRING_START_OFFSET: usize =
+    core::mem::offset_of!(Substring, base.storage) + core::mem::offset_of!(SubstringParts, code_unit_offset);
 
 // SAFETY: The characters hold no cells.
 libgc_api::trace_fields!(unsafe InlineString { base; untraced: characters });
@@ -187,10 +204,6 @@ pub(crate) fn u64_hash(mut key: u64) -> u32 {
     key as u32
 }
 
-fn is_ascii(code_unit: u16) -> bool {
-    code_unit < 0x80
-}
-
 /// The most ASCII characters of a string that the VM remembers the fly string of by its characters, see
 /// Vm::characters_to_atom_cache().
 pub const KEY_STRING_MAX_LENGTH: usize = 128;
@@ -198,6 +211,9 @@ pub const KEY_STRING_MAX_LENGTH: usize = 128;
 /// The least storage of a string that counts towards the next collection when it is made. Collections see the storage of
 /// every string they reach, so this only leaves out what is too short to matter, and keeps making short strings fast.
 const MIN_COUNTED_STORAGE_SIZE: usize = 1024;
+
+/// Defer copies of large repetitions and long unchanged parts of a replacement.
+const MIN_SHARED_LENGTH: usize = 1024;
 
 /// The storage that a string brings to the heap. Storage that something else has as well, as a text node has that of its
 /// data, is not new: counting it each time a script reads the data would start collections that free none of it.
@@ -284,15 +300,11 @@ impl PrimitiveString {
             return None;
         }
         if ak::has_short_ascii_storage(raw) {
-            return Some(vm.single_ascii_character_string(ak::first_byte_of_short_ascii_storage(raw)));
+            return Some(vm.single_latin1_character_string(ak::first_byte_of_short_ascii_storage(raw)));
         }
-        if !ak::has_short_storage(raw) {
-            let unit = first();
-            if is_ascii(unit) {
-                return Some(vm.single_ascii_character_string(unit as u8));
-            }
-        }
-        None
+        u8::try_from(first())
+            .ok()
+            .map(|unit| vm.single_latin1_character_string(unit))
     }
 
     /// Map directly into the inline storage of a new cell, reusing the
@@ -359,11 +371,19 @@ impl PrimitiveString {
         Ok(Self::create(vm, string))
     }
 
+    #[inline]
+    pub(crate) fn create_from_code_unit(vm: &Vm, unit: u16) -> Gc<PrimitiveString> {
+        if let Ok(byte) = u8::try_from(unit) {
+            return vm.single_latin1_character_string(byte);
+        }
+        Self::create_from_nontrivial_fly_string(vm, &Utf16FlyString::from_utf16(&[unit]))
+    }
+
     /// Creates a string of ASCII characters.
     pub fn create_from_ascii(vm: &Vm, characters: &[u8]) -> Gc<PrimitiveString> {
         debug_assert!(characters.is_ascii());
         if let &[character] = characters {
-            return vm.single_ascii_character_string(character);
+            return vm.single_latin1_character_string(character);
         }
         if characters.len() < size_of::<usize>() || characters.len() > INLINE_STRING_CAPACITY {
             return Self::create(vm, Utf16String::from_ascii(characters));
@@ -463,7 +483,7 @@ impl PrimitiveString {
         Self::create_from_nontrivial_fly_string(vm, string)
     }
 
-    /// The caller has already handled the empty string and single ASCII characters.
+    /// The caller has already handled the empty string and single Latin-1 characters.
     #[inline]
     fn create_from_nontrivial_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
         let cache_slot = Self::fly_string_cache_slot(vm, string);
@@ -629,6 +649,120 @@ impl PrimitiveString {
         vm.heap().allocate(|_| RopeString::new(lhs, rhs)).upcast()
     }
 
+    /// Repeating a non-empty string at least twice, with the total length already checked.
+    pub(crate) fn create_repeated(vm: &Vm, pattern: Gc<PrimitiveString>, count: usize) -> Gc<PrimitiveString> {
+        let length = pattern.length_in_utf16_code_units() * count;
+        // OPTIMIZATION: Defer a large allocation until a contiguous view is needed. A length
+        //               check or an indexed read needs only the pattern and the total length.
+        if length < MIN_SHARED_LENGTH {
+            return Self::create(vm, pattern.utf16_string_in_place().repeat(count));
+        }
+
+        // NB: Keep the pattern flat so alternating concatenation and repetition cannot
+        //     build a chain that would have to be resolved recursively.
+        let pattern = match pattern.deferred_kind() {
+            DeferredKind::Repeated => pattern.repeated_pattern().expect("a repetition has a pattern"),
+            DeferredKind::Rope | DeferredKind::Substring => {
+                pattern.resolve();
+                pattern
+            }
+            _ => pattern,
+        };
+        vm.heap()
+            .allocate(|_| Self::new_deferred(Self::CLASS, DeferredString::Repeated(Member::new(pattern)), length))
+    }
+
+    #[inline]
+    pub(super) fn repeated_pattern(&self) -> Option<Gc<PrimitiveString>> {
+        if !self.has_deferred_kind(DeferredKind::Repeated) {
+            return None;
+        }
+        // SAFETY: The tag selects the repeated pattern. Copy it before the storage can change.
+        Some(unsafe { &(*self.storage.get()).repeated }.get())
+    }
+
+    fn materialize_repetition(&self) -> Utf16String {
+        let pattern = self.repeated_pattern().expect("a repetition has a pattern");
+        let count = self.length_in_utf16_code_units() / pattern.length_in_utf16_code_units();
+        pattern.utf16_string_in_place().repeat(count)
+    }
+
+    /// The concatenation of the text before and after a match with its
+    /// replacement in between. The replacement is already a literal string.
+    #[inline]
+    pub(super) fn create_with_replacement(
+        vm: &Vm,
+        string: Gc<Self>,
+        start: usize,
+        end: usize,
+        replacement: Gc<Self>,
+    ) -> ThrowCompletionOr<Gc<Self>> {
+        let length = string.length_in_utf16_code_units();
+        let preserved = length - (end - start);
+        checked_js_string_length_sum(
+            vm,
+            preserved,
+            replacement.length_in_utf16_code_units(),
+            ErrorType::StringSizeMustNotOverflow,
+        )?;
+
+        // OPTIMIZATION: Avoid copying at least a kilobyte of unchanged text.
+        //               Copy when the result would keep a much larger source alive.
+        if preserved < MIN_SHARED_LENGTH || preserved < end - start {
+            let view = string.utf16_string_view();
+            let preceding = view.substring_view(0, start);
+            let following = view.substring_view(end, length - end);
+            return Ok(Self::create_from_views(
+                vm,
+                &[preceding, replacement.utf16_string_view(), following],
+            ));
+        }
+
+        let edit = |source: Gc<Self>, start, end| {
+            let preceding = Self::create_from_substring(vm, source, 0, start);
+            let following = Self::create_from_substring(vm, source, end, source.length_in_utf16_code_units() - end);
+            let prefix = Self::create_from_concatenation(vm, preceding, replacement)?;
+            Self::create_from_concatenation(vm, prefix, following)
+        };
+        let Some((left, right)) = string.halves_without_ropes() else {
+            return edit(string, start, end);
+        };
+
+        let join = left.length_in_utf16_code_units();
+        let remaining = length - end;
+        let prefix_length = start + replacement.length_in_utf16_code_units();
+        if end <= join {
+            // Keep a long suffix in a single view so edits near the start
+            // don't force another copy of the suffix with every search.
+            if prefix_length < MIN_SHARED_LENGTH && end < join {
+                return edit(string, start, end);
+            }
+            let edited = edit(left, start, end)?;
+            return Self::create_from_concatenation(vm, edited, right);
+        }
+        if start < join {
+            return edit(string, start, end);
+        }
+
+        // Combine the preceding pieces for the next search, without
+        // materializing a repetition.
+        if prefix_length < remaining
+            && left.repeated_pattern().is_none()
+            && right.repeated_pattern().is_none()
+            && replacement.repeated_pattern().is_none()
+        {
+            let leading = right.utf16_string_view().substring_view(0, start - join);
+            let prefix = Self::create_from_views(
+                vm,
+                &[left.utf16_string_view(), leading, replacement.utf16_string_view()],
+            );
+            let following = Self::create_from_substring(vm, right, end - join, remaining);
+            return Self::create_from_concatenation(vm, prefix, following);
+        }
+        let edited = edit(right, start - join, end - join)?;
+        Self::create_from_concatenation(vm, left, edited)
+    }
+
     pub fn create_from_substring(
         vm: &Vm,
         string: Gc<PrimitiveString>,
@@ -647,6 +781,10 @@ impl PrimitiveString {
             return string;
         }
 
+        if code_unit_length == 1 {
+            return Self::create_from_code_unit(vm, string.code_unit_at(code_unit_offset));
+        }
+
         // OPTIMIZATION: Copy a few Latin-1 bytes now so a substring does not have to keep the source alive.
         if code_unit_length <= INLINE_STRING_CAPACITY
             && let Some(characters) = string.flat_latin1_characters()
@@ -659,6 +797,54 @@ impl PrimitiveString {
         }
 
         Self::create_from_part_of_string(vm, string, code_unit_offset, code_unit_length)
+    }
+
+    /// The child containing the entire range and the offset within it.
+    /// A range crossing a join belongs to the original string.
+    #[inline]
+    fn containing_piece(&self, offset: usize, length: usize) -> Option<(Gc<Self>, usize)> {
+        if let Some(pattern) = self.repeated_pattern() {
+            let period = pattern.length_in_utf16_code_units();
+            let start = offset % period;
+            return (length <= period - start).then_some((pattern, start));
+        }
+        if self.has_deferred_kind(DeferredKind::Substring) {
+            let (source, start) = self.as_substring().source_and_offset();
+            return Some((source, offset + start));
+        }
+        if !self.has_deferred_kind(DeferredKind::Rope) {
+            return None;
+        }
+        let (left, right) = self.as_rope_string().halves();
+        let boundary = left.length_in_utf16_code_units();
+        if offset >= boundary {
+            return Some((right, offset - boundary));
+        }
+        (length <= boundary - offset).then_some((left, offset))
+    }
+
+    #[inline]
+    pub(super) fn substring_equals(&self, offset: usize, other: &Self) -> bool {
+        let length = other.length_in_utf16_code_units();
+        let piece;
+        // NB: As for code unit reads, follow a deep rope only on
+        //     first access. Repeated comparisons can share flat storage.
+        let (source, offset) = if self.is_rope_or_repetition()
+            && let Some((mut part, mut start)) = self.containing_piece(offset, length)
+            && (!part.has_deferred_kind(DeferredKind::Rope) || self.note_deferred_access())
+        {
+            while part.has_deferred_kind(DeferredKind::Rope)
+                && let Some(next) = part.containing_piece(start, length)
+            {
+                (part, start) = next;
+            }
+            piece = part;
+            (&*piece, start)
+        } else {
+            (self, offset)
+        };
+        core::ptr::eq(source, other)
+            || source.utf16_string_view().substring_view(offset, length) == other.utf16_string_view()
     }
 
     /// The part of `string` that create_from_substring() did not copy out of it. It is neither empty nor all of it.
@@ -679,18 +865,31 @@ impl PrimitiveString {
         {
             return Self::create(vm, short);
         }
-        if code_unit_length == 1 {
-            let code_unit = string.utf16_string_view().code_unit_at(code_unit_offset);
-            if is_ascii(code_unit) {
-                return vm.single_ascii_character_string(code_unit as u8);
-            }
+        // NB: Collapse a substring's offset without walking an entire rope for every slice.
+        if let Some((source, offset)) = string.containing_piece(code_unit_offset, code_unit_length)
+            && (string.has_deferred_kind(DeferredKind::Substring)
+                || !matches!(source.deferred_kind(), DeferredKind::Substring | DeferredKind::Rope))
+        {
+            return Self::create_from_substring(vm, source, offset, code_unit_length);
+        }
+        // OPTIMIZATION: Copy a small range crossing a repetition boundary so
+        //               reading it doesn't materialize the whole repetition.
+        if code_unit_length <= INLINE_STRING_CAPACITY
+            && let Some(pattern) = string.repeated_pattern()
+        {
+            let pattern = pattern.utf16_string_view();
+            let period = pattern.length_in_code_units();
+            let start = code_unit_offset % period;
+            let first = period - start;
+            debug_assert!(first < code_unit_length);
+            let mut builder = Utf16StringBuilder::with_capacity(code_unit_length);
+            builder.append(pattern.substring_view(start, first));
+            builder.append_repeated_prefix(pattern.as_ak_view(), code_unit_length - first);
+            return Self::create_from_builder(vm, builder);
         }
 
-        if string.has_deferred_kind(DeferredKind::Substring) {
-            let (source, offset) = string.as_substring().source_and_offset();
-            return Self::create_from_substring(vm, source, offset + code_unit_offset, code_unit_length);
-        }
-
+        // NB: Large substrings share the source storage, including when a
+        //     later operation needs a contiguous view of the repetition.
         vm.heap()
             .allocate(|_| Substring::new(string, code_unit_offset, code_unit_length))
             .upcast()
@@ -709,6 +908,12 @@ impl PrimitiveString {
                 DeferredKind::Substring,
                 StringStorage {
                     substring: ManuallyDrop::new(parts),
+                },
+            ),
+            DeferredString::Repeated(pattern) => (
+                DeferredKind::Repeated,
+                StringStorage {
+                    repeated: ManuallyDrop::new(pattern),
                 },
             ),
             DeferredString::Inline(kind) => {
@@ -825,8 +1030,66 @@ impl PrimitiveString {
             .cmp(&other.utf16_string_view().as_ak_view())
     }
 
+    #[inline]
     pub fn code_unit_at(&self, index: usize) -> u16 {
-        self.utf16_string_view().code_unit_at(index)
+        self.read_code_unit(index, CodeUnitAccess::First)
+    }
+
+    // NB: Inline the flat path into the caller. A scan can read the remaining units directly.
+    #[inline(always)]
+    pub(super) fn read_code_unit(&self, index: usize, access: CodeUnitAccess) -> u16 {
+        // OPTIMIZATION: A substring of a flat string stays a substring even
+        //               when scanned. Adjust the index before the flat read
+        //               so the whole scan can use that path.
+        let source;
+        let (string, index) = if self.has_deferred_kind(DeferredKind::Substring) {
+            let (parent, offset) = self.as_substring().source_and_offset();
+            source = parent;
+            (&*source, index + offset)
+        } else {
+            (self, index)
+        };
+        if let Some(flat) = string.resolved_utf16_string() {
+            return Utf16View::of_string(flat).code_unit_at(index);
+        }
+        string.unresolved_code_unit_at(index, access)
+    }
+
+    fn unresolved_code_unit_at(&self, mut index: usize, access: CodeUnitAccess) -> u16 {
+        // OPTIMIZATION: A single read only needs one leaf. Descend iteratively, so a deep
+        //               rope cannot overflow the stack. Resolve on repeated access so scans
+        //               can read the remaining code units from flat storage.
+        let can_descend =
+            |string: &Self| matches!(access, CodeUnitAccess::AfterLeadSurrogate) || string.note_deferred_access();
+        debug_assert!(index < self.length_in_utf16_code_units());
+        let mut string = Gc::from_ref(self);
+        loop {
+            if string.has_deferred_kind(DeferredKind::Substring) {
+                let (source, offset) = string.as_substring().source_and_offset();
+                index += offset;
+                string = source;
+                continue;
+            }
+            if !string.has_deferred_kind(DeferredKind::Rope) || !can_descend(&string) {
+                break;
+            }
+            let (left, right) = string.as_rope_string().halves();
+            let left_length = left.length_in_utf16_code_units();
+            if index < left_length {
+                string = left;
+            } else {
+                string = right;
+                index -= left_length;
+            }
+        }
+        if let Some(pattern) = string.repeated_pattern()
+            && can_descend(&string)
+        {
+            return pattern
+                .utf16_string_view()
+                .code_unit_at(index % pattern.length_in_utf16_code_units());
+        }
+        string.utf16_string_view().code_unit_at(index)
     }
 
     /// Converts to UTF-8, replacing unpaired surrogates with U+FFFD.
@@ -958,6 +1221,7 @@ impl PrimitiveString {
             DeferredKind::None => {}
             DeferredKind::Rope => self.as_rope_string().resolve(),
             DeferredKind::Substring => self.as_substring().resolve(),
+            DeferredKind::Repeated => self.set_resolved_utf16_string(self.materialize_repetition()),
             DeferredKind::Inline | DeferredKind::InlineLatin1 | DeferredKind::InlineUtf16 => {
                 self.set_resolved_utf16_string(InlineString::view(self).to_utf16_string());
             }
@@ -991,6 +1255,7 @@ impl PrimitiveString {
             None => match self.deferred_kind() {
                 DeferredKind::None => unreachable!("only deferred strings are resolved"),
                 DeferredKind::Rope => to_utf16_fly_string(&self.as_rope_string().concatenation()),
+                DeferredKind::Repeated => to_utf16_fly_string(&self.materialize_repetition()),
                 DeferredKind::Substring => to_utf16_fly_string(&self.utf16_string_view().to_utf16_string()),
                 DeferredKind::Inline | DeferredKind::InlineLatin1 | DeferredKind::InlineUtf16 => {
                     self.utf16_string_view().to_utf16_fly_string()
@@ -1066,7 +1331,7 @@ impl PrimitiveString {
                 Utf16View::Ascii(characters) | Utf16View::Latin1(characters) => Some(characters),
                 Utf16View::Utf16(_) => None,
             },
-            DeferredKind::Rope | DeferredKind::Substring | DeferredKind::InlineUtf16 => None,
+            DeferredKind::Rope | DeferredKind::Substring | DeferredKind::Repeated | DeferredKind::InlineUtf16 => None,
         }
     }
 
@@ -1098,9 +1363,10 @@ impl PrimitiveString {
             0 => DeferredKind::None,
             1 => DeferredKind::Rope,
             2 => DeferredKind::Substring,
-            3 => DeferredKind::Inline,
-            4 => DeferredKind::InlineLatin1,
-            5 => DeferredKind::InlineUtf16,
+            3 => DeferredKind::Repeated,
+            4 => DeferredKind::Inline,
+            5 => DeferredKind::InlineLatin1,
+            6 => DeferredKind::InlineUtf16,
             _ => unreachable!("a string has a valid deferred kind"),
         }
     }
@@ -1123,8 +1389,53 @@ impl PrimitiveString {
             .set(self.deferred_kind_and_flags.get() | INTERNED_FLAG);
     }
 
+    #[inline]
+    pub(super) fn is_rope_or_repetition(&self) -> bool {
+        self.has_deferred_kind(DeferredKind::Rope) || self.has_deferred_kind(DeferredKind::Repeated)
+    }
+
+    /// Search the whole string for a single unit. A match cannot cross a piece boundary.
+    #[inline(never)]
+    pub(super) fn find_unit_in_pieces<const REVERSE: bool>(&self, needle: Utf16View<'_>) -> Option<usize> {
+        debug_assert_eq!(needle.length_in_code_units(), 1);
+        let find = |string: &Self| {
+            // OPTIMIZATION: Only the first or last copy of a repeated pattern can supply the result.
+            let pattern = string.repeated_pattern();
+            let source = pattern.as_deref().unwrap_or(string);
+            let view = source.utf16_string_view().as_ak_view();
+            if REVERSE {
+                let offset = string.length_in_utf16_code_units() - view.len();
+                view.rfind(needle.as_ak_view()).map(|index| offset + index)
+            } else {
+                view.find(needle.as_ak_view())
+            }
+        };
+
+        if !self.has_deferred_kind(DeferredKind::Rope) {
+            return find(self);
+        }
+        let (left, right) = self.as_rope_string().halves();
+        // OPTIMIZATION: A search following a replacement can resolve just
+        //               the edited prefix or suffix. If the longer half is
+        //               still a rope, flatten the whole string in one pass.
+        let longer = if left.length_in_utf16_code_units() > right.length_in_utf16_code_units() {
+            left
+        } else {
+            right
+        };
+        if longer.has_deferred_kind(DeferredKind::Rope) {
+            return find(self);
+        }
+        let find_right = || find(&right).map(|index| left.length_in_utf16_code_units() + index);
+        if REVERSE {
+            find_right().or_else(|| find(&left))
+        } else {
+            find(&left).or_else(find_right)
+        }
+    }
+
     /// The halves of this string if it is a rope and neither half is one.
-    fn halves_without_ropes(&self) -> Option<(Gc<PrimitiveString>, Gc<PrimitiveString>)> {
+    pub(super) fn halves_without_ropes(&self) -> Option<(Gc<PrimitiveString>, Gc<PrimitiveString>)> {
         if !self.has_deferred_kind(DeferredKind::Rope) {
             return None;
         }
@@ -1133,11 +1444,11 @@ impl PrimitiveString {
         (!has_rope).then_some((lhs, rhs))
     }
 
-    /// Notes that this string was compared as a rope, and returns whether that is the first time.
-    fn note_comparison_as_rope(&self) -> bool {
+    /// Returns whether this is the first read or comparison of this deferred string.
+    fn note_deferred_access(&self) -> bool {
         let flags = self.deferred_kind_and_flags.get();
-        self.deferred_kind_and_flags.set(flags | COMPARED_AS_ROPE_FLAG);
-        flags & COMPARED_AS_ROPE_FLAG == 0
+        self.deferred_kind_and_flags.set(flags | ACCESSED_WHILE_DEFERRED_FLAG);
+        flags & ACCESSED_WHILE_DEFERRED_FLAG == 0
     }
 
     /// Whether this string equals `other`, which is as long as it, if one of them is a rope.
@@ -1156,12 +1467,12 @@ impl PrimitiveString {
         //               instead of building the string. A rope that is compared again becomes one string, which is
         //               cheaper to compare.
         if let Some(halves) = halves
-            && self.note_comparison_as_rope()
+            && self.note_deferred_access()
         {
             return other.is_concatenation_of(halves);
         }
         if let Some(halves) = other_halves
-            && other.note_comparison_as_rope()
+            && other.note_deferred_access()
         {
             return self.is_concatenation_of(halves);
         }
@@ -1177,19 +1488,8 @@ impl PrimitiveString {
         // NB: Strings that differ often have the same start, like "item-1" and "item-2".
         end == rhs && start == lhs
     }
-}
 
-impl PartialEq for PrimitiveString {
-    fn eq(&self, other: &Self) -> bool {
-        if core::ptr::eq(self, other) {
-            return true;
-        }
-        if self.is_interned() && other.is_interned() {
-            return false;
-        }
-        if self.length_in_utf16_code_units() != other.length_in_utf16_code_units() {
-            return false;
-        }
+    fn equal_contents(&self, other: &Self) -> bool {
         if self.has_deferred_kind(DeferredKind::Inline) && other.has_deferred_kind(DeferredKind::Inline) {
             return InlineString::bytes(self) == InlineString::bytes(other);
         }
@@ -1200,6 +1500,16 @@ impl PartialEq for PrimitiveString {
             return self.equals_with_rope(other);
         }
         self.utf16_string_view() == other.utf16_string_view()
+    }
+}
+
+impl PartialEq for PrimitiveString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other)
+            || (self.length_in_utf16_code_units() == other.length_in_utf16_code_units()
+                && !(self.is_interned() && other.is_interned())
+                && self.equal_contents(other))
     }
 }
 
@@ -1339,7 +1649,7 @@ impl RopeString {
 }
 
 impl Substring {
-    fn new(source_string: Gc<PrimitiveString>, code_unit_offset: usize, code_unit_length: usize) -> Self {
+    pub(crate) fn new(source_string: Gc<PrimitiveString>, code_unit_offset: usize, code_unit_length: usize) -> Self {
         let parts = SubstringParts {
             source: Member::new(source_string),
             code_unit_offset: u32::try_from(code_unit_offset).expect("strings are shorter than 2^32 code units"),

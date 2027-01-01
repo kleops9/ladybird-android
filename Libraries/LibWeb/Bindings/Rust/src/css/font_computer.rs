@@ -18,14 +18,15 @@ use std::rc::Rc;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Visitor, Vm};
-use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::dom::bindings::{self as dom_bindings, OnMainThreadByContract};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::fonts::{
-    FontComputerState, FontFaceKey, FontFaceRuleId, FontFaceTable, FontLoadKey, FontRule, LoadableFontSource,
-    PublishedFontFaces, effective_font_face_rules, font_rules, font_rules_of_rule,
+    FontComputerHooks, FontComputerState, FontFaceKey, FontFaceRuleId, FontFaceTable, FontLoadKey, FontRule,
+    LoadableFontSource, PublishedFontFaces, effective_font_face_rules, font_rules, font_rules_of_rule,
 };
 use libweb_rust::sheet_input::{FfiSheetFontsChange, install_sheet_fonts_change_handler};
 use libweb_rust::{NativeRule, NativeStyleSheet};
+use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 use super::font_face::{CssConnectionRef, FontFace};
 use super::font_face_set::FontFaceSet;
@@ -35,14 +36,8 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::global_object::{window_from_global_object, worker_global_scope_from_global_object};
 use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, document_from};
 use crate::html::window_or_worker_global_scope::global_scope_objects;
-
-unsafe extern "C" {
-    /// The ReferrerPolicy::ReferrerPolicy of the response that the style sheet of the CSS::StyleSheetState was fetched
-    /// from, or the empty string.
-    fn web_css_sheet_fetched_referrer_policy(sheet: *const c_void) -> u8;
-}
 
 // https://drafts.csswg.org/css-font-loading/#font-source
 #[derive(Trace)]
@@ -269,9 +264,10 @@ impl FontComputer {
             .map(|connection| connection.sheet().style_resource_base_url(on_main_thread(vm)))
             .filter(|base_url| !base_url.is_empty())
             .unwrap_or_else(|| this.relevant_settings_object().api_base_url().as_str().to_owned());
-        // SAFETY: The state of the sheet is live.
-        let referrer_policy =
-            connection.map(|connection| unsafe { web_css_sheet_fetched_referrer_policy(connection.sheet().state()) });
+        let referrer_policy = connection.map(|connection| {
+            let source = connection.sheet().source();
+            source.fetched_referrer_policy.unwrap_or(ReferrerPolicy::EmptyString)
+        });
         let key = FontLoadKey::new(sources, &base_url, referrer_policy);
 
         // NB: A loader that has settled answers a new subscriber at once, which can load further faces and so add to
@@ -503,50 +499,34 @@ pub extern "C" fn web_css_font_computer_create(
         .cast()
 }
 
-/// Publishes the faces to the style engine of the document, unless it has those of the current font environment
-/// generation.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_publish(font_computer: &EmbedderCell<FontComputer>) {
-    let document = font_computer
-        .document_cell()
-        .expect("only documents have a style engine");
-    font_computer
-        .state
-        .publish_to_style_engine(main_thread(), document, &|table| {
-            font_computer.add_font_faces(table);
-        });
+/// The font computer of `document`, a node that is one.
+fn font_computer_of(document: &NodeCell) -> FontComputerRef {
+    document_from(dom_bindings::node_document(main_thread(), document)).font_computer()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_environment_generation(font_computer: &EmbedderCell<FontComputer>) -> u64 {
-    font_computer.environment_generation()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_take_in_resolutions_against_older_tables(
-    font_computer: &EmbedderCell<FontComputer>,
-) {
-    let document = font_computer
-        .document_cell()
-        .expect("only documents have a style engine");
-    font_computer
-        .state
-        .take_in_resolutions_if_engine_is_behind(main_thread(), document, &|table| {
-            font_computer.add_font_faces(table);
-        });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_did_end_flown_style_drain(font_computer: &EmbedderCell<FontComputer>) {
-    let document = font_computer
-        .document_cell()
-        .expect("only documents have a style engine");
-    font_computer
-        .state
-        .did_end_flown_style_drain(main_thread(), document, &|table| {
-            font_computer.add_font_faces(table);
-        });
-}
+pub(crate) const HOOKS: FontComputerHooks = FontComputerHooks {
+    publish: |document| {
+        let font_computer = font_computer_of(document);
+        font_computer
+            .state
+            .publish_to_style_engine(main_thread(), document, &|table| font_computer.add_font_faces(table));
+    },
+    take_in_resolutions_against_older_tables: |document| {
+        let font_computer = font_computer_of(document);
+        font_computer
+            .state
+            .take_in_resolutions_if_engine_is_behind(main_thread(), document, &|table| {
+                font_computer.add_font_faces(table);
+            });
+    },
+    did_end_flown_style_drain: |document| {
+        let font_computer = font_computer_of(document);
+        font_computer
+            .state
+            .did_end_flown_style_drain(main_thread(), document, &|table| font_computer.add_font_faces(table));
+    },
+    environment_generation: |document| font_computer_of(document).environment_generation(),
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_css_font_computer_should_defer_initial_paint(font_computer: &EmbedderCell<FontComputer>) -> bool {

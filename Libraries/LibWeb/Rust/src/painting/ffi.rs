@@ -8,32 +8,29 @@ use crate::css::css_pixels::{CssPixelRect, CssPixelSize, CssPixels};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge, OppositeRun};
-use crate::layout::script_entries::FfiCaretPosition;
-use crate::layout::svg_formatting_context;
+use crate::layout::script_entries::CaretPositionInLayout;
 use crate::layout::used_values::FfiCssPixelPoint;
 use crate::layout::used_values::FfiCssPixelRect;
-use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_changes::{PaintChange, queue};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::paintable_rows::{PaintableRowsRead, with_inline_pieces};
-use crate::painting::space::{PagePoint, PageRect, PlacedContext, Space};
-use crate::painting::visual_animation_builder::CompositorAnimationEffectState;
-use crate::painting::visual_context::ClipBehavior;
+use crate::painting::space::{PagePoint, PageRect, Space};
 use crate::render_state::{DocumentHost, RenderWait};
 use std::ffi::c_void;
 
 mod main_thread_entries;
 
+pub(crate) use main_thread_entries::publish_compositor_animations;
+pub(crate) use main_thread_entries::scroll_target_for_text_position;
 pub(crate) use main_thread_entries::{
     MainThreadFfiEntry, all_point_hits, caret_at_point, event_dispatch_target_of_paintable,
     first_wheel_scrollable_box_along_axis_in_containing_block_chain, hit_caret_position, is_scroll_snap_container,
-    layout_row_paintable_maximum_scroll_offset, layout_row_paintable_minimum_scroll_offset,
     layout_row_paintable_wheel_scrollable_axes, layout_row_scroll_snapport_rect, main_visual_context_tree,
     render_state_box_ending_scroll_chain, render_state_first_wheel_scrollable_box_in_containing_block_chain,
-    render_state_sticky_device_offset, render_state_translations_snap_to_device_pixels, resizer_cursor,
-    select_resnap_destination, select_snap_destination, take_recording_traces, topmost_point_hit,
-    update_visual_viewport_transform,
+    render_state_sticky_device_offset, render_state_translations_snap_to_device_pixels, resizer_cursor, scroll_range,
+    scroll_snap_containers, select_resnap_destination, select_snap_destination, take_recording_traces,
+    topmost_point_hit, update_visual_viewport_transform,
 };
 
 crate::render_state::held_node_entries!();
@@ -88,34 +85,20 @@ pub struct FfiPhysicalResizeAxes {
     pub vertical: bool,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_row_has_stacking_context(host: &DocumentHost, slot: NodeSlotId) -> bool {
+pub(crate) fn render_state_row_has_stacking_context(host: &DocumentHost, slot: NodeSlotId) -> bool {
     host.read_rows(node_read(), false, |rows| {
         rows.paintable_row_is_populated(slot) && rows.paintable_data(slot).establishes_stacking_context()
     })
 }
 
 /// Whether the row in `slot` is populated, which the host answers without asking where it knows.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_has_paintable_row(host: &DocumentHost, slot: NodeSlotId) -> bool {
+pub(crate) fn render_state_has_paintable_row(host: &DocumentHost, slot: NodeSlotId) -> bool {
     if let Some(populated) = host.known_paintable_row_is_populated(slot) {
         return populated;
     }
     read_arena(host, node_read(), slot, |arena, slot| {
         arena.paintable_rows().paintable_row_is_populated(slot)
     })
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. The callbacks must remain valid until it is
-/// destroyed and must not mutate layout geometry.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_geometry_host(
-    host: &DocumentHost,
-    callbacks: crate::painting::host::FfiGeometryHostCallbacks,
-) {
-    host.host_tables().geometry_host.set(Some(callbacks));
 }
 
 /// Has the document of `host` tell paint preparation what it asks of the document through `callbacks`.
@@ -130,13 +113,6 @@ pub unsafe extern "C" fn document_host_set_paint_preparation_host(
     callbacks: crate::painting::host::FfiPaintPreparationHostCallbacks,
 ) {
     host.host_tables().paint_preparation_host.set(Some(callbacks));
-}
-
-/// Whether the next preparation of the paint and hit testing properties of `host`'s document updates its visual
-/// contexts.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_visual_contexts_need_update(host: &DocumentHost) -> bool {
-    host.paint_preparation().visual_contexts_need_update.get()
 }
 
 /// Notes that the visual context tree of `host`'s document changed in a way the compositor has not been sent.
@@ -166,50 +142,38 @@ pub(crate) fn reset_paint_state(host: &DocumentHost) {
     host.host_tables().recording_traces.borrow_mut().clear();
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_scrollable_overflow(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut FfiOptionalOverflowData,
-) {
-    // The host reads the overflow from the rows it holds, where they were measured and still read as the arena.
-    let known = host.read_known_rows(|rows, source| {
-        (rows.measured_overflow() >= crate::layout::row_reads::MeasuredOverflow::Scrollable)
-            .then(|| FfiOptionalOverflowData::of(source, slot))
-    });
-    if let Some(Some(overflow)) = known {
-        *out = overflow;
-        return;
+/// The scrollable overflow of a box, on its page.
+#[derive(Clone, Copy)]
+pub(crate) struct ScrollableOverflow {
+    pub(crate) rect: PageRect,
+    /// Whether it reaches out of the box.
+    pub(crate) overflows: bool,
+}
+
+impl ScrollableOverflow {
+    /// The scrollable overflow of the row in `slot` of `rows`, whose overflow is measured.
+    fn of(rows: &impl GeometryRead, slot: NodeSlotId) -> Option<Self> {
+        Some(Self {
+            rect: crate::painting::paintable_geometry::page_scrollable_overflow_rect(rows, slot)?,
+            overflows: crate::painting::paintable_geometry::has_scrollable_overflow(rows, slot),
+        })
     }
-    *out = {
+}
+
+/// The scrollable overflow of the box in `slot`, if it has any.
+pub(crate) fn scrollable_overflow(host: &DocumentHost, slot: NodeSlotId) -> Option<ScrollableOverflow> {
+    // The host reads the overflow from the rows it holds, where they were measured and still read as the arena.
+    host.read_known_rows(|rows, source| {
+        (rows.measured_overflow() >= crate::layout::row_reads::MeasuredOverflow::Scrollable)
+            .then(|| ScrollableOverflow::of(source, slot))
+    })
+    .flatten()
+    .unwrap_or_else(|| {
         read_arena(host, node_read(), slot, |arena, slot| {
             arena.settle_scrollable_overflow();
-            FfiOptionalOverflowData::of(&arena.paintable_rows(), slot)
+            ScrollableOverflow::of(&arena.paintable_rows(), slot)
         })
-    };
-}
-
-#[derive(Default)]
-#[repr(C)]
-pub struct FfiOptionalOverflowData {
-    pub has_value: bool,
-    pub value: crate::painting::paintable_data::FfiOverflowData,
-}
-
-impl FfiOptionalOverflowData {
-    /// The scrollable overflow of the row in `slot` of `rows`, whose overflow is measured.
-    fn of(rows: &impl GeometryRead, slot: NodeSlotId) -> Self {
-        let Some(rect) = crate::painting::paintable_geometry::page_scrollable_overflow_rect(rows, slot) else {
-            return Self::default();
-        };
-        Self {
-            has_value: true,
-            value: crate::painting::paintable_data::FfiOverflowData {
-                rect: rect.on_page().into(),
-                has_scrollable_overflow: crate::painting::paintable_geometry::has_scrollable_overflow(rows, slot),
-            },
-        }
-    }
+    })
 }
 
 #[repr(C)]
@@ -221,29 +185,7 @@ pub struct FfiBoxModelMetrics {
     pub inset: crate::painting::paintable_data::FfiPixelBox,
 }
 
-/// The geometry the box of an SVG element committed, in the user units of the SVG viewport it is laid out in. Returns
-/// false, writing nothing, for a box without one.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_svg_geometry(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    out: &mut svg_formatting_context::SvgGeometry,
-) -> bool {
-    let geometry = read_arena(host, node_read(), slot, |arena, slot| {
-        if !arena.paintable_row_is_populated(slot) {
-            return None;
-        }
-        crate::painting::paintable_geometry::committed_svg_geometry(arena, slot)
-    });
-    let Some(geometry) = geometry else {
-        return false;
-    };
-    *out = geometry;
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_transform_reference_box(
+pub(crate) fn render_state_paintable_transform_reference_box(
     host: &DocumentHost,
     slot: NodeSlotId,
     out: &mut FfiCssPixelRect,
@@ -388,76 +330,6 @@ pub enum FfiRecordingLanding {
     /// The committed frame's recording renders SVG images, which the host renders for it with
     /// `render_state_render_vector_images`, and flies again.
     NeedsVectorImages,
-}
-
-/// The part of `rect`, in the viewport, that the content clips of the containing blocks of the box in `slot` leave.
-/// Maps `rect`, on the page, of what the box in `slot` paints, into the viewport.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_rect_to_viewport(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
-    rect: FfiCssPixelRect,
-    space: crate::painting::viewport_mapping::ViewportSpace,
-    out: &mut FfiCssPixelRect,
-) {
-    let viewport_mapping = viewport_mapping.resolve();
-    let viewport_mapping = viewport_mapping.mapping();
-    *out = host.read_rows(node_read(), false, |rows| {
-        viewport_mapping
-            .rect_to_viewport(rows, slot, PageRect::new(rect.into()), space)
-            .into()
-    });
-}
-
-/// Maps `point`, in the viewport, to where on the page the box in `slot` paints what shows there, or gives false where
-/// the box paints nothing or its transforms hide the point. Clips are ignored: C++ maps points over a box it hit or captured, and the
-/// corners of a rect it clipped already.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_point_to_page(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
-    point: FfiCssPixelPoint,
-    space: crate::painting::viewport_mapping::ViewportSpace,
-    out: &mut FfiCssPixelPoint,
-) -> bool {
-    let viewport_mapping = viewport_mapping.resolve();
-    let viewport_mapping = viewport_mapping.mapping();
-    let page_point = host.read_rows(node_read(), false, |rows| {
-        if !rows.paintable_row_is_populated(slot) {
-            return None;
-        }
-        viewport_mapping.point_to_page(
-            PlacedContext::of_box(rows, slot),
-            point.into(),
-            space,
-            ClipBehavior::Ignore,
-        )
-    });
-    let Some(page_point) = page_point else {
-        return false;
-    };
-    *out = to_css_point(page_point).into();
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_visible_rect_in_containing_blocks(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
-    rect: FfiCssPixelRect,
-    space: crate::painting::viewport_mapping::ViewportSpace,
-    out: &mut FfiCssPixelRect,
-) {
-    let viewport_mapping = viewport_mapping.resolve();
-    let viewport_mapping = viewport_mapping.mapping();
-    *out = host.read_rows(node_read(), false, |rows| {
-        let visible =
-            viewport_mapping.visible_rect_in_ancestor(rows, slot, rect.into(), NodeSlotId::INVALID, space, |clip| clip);
-        visible.into()
-    });
 }
 
 #[unsafe(no_mangle)]
@@ -756,7 +628,7 @@ fn produces_caret(arena: &impl PaintRead, fragment: &FragmentRecord) -> bool {
 fn navigation_candidates<'a, A: PaintRead>(
     cursor: &'a InlineCursor<'a, A>,
     rows: &'a A,
-    position: &'a FfiCaretPosition,
+    position: &'a CaretPositionInLayout,
 ) -> impl Iterator<Item = CaretPosition> + 'a {
     position.candidates(rows).chain(
         std::iter::once_with(move || {
@@ -770,7 +642,7 @@ fn navigation_candidates<'a, A: PaintRead>(
 }
 
 /// The line the caret at `position` is on, if any.
-pub(crate) fn render_state_caret_line(host: &DocumentHost, position: FfiCaretPosition) -> FfiInlineLine {
+pub(crate) fn render_state_caret_line(host: &DocumentHost, position: CaretPositionInLayout) -> FfiInlineLine {
     read_arena(host, node_read(), position, |arena, position| {
         let rows = arena.paintable_rows();
         let cursor = InlineCursor::new(&rows);
@@ -864,7 +736,7 @@ pub(crate) fn render_state_caret_line_block_coordinate(host: &DocumentHost, line
 /// The inline coordinate of the caret at `position`, which a move to another line keeps.
 pub(crate) fn render_state_caret_inline_coordinate(
     host: &DocumentHost,
-    position: FfiCaretPosition,
+    position: CaretPositionInLayout,
     out: &mut FfiOptionalCssPixels,
 ) {
     *out = read_arena(host, node_read(), position, |arena, position| {
@@ -988,31 +860,6 @@ pub(crate) fn text_caret_move(
     })
 }
 
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_paintable_grid_layout_json(
-    host: &DocumentHost,
-    paintable: NodeSlotId,
-    container_node_id: i64,
-    context: *mut c_void,
-    consume: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-) {
-    let data = {
-        read_arena(host, node_read(), paintable, |arena, paintable| {
-            if !arena.paintable_row_is_populated(paintable) {
-                return None;
-            }
-            crate::painting::paintable_geometry::committed_grid_layout_data(arena, paintable)
-        })
-    };
-    if let Some(data) = data {
-        let json = crate::painting::devtools_layout::serialize_grid_layout(&data, container_node_id);
-        unsafe { consume(context, json.as_ptr(), json.len()) };
-    }
-}
-
 /// The tracks of the grid container in the row `paintable` along one axis, as the used value of its property.
 pub(crate) fn used_grid_tracks(
     host: &DocumentHost,
@@ -1059,56 +906,6 @@ pub(crate) fn render_state_republish_visual_animations(host: &DocumentHost, read
         document_host_note_visual_context_tree_needs_compositor_update(host);
         crate::animations::rendering_trace::note_rendering_trace_event("compositor animations updated");
     }
-}
-
-/// Builds the animation of the request's target kind for the effect and keeps it pending with the
-/// effect, which runs with the timing of the effect record `effect` and of the record of its associated animation
-/// `animation`. The target's nodes come from the arena's main tree.
-///
-/// # Safety
-///
-/// `document_host` must be a live document host on its document's thread, and the request and host, with every range
-/// they address, live for the call. The host's callbacks run synchronously and may not touch the arena or the records.
-pub(crate) unsafe fn build_compositor_animation_effect(
-    state: &mut CompositorAnimationEffectState,
-    document_host: &DocumentHost,
-    mut ffi_request: crate::painting::host::FfiCompositorAnimationRequest,
-    effect: &crate::animations::effect::AnimationEffectCell,
-    animation: &crate::animations::animation::AnimationCell,
-    host: &crate::painting::host::FfiCompositorAnimationHost,
-) -> crate::painting::host::FfiCompositorAnimationBuildOutcome {
-    use crate::painting::visual_animation_builder::{Host, Request};
-    // NB: The easing descriptor borrows the control points of the effect's timing function, which the build leaves as
-    //     they are.
-    ffi_request.timing.playback_rate = animation.borrow().playback().playback_rate;
-    {
-        let effect = effect.borrow();
-        ffi_request.timing.effect = effect.timing();
-        ffi_request.timing.easing = effect.timing_function().descriptor();
-    }
-    // SAFETY: Guaranteed by the caller.
-    let mut request = unsafe { Request::new(&ffi_request) };
-    let host = Host::new(host);
-    let layout_node = request.layout_node();
-    if request.target_kind() == crate::painting::host::FfiVisualAnimationTargetKind::Transform {
-        let additional_element_transform = read_arena(document_host, node_read(), layout_node, |arena, layout_node| {
-            crate::painting::paintable_geometry::committed_svg_additional_element_transform(arena, layout_node)
-        });
-        if let Some(transform) = additional_element_transform {
-            request.set_additional_translation(transform.e, transform.f);
-        }
-    }
-    state.build(&request, &host, |kind| {
-        read_arena(
-            document_host,
-            node_read(),
-            (layout_node, kind),
-            |arena, (layout_node, kind)| {
-                let tree = arena.paint_state().visual_context.tree.clone();
-                arena.paintable_visual_animation_target_indices(layout_node, tree.as_deref(), kind)
-            },
-        )
-    })
 }
 
 /// Starts an update pass: the effects publish into an empty document list.

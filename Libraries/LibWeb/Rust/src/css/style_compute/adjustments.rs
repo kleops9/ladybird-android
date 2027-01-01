@@ -13,7 +13,7 @@ pub(crate) fn display_is_none(raw: u32) -> bool {
 /// The element facts the box type transformation needs, marshalled by the C++
 /// side. The parent display is the first non-`display: contents` ancestor's.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct FfiBoxTypeTransformationInput {
     pub display: FfiDisplay,
     /// Computed position and float keywords.
@@ -196,7 +196,8 @@ pub(super) fn adjust_element_style(
     if input.hide_audio_without_controls {
         new_display = FfiDisplay::none();
     }
-    if input.force_symbol_display_inline {
+    // NB: A symbol that is not displayed stays so in the shadow tree of a use element.
+    if input.force_symbol_display_inline && !new_display.is_none() {
         new_display = FfiDisplay::inline();
     }
 
@@ -317,11 +318,16 @@ pub(super) fn transform_box_type(input: &FfiBoxTypeTransformationInput) -> FfiBo
         display,
     };
 
+    // https://www.w3.org/TR/CSS2/visuren.html#dis-pos-flo
+    // If 'position' has the value 'absolute' or 'fixed', [...] 'float' is set to 'none'
+    // NB: Like other engines, this applies to elements that generate no box as well.
+    let set_float_none = input.position == keyword::ABSOLUTE || input.position == keyword::FIXED;
+
     // Some layout effects require blockification or inlinification of the box type,
     // which sets the box's computed outer display type to block or inline (respectively).
     // (This has no effect on display types that generate no box at all, such as none or contents.)
     if display.is_none() || (display.is_contents() && !input.is_document_element) {
-        return unchanged(false);
+        return unchanged(set_float_none);
     }
 
     // https://drafts.csswg.org/css-display/#root
@@ -357,10 +363,6 @@ pub(super) fn transform_box_type(input: &FfiBoxTypeTransformationInput) -> FfiBo
             new_display = FfiDisplay::internal(display_internal::TABLE_CELL);
         }
     }
-
-    // https://www.w3.org/TR/CSS2/visuren.html#dis-pos-flo
-    // If 'position' has the value 'absolute' or 'fixed', [...] 'float' is set to 'none'
-    let set_float_none = input.position == keyword::ABSOLUTE || input.position == keyword::FIXED;
 
     match required_box_type_transformation(input) {
         BoxTypeTransformation::None => {}

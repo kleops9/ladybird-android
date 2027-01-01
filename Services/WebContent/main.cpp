@@ -36,7 +36,7 @@
 #include <LibURL/Parser.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/CSS/ProcessStyleData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -47,7 +47,7 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaCapture/ScreenCaptureStream.h>
 #include <LibWeb/MediaClient/Client.h>
-#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/WebAudio/AudioServerConnection.h>
@@ -335,7 +335,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
 // NB: Android's renderers aren't made from a zygote. See fork_from_zygote() in LibWebView/Process.cpp.
 #if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
     auto started_from = Core::Zygote::serve_if_started_as_zygote([] {
-        Web::CSS::StyleScope::prepare_user_agent_rules_before_any_document();
+        Web::CSS::prepare_user_agent_rules_before_any_document();
     });
     if (started_from == Core::Zygote::StartedFrom::Zygote)
         install_crash_report_handler();
@@ -370,9 +370,11 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
     auto webcontent_client = TRY(IPC::take_over_accepted_client_from_system_server<WebContent::ConnectionFromClient>(mach_server_name, enable_test_mode));
 
     auto& heap = GC::Heap::the();
-    webcontent_client->on_request_server_connection = [&heap](auto const& end, auto client_id, auto const& top_level_site) {
+    webcontent_client->on_request_server_connection = [&heap, client = webcontent_client.ptr()](auto const& end, auto client_id, auto const& top_level_site) {
         if (auto result = connect_to_resource_loader(heap, end, client_id, top_level_site); result.is_error())
             dbgln("Failed to connect to resource loader: {}", result.error());
+        else
+            Web::ResourceLoader::the().set_host_permission_connector([client](auto const& url) { return client->connect_for_host_permission(url); });
     };
     Web::Platform::set_image_decoder_host({
         .connect = [webcontent_client](auto end) { webcontent_client->async_request_image_decoder_connection(end); },

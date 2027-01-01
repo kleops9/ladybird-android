@@ -208,7 +208,7 @@ impl<'a> Utf16View<'a> {
     /// Mirrors AK::Utf16View::find_code_unit_offset(Utf16View const&, size_t): the first offset at or after
     /// `start_offset` where `needle` occurs, which an empty needle does at `start_offset` itself unless that is past
     /// the end.
-    #[inline]
+    #[inline(always)]
     pub fn find_code_unit_offset(self, needle: Utf16View<'_>, start_offset: usize) -> Option<usize> {
         let remaining = self.length_in_code_units().checked_sub(start_offset)?;
         self.substring_view(start_offset, remaining)
@@ -227,16 +227,46 @@ impl<'a> Utf16View<'a> {
 
     #[inline]
     pub(crate) fn trim_js_whitespace_range(self, mode: TrimMode) -> core::ops::Range<usize> {
-        let view = self.as_ak_view();
-        let mut start = 0;
-        let mut end = view.len();
-        if end != 0 && mode != TrimMode::Right && is_js_whitespace(self.code_unit_at(0)) {
-            start = view.position(|unit| !is_js_whitespace(unit)).unwrap_or(end);
+        // A space or a CRLF at either edge does not need a block scan.
+        #[inline(never)]
+        fn skip_leading(view: ak::Utf16View<'_>) -> usize {
+            view.position(|unit| !is_js_whitespace(unit)).unwrap_or(view.len())
         }
-        if start != end && mode != TrimMode::Left && is_js_whitespace(self.code_unit_at(end - 1)) {
-            end = view
-                .rposition(|unit| !is_js_whitespace(unit))
-                .map_or(0, |offset| offset + 1);
+
+        #[inline(never)]
+        fn skip_trailing(view: ak::Utf16View<'_>) -> usize {
+            view.rposition(|unit| !is_js_whitespace(unit))
+                .map_or(0, |offset| offset + 1)
+        }
+
+        let whitespace_at = |index| {
+            let unit = self.code_unit_at(index);
+            if unit <= 0xff {
+                is_latin1_whitespace(unit)
+            } else {
+                is_wide_whitespace(unit)
+            }
+        };
+        let mut start = 0;
+        let length = self.length_in_code_units();
+        let mut end = length;
+        if mode != TrimMode::Right {
+            while start < end && whitespace_at(start) {
+                if start == 2 {
+                    start = skip_leading(self.as_ak_view());
+                    break;
+                }
+                start += 1;
+            }
+        }
+        if mode != TrimMode::Left {
+            while start < end && whitespace_at(end - 1) {
+                if length - end == 2 {
+                    end = skip_trailing(self.as_ak_view());
+                    break;
+                }
+                end -= 1;
+            }
         }
         start..end
     }
@@ -295,10 +325,19 @@ impl<'a> Utf16View<'a> {
 /// The WhiteSpace and LineTerminator code points in ECMAScript.
 #[inline]
 fn is_js_whitespace(unit: u16) -> bool {
-    // Keep comparisons independent for SIMD. U+0020 and U+00A0 differ by one bit.
-    (unit.wrapping_sub(0x09) <= 4)
-        | (unit & !0x80 == 0x20)
-        | (unit == 0x1680)
+    // Keep both sets of comparisons independent for SIMD.
+    is_latin1_whitespace(unit) | is_wide_whitespace(unit)
+}
+
+#[inline]
+fn is_latin1_whitespace(unit: u16) -> bool {
+    // U+0020 and U+00A0 differ by one bit.
+    (unit.wrapping_sub(0x09) <= 4) | (unit & !0x80 == 0x20)
+}
+
+#[inline]
+fn is_wide_whitespace(unit: u16) -> bool {
+    (unit == 0x1680)
         | (unit.wrapping_sub(0x2000) <= 10)
         | (unit & !1 == 0x2028)
         | (unit == 0x202f)
@@ -942,6 +981,29 @@ mod tests {
         ];
         for unit in 0..=u16::MAX {
             assert_eq!(is_js_whitespace(unit), WHITESPACE.contains(&unit), "{unit:#x}");
+        }
+        for byte in 0..=u8::MAX {
+            let bytes = [byte, byte, b'x', byte, byte];
+            let expected = if WHITESPACE.contains(&u16::from(byte)) {
+                2..3
+            } else {
+                0..5
+            };
+            assert_eq!(
+                Utf16View::Latin1(&bytes).trim_js_whitespace_range(TrimMode::Both),
+                expected
+            );
+        }
+        for unit in WHITESPACE {
+            for length in 0..=3 {
+                let mut units = vec![unit; length];
+                units.extend([0x21, 0x9f]);
+                units.extend(vec![unit; length]);
+                let view = Utf16View::Utf16(&units);
+                assert_eq!(view.trim_js_whitespace_range(TrimMode::Both), length..length + 2);
+                assert_eq!(view.trim_js_whitespace_range(TrimMode::Left), length..units.len());
+                assert_eq!(view.trim_js_whitespace_range(TrimMode::Right), 0..length + 2);
+            }
         }
         let mut units = WHITESPACE.repeat(4);
         units.extend([0x0085, 0xd800, 0x200b]);

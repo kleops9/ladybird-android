@@ -343,7 +343,7 @@ static void expect_clearing_history_clears_all_engagements(WebView::HistoryStore
     EXPECT(store.omnibox_engagements("example"sv).is_empty());
 }
 
-static void expect_history_entries_for_same_site_can_be_removed(WebView::HistoryStore& store)
+static void expect_history_entries_for_same_site_can_be_removed(WebView::HistoryStore& store, Database::Database* database = nullptr)
 {
     auto example_url = parse_url("https://www.example.com/"sv);
     auto subdomain_url = parse_url("https://docs.example.com/guide"sv);
@@ -372,7 +372,20 @@ static void expect_history_entries_for_same_site_can_be_removed(WebView::History
         .was_explicit = true,
     });
 
-    store.remove_entries_for_same_site(example_url);
+    if (database) {
+        // A failure after the visit deletions must roll those back too.
+        TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER fail_forget BEFORE DELETE ON OmniboxEngagements BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+        EXPECT(store.remove_entries_for_same_site(example_url).is_error());
+        EXPECT(store.entry_for_url(example_url).has_value());
+        EXPECT(store.entry_for_url(subdomain_url).has_value());
+        EXPECT(!store.omnibox_engagements("docs"sv).is_empty());
+        TRY_OR_FAIL(database->execute_raw("DROP TRIGGER fail_forget;"sv));
+    }
+
+    auto removed = TRY_OR_FAIL(store.remove_entries_for_same_site(example_url));
+    EXPECT_EQ(removed.size(), 2u);
+    EXPECT(removed.contains_slow(example_url.serialize()));
+    EXPECT(removed.contains_slow(subdomain_url.serialize()));
 
     EXPECT(!store.entry_for_url(example_url).has_value());
     EXPECT(!store.entry_for_url(subdomain_url).has_value());
@@ -566,7 +579,7 @@ static void expect_root_favicon_fallback(WebView::HistoryStore& history)
     favicon = history.root_favicon_for_url(unvisited_page);
     VERIFY(favicon.has_value());
     EXPECT(favicon->bytes() == "older root icon"sv.bytes());
-    history.remove_entries_for_same_site(unvisited_page);
+    TRY_OR_FAIL(history.remove_entries_for_same_site(unvisited_page));
     EXPECT(!history.root_favicon_for_url(unvisited_page).has_value());
 }
 
@@ -758,7 +771,8 @@ TEST_CASE(persisted_history_survives_reopen)
         auto database = TRY_OR_FAIL(Database::Database::create(database_directory, "HistoryStore"sv));
         auto store = create_persisted_store(*database);
 
-        auto entry = store->entry_for_url(parse_url("https://persist.example.com/"sv));
+        auto url = parse_url("https://persist.example.com/"sv);
+        auto entry = store->entry_for_url(url);
         VERIFY(entry.has_value());
 
         EXPECT_EQ(entry->title, Optional<String> { "Persisted title"_string });
@@ -766,6 +780,16 @@ TEST_CASE(persisted_history_survives_reopen)
         EXPECT_EQ(entry->last_visited_time, UnixDateTime::from_seconds_since_epoch(77));
         VERIFY(entry->favicon_png.has_value());
         EXPECT(entry->favicon_png->bytes() == "foo"sv.bytes());
+
+        // Break the lookup's favicon join while leaving the history upsert usable.
+        TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN png_data TO unavailable;"sv));
+        EXPECT(!store->record_visit(url, "Changed title"_string, UnixDateTime::from_seconds_since_epoch(78)).entry.has_value());
+        TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN unavailable TO png_data;"sv));
+
+        auto retry = store->record_visit(url, {}, UnixDateTime::from_seconds_since_epoch(79));
+        VERIFY(retry.entry.has_value());
+        EXPECT_EQ(retry.entry->visit_count, 2u);
+        EXPECT_EQ(retry.entry->title, Optional<String> { "Persisted title"_string });
     }
 }
 
@@ -789,7 +813,17 @@ TEST_CASE(persisted_history_entries_accessed_since_can_be_removed)
         auto store = create_persisted_store(*database);
         store->record_visit(older_url, "Older"_string, UnixDateTime::from_seconds_since_epoch(10));
         store->record_visit(newer_url, "Newer"_string, UnixDateTime::from_seconds_since_epoch(20));
-        store->remove_entries_accessed_since(UnixDateTime::from_seconds_since_epoch(15));
+        auto since = UnixDateTime::from_seconds_since_epoch(15);
+        store->record_omnibox_engagement({ .input = "new"_string, .destination = newer_url.serialize(), .was_explicit = true }, UnixDateTime::from_seconds_since_epoch(20));
+
+        // If removing omnibox choices fails, keep the visits too. The caller can retry the same removal.
+        TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER fail_clear BEFORE DELETE ON OmniboxEngagements BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+        EXPECT(!store->remove_entries_accessed_since(since));
+        EXPECT(store->entry_for_url(newer_url).has_value());
+        EXPECT_EQ(store->omnibox_engagements("new"sv, 10).size(), 1uz);
+        TRY_OR_FAIL(database->execute_raw("DROP TRIGGER fail_clear;"sv));
+        EXPECT(store->remove_entries_accessed_since(since));
+        EXPECT(store->omnibox_engagements("new"sv, 10).is_empty());
     }
 
     {
@@ -1009,6 +1043,24 @@ TEST_CASE(persisted_history_page_entries_are_paginated_and_searchable)
     auto store = create_persisted_store(*database);
 
     expect_history_page_entries_are_paginated_and_searchable(*store);
+
+    // A failed scan or page lookup must not return an empty or partial result.
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE History RENAME COLUMN visit_count TO unavailable;"sv));
+    EXPECT(store->most_visited_pages(4, false, false).is_error());
+    EXPECT(store->try_list_entries({}, 0, 4, {}).is_error());
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE History RENAME COLUMN unavailable TO visit_count;"sv));
+
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN png_data TO unavailable;"sv));
+    EXPECT(store->most_visited_pages(4, false, true).is_error());
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN unavailable TO png_data;"sv));
+    EXPECT_EQ(TRY_OR_FAIL(store->most_visited_pages(4, false, true)).size(), 4uz);
+    EXPECT_EQ(TRY_OR_FAIL(store->try_list_entries({}, 0, 4, {})).size(), 4uz);
+
+    // Skip a corrupt counter before applying the limit, just as read_entry() skips the page.
+    TRY_OR_FAIL(database->execute_raw("UPDATE History SET visit_count = 10, direct_visit_count = -1 WHERE url = 'https://docs.ladybird.dev/';"sv));
+    auto pages = TRY_OR_FAIL(store->most_visited_pages(1, false, false));
+    VERIFY(pages.size() == 1);
+    EXPECT_EQ(pages[0].url, "https://beta.example.com/"_string);
 }
 
 TEST_CASE(persisted_history_entries_can_be_removed)
@@ -1078,7 +1130,7 @@ TEST_CASE(persisted_history_entries_for_same_site_can_be_removed)
     auto database = TRY_OR_FAIL(Database::Database::create(database_directory, "HistoryStore"sv));
     auto store = create_persisted_store(*database);
 
-    expect_history_entries_for_same_site_can_be_removed(*store);
+    expect_history_entries_for_same_site_can_be_removed(*store, database.ptr());
 }
 
 TEST_CASE(persisted_history_requires_favicon_schema)

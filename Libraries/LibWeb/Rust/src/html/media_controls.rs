@@ -15,6 +15,7 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::float_format::format_f64;
+use ak::time::Duration;
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
 use libgc_api::Trace;
@@ -23,7 +24,7 @@ use libmediaclient_rust::media_statistics::{MediaStatisticsRow, MediaStatisticsS
 use crate::css::property_metadata::property_id;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::cssom_view::bounding_client_rect_of;
-use crate::dom::dispatch::{ListenerSteps, hooks as event_hooks, listen_for_events};
+use crate::dom::dispatch::{ListenerSteps, hooks as event_hooks, is_mouse_pointer_event, listen_for_events};
 use crate::dom::element::{set_class, set_inline_style_property};
 use crate::dom::element_factory::{CreatedElementName, create_html_element};
 use crate::dom::entry_node::EntryNode;
@@ -113,6 +114,8 @@ pub(super) struct MediaControls {
     hovering_controls: Cell<bool>,
     picture_in_picture_window_controls_in_use: Cell<bool>,
     control_bar_is_shown: Cell<bool>,
+    input_is_touch: Cell<bool>,
+    touch_began_with_controls_hidden: Cell<bool>,
     last_timeline_progress: Cell<f64>,
     /// The time and the duration that the timestamp shows, in seconds.
     last_timestamp: Cell<Option<(i64, Option<i64>)>>,
@@ -136,6 +139,8 @@ impl MediaControls {
             hovering_controls: Cell::new(false),
             picture_in_picture_window_controls_in_use: Cell::new(false),
             control_bar_is_shown: Cell::new(false),
+            input_is_touch: Cell::new(false),
+            touch_began_with_controls_hidden: Cell::new(false),
             last_timeline_progress: Cell::new(0.0),
             last_timestamp: Cell::new(None),
             buffered_ranges: RefCell::default(),
@@ -456,6 +461,13 @@ impl Controls {
         let overlay = parts.video_overlay();
         if let Some(overlay) = overlay {
             listen(overlay, &[ak::fly_string!("click"), ak::fly_string!("dblclick")]);
+            // A touch shows the controls as the mouse does, but no movement keeps them shown, and a finger cannot see
+            // them before it presses. The controls note how each press began before the mouse events of a touch show
+            // them.
+            listen(
+                parts.container(),
+                &[ak::fly_string!("pointerdown"), ak::fly_string!("pointermove")],
+            );
             listen(
                 parts.control_bar(),
                 &[ak::fly_string!("mouseenter"), ak::fly_string!("mouseleave")],
@@ -888,7 +900,15 @@ impl Controls {
 
     fn show(&self, main_thread: &mut MainThread<'_>) {
         const HOVER_TIMEOUT_MS: i64 = 1000;
+        // A finger does not move to keep the controls shown while it reaches for a button, so they stay longer after a
+        // touch.
+        const TOUCH_TIMEOUT_MS: i64 = 3000;
 
+        let timeout = if self.state.input_is_touch.get() {
+            TOUCH_TIMEOUT_MS
+        } else {
+            HOVER_TIMEOUT_MS
+        };
         self.set_control_bar_visibility(main_thread, true);
         self.state
             .hover_timer
@@ -900,7 +920,7 @@ impl Controls {
                 })
             })
             .timer
-            .restart();
+            .restart_with_interval(Duration::from_milliseconds(timeout));
     }
 
     fn hide(&self, main_thread: &mut MainThread<'_>) {
@@ -1060,6 +1080,28 @@ fn handle_event(main_thread: &mut MainThread<'_>, host: NodeRef, event: EventRef
             if !key.is_some_and(|key| controls.handle_keydown(main_thread, key)) {
                 return;
             }
+        }
+        ak::fly_string_raw!("pointerdown") => {
+            let is_touch = !is_mouse_pointer_event(main_thread, event);
+            controls.state.input_is_touch.set(is_touch);
+            controls
+                .state
+                .touch_began_with_controls_hidden
+                .set(is_touch && !controls.state.control_bar_is_shown.get());
+            return;
+        }
+        ak::fly_string_raw!("pointermove") => {
+            if is_mouse_pointer_event(main_thread, event) {
+                controls.state.input_is_touch.set(false);
+            }
+            return;
+        }
+        // A touch on a video whose controls are hidden brings them back, as the controls under the finger were out of
+        // sight. Otherwise the press meant for a hidden button would play or pause the video.
+        ak::fly_string_raw!("click")
+            if Some(target) == parts.video_overlay() && controls.state.touch_began_with_controls_hidden.take() =>
+        {
+            controls.show(main_thread);
         }
         ak::fly_string_raw!("click") => {
             if target == parts.play_button() || Some(target) == parts.video_overlay() {

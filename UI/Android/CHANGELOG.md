@@ -36,6 +36,7 @@ explains how releases are made.
 - Links from a site to a device or service in your own network, under the same domain, open.
 - After a crash of the part that draws pages, a page no longer stays on an old picture, and pictures of tabs are no longer
   half drawn.
+- The buttons that close tabs in the tab switcher can be seen in the light theme.
 
 ## 0.4.5.3 (2026-12-31)
 

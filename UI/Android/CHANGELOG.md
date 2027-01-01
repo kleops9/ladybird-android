@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.5.4 (2027-01-01)
+
 ### Changed
 - The Ladybird engine as of 1 January 2027. Sites with older servers that failed with "SSL handshake failed" load now. Files
   that a server wrongly labels as text are downloaded instead of shown as garbled text. Tables, floating pictures,

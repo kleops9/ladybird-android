@@ -460,7 +460,7 @@ bool WebContentClient::shows_a_tab() const
 
 void WebContentClient::update_priority_of_frame_threads()
 {
-#if defined(AK_OS_LINUX)
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
     if (!is_open())
         return;
     if (shows_a_tab())

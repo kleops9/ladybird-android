@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
+
 ### Fixed
 - The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
   you switch to another tab.

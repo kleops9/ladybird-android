@@ -6,11 +6,14 @@
 
 //! A password manager filling an input element, which counts as the user changing its value.
 
+use core::ffi::c_void;
+
 use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::editing::history::forget_steps_for;
 use crate::html::focus::is_visible_for_focus;
+use crate::html::form::submittable_elements;
 use crate::html::form_owner::form_owner;
 use crate::html::html_input_element::is_mutable;
 use crate::html::input_interaction::UserInputValue;
@@ -44,6 +47,25 @@ pub extern "C" fn rust_html_input_type_keyword(input: EntryNode<'_>) -> usize {
 pub extern "C" fn rust_html_input_form_owner(input: EntryNode<'_>) -> *const NodeCell {
     let (_, input) = input.enter();
     form_owner(input).map_or(core::ptr::null(), |form| form.cell() as *const NodeCell)
+}
+
+/// The relevant value of `input`, an input element, as the raw word of a string that the caller owns.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_input_relevant_value(input: EntryNode<'_>) -> usize {
+    let (mut main_thread, input) = input.enter();
+    relevant_value(&mut main_thread, input).into_raw()
+}
+
+/// Calls `on_element` with `context` and each submittable element whose form owner is `form`, a form element, in tree
+/// order. `on_element` runs no script, and changes no form owner.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_form_for_each_submittable_element(
+    form: EntryNode<'_>,
+    context: *mut c_void,
+    on_element: extern "C" fn(*mut c_void, *const NodeCell),
+) {
+    let (_, form) = form.enter();
+    submittable_elements(form).for_each(|element| on_element(context, element.cell()));
 }
 
 /// Sets the value of `input`, an input element, as a password manager does, and fires the events of that.

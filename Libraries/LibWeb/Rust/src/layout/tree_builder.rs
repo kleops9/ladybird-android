@@ -6,13 +6,12 @@
 
 use super::*;
 
-use crate::css::computed_value_views::StyleRecordGroups;
 use crate::css::css_enums::{content_visibility, white_space_collapse};
+use crate::css::selector::PseudoElementType;
 use crate::css::style::RecordDemand;
 use crate::css::style::RetainedState;
 use crate::css::style::bridge::{
-    ElementBoxKind, FfiDemandedPseudoElement, PseudoElementRecordDemand, answer_record_demand, element_adjustment_fact,
-    element_construction_fact,
+    ElementBoxKind, PseudoElementRecordDemand, answer_record_demand, element_adjustment_fact, element_construction_fact,
 };
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle};
@@ -68,7 +67,7 @@ pub(crate) struct TreeBuilderState {
     reached_unstyled_element: bool,
     /// What the build found out that the document has to be told, in the order it found it out.
     /// Delivered when the walk ends: nothing inside the build reads any of it back.
-    reports: Vec<crate::layout::commit::FfiCommitMessage>,
+    reports: Vec<crate::layout::commit::CommitMessage>,
     /// Every style record a box is built from, held until the build ends, so that a restyle later
     /// in the same build cannot take it away from a box that names it. Letting go of one the build
     /// has stopped looking at buys nothing before it ends.
@@ -451,9 +450,9 @@ pub(crate) struct TreeBuildJob {
 pub(crate) struct TreeBuildAnswer {
     pub(crate) outcome: FfiLayoutTreeBuildOutcome,
     /// What the build found out that the document has to be told, in the order it found it out.
-    pub(crate) reports: Vec<crate::layout::commit::FfiCommitMessage>,
+    pub(crate) reports: Vec<crate::layout::commit::CommitMessage>,
     /// The scroll containers the build gave a style.
-    pub(crate) built_scroll_containers: Vec<super::formatting_context::FfiBuiltScrollContainer>,
+    pub(crate) built_scroll_containers: Vec<super::formatting_context::BuiltScrollContainer>,
     /// Whether the build built the whole tree again, rather than only the subtrees it was asked to.
     pub(crate) rebuilt_whole_tree: bool,
 }
@@ -463,14 +462,14 @@ impl TreeBuildAnswer {
     pub(crate) fn shows_list_item_counter_value(&self) -> bool {
         self.reports
             .iter()
-            .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCounterValueRendered)
+            .any(|report| report.kind == crate::layout::commit::CommitMessageKind::ListItemCounterValueRendered)
     }
 
     /// Whether the build left the `list-item` counter values of some kept boxes as they were, which a change moved.
     pub(crate) fn leaves_list_item_counters_stale(&self) -> bool {
         self.reports
             .iter()
-            .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCountersLeftStale)
+            .any(|report| report.kind == crate::layout::commit::CommitMessageKind::ListItemCountersLeftStale)
     }
 }
 
@@ -1047,7 +1046,7 @@ fn stamp_nested_list_marker_row(
             .or_else(|| {
                 let demand = RecordDemand::PseudoElement(
                     PseudoElementRecordDemand::ReadOnly,
-                    FfiDemandedPseudoElement::Marker,
+                    PseudoElementType::Marker,
                     StyleAtomID::NONE,
                 );
                 let record = answer_record_demand(engine, generator, demand).record.style_record;
@@ -1207,23 +1206,52 @@ pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
     !node_facts::kind_is_text(kind) && !matches!(kind, NodeKind::Unset | NodeKind::Node)
 }
 
-/// Whether a box of `kind`, built for an element whose style was `built_for`, can show the style `style` as it is. A box
-/// whose kind its display decided can't show a display that asks for another kind of box: the layout tree update that
-/// the display change marks replaces it, and until then it keeps the style it was built for.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_box_can_show_style(
+/// What the style that layout derived for a box, if any, was derived for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DerivedBoxStyle {
+    None,
+    OfElement,
+    OfReplacedElement,
+    OfPseudoElement,
+}
+
+/// Whether a box of `kind` that shows the style `shown` can show the style `style`, which its element or pseudo-element
+/// published. A box can't show a display that generates no box. And a box whose kind its display decided can't show a
+/// display that asks for another kind of box. The layout tree update that the display change marks replaces or removes
+/// such a box, and until then it keeps the style it was built for.
+pub(crate) fn box_can_show_style(
     kind: NodeKind,
-    built_for: Option<&StyleRecordGroups>,
-    style: Option<&StyleRecordGroups>,
+    derived_style: DerivedBoxStyle,
+    shown: ComputedValuesView<'_>,
+    style: ComputedValuesView<'_>,
 ) -> bool {
-    let (Some(built_for), Some(style)) = (built_for, style) else {
-        return true;
+    let shown = shown.display();
+    let mut display = style.display();
+    let generates_box = match kind {
+        NodeKind::SVGMarkerBox => true,
+        _ if display.is_contents() => shown.is_contents() || derived_style == DerivedBoxStyle::OfPseudoElement,
+        _ => !display.is_none(),
     };
-    let (built_for, style) = (
-        ComputedValuesView::of_record_groups(built_for).display(),
-        ComputedValuesView::of_record_groups(style).display(),
-    );
-    node_kind_for_display(built_for) != Some(kind) || node_kind_for_display(style) == Some(kind)
+    if !generates_box {
+        return false;
+    }
+    // A derived style has the display the box uses, so compare it with the one the box would use for `style`. The same
+    // computed display then never asks for another kind of box.
+    if derived_style != DerivedBoxStyle::None {
+        let flags = match derived_style {
+            DerivedBoxStyle::OfReplacedElement => NodeFlag::IsReplacedElement as u32,
+            _ => 0,
+        };
+        display = match kind {
+            NodeKind::LegendBox => display.blockified(),
+            _ => used_display_of_box(kind, flags, display),
+        };
+    }
+    let kind_for = match kind {
+        NodeKind::LegendBox => node_kind_for_legend,
+        _ => node_kind_for_display,
+    };
+    kind_for(shown) != Some(kind) || kind_for(display) == Some(kind)
 }
 
 fn node_is_inline_outside(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
@@ -2233,7 +2261,7 @@ mod tests {
         arena.bind_row(before_box);
         arena.set_node_flag(parent, NodeFlag::ChildrenAreInline, true);
 
-        let main_thread = MainThread::for_test();
+        let mut main_thread = MainThread::for_test();
         let work = crate::layout::tree_mutation::OwedHostWork::default();
         arena.queue_box_presence();
         let mut host = super::TreeBuilderHost {
@@ -2241,7 +2269,7 @@ mod tests {
             work: &work,
         };
         assert!(!host.clear_stale_layout_node(element, None));
-        work.resolve(&mut arena).pay(&main_thread);
+        work.resolve(&mut arena).pay(&mut main_thread);
 
         assert!(!arena.slot_is_live(element_box));
         assert!(!arena.slot_is_live(before_box));

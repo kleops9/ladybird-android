@@ -24,6 +24,7 @@ set(SOURCES
     CanonicalWindow.cpp
     BrowserProcess.cpp
     CompositorClient.cpp
+    CompositorContextNesting.cpp
     CompositorPresentationClient.cpp
     CookieJar.cpp
     CrashReport.cpp
@@ -38,6 +39,7 @@ set(SOURCES
     ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
     ExtensionBookmarks.cpp
+    ExtensionBrowsingData.cpp
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
@@ -52,6 +54,7 @@ set(SOURCES
     ExtensionNativeApplication.cpp
     ExtensionOmnibox.cpp
     ExtensionTabs.cpp
+    ExtensionTheme.cpp
     ExtensionToolbarIcons.cpp
     ExtensionWebNavigation.cpp
     ExtensionWebRequests.cpp
@@ -86,6 +89,7 @@ set(SOURCES
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     Passkeys.cpp
+    PendingFileRemovals.cpp
     PermissionManager.cpp
     PlatformAuthenticatorBackend.cpp
     PlatformFeatureDecisions.cpp
@@ -124,6 +128,7 @@ set(SOURCES
     IndexedDBStore.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
+    SystemCertificates.cpp
     SystemDescription.cpp
     SystemProbeClient.cpp
     TestSpellChecker.cpp
@@ -263,9 +268,19 @@ endif()
 target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
 target_link_libraries(LibWebView PRIVATE LibAudio LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMediaClient LibMediaCodecs LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
 
-import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
+if (LINUX)
+    # The build script of libdbus-sys looks for libdbus with pkg-config, which finds the one of vcpkg here.
+    set(_libwebview_rust_environment ENVIRONMENT
+        "PKG_CONFIG=${PKG_CONFIG_EXECUTABLE}"
+        "PKG_CONFIG_PATH=${DBUS_LIBDIR}/pkgconfig")
+endif()
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h
+    ${_libwebview_rust_environment})
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
 target_link_libraries(libwebview_rust INTERFACE OpenSSL::Crypto)
+if (LINUX)
+    target_link_libraries(libwebview_rust INTERFACE PkgConfig::DBUS)
+endif()
 target_link_libraries(LibWebView PRIVATE libwebview_rust)
 if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
     # NB: The crate is an implementation detail of this library. Keep its symbols, including its copy of the Rust
@@ -273,7 +288,8 @@ if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
     #     copies in the process bind to this one.
     target_link_options(LibWebView PRIVATE LINKER:--exclude-libs=liblibwebview_rust.a)
 endif()
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust LINKS_AK)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust LINKS_AK
+    ${_libwebview_rust_environment})
 
 get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
 set_property(SOURCE AuthenticationStore.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})

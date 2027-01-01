@@ -144,10 +144,7 @@ fn record_display_list_impl<O: Observer>(
     };
     let prologue = recorder.take_run_chunk();
     let prologue_id = prologue.as_ref().map(|chunk| chunk.recorded().id);
-    let has_inspector_overlays = inputs.inspector_highlight.is_some()
-        || !inputs.grid_overlays.is_empty()
-        || !inputs.flex_overlays.is_empty()
-        || inputs.caret_debug_rect.is_some();
+    let has_inspector_overlays = !inputs.inspector_overlays.is_empty() || inputs.caret_debug_rect.is_some();
     let find_in_page_current_match_bounces =
         inputs.dims_page_for_find_in_page && inputs.find_in_page_current_match_scale != 1.0;
     let root_scope = PaintScope::stacking_context(viewport);
@@ -394,24 +391,34 @@ fn without_vector_image_ids(bytes: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// A digest of the scale that each space of the tree accumulates, or none without a tree.
+/// A digest of how the transform of each space of the tree, and what it accumulates to, scale and skew, or none without
+/// a tree.
 fn accumulated_scales_of(paint_state: &crate::painting::published_frame::PublishedPaintState) -> Option<u64> {
     use crate::painting::display_list::commands::SpatialNodeIndex;
-    use crate::painting::visual_context::IncludeVisualViewportTransform;
+    use crate::painting::visual_context::{IncludeVisualViewportTransform, SpatialData};
+    use libgfx_rust::AffineTransform;
     use std::hash::Hasher;
     let tree = paint_state.visual_context_tree.as_deref()?;
     let world_transforms = paint_state.unscrolled_world_transforms();
     let mut digest = crate::fast_hash::fast_hasher();
-    for index in 0..tree.spatial_nodes.len() {
-        let scale =
-            world_transforms.accumulated_2d_scale(SpatialNodeIndex(index as u32), IncludeVisualViewportTransform::No);
-        digest.write_u32(scale.width.to_bits());
-        digest.write_u32(scale.height.to_bits());
+    let mut write = |transform: AffineTransform| {
+        let skew = transform.a() * transform.c() + transform.b() * transform.d();
+        for value in [transform.x_scale(), transform.y_scale(), skew] {
+            digest.write_u32(value.to_bits());
+        }
+    };
+    for (index, node) in tree.spatial_nodes.iter().enumerate() {
+        let accumulated =
+            world_transforms.to_viewport_matrix(SpatialNodeIndex(index as u32), IncludeVisualViewportTransform::No);
+        write(accumulated.extract_2d_affine());
+        if let SpatialData::Transform(transform) = &node.data {
+            write(transform.matrix.extract_2d_affine());
+        }
     }
     Some(digest.finish())
 }
 
-fn reused_output_is_verified() -> bool {
+pub(super) fn reused_output_is_verified() -> bool {
     static VERIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VERIFIED.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("LIBWEB_VERIFY_PAINT_REUSE").is_some())
 }
@@ -542,7 +549,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             if self.paints_any_of(child) {
                 if self.has_stacking_context(child) {
                     self.record_stacking_context_at_its_place_in_svg_content(child);
-                } else {
+                } else if !self.leaves_out_captured_scope(child) {
                     self.paint_svg_box(child);
                 }
             }

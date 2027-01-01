@@ -71,9 +71,11 @@ pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
 pub(crate) mod engine_sample;
+pub mod environment_changes;
 #[cfg(test)]
 pub mod exact_matcher;
 pub(crate) mod host_atoms;
+mod media_rules;
 pub(crate) mod style_job;
 pub mod style_update;
 pub(crate) use crate::fast_hash;
@@ -100,6 +102,7 @@ pub mod applied_rules;
 pub(crate) mod arrival_walk;
 pub(crate) mod arrivals;
 pub(crate) mod departure_walk;
+pub mod inspected_style;
 pub mod instrumentation;
 pub(crate) mod language_inputs;
 pub(crate) mod layout_style;
@@ -109,6 +112,7 @@ pub mod order;
 mod ordering;
 pub(crate) mod pointer_key;
 pub(crate) mod position_try;
+pub mod presentational_hints;
 mod process_style;
 mod projection_writes;
 mod publication;
@@ -116,14 +120,17 @@ pub(crate) mod random_bases;
 pub mod reaction_application;
 pub(crate) mod records_dump;
 pub(crate) mod redundant_inline_style;
+pub(crate) mod replaced_content;
 mod resource_contexts;
 pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
 pub mod scope_sheets;
 pub(crate) mod shared_sheets;
 pub mod sheet_fonts;
+pub mod sheet_imports;
 pub mod sheet_input;
 pub(crate) mod sheet_owners;
+pub mod sheet_parsing;
 pub(crate) mod style_computer;
 pub(crate) mod style_invalidation;
 pub(crate) mod style_nodes;
@@ -328,6 +335,9 @@ pub struct RetainedState {
     /// pseudo-elements when the host published them; [`RetainedState::backing_elements`] reads the
     /// ones that still do.
     backing_elements: crate::cow_map::CowMap<StyleNodeID, SmallVec<[StyleNodeID; 2]>>,
+    /// The view transition name of each element of a view transition tree that stands for a named view transition
+    /// pseudo-element, as the host published it.
+    view_transition_names: crate::cow_map::CowMap<StyleNodeID, StyleAtomID>,
     /// The names of the CSS animations the host holds for each element, which the computation of
     /// its animation definitions matches them against.
     css_defined_animations: crate::fork::ForkShared<animations::CssDefinedAnimations>,

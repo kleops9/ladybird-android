@@ -57,14 +57,14 @@ static i64 now_nanoseconds()
     return MonotonicTime::now().nanoseconds();
 }
 
-NonnullRefPtr<CompositorState> CompositorState::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown)
+NonnullRefPtr<CompositorState> CompositorState::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown, bool answers_testing_messages)
 {
-    return adopt_ref(*new CompositorState(move(skia_backend_context), scrollbars_always_shown));
+    return adopt_ref(*new CompositorState(move(skia_backend_context), scrollbars_always_shown, answers_testing_messages));
 }
 
-CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown)
+CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown, bool answers_testing_messages)
     : m_skia_backend_context(move(skia_backend_context))
-    , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), scrollbars_always_shown, m_skia_backend_context != nullptr))
+    , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), scrollbars_always_shown, answers_testing_messages, m_skia_backend_context != nullptr))
 {
 #ifdef USE_DIRECTX
     if (m_skia_backend_context) {
@@ -660,6 +660,8 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             auto& gl_context = state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id);
             gl_context.make_current();
             *defaults = { .framebuffer = gl_context.default_framebuffer(), .renderbuffer = gl_context.default_renderbuffer(), .resolve_framebuffer = gl_context.resolve_framebuffer() }; },
+        .webgl_context_loss = [](void* host, u64 client, Compositing::CanvasId canvas_id) { return state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).loss(); },
+        .idle_webgl_context_loss = [](void* host, u64 client, Compositing::CanvasId canvas_id) { return state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).loss_while_idle(); },
         .resolve_webgl_drawing_buffer = [](void* host, u64 client, Compositing::CanvasId canvas_id) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).resolve_drawing_buffer(); },
         .set_webgl_drawing_buffer_size = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize size) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).set_size(size); },
         .webgl_drawing_buffer_size = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize* size) {

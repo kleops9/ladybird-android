@@ -891,7 +891,6 @@ fn svg_axis_case(svg: bool, vertical: bool) -> [f64; 3] {
         style_sheet_resource_contexts: std::ptr::null(),
         style_sheet_resource_context_count: 0,
         device_pixels_per_css_pixel: 1.0,
-        initial_font_size_raw: 1024,
         default_font_size_raw: 1024,
         root_effective_zoom: 1.0,
     };
@@ -1023,7 +1022,6 @@ fn font_phase_axis_case(
             style_sheet_resource_contexts: std::ptr::null(),
             style_sheet_resource_context_count: 0,
             device_pixels_per_css_pixel: 1.0,
-            initial_font_size_raw: 1024,
             default_font_size_raw: 1024,
             root_effective_zoom: 1.0,
         };
@@ -1109,4 +1107,14 @@ fn font_axis_initial_keyword_uses_initial_writing_mode() {
         font_phase_axis_case(Some(keyword::INITIAL), keyword::VERTICAL_RL, false, false),
         [80.0, 60.0]
     );
+}
+
+#[test]
+fn snapping_a_snapped_length_as_a_border_width_keeps_it() {
+    for scale in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0] {
+        for raw_length in -640..=640 {
+            let snapped = snap_a_length_as_a_border_width(scale, CssPixels::from_raw(raw_length));
+            assert_eq!(snap_a_length_as_a_border_width(scale, snapped), snapped);
+        }
+    }
 }

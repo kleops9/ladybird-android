@@ -8,12 +8,11 @@
 //! Sampling animation effects into the styles of their targets.
 
 use super::document_animations::DocumentAnimations;
-use super::effect::{AnimationEffectCell, EffectHandle};
+use super::effect::EffectHandle;
 use super::ffi::element_tree_order;
 use super::provisional_transitions::TransitionTarget;
 use super::timeline_host::document_animations;
 use super::timing::AnimationPlayState;
-use crate::css::ffi_support::RcRef;
 use crate::css::property_metadata::property_id;
 use crate::css::style::bridge::{
     AnimationOverlayPublication, FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND,
@@ -25,10 +24,6 @@ use crate::css::style::computed_style_read::{
 };
 use crate::css::style::document_style::{is_in_style_stabilization_epoch, style_stabilization_has_style_reactions};
 use crate::css::style::pipeline::Record;
-use crate::css::style::reaction_application::{
-    apply_animated_style_to_layout_node, repaint_layout_node_after_animated_style_change,
-    schedule_accumulated_visual_context_update,
-};
 use crate::css::style::style_computer::{
     AnimationRefreshRequest, holds_style, publish_sampled_animation_overlays, record_published_style_to_recompute,
     record_transition_stabilization_baseline, refresh_animations_into_each, stop_publishing_animated_custom_properties,
@@ -38,14 +33,17 @@ use crate::css::style_compute::AnimationWorkingSet;
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::cssom_view::forced_read;
 use crate::dom::element_style::{refresh_computed_style, set_needs_layout_tree_rebuild};
-use crate::dom::entry_node::EntryNode;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, LayoutUpdateReason, set_needs_layout_update};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::fast_hash::FastMap;
+use crate::layout::node_style::{
+    apply_animated_style_to_box, repaint_box_after_animated_style_change, schedule_accumulated_visual_context_update,
+};
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::svg::referrers::followed_shape_changed;
 use crate::svg::svg_element;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -300,6 +298,12 @@ fn install_publication(
     refresh_computed_style(main_thread, read, target, style);
     if target.pseudo_element.is_none() && element.class_id().is_a(NodeClassId::SVGElement) {
         svg_element::note_paint_resource_description_may_have_changed(element);
+        // NB: Text that follows the element takes its geometry and its own transform.
+        if element.class_id().is_a(NodeClassId::SVGGeometryElement)
+            && (invalidation.needs_relayout() || invalidation.updates_visual_contexts())
+        {
+            followed_shape_changed(main_thread, element);
+        }
     }
     if recompute_base_style {
         record_published_style_to_recompute(main_thread, element);
@@ -308,7 +312,7 @@ fn install_publication(
     // NB: Publishing the composition had the style engine restyle the element's pseudo-elements and the
     //     children that compute from what the composition moved, in its next pass.
 
-    apply_animated_style_to_layout_node(main_thread, read, target, &publication.invalidation);
+    apply_animated_style_to_box(main_thread, read, target, &publication.invalidation);
 
     if invalidation.needs_relayout() {
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::KeyframeEffect);
@@ -324,7 +328,7 @@ fn install_publication(
     if invalidation.updates_visual_contexts() {
         schedule_accumulated_visual_context_update(main_thread, read, target, invalidation.rebuilds_visual_contexts());
     }
-    repaint_layout_node_after_animated_style_change(main_thread, read, target, publication.invalidation.invalidation);
+    repaint_box_after_animated_style_change(main_thread, read, target, invalidation);
 }
 
 fn is_in_display_none_subtree_ignoring_animations(main_thread: &MainThread<'_>, target: AbstractElement) -> bool {
@@ -383,11 +387,9 @@ pub(crate) fn update_computed_properties(
     context.add_effect(main_thread, target, effect)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_effect_recompute_style(target: EntryNode<'_>, effect: RcRef<'_, AnimationEffectCell>) {
-    let (mut main_thread, _) = target.enter();
-    let effect = EffectHandle::retained_from_lent(effect);
-    AnimationUpdateContext::update(&mut main_thread, |main_thread, context| {
-        update_computed_properties(main_thread, &effect, context);
+/// Recomputes the style of the target of `effect`, which no longer applies as it did.
+pub(super) fn recompute_style(main_thread: &mut MainThread<'_>, effect: &EffectHandle) {
+    AnimationUpdateContext::update(main_thread, |main_thread, context| {
+        update_computed_properties(main_thread, effect, context);
     });
 }

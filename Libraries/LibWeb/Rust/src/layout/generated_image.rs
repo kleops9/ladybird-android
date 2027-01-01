@@ -10,18 +10,18 @@
 //! The image is the one entry of a client set of the document's CSS image resources, see the bindings crate's
 //! css::image_resources, which tells it when the image data of its resource changes.
 
-use crate::dom::entry_node::EntryHost;
+use crate::css::style_value::StyleValueData;
+use crate::dom::document::device_pixels_per_css_pixel_for_style;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::MainThread;
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
 use core::ptr::NonNull;
-
-use libgc_api::WeakImpl;
 
 use super::layout_changes::render_state_set_needs_layout_update;
 use super::node_data::NodeSlotId;
-use super::style_images::{ImageClientSet, request_document_repaint, resolution_and_resource, weak_node};
+use super::style_images::{ImageClientSet, request_document_repaint, resolution_and_resource};
 use crate::css::css_pixels::CssPixels;
-use crate::dom::node::NodeCell;
+use crate::dom::weak_node::WeakNode;
 use crate::html::decoded_image::{DecodedImageDataRef, WeakDecodedImageData};
 use crate::html::image_hooks::{ImageClient, ImageUpdate};
 use crate::painting::host::FfiNaturalSize;
@@ -35,7 +35,7 @@ pub(crate) struct GeneratedImage {
     host: NonNull<DocumentHost>,
     slot: NodeSlotId,
     /// The document of the box, which repaints as the image changes.
-    document: WeakImpl,
+    document: WeakNode,
     /// The client set of the image, or none for an image that names no resource, or whose box left the layout tree.
     client_set: Cell<Option<ImageClientSet>>,
     /// The image data of the image. NB: The request of the resource keeps the image data alive while the client set is
@@ -112,43 +112,31 @@ impl ImageClient for GeneratedImage {
     }
 }
 
-/// Gives the image box `slot` the image of generated content that it shows, the `<image>` `image`, a StyleValueData, as
-/// a device with `device_pixels_per_css_pixel` device pixels per CSS pixel shows it: the resource of the CSS image
-/// resources `resources` of the document `document` that it names, if any. Answers whether the image is already there.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, `document` its live document, `resources` the live
-/// CSS image resources of the document, and `image` a live style value.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_attach_generated_image(
-    host: EntryHost<'_>,
+/// Gives the image box `slot` the image of generated content that it shows, the `<image>` `image`: the CSS image
+/// resource of `document` that it names, if any. Answers whether the image is already there.
+pub(crate) fn attach_generated_image(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
     slot: NodeSlotId,
-    document: &NodeCell,
-    resources: NonNull<c_void>,
-    image: *const c_void,
-    device_pixels_per_css_pixel: f64,
+    document: NodeRef,
+    image: &StyleValueData,
 ) -> bool {
-    let (mut main_thread, host) = host.enter();
-    // SAFETY: Guaranteed by the caller.
-    let (resolution, image) = resolution_and_resource(unsafe { &*image.cast() }, device_pixels_per_css_pixel);
-    let document = weak_node(document);
+    let (resolution, image) = resolution_and_resource(image, device_pixels_per_css_pixel_for_style(document));
     let generated = Box::new(GeneratedImage {
         host: NonNull::from(host),
         slot,
-        document,
+        document: WeakNode::new(document),
         client_set: Cell::new(None),
         image_data: RefCell::new(None),
         resolution,
     });
     if image.is_some() {
         let mut image_data = [None];
-        // SAFETY: Guaranteed by the caller. The image drops the client set as it goes, and its box keeps it where it
-        //         is.
+        // SAFETY: The image drops the client set as it goes, and its box keeps it where it is.
         let client_set = unsafe {
             ImageClientSet::new(
-                &mut main_thread,
-                resources,
+                main_thread,
+                document.cell(),
                 &*generated,
                 None,
                 &[image],

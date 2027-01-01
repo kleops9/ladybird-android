@@ -15,7 +15,7 @@ use crate::painting::visual_context::dirty::VisualContextBoxDirtyKind;
 /// What a commit message tells the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum FfiCommitMessageKind {
+pub enum CommitMessageKind {
     /// The node is a size query container whose content size changed.
     ContentSizeChangedForContainerQueries,
     /// The node is a navigable container whose viewport committed.
@@ -43,21 +43,21 @@ pub enum FfiCommitMessageKind {
     /// the container had a committed box, so the document evaluates container queries after
     /// layout.
     ContainerQueryEvaluationNeededAfterLayout,
+    BackgroundGeometryChanged,
 }
 
 /// One thing layout has to tell the document. The node it is about is named by the style node the
 /// style tree gave it, with 0 for the document; no pointer crosses the boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct FfiCommitMessage {
+pub struct CommitMessage {
     pub style_node: u32,
     /// A second node the message names, for the kinds that are about a pair. Zero otherwise.
     pub other_style_node: u32,
-    pub kind: FfiCommitMessageKind,
+    pub kind: CommitMessageKind,
 }
 
-impl FfiCommitMessage {
-    pub(crate) fn new(style_node: u32, kind: FfiCommitMessageKind) -> Self {
+impl CommitMessage {
+    pub(crate) fn new(style_node: u32, kind: CommitMessageKind) -> Self {
         Self {
             style_node,
             other_style_node: 0,
@@ -70,13 +70,13 @@ impl FfiCommitMessage {
 /// mutation phase returns, since C++ can reenter Rust to read or update paint state.
 pub(crate) struct CommitNotifications {
     viewport_recommitted: bool,
-    messages: Vec<FfiCommitMessage>,
+    messages: Vec<CommitMessage>,
 }
 
 impl CommitNotifications {
     /// Adds what the committed layout found out for the document ahead of what the commit itself found, which reads
     /// it: a commit message about a resized container asks whether lengths resolved against it.
-    pub(crate) fn prepend_layout_messages(&mut self, messages: Vec<FfiCommitMessage>) {
+    pub(crate) fn prepend_layout_messages(&mut self, messages: Vec<CommitMessage>) {
         if !messages.is_empty() {
             self.messages.splice(0..0, messages);
         }
@@ -86,7 +86,7 @@ impl CommitNotifications {
     pub(crate) fn resized_size_containers(&self) -> impl Iterator<Item = StyleNodeID> + '_ {
         self.messages
             .iter()
-            .filter(|message| message.kind == FfiCommitMessageKind::ContentSizeChangedForContainerQueries)
+            .filter(|message| message.kind == CommitMessageKind::ContentSizeChangedForContainerQueries)
             .filter_map(|message| StyleNodeID::from_raw(message.style_node))
     }
 
@@ -95,24 +95,22 @@ impl CommitNotifications {
     pub(crate) fn awaits_container_query_evaluation(&self) -> bool {
         self.messages
             .iter()
-            .any(|message| message.kind == FfiCommitMessageKind::ContainerQueryEvaluationNeededAfterLayout)
+            .any(|message| message.kind == CommitMessageKind::ContainerQueryEvaluationNeededAfterLayout)
     }
 
     /// Tells the host of a viewport reset and the commit's messages, which it answers synchronously, while no mutable arena
     /// borrow is active.
     pub(crate) fn notify_host(
         self,
-        main_thread: &crate::stage::MainThread,
+        main_thread: &mut crate::stage::MainThread,
+        document: crate::dom::node_ref::NodeRef,
+        document_host: &crate::render_state::DocumentHost,
         read: &crate::render_state::BegunRead,
-        host: &FfiLayoutHostCallbacks,
     ) {
-        if self.viewport_recommitted
-            && let Some(document) = main_thread.host()
-            && document.host_tables().has_layout_arena()
-        {
-            crate::painting::ffi::viewport_row_was_reset(document);
+        if self.viewport_recommitted && document_host.host_tables().has_layout_arena() {
+            crate::painting::ffi::viewport_row_was_reset(document_host);
         }
-        host.deliver_commit_messages(main_thread, read, &self.messages);
+        super::commit_messages::apply(main_thread, document, document_host, read, &self.messages);
     }
 }
 
@@ -288,8 +286,9 @@ impl RecommittedBox {
 /// links its subtree committed, so the walk leaves that subtree as it is.
 struct Commit<'arena, 'tree> {
     arena: &'arena mut LayoutNodeArena,
-    messages: Vec<FfiCommitMessage>,
+    messages: Vec<CommitMessage>,
     viewport_recommitted: bool,
+    background_geometry_changed: bool,
     committed_navigable_container_viewports: Vec<Node>,
     /// The number of this commit, which tells the links it met from those it did not.
     number: u32,
@@ -312,6 +311,37 @@ impl<'tree> Commit<'_, 'tree> {
 
     fn arena_mut(&mut self) -> &mut LayoutNodeArena {
         self.arena
+    }
+
+    fn note_background_geometry_change(&mut self, node: Node, moved: bool) {
+        use crate::css::css_enums::overflow::VISIBLE;
+        use crate::painting::style_queries;
+        use crate::painting::visual_context::node_values::used_overflow;
+
+        if !self.arena().force_dark_enabled || self.background_geometry_changed {
+            return;
+        }
+        let arena = self.arena();
+        let affects_samples = |slot| {
+            arena.node_style_if_live(slot).is_some_and(|style| {
+                style.effects().opacity != 1.0
+                    || style_queries::has_css_transform(arena, slot, style)
+                    || style_queries::alters_what_it_paints(style)
+                    || (node_facts::kind_is_box(arena.data(slot).kind.get())
+                        && (libgfx_rust::Color(style.background_color()).alpha() == 255
+                            || style_queries::background_layers_have_image(style)))
+            })
+        };
+        // Moving a containing block moves even the backgrounds in subtrees whose fragment links layout reuses.
+        self.background_geometry_changed = affects_samples(node)
+            || arena
+                .node_style_if_live(node)
+                .is_some_and(|style| used_overflow(arena, node, style) != (VISIBLE, VISIBLE))
+            || (moved
+                && std::iter::successors(arena.node_first_child_if_live(node), |&child| {
+                    arena.next_node_in_layout_subtree_in_pre_order(node, child)
+                })
+                .any(affects_samples));
     }
 
     fn discard_absolute_rects_memoized_during_commit(&mut self) {
@@ -499,6 +529,7 @@ impl<'tree> Commit<'_, 'tree> {
             return false;
         }
 
+        self.note_background_geometry_change(node, true);
         // An offset change affects painting and hit testing, but leaves the paint order inputs unchanged.
         let arena = self.arena_mut();
         arena.note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::MovedWithDescendants);
@@ -737,9 +768,9 @@ impl<'tree> Commit<'_, 'tree> {
             })
             && let Some(style_node) = self.arena().commit_message_style_node(node)
         {
-            self.messages.push(FfiCommitMessage::new(
+            self.messages.push(CommitMessage::new(
                 style_node,
-                FfiCommitMessageKind::ContentSizeChangedForContainerQueries,
+                CommitMessageKind::ContentSizeChangedForContainerQueries,
             ));
         }
         if keeps_committed_subtree {
@@ -846,6 +877,9 @@ impl<'tree> Commit<'_, 'tree> {
                 || (!node_facts::has_flag(data, NodeFlag::Anonymous)
                     && node_facts::node_is_fragmented_inline(data, node_facts::node_style_view(data))));
         if !wants_paintable {
+            if self.arena().paintable_row_is_populated(node) {
+                self.note_background_geometry_change(node, true);
+            }
             self.arena_mut().clear_committed_box(node);
             return PreparedRow::None;
         }
@@ -869,6 +903,7 @@ impl<'tree> Commit<'_, 'tree> {
                 self.note_paint_change_of_inline_box(node, RowPaintChange::EVERYTHING_IT_PAINTS);
             }
             if row_existed_before_this_commit && enclosing_line_root_changes.fragment_changed {
+                self.note_background_geometry_change(node, true);
                 self.arena_mut()
                     .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::InlineGeometryChanged);
             }
@@ -906,6 +941,9 @@ impl<'tree> Commit<'_, 'tree> {
         enclosing_line_root_changes: LineRootChanges,
     ) -> Option<Node> {
         let fragment = &link.fragment;
+        if change.placement_changed || change.box_properties_changed {
+            self.note_background_geometry_change(node, change.placement_changed);
+        }
         // NB: A box that position-visibility hides or shows again leaves or joins the paint tree while its row lives,
         //     which the incremental update of the visual contexts does not follow.
         if change.hidden_by_position_visibility_changed {
@@ -1094,6 +1132,9 @@ impl<'tree> Commit<'_, 'tree> {
         }
         if identical {
             return;
+        }
+        if !geometry_unchanged {
+            self.note_background_geometry_change(slot, true);
         }
         let (later_overflow_changed, later_fragments_had_scrollable_overflow) = {
             let committed = self.arena().committed_side_data(slot).box_fragments();
@@ -1348,13 +1389,13 @@ impl<'tree> Commit<'_, 'tree> {
             .as_ref()
             .map(|content| content.inline_boxes.boxes().map(|(node, _)| node).collect())
             .unwrap_or_default();
-        let arena = self.arena_mut();
-        let mut paintable_rows = arena.paintable_rows_mut();
         for inline_box in inline_boxes {
+            let paintable_rows = self.arena().paintable_rows();
             if paintable_rows.paintable_row_is_populated(inline_box)
                 && node_painting::is_fragmented_inline(&paintable_rows, inline_box)
             {
-                paintable_rows
+                self.note_background_geometry_change(inline_box, true);
+                self.arena_mut()
                     .note_visual_context_box_dirty(inline_box, VisualContextBoxDirtyKind::InlineGeometryChanged);
             }
         }
@@ -1482,6 +1523,7 @@ impl<'tree> Commit<'_, 'tree> {
                 continue;
             }
             self.arena_mut().forget_committed_out_of_flow_facts(node);
+            self.note_background_geometry_change(node, true);
             self.arena_mut().clear_committed_box(node);
             self.arena_mut().gather_layout_style_snapshot_geometry(node);
         }
@@ -1522,11 +1564,15 @@ impl<'tree> Commit<'_, 'tree> {
         self.discard_absolute_rects_memoized_during_commit();
         for viewport in std::mem::take(&mut self.committed_navigable_container_viewports) {
             if let Some(style_node) = self.arena().commit_message_style_node(viewport) {
-                self.messages.push(FfiCommitMessage::new(
+                self.messages.push(CommitMessage::new(
                     style_node,
-                    FfiCommitMessageKind::NavigableContainerViewportCommitted,
+                    CommitMessageKind::NavigableContainerViewportCommitted,
                 ));
             }
+        }
+        if self.background_geometry_changed {
+            self.messages
+                .push(CommitMessage::new(0, CommitMessageKind::BackgroundGeometryChanged));
         }
         self.arena_mut().publish_layout_style_snapshot_commit();
         CommitNotifications {
@@ -1570,6 +1616,7 @@ pub(crate) fn commit_replacing(
         arena,
         messages: Vec::new(),
         viewport_recommitted: false,
+        background_geometry_changed: false,
         committed_navigable_container_viewports: Vec::new(),
         number,
         root,

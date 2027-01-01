@@ -12,20 +12,17 @@
 //! has the step, which Rust then calls into C++ for, or has none, for which Rust does nothing. A class takes the steps
 //! of the class it derives from, but for those that it lists here itself.
 
-use crate::dom::entry_node::EntryNode;
-use core::ffi::c_void;
+use crate::css::declaration_block::DeclaredProperty;
 
 use smallvec::SmallVec;
 
 use super::clone::CloneError;
 use super::clone::Cloning;
-use super::element;
 use super::element::Element;
+use super::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use super::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
-use super::element_kind_facts::ladybird_html_element_categories;
 use super::element_objects::PayloadClass;
 use super::event::EventRef;
-use super::hooks;
 use super::hooks::IsSubtreeRoot;
 use super::node;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
@@ -47,11 +44,12 @@ use super::slots;
 use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::svg_geometry_element;
+use super::{content_blocker, element};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::html::attribute_change_steps;
 use crate::html::base;
-use crate::html::body;
+use crate::html::body::{self, append_link_color_hints};
 use crate::html::box_kinds;
 use crate::html::button;
 use crate::html::data_list;
@@ -157,11 +155,20 @@ pub(crate) enum ChildrenChangeKind {
     Mutation,
 }
 
-/// The activation behavior of a class, with the element, the event, and whether the target of the event was an
-/// interactive content descendant of the element as a label element, before listeners ran. Every element of a class
-/// that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
+/// What an activation behavior needs to know about the target of its event, as it was before listeners ran.
+#[derive(Clone, Copy)]
+pub(crate) struct ActivationEventTarget {
+    /// The target relative to the tree of the activated element. The event has another one, or none, once it was
+    /// dispatched out of a shadow tree.
+    pub(crate) node: Option<NodeRef>,
+    /// Whether the target was an interactive content descendant of the activated element, if that is a label element.
+    pub(crate) is_interactive_label_descendant: bool,
+}
+
+/// The activation behavior of a class, with the element, the event, and what is known of its target. Every element of
+/// a class that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
 /// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, bool);
+pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, ActivationEventTarget);
 /// Whether an element of a class with activation behavior has it.
 pub(crate) type HasActivationBehaviorStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior,
@@ -197,8 +204,6 @@ pub(crate) type ResetStep = fn(&mut MainThread<'_>, NodeRef);
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
 pub(crate) type FormValueStep = fn(&mut MainThread<'_>, NodeRef) -> Option<ak::Utf16String>;
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-mutable
-pub(crate) type IsMutableStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The bool is whether the element receives the focus.
 pub(crate) type FocusChangeStep = fn(&mut MainThread<'_>, NodeRef, bool);
 /// Runs once the computed properties of the element changed.
@@ -267,7 +272,6 @@ pub(crate) struct ElementSteps {
     pub(crate) form_value: Option<FormValueStep>,
     pub(crate) focus_change_steps: Option<FocusChangeStep>,
     pub(crate) computed_properties_change_steps: Option<ComputedPropertiesChangeStep>,
-    pub(crate) is_mutable: Option<IsMutableStep>,
     /// The state that the elements of a class keep in Rust, for a class whose C++ class is a shell over
     /// HTML::HTMLElement, and from which no class derives, see element_objects.rs.
     pub(crate) payload: Option<&'static PayloadClass>,
@@ -300,7 +304,6 @@ impl ElementSteps {
         form_value: None,
         focus_change_steps: None,
         computed_properties_change_steps: None,
-        is_mutable: None,
         payload: None,
     };
 
@@ -493,13 +496,6 @@ impl ElementSteps {
     ) -> Self {
         Self {
             computed_properties_change_steps: Some(computed_properties_change_steps),
-            ..self
-        }
-    }
-
-    const fn with_mutability(self, is_mutable: IsMutableStep) -> Self {
-        Self {
-            is_mutable: Some(is_mutable),
             ..self
         }
     }
@@ -875,7 +871,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_moving_steps(html_input_element::moving_steps)
             .with_focus_change_steps(html_input_element::focus_change_steps)
             .with_computed_properties_change_steps(input_shadow_tree::computed_properties_changed)
-            .with_mutability(html_input_element::is_mutable)
             .with_activation_behavior_where(
                 input_activation::activation_behavior,
                 input_activation::has_activation_behavior,
@@ -899,7 +894,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_box_kind(BoxKindStep::Is(ElementBoxKind::TextArea))
             .with_payload(&html_text_area_element::PAYLOAD)
             .with_focus_change_steps(html_text_area_element::focus_change_steps)
-            .with_mutability(html_text_area_element::is_mutable)
             .with_attribute_change_steps(html_text_area_element::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(html_text_area_element::insertion_steps)
@@ -1195,7 +1189,7 @@ pub(super) static CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
                 | NODE_CLASS_HAS_ADOPTING_STEPS;
         }
         // NB: Every form-associated element runs these, see html/html_element.rs.
-        if ladybird_html_element_categories[index] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
+        if HTML_ELEMENT_CATEGORIES[index] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
             bits[index] |= NODE_CLASS_HAS_INSERTION_STEPS
                 | NODE_CLASS_HAS_REMOVING_STEPS
                 | NODE_CLASS_HAS_MOVING_STEPS
@@ -1249,12 +1243,6 @@ pub(crate) fn reset_algorithm(class: NodeClassId) -> Option<ResetStep> {
 #[inline(always)]
 pub(crate) fn form_value(class: NodeClassId) -> Option<FormValueStep> {
     element_steps(class).form_value
-}
-
-/// The mutability that Rust works out for the class `class`, if any.
-#[inline(always)]
-pub(crate) fn is_mutable(class: NodeClassId) -> Option<IsMutableStep> {
-    element_steps(class).is_mutable
 }
 
 /// The legacy-pre-activation behavior and the legacy-canceled-activation behavior that Rust has for the class `class`,
@@ -1389,7 +1377,7 @@ pub(super) fn run_moving_steps(
     subtree_root: NodeRef,
 ) {
     node::moving_steps(main_thread, node);
-    element::queue_content_blocker_removals_if_observed(node);
+    content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1423,7 +1411,7 @@ pub(super) fn run_children_changed_steps(
     removed_child: Option<NodeRef>,
     old_previous_sibling: Option<NodeRef>,
 ) {
-    element::queue_content_blocker_removals_if_observed(node);
+    content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1447,23 +1435,15 @@ pub(super) fn run_adopting_steps(main_thread: &mut MainThread<'_>, node: NodeRef
     }
 }
 
-/// A presentational hint, a value for a property that an attribute of an element maps to, as Rust hands it to C++,
-/// with one reference to the value.
-#[repr(C)]
-pub struct FfiPresentationalHint {
-    pub property_id: u16,
-    pub value: *const c_void,
-}
-
 /// What a presentational hint sets its property to.
 enum HintValue {
     /// The value.
     Value(StyleValueArc),
-    /// An image whose URL is the result of encoding-parsing-and-serializing the URL, which C++ does once the steps of
+    /// An image whose URL is the result of encoding-parsing-and-serializing the URL, which is done once the steps of
     /// the class have read the element, or no value where that returns failure.
     EncodingParsedUrlImage(ak::Utf16String),
     /// A pixel length that the attribute of the container of the node navigable of the element's node document, named
-    /// as given, maps to, which is read once C++ has named the container, or no value where there is none.
+    /// as given, maps to, which is read once the steps are over, or no value where there is none.
     NavigableContainerPixelLength(usize),
 }
 
@@ -1508,13 +1488,24 @@ impl PresentationalHints {
     }
 }
 
-/// The hints that the steps of a class appended for `element`, as C++ takes them, with the values that need C++ worked
-/// out by it now that the steps no longer read the element.
-fn presentational_hints_for_cxx(
+/// The presentational hints of `element`, in order: a later one for the same property wins.
+pub(crate) fn presentational_hints(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    hints: PresentationalHints,
-) -> SmallVec<[FfiPresentationalHint; 4]> {
+) -> SmallVec<[DeclaredProperty; 4]> {
+    let mut hints = PresentationalHints::default();
+    append_link_color_hints(main_thread, element, &mut hints);
+    if let Some(presentational_hints) = element_steps(element.class_id()).presentational_hints {
+        presentational_hints(
+            element
+                .read(main_thread)
+                .as_element()
+                .expect("only an element has presentational hints"),
+            &mut hints,
+        );
+    }
+    html::append_dimension_attribute_hints(main_thread, element, &mut hints);
+
     let mut navigable_container = None;
     hints
         .0
@@ -1534,25 +1525,16 @@ fn presentational_hints_for_cxx(
                     html::pixel_length_value(container?.read(main_thread).as_element()?, attribute)?
                 }
             };
-            Some(FfiPresentationalHint {
+            Some(DeclaredProperty {
                 property_id,
-                value: StyleValueArc::into_raw(value).cast(),
+                important: false,
+                value,
             })
         })
         .collect()
 }
 
 /// Whether an attribute of `element` whose qualified name is `name` is a presentational hint for it.
-///
-/// # Safety
-///
-/// The element must be live, `name` the raw word of a live string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_is_presentational_hint(element: EntryNode<'_>, name: usize) -> bool {
-    let (main_thread, element) = element.enter();
-    attribute_is_presentational_hint(&main_thread, element, name)
-}
-
 pub(crate) fn attribute_is_presentational_hint(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> bool {
     element_steps(element.class_id())
         .is_presentational_hint
@@ -1577,33 +1559,6 @@ pub(crate) fn has_presentational_hint_attribute(main_thread: &MainThread<'_>, el
         .attributes()
         .iter()
         .any(|attribute| is_presentational_hint(element, attribute.name().as_string().raw_identity()))
-}
-
-/// Appends the presentational hints of the attributes of `element` to `hints`, the C++ list that the
-/// append_presentational_hints hook appends to.
-///
-/// # Safety
-///
-/// The element must be live, `hints` a list the hooks can append to, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_append_presentational_hints(element: EntryNode<'_>, hints: *mut c_void) {
-    let (mut main_thread, element) = element.enter();
-    let mut collected = PresentationalHints::default();
-    if let Some(presentational_hints) = element_steps(element.class_id()).presentational_hints {
-        presentational_hints(
-            element
-                .read(&main_thread)
-                .as_element()
-                .expect("only an element has presentational hints"),
-            &mut collected,
-        );
-    }
-    html::append_dimension_attribute_hints(&main_thread, element, &mut collected);
-    if collected.0.is_empty() {
-        return;
-    }
-    let collected = presentational_hints_for_cxx(&mut main_thread, element, collected);
-    hooks::append_presentational_hints(&mut main_thread, hints, &collected);
 }
 
 pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRef) -> ElementBoxKind {
@@ -1637,6 +1592,8 @@ pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRe
                 .as_element()
                 .expect("only an element asks for a box"),
         ),
+        // NB: A ::view-transition-old() or a ::view-transition-new() is a replaced element showing its captured image.
+        None if super::view_transition_tree::shows_captured_image(element) => ElementBoxKind::Image,
         None => ElementBoxKind::FromDisplay,
     }
 }

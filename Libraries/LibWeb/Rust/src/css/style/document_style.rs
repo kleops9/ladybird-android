@@ -7,42 +7,61 @@
 //! What a document keeps for its style whether or not it has a style engine yet.
 
 use super::engine_calls::with_engine;
+use super::environment_changes::supported_color_schemes_changed;
 use super::host_atoms;
+use super::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use super::scope_sheets::{FfiScopeSheets, for_each_sheet};
 use super::sheet_input::{MediaEnvironmentReaders, flush_deferred_style_change_event, host_of, with_media_environment};
 use super::style_computer::{commit_transition_stabilization_epoch, record_first_pass_transition_baselines};
 use super::style_update::StyleUpdateStatistics;
 use super::tree::StyleNodeID;
+use crate::animations::animated_style_updates::animations_of;
+use crate::animations::animation_frame::commit_provisional_animation_events;
 use crate::animations::rendering_trace::note_rendering_trace_event;
+use crate::css::computed_value_types::InheritedUIValues;
+use crate::css::css_enums::keyword;
 use crate::css::custom_properties::CustomPropertyRegistry;
 use crate::css::custom_property_registration::CustomPropertyRegistration;
+use crate::css::inline_style_blocks::InlineStyleBlocks;
+use crate::css::parser::query_parser::SteadyViewport;
+use crate::css::style::presentational_hints::publish_presentational_hints;
 use crate::css::style_sheet::style_sheet_matches_dark_color_scheme;
+use crate::dom::content_blocker::ContentBlockerState;
+use crate::dom::cssom_view::document_element;
 use crate::dom::document_shadow_roots::shadow_roots;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks;
 use crate::dom::node::NodeCell;
+use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::{DocumentReadyState, PageDarkness};
 use crate::dom::node_directory::{node_from_unique_id, unique_id};
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::html::body::LinkColors;
+use crate::html::navigable_container::is_top_level_document;
+use crate::layout::shell_reads::read_arena;
+use crate::layout::viewport_propagation::root_background_source;
+use crate::painting::force_dark::canvas_is_already_dark;
+use crate::painting::page_darkness::visible_page_background_is_dark;
+use crate::painting::paint_read::PaintRead;
+use crate::painting::record::paint::background_resolution::canvas_background_color;
+use crate::painting::style_queries::system_color;
 use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use ak::Utf16FlyString;
+use libgfx_rust::Color;
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 
 unsafe extern "C" {
-    /// Publishes the presentational hints of `element` to the style engine.
-    fn web_css_publish_presentational_hints(element: &NodeCell);
-    /// Holds back scripts, microtasks and animation events until the epoch ends.
+    /// Holds back scripts and microtasks until the epoch ends.
     fn web_css_enter_style_stabilization_epoch(document: &NodeCell);
     fn web_css_leave_style_stabilization_epoch(document: &NodeCell);
-    /// Repaints `document` where its dark colors are forced.
-    fn web_css_note_matching_dark_color_scheme_query(document: &NodeCell);
 }
 
 /// Elements by their unique IDs, which do not keep them alive.
-type WeakElementIds = RefCell<FastSet<i64>>;
+pub(super) type WeakElementIds = RefCell<FastSet<i64>>;
 
 pub(crate) struct DocumentStyle {
     /// https://drafts.css-houdini.org/css-properties-values-api/#dom-window-registeredpropertyset-slot
@@ -61,6 +80,17 @@ pub(crate) struct DocumentStyle {
     dark_color_scheme_query_generation: Cell<u64>,
     style_sheets_match_dark_color_scheme: Cell<Option<bool>>,
 
+    /// How far the viewport may move before a media rule of the document answers otherwise.
+    pub(super) steady_viewport_for_media_rules: Cell<SteadyViewport>,
+    /// The same for its MediaQueryLists and the media attributes of its elements.
+    pub(super) steady_viewport_for_media_query_lists: Cell<SteadyViewport>,
+    /// The elements to restyle as the viewport changes that the engine does not know to read it.
+    pub(super) elements_with_viewport_dependent_style: WeakElementIds,
+
+    /// The colors that the link, alink and vlink attributes of the document's body elements give its links.
+    pub(crate) link_colors: Cell<LinkColors>,
+
+    pub(crate) inline_style_blocks: RefCell<InlineStyleBlocks>,
     elements_with_dirty_style_attributes: WeakElementIds,
     elements_with_dirty_svg_presentation_attribute_style: WeakElementIds,
     /// The elements whose style attributes a style update left out, as nothing of the engine read them.
@@ -68,12 +98,15 @@ pub(crate) struct DocumentStyle {
 
     style_stabilization_epoch_depth: Cell<u64>,
     style_stabilization_pass_count: Cell<u64>,
+    /// https://drafts.csswg.org/css-transitions-2/#current-transition-generation
+    transition_generation: Cell<u64>,
     style_stabilization_has_style_reactions: Cell<bool>,
     animated_custom_property_changes_in_stabilization_epoch: RefCell<FastMap<u32, u64>>,
     animated_custom_property_moves_in_stabilization_epoch: Cell<u64>,
     size_container_moves_in_stabilization_epoch: RefCell<FastMap<StyleNodeID, u64>>,
 
     pub(super) style_update_statistics: Cell<StyleUpdateStatistics>,
+    pub(crate) content_blocker: ContentBlockerState,
 }
 
 impl Default for DocumentStyle {
@@ -90,16 +123,23 @@ impl Default for DocumentStyle {
             script_matched_dark_color_scheme: Cell::default(),
             dark_color_scheme_query_generation: Cell::default(),
             style_sheets_match_dark_color_scheme: Cell::default(),
+            steady_viewport_for_media_rules: Cell::new(SteadyViewport::NOWHERE),
+            steady_viewport_for_media_query_lists: Cell::new(SteadyViewport::NOWHERE),
+            elements_with_viewport_dependent_style: RefCell::default(),
+            link_colors: Cell::default(),
+            inline_style_blocks: RefCell::new(InlineStyleBlocks::new()),
             elements_with_dirty_style_attributes: RefCell::default(),
             elements_with_dirty_svg_presentation_attribute_style: RefCell::default(),
             elements_with_unreported_style_attributes: RefCell::default(),
             style_stabilization_epoch_depth: Cell::default(),
             style_stabilization_pass_count: Cell::default(),
+            transition_generation: Cell::default(),
             style_stabilization_has_style_reactions: Cell::default(),
             animated_custom_property_changes_in_stabilization_epoch: RefCell::default(),
             animated_custom_property_moves_in_stabilization_epoch: Cell::default(),
             size_container_moves_in_stabilization_epoch: RefCell::default(),
             style_update_statistics: Cell::default(),
+            content_blocker: ContentBlockerState::default(),
         }
     }
 }
@@ -149,19 +189,14 @@ const DARK: u8 = 1;
 const LIGHT: u8 = 2;
 
 /// Sets the color schemes `document` supports, if it says which, and restyles what depends on them where they changed.
-pub(crate) fn set_supported_color_schemes(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    schemes: Option<Vec<Utf16FlyString>>,
-    only: bool,
-) {
+pub(crate) fn set_supported_color_schemes(document: NodeRef, schemes: Option<Vec<Utf16FlyString>>, only: bool) {
     let style = style_of(&document);
     if *style.supported_color_schemes.borrow() == schemes && style.supported_color_schemes_are_only.get() == only {
         return;
     }
     *style.supported_color_schemes.borrow_mut() = schemes;
     style.supported_color_schemes_are_only.set(only);
-    hooks::supported_color_schemes_changed(main_thread, document);
+    supported_color_schemes_changed(document);
 }
 
 #[unsafe(no_mangle)]
@@ -182,24 +217,136 @@ pub extern "C" fn style_engine_supports_color_scheme(document: EntryNode<'_>, sc
         .any(|supported| supported.raw_identity() == scheme)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_supported_color_schemes_are_only(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
-    style_of(&document).supported_color_schemes_are_only.get()
+/// What `answer` reads of the style of the box of the html element of `document`, if that has one.
+fn read_html_element_ui<R>(
+    document: NodeRef,
+    read: &BegunRead,
+    answer: impl FnOnce(&InheritedUIValues) -> R,
+) -> Option<R> {
+    let html_element =
+        document_element(document).filter(|element| element.class_id() == NodeClassId::HTMLHtmlElement)?;
+    let host = document.document_core().style_engine_host()?;
+    let row = host.row_identities(read).bound_row(html_element.style_node_id()?)?;
+    host.read_rows(read, false, |rows| {
+        Some(answer(rows.node_style_if_live(row)?.inherited_ui()))
+    })
 }
 
-/// Writes the PreferredColorScheme codes of the color schemes `document` supports, each once and in order, and answers
-/// whether it has a list of them.
+fn lists_color_scheme(schemes: &[Utf16FlyString], code: u8) -> bool {
+    let name = if code == DARK { "dark" } else { "light" };
+    schemes
+        .iter()
+        .any(|scheme| scheme.as_units().eq_ignore_ascii_case(name))
+}
+
+/// The color scheme of the canvas of `document`, whose page prefers `preferred`.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_supported_color_scheme_codes(
+pub extern "C" fn style_engine_canvas_color_scheme(document: EntryNode<'_>, read: &BegunRead, preferred: u8) -> u8 {
+    let (_, document) = document.enter();
+    canvas_color_scheme(document, read, preferred)
+}
+
+/// The color of the canvas of `document`, whose page prefers the color scheme `preferred`, with its background on top.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_canvas_background_color(
     document: EntryNode<'_>,
-    codes: &mut [u8; 4],
-    count: &mut u8,
+    read: &BegunRead,
+    preferred: u8,
+) -> u32 {
+    let (_, document) = document.enter();
+    let canvas_color = canvas_color(document, read, preferred);
+    let Some(host) = document.document_core().style_engine_host() else {
+        return canvas_color.0;
+    };
+    let background_color = read_arena(host, read, (), |arena, ()| {
+        canvas_background_color(&arena.paintable_rows(), root_background_source(arena))
+    });
+    canvas_color.blend(background_color).0
+}
+
+fn canvas_color(document: NodeRef, read: &BegunRead, preferred: u8) -> Color {
+    system_color(keyword::CANVAS, canvas_color_scheme(document, read, preferred) == DARK)
+}
+
+fn canvas_color_scheme(document: NodeRef, read: &BegunRead, preferred: u8) -> u8 {
+    let supported = style_of(&document).supported_color_schemes.borrow();
+    match read_html_element_ui(document, read, |ui| {
+        (ui.color_scheme, ui.color_schemes.as_slice().is_empty())
+    }) {
+        Some((DARK, _)) => DARK,
+        Some((_, true)) if lists_color_scheme(supported.as_deref().unwrap_or_default(), preferred) => preferred,
+        // The canvas of a page that hasn't got to say what it supports is not to flash in another scheme.
+        None if supported.is_none()
+            && document.document_core().readiness() == DocumentReadyState::Loading
+            && is_top_level_document(document) =>
+        {
+            preferred
+        }
+        _ => LIGHT,
+    }
+}
+
+/// Whether force dark leaves the colors of `document`, whose page prefers the color scheme `preferred`, as they are.
+///
+/// A page listing 'dark' already offers a dark theme of its own; a page saying 'only' wants its colors kept as written
+/// either way — CSS Color Adjust puts UA overrides like force-dark behind exactly that keyword.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_opts_out_of_force_dark(
+    document: EntryNode<'_>,
+    read: &BegunRead,
+    preferred: u8,
 ) -> bool {
     let (_, document) = document.enter();
+    let style = style_of(&document);
+    // Decided the way canvas_color_scheme() decides it: The root element's own list wins outright, and the meta tag
+    // only gets to weigh in when the root says nothing.
+    let of_root = read_html_element_ui(document, read, |ui| {
+        let schemes = ui.color_schemes.as_slice();
+        let lists_dark = || {
+            schemes
+                .iter()
+                .any(|scheme| scheme.to_fly_string().as_units().eq_ignore_ascii_case("dark"))
+        };
+        (ui.color_scheme_only, (!schemes.is_empty()).then(lists_dark))
+    });
+    let lists_dark = match of_root {
+        Some((true, _)) => return true,
+        Some((false, Some(lists_dark))) => lists_dark,
+        _ if style.supported_color_schemes_are_only.get() => return true,
+        _ => lists_color_scheme(
+            style.supported_color_schemes.borrow().as_deref().unwrap_or_default(),
+            DARK,
+        ),
+    };
+    (lists_dark || has_matching_dark_color_scheme_query(document)) && page_is_dark(document, read, preferred)
+}
+
+/// Whether `document` is dark as it is, which stands until something that decides it changes.
+fn page_is_dark(document: NodeRef, read: &BegunRead, preferred: u8) -> bool {
+    let known = &document.document_core().page_darkness;
+    if known.get() == PageDarkness::Unknown {
+        let canvas_color = canvas_color(document, read, preferred);
+        let is_dark = match document.document_core().style_engine_host() {
+            Some(host) => read_arena(host, read, canvas_color, |arena, canvas_color| {
+                visible_page_background_is_dark(arena, canvas_color)
+            }),
+            None => canvas_is_already_dark(canvas_color),
+        };
+        known.set(if is_dark {
+            PageDarkness::Dark
+        } else {
+            PageDarkness::Light
+        });
+    }
+    known.get() == PageDarkness::Dark
+}
+
+/// The PreferredColorScheme codes of the color schemes `document` supports, each once and in order, where it has a list
+/// of them.
+pub(super) fn supported_color_scheme_codes(document: NodeRef) -> Option<SmallVec<[u8; 2]>> {
     let schemes = style_of(&document).supported_color_schemes.borrow();
-    *count = 0;
-    for scheme in schemes.iter().flatten() {
+    let mut codes = SmallVec::new();
+    for scheme in schemes.as_ref()? {
         let name = scheme.as_units();
         let code = if name.eq_ignore_ascii_case("light") {
             LIGHT
@@ -208,17 +355,14 @@ pub extern "C" fn style_engine_supported_color_scheme_codes(
         } else {
             continue;
         };
-        if !codes[..usize::from(*count)].contains(&code) {
-            codes[usize::from(*count)] = code;
-            *count += 1;
+        if !codes.contains(&code) {
+            codes.push(code);
         }
     }
-    schemes.is_some()
+    Some(codes)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_matching_dark_color_scheme_query(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
+fn has_matching_dark_color_scheme_query(document: NodeRef) -> bool {
     let style = style_of(&document);
     if style.script_matched_dark_color_scheme.get() {
         return true;
@@ -234,7 +378,7 @@ pub extern "C" fn style_engine_has_matching_dark_color_scheme_query(document: En
     with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
         let mut check_sheets_of = |scope: NodeRef| {
             for_each_sheet(scope, FfiScopeSheets::Active, &mut |sheet| {
-                matched = matched || style_sheet_matches_dark_color_scheme(sheet, environment.borrow());
+                matched = matched || style_sheet_matches_dark_color_scheme(sheet, environment);
             });
         };
         check_sheets_of(document);
@@ -250,24 +394,21 @@ pub extern "C" fn style_engine_has_matching_dark_color_scheme_query(document: En
 }
 
 /// Forgets whether a style sheet of `document` matched a dark color scheme, and answers whether that was known.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_forget_matching_dark_color_scheme_query(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
+pub(super) fn forget_matching_dark_color_scheme_query(document: NodeRef) -> bool {
     style_of(&document)
         .style_sheets_match_dark_color_scheme
         .take()
         .is_some()
 }
 
-pub(super) fn note_matching_dark_color_scheme_query(document: NodeRef) {
+pub(super) fn note_matching_dark_color_scheme_query(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // A script can discard its MediaQueryList as soon as it has picked a theme.
     if !style_of(&document).script_matched_dark_color_scheme.replace(true) {
-        // SAFETY: The document is live.
-        unsafe { web_css_note_matching_dark_color_scheme_query(document.cell()) };
+        request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);
     }
 }
 
-fn insert_element(main_thread: &mut MainThread<'_>, elements: &WeakElementIds, element: NodeRef) {
+pub(super) fn insert_element(main_thread: &mut MainThread<'_>, elements: &WeakElementIds, element: NodeRef) {
     let id = unique_id(main_thread, element);
     insert_element_id(main_thread, elements, id);
 }
@@ -280,7 +421,7 @@ fn insert_element_id(main_thread: &mut MainThread<'_>, elements: &WeakElementIds
     elements.insert(id);
 }
 
-fn holds_live_element(main_thread: &mut MainThread<'_>, elements: &WeakElementIds) -> bool {
+pub(super) fn holds_live_element(main_thread: &mut MainThread<'_>, elements: &WeakElementIds) -> bool {
     elements
         .borrow()
         .iter()
@@ -298,12 +439,6 @@ pub(crate) fn mark_style_attribute_dirty(main_thread: &mut MainThread<'_>, eleme
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_mark_style_attribute_dirty(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    mark_style_attribute_dirty(&mut main_thread, element);
-}
-
 /// Notes that the presentation attributes of the SVG element `element` changed what they declare.
 pub(crate) fn presentation_attribute_style_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let document = element.document();
@@ -318,7 +453,7 @@ pub(crate) fn presentation_attribute_style_changed(main_thread: &mut MainThread<
 }
 
 /// Visits the live elements among `ids` that are still connected in `document`.
-fn visit_connected_elements(
+pub(super) fn visit_connected_elements(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     ids: FastSet<i64>,
@@ -346,10 +481,9 @@ fn flush_dirty_svg_presentation_attribute_styles(main_thread: &mut MainThread<'_
     let elements = style_of(&document)
         .elements_with_dirty_svg_presentation_attribute_style
         .take();
-    visit_connected_elements(main_thread, document, elements, &mut |_, element| {
+    visit_connected_elements(main_thread, document, elements, &mut |main_thread, element| {
         flush_deferred_style_change_event(document);
-        // SAFETY: The element is live.
-        unsafe { web_css_publish_presentational_hints(element.cell()) };
+        publish_presentational_hints(main_thread, element);
     });
 }
 
@@ -374,7 +508,7 @@ pub(crate) fn synchronize_dirty_style_attributes(main_thread: &mut MainThread<'_
     }
     elements.extend(style.elements_with_unreported_style_attributes.take());
     visit_connected_elements(main_thread, document, elements, &mut |main_thread, element| {
-        hooks::synchronize_style_attribute(main_thread, element);
+        crate::dom::attributes::synchronize_style_attribute(main_thread, element);
     });
 }
 
@@ -410,12 +544,6 @@ pub(crate) fn is_in_style_stabilization_epoch(document: NodeRef) -> bool {
         .is_some_and(|style| style.style_stabilization_epoch_depth.get() > 0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_is_in_style_stabilization_epoch(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
-    is_in_style_stabilization_epoch(document)
-}
-
 pub(crate) fn is_in_style_stabilization_feedback_epoch(document: NodeRef) -> bool {
     is_in_style_stabilization_epoch(document) && style_of(&document).style_stabilization_pass_count.get() > 1
 }
@@ -429,6 +557,11 @@ pub(super) fn note_style_stabilization_has_style_reactions(document: NodeRef) {
     style_of(&document).style_stabilization_has_style_reactions.set(true);
 }
 
+/// https://drafts.csswg.org/css-transitions-2/#current-transition-generation
+pub(super) fn transition_generation(document: NodeRef) -> u64 {
+    style_of(&document).transition_generation.get()
+}
+
 pub(crate) fn begin_style_stabilization_epoch(document: NodeRef) {
     let style = style_of(&document);
     let depth = style.style_stabilization_epoch_depth.get();
@@ -439,6 +572,9 @@ pub(crate) fn begin_style_stabilization_epoch(document: NodeRef) {
 
     // SAFETY: The document is live.
     unsafe { web_css_enter_style_stabilization_epoch(document.cell()) };
+    // SAFETY: The document is live, and the borrow ends here.
+    unsafe { &mut *animations_of(document) }.begin_style_stabilization_epoch();
+    style.transition_generation.set(style.transition_generation.get() + 1);
     style.style_stabilization_pass_count.set(0);
     style.style_stabilization_has_style_reactions.set(false);
     style
@@ -461,6 +597,7 @@ pub(crate) fn end_style_stabilization_epoch(document: NodeRef) {
     }
     style.style_stabilization_epoch_depth.set(depth - 1);
     if depth == 1 {
+        commit_provisional_animation_events(document);
         // SAFETY: The document is live.
         unsafe { web_css_leave_style_stabilization_epoch(document.cell()) };
     }
@@ -525,11 +662,7 @@ pub(super) fn note_animated_custom_properties_moved_in_stabilization_epoch(docum
 
 /// Whether the dependents of a size container whose box moved are computed again, as they are for its first few moves in
 /// a style stabilization epoch.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_note_size_container_moved_in_stabilization_epoch(
-    document: EntryNode<'_>,
-    style_node: u32,
-) -> bool {
+pub(crate) fn note_size_container_moved_in_stabilization_epoch(document: NodeRef, style_node: StyleNodeID) -> bool {
     // Inline-size containment keeps a container's content out of its intrinsic inline size, but the content can still
     // move its inline size through its block size: a grid item with a preferred aspect ratio stretched in its row has
     // its column sized from the row again, and the row grows to fit the content. Content sized in container-relative
@@ -537,10 +670,6 @@ pub extern "C" fn style_engine_note_size_container_moved_in_stabilization_epoch(
     // dependents keep the style they computed against its box from the moves before.
     const MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH: u64 = 8;
 
-    let (_, document) = document.enter();
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return true;
-    };
     if !is_in_style_stabilization_epoch(document) {
         return true;
     }

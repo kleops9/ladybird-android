@@ -115,6 +115,11 @@ void hub_close_immediately(View* view)
     view->prepare_for_immediate_close();
 }
 
+void hub_keep_extension_session_values(u64 source, bool is_window, View const* tab)
+{
+    WebView::ExtensionPlaces::keep_session_values(source, is_window, tab);
+}
+
 template<typename... Fields>
 static void respond(void* output, Fields const&... fields)
 {
@@ -229,6 +234,8 @@ void hub_create_view(Arguments::CreateView& arguments, void* reply)
         state.crash_overlay_active = true;
         return respond(reply, static_cast<u64>(0), state);
     }
+    if (request.wait_for_window_report)
+        WebView::ExtensionTabs::wait_for_window_report(view->view_id());
     // The Hub can announce the tab to extensions before the UI reports its window. Finish
     // restoring or duplicating it here so tabs.onCreated sees the values and can edit them.
     if (request.restore_extension_values_from.has_value())
@@ -380,6 +387,8 @@ void hub_process_snapshots(void* reply)
     for (auto& snapshot : snapshots) {
         if (snapshot.type == WebView::ProcessType::Browser)
             snapshot.type = WebView::ProcessType::Hub;
+        if (snapshot.site_url.has_value())
+            snapshot.extension = Application::the().extension_snapshot_for_url(*snapshot.site_url);
     }
     return respond(reply, snapshots);
 }
@@ -616,8 +625,8 @@ void hub_view_extension_omnibox_entered(View* view, u64 load_serial, u64 suggest
 
 void hub_extension_action_clicked(View* view, Arguments::ExtensionActionClicked& arguments)
 {
-    auto& [extension_id, sidebar] = arguments;
-    if (auto result = sidebar ? WebView::ExtensionActions::toggle_sidebar(*view, extension_id) : WebView::ExtensionActions::click(*view, extension_id); result.is_error())
+    auto& [extension_id, kind, button, modifiers] = arguments;
+    if (auto result = WebView::ExtensionActions::click(*view, extension_id, button, modifiers, kind); result.is_error())
         dbgln("Hub: Unable to run the toolbar button of the extension {}: {}", extension_id, result.error());
 }
 
@@ -646,7 +655,7 @@ void hub_extension_button_menu_items(View* view, u64 request_id, Arguments::Exte
 {
     if (!view)
         return respond(reply, Vector<WebView::ExtensionMenu> {});
-    return respond(reply, WebView::ExtensionMenus::tab_menu_for(*view, request_id, arguments.extension_id));
+    return respond(reply, WebView::ExtensionMenus::button_menu_for(*view, request_id, arguments.extension_id, arguments.button));
 }
 
 void hub_open_extension_options_page(View* view, Arguments::OpenExtensionOptionsPage& arguments)

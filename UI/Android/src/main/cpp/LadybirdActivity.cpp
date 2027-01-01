@@ -1182,7 +1182,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativeExtensionActionClicked(JNIEnv* env, jclass, jlong owner_view_id, jstring extension_id)
 {
     if (s_hub_connection)
-        s_hub_connection->async_extension_action_clicked(static_cast<u64>(owner_view_id), string_from_jstring(env, extension_id), false);
+        s_hub_connection->click_extension_button(static_cast<u64>(owner_view_id), string_from_jstring(env, extension_id));
 }
 
 extern "C" JNIEXPORT void JNICALL

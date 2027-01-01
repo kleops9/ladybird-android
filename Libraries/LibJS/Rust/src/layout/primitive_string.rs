@@ -15,6 +15,9 @@ pub enum DeferredKind {
     None,
     Rope,
     Substring,
+    /// Repetitions of a non-empty flat pattern, with the total length in the string header.
+    Repeated,
+    // NB: The inline kinds come last. The interpreter and JIT recognize them with one comparison.
     /// The ASCII characters are stored in the string cell itself, and only copied into a UTF-16 string when something
     /// needs a string of its own.
     Inline,
@@ -31,17 +34,16 @@ pub const DEFERRED_KIND_MASK: u8 = 0b111;
 /// string with its contents, so two interned strings are equal if and only if they are the same string.
 pub const INTERNED_FLAG: u8 = 1 << 7;
 
-/// The flag of PrimitiveString::deferred_kind_and_flags that says the string was compared with another one while it was
-/// a rope.
-pub const COMPARED_AS_ROPE_FLAG: u8 = 1 << 6;
+/// The string was read or compared without resolving it. Resolve it on repeated access.
+pub const ACCESSED_WHILE_DEFERRED_FLAG: u8 = 1 << 6;
 
-/// A string value. Ropes, substrings and inline strings resolve into a UTF-16 string on first use.
+/// A string value. Deferred strings resolve into a UTF-16 string when their contents are needed.
 #[repr(C)]
 pub struct PrimitiveString {
     /// LibGC leaves the first word of the cell to the string. Its DeferredKind selects the active field.
     pub storage: UnsafeCell<StringStorage>,
     pub header: CellHeaderTail,
-    /// The DeferredKind in the bits of DEFERRED_KIND_MASK, INTERNED_FLAG and COMPARED_AS_ROPE_FLAG. They share a byte
+    /// The DeferredKind in the bits of DEFERRED_KIND_MASK, INTERNED_FLAG and ACCESSED_WHILE_DEFERRED_FLAG. They share a byte
     /// since the cell has no other room for the flags.
     pub deferred_kind_and_flags: Cell<u8>,
     pub length_in_utf16_code_units: Cell<u32>,

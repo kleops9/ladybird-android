@@ -73,7 +73,13 @@ pub const REVALIDATION_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAXIMUM_RESPONSE_HEADER_COUNT: usize = 1000;
 /// How much of a response body is kept for a client that reads slower than the server sends, before the transfer is
 /// paused until the client has caught up with half of it.
-const MAXIMUM_BUFFERED_RESPONSE_BODY_SIZE: usize = 16 * 1024 * 1024;
+pub const MAXIMUM_BUFFERED_RESPONSE_BODY_SIZE: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// How much of a response body was waiting for its client when this thread last paused a transfer for that reason.
+    pub static BUFFERED_SIZE_AT_LAST_PAUSE: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
 /// The number of bytes that MIME sniffing reads as the resource header.
 pub const MAXIMUM_RESPONSE_BODY_PREFIX_SIZE: usize = 1445;
@@ -944,12 +950,18 @@ unsafe extern "C" fn on_data_received(buffer: *mut c_char, size: usize, count: u
         // the client of the new response headers and data.
         // NB: This comes before the cookies of the response are stored, as the response is one like any other from here
         //     on, which the webRequest listeners of extensions see first.
+        let still_cached = request
+            .cache_entry_reader
+            .as_ref()
+            .is_some_and(CacheEntryReader::has_response);
         if request.revalidation_failed().is_err() {
             return CURL_WRITEFUNC_ERROR;
         }
 
-        // NB: The request had the entry to itself while it revalidated it, so nothing else has it open.
-        request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        // Don't put the response back in the cache if it was cleared during revalidation.
+        if still_cached {
+            request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        }
     }
 
     // libcurl delivers the same data again once the transfer is unpaused.
@@ -967,6 +979,8 @@ unsafe extern "C" fn on_data_received(buffer: *mut c_char, size: usize, count: u
         && request.response_buffer.len() >= MAXIMUM_BUFFERED_RESPONSE_BODY_SIZE
     {
         request.is_transfer_paused_for_client = true;
+        #[cfg(test)]
+        BUFFERED_SIZE_AT_LAST_PAUSE.set(Some(request.response_buffer.len()));
         return CURL_WRITEFUNC_PAUSE;
     }
 
@@ -3479,6 +3493,7 @@ impl Request {
         if self.resolved_proxy.as_ref() != Some(&self.proxy) {
             let (this, server, proxy) = (self.this.clone(), self.server.clone(), self.proxy.clone());
             tokio::task::spawn_local(async move {
+                server.wait_for_newest_system_certificates().await;
                 let result = server.resolve_proxy_host(proxy.as_ref()).await;
                 let Some(this) = this.upgrade() else {
                     return;
@@ -4111,7 +4126,9 @@ impl Request {
     fn network_error_for_failed_transfer(&self, curl_result_code: c_int) -> Requests_NetworkError {
         let mut network_error = curl_code_to_network_error(curl_result_code);
 
-        if network_error == Requests_NetworkError::SSLVerificationFailed
+        if network_error == Requests_NetworkError::SSLVerificationFailed && tls::has_no_roots() {
+            network_error = Requests_NetworkError::SSLRootCertificatesUnavailable;
+        } else if network_error == Requests_NetworkError::SSLVerificationFailed
             && let Some(aia_collector) = &self.aia_collector
             && aia_collector.is_connecting_to_proxy.get()
         {

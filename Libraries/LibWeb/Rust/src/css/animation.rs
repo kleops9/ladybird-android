@@ -2974,6 +2974,12 @@ fn composite_individual_transform(
     None
 }
 
+fn auto_value() -> RetainedStyleValueData {
+    RetainedStyleValueData::from_owned(StyleValueData::Keyword {
+        keyword: crate::css::css_enums::keyword::AUTO,
+    })
+}
+
 /// Combines two values of one type component by component, for the types where the result only holds the combined
 /// components. Returns none for other types.
 fn combine_components(
@@ -2991,6 +2997,38 @@ fn combine_components(
                 size_y: combine(&first.size_y, &second.size_y)?,
             }))
         }
+        // NB: Typed OM stores a background size that is only a width as that width. Its height is auto.
+        (
+            StyleValueData::BackgroundSize(first),
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+        ) => StyleValueData::BackgroundSize(StyleValueBox::new(BackgroundSizePayload {
+            size_x: combine(&first.size_x, &RetainedStyleValueData::from_owned(second.clone()))?,
+            size_y: combine(&first.size_y, &auto_value())?,
+        })),
+        (
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+            StyleValueData::BackgroundSize(second),
+        ) => StyleValueData::BackgroundSize(StyleValueBox::new(BackgroundSizePayload {
+            size_x: combine(&RetainedStyleValueData::from_owned(first.clone()), &second.size_x)?,
+            size_y: combine(&auto_value(), &second.size_y)?,
+        })),
+        // NB: Typed OM stores the offset of a background-position-x or background-position-y layer on its own.
+        (
+            StyleValueData::Edge { offset: first, .. },
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+        ) if first.optional_data().is_some() => StyleValueData::Edge {
+            has_edge: false,
+            edge: 0,
+            offset: combine(first, &RetainedStyleValueData::from_owned(second.clone()))?,
+        },
+        (
+            StyleValueData::Length { .. } | StyleValueData::Percentage { .. } | StyleValueData::Calculated(_),
+            StyleValueData::Edge { offset: second, .. },
+        ) if second.optional_data().is_some() => StyleValueData::Edge {
+            has_edge: false,
+            edge: 0,
+            offset: combine(&RetainedStyleValueData::from_owned(first.clone()), second)?,
+        },
         (StyleValueData::Position(first), StyleValueData::Position(second)) => {
             // https://www.w3.org/TR/css-values-4/#combine-positions
             // FIXME: Interpolation of <position> is defined as the independent interpolation of each component (x, y) normalized as an offset from the top left corner as a <length-percentage>.
@@ -3458,7 +3496,9 @@ fn composite_scalar_value(
         (StyleValueData::Ratio { .. }, StyleValueData::Ratio { .. }) => {
             // https://drafts.csswg.org/css-values-4/#combine-ratio
             // Addition of <ratio>s is not possible.
-            return None;
+            // INTEROP: The result of such an addition is VB in the specification, but VA in other engines, as WPT
+            //          css/css-sizing/animation/aspect-ratio-interpolation.html expects.
+            return Some(RetainedStyleValueData::from_owned(underlying.clone()));
         }
         (
             StyleValueData::ValueList {
@@ -7285,6 +7325,11 @@ fn accumulate_iterations<'a>(
     count: f64,
     value: BatchAnimationValue<'a>,
 ) -> BatchAnimationValue<'a> {
+    // NB: Ratios are not additive. Composing two of them results in the underlying one, which is `last` here.
+    if property_id == property_id::ASPECT_RATIO {
+        return value;
+    }
+
     let is_transform = property_id == property_id::TRANSFORM
         || property_id == property_id::CUSTOM && custom_property_transform_list(last).is_some();
     if (is_transform || matches!(last, StyleValueData::Integer { .. }))
@@ -8486,6 +8531,7 @@ fn snap_animated_border_width(
             | prop::BORDER_RIGHT_WIDTH
             | prop::BORDER_TOP_WIDTH
             | prop::COLUMN_RULE_WIDTH
+            | prop::OUTLINE_OFFSET
             | prop::OUTLINE_WIDTH
             | prop::ROW_RULE_WIDTH
     ) || device_pixels_per_css_pixel <= 0.0
@@ -8522,7 +8568,7 @@ fn snap_animated_line_width(value: RetainedStyleValueData, device_pixels_per_css
             )))
         }
         Some(StyleValueData::Length { value: length, unit })
-            if *unit == crate::css::style_compute::px_length_unit() && *length >= 0.0 =>
+            if *unit == crate::css::style_compute::px_length_unit() =>
         {
             let snapped = crate::css::style_compute::snap_a_length_as_a_border_width(
                 device_pixels_per_css_pixel,

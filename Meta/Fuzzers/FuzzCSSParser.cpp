@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Utf16String.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/StyleEngineRustFFI.h>
+#include <LibWeb/ValueParserRustFFI.h>
 
 namespace {
 
@@ -27,6 +28,12 @@ extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
 {
     AK::set_debug_enabled(false);
 
-    (void)Web::parse_css_stylesheet(Web::CSS::Parser::ParsingParams {}, { data, size });
+    auto text = Utf16String::from_utf8({ data, size });
+    auto view = text.utf16_view();
+    Web::CSS::StyleEngineFFI::rust_css_parse_style_sheet_for_fuzzing({
+        .latin1 = view.has_latin1_storage() ? view.latin1_span().data() : nullptr,
+        .utf16 = view.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(view.utf16_span().data()),
+        .length = view.length_in_code_units(),
+    });
     return 0;
 }

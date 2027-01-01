@@ -56,11 +56,13 @@
                 margin-top: 6px;
             }
 
+            .extension-shortcuts,
             .extension-permissions {
                 margin-top: 6px;
                 font-size: 12px;
             }
 
+            .extension-shortcuts summary,
             .extension-permissions summary {
                 cursor: default;
             }
@@ -76,19 +78,42 @@
                 padding-left: 20px;
             }
 
-            /* On a phone, the controls beside the text would leave it a narrow column. */
-            @media (max-width: 540px) {
+            .shortcut-form {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 150px auto;
+                align-items: center;
+                gap: 6px;
+                margin-top: 6px;
+            }
+
+            .shortcut-form label {
+                display: contents;
+            }
+
+            .shortcut-form input {
+                min-width: 0;
+            }
+
+            .shortcut-error {
+                grid-column: 1 / -1;
+                color: var(--error);
+            }
+
+            .shortcut-error:empty {
+                display: none;
+            }
+
+            @media (max-width: 720px) {
                 .extension {
                     flex-direction: column;
-                    align-items: stretch;
+                }
+
+                .extension-text {
+                    width: 100%;
                 }
 
                 .extension-controls {
                     flex-wrap: wrap;
-                }
-
-                .extension-enabled-label:has(.extension-enabled) {
-                    margin-right: auto;
                 }
             }
         </style>
@@ -134,6 +159,12 @@
                     <details class="extension-permissions">
                         <summary class="extension-permissions-summary">Permissions</summary>
                     </details>
+                    <details class="extension-shortcuts hidden">
+                        <summary class="extension-shortcuts-summary">Keyboard shortcuts</summary>
+                        <p class="extension-detail">
+                            Type a shortcut such as Alt+Shift+D. To remove a shortcut, clear its field and save.
+                        </p>
+                    </details>
                 </div>
                 <div class="extension-controls">
                     <label class="extension-enabled-label">
@@ -145,6 +176,17 @@
                     <button class="secondary-button extension-remove">Remove</button>
                 </div>
             </section>
+        </template>
+
+        <template id="shortcut-template">
+            <form class="shortcut-form">
+                <label>
+                    <span></span>
+                    <input type="text" placeholder="Not set" spellcheck="false" maxlength="64" />
+                </label>
+                <button class="primary-button" disabled>Save</button>
+                <div class="shortcut-error" role="alert"></div>
+            </form>
         </template>
 
         <script>
@@ -215,8 +257,100 @@
                 }
             }
 
+            const actionNames = new Map([
+                ["_execute_action", "Activate the toolbar button"],
+                ["_execute_browser_action", "Activate the toolbar button"],
+                ["_execute_page_action", "Activate the page action"],
+                ["_execute_sidebar_action", "Toggle the sidebar"],
+            ]);
+
+            function shortcutText(input) {
+                return input.value
+                    .split("+")
+                    .map(part => part.trim())
+                    .join("+");
+            }
+
+            function updateSaveButton(form) {
+                const input = form.querySelector("input");
+                form.querySelector("button").disabled =
+                    shortcutText(input) === (form.pendingSave?.shortcut ?? input.defaultValue);
+            }
+
+            function setCommand(form, command) {
+                const input = form.querySelector("input");
+                form.querySelector("span").textContent =
+                    command.description || actionNames.get(command.name) || command.name;
+                if (input.defaultValue === command.shortcut) return;
+                // The new binding can come from another field, tab or extension API call.
+                // Keep drafts and acknowledge saves separately, even for identical shortcuts.
+                const editing = form.pendingSave || input.value !== input.defaultValue;
+                input.defaultValue = command.shortcut;
+                if (!editing) input.value = command.shortcut;
+                if (!form.pendingSave && shortcutText(input) === command.shortcut) {
+                    input.removeAttribute("aria-invalid");
+                    form.querySelector(".shortcut-error").textContent = "";
+                }
+                updateSaveButton(form);
+            }
+
+            let nextSaveId = 0;
+            let nextShortcutErrorId = 0;
+            function renderShortcuts(row, extension) {
+                // Commands belong to one load of the extension. Keep the controls, including unsaved edits,
+                // while that same copy is running.
+                if (row.extension?.loadSerial === extension.loadSerial) return;
+                const details = row.querySelector(".extension-shortcuts");
+                for (const form of row.shortcutForms.values()) form.remove();
+                row.shortcutForms.clear();
+                details.classList.toggle("hidden", !extension.commands?.length);
+                if (!extension.commands?.length) return;
+
+                for (const command of extension.commands) {
+                    const form = document.querySelector("#shortcut-template").content.cloneNode(true).firstElementChild;
+                    form.dataset.name = command.name;
+                    row.shortcutForms.set(command.name, form);
+                    setCommand(form, command);
+                    const input = form.querySelector("input");
+                    const error = form.querySelector(".shortcut-error");
+                    error.id = `shortcut-error-${++nextShortcutErrorId}`;
+                    input.setAttribute("aria-describedby", error.id);
+                    const button = form.querySelector("button");
+                    input.addEventListener("input", () => {
+                        input.removeAttribute("aria-invalid");
+                        error.textContent = "";
+                        updateSaveButton(form);
+                    });
+                    form.addEventListener("submit", event => {
+                        event.preventDefault();
+                        if (button.disabled) return;
+                        form.pendingSave = { requestId: ++nextSaveId, shortcut: shortcutText(input) };
+                        button.disabled = true;
+                        ladybird.sendMessage("setShortcut", {
+                            id: extension.id,
+                            loadSerial: extension.loadSerial,
+                            name: command.name,
+                            ...form.pendingSave,
+                        });
+                    });
+                    details.append(form);
+                }
+            }
+
+            function shortcutHash(extension) {
+                return `#shortcuts/${encodeURIComponent(extension.id)}`;
+            }
+
             function makeRow() {
                 const row = template.content.cloneNode(true).querySelector(".extension");
+
+                row.shortcutForms = new Map();
+                const shortcuts = row.querySelector(".extension-shortcuts");
+                shortcuts.addEventListener("toggle", () => {
+                    // Let a second request for the same extension open this section again.
+                    if (!shortcuts.open && shortcuts.isConnected && location.hash === shortcutHash(row.extension))
+                        history.replaceState(null, "", "about:extensions");
+                });
 
                 const enabled = row.querySelector(".extension-enabled");
                 enabled.addEventListener("change", () =>
@@ -256,6 +390,7 @@
             }
 
             function updateRow(row, extension) {
+                renderShortcuts(row, extension);
                 row.extension = extension;
                 row.querySelector(".extension-name").textContent = extension.name;
                 const detail = row.querySelector(".extension-detail");
@@ -302,16 +437,40 @@
                 remove.classList.toggle("hidden", !!extension.fromFolder);
             }
 
+            let pendingExtensions = null;
+            let requestedShortcutURL = location.href;
+
+            function showRequestedShortcuts() {
+                if (pendingExtensions || requestedShortcutURL !== location.href) return false;
+                const row = [...rows.values()].find(
+                    row => row.shortcutForms.size && location.hash === shortcutHash(row.extension)
+                );
+                if (!row) return false;
+                requestedShortcutURL = null;
+                const details = row.querySelector(".extension-shortcuts");
+                details.open = true;
+                row.scrollIntoView({ block: "nearest" });
+                details.querySelector("input").focus();
+                return true;
+            }
+
+            function requestShortcutFocus() {
+                requestedShortcutURL = location.href;
+                showRequestedShortcuts();
+            }
+
+            window.addEventListener("hashchange", requestShortcutFocus);
             let renderTimer = null;
 
-            function render(extensions) {
+            function render() {
                 // The list waits for the end of a press, so that the click does what the user saw.
-                clearTimeout(renderTimer);
                 if (extensionsElement.querySelector(":active")) {
-                    renderTimer = setTimeout(() => render(extensions), 50);
+                    renderTimer = setTimeout(render, 50);
                     return;
                 }
 
+                const extensions = pendingExtensions;
+                pendingExtensions = null;
                 const focused = document.activeElement;
                 const focusedRow = focused?.closest(".extension");
                 emptyElement.classList.toggle("hidden", extensions.length !== 0);
@@ -336,6 +495,8 @@
                     else extensionsElement.insertBefore(row, next);
                 }
 
+                if (showRequestedShortcuts()) return;
+
                 // NB: A row whose controls are all disabled or hidden, as one removed while it runs, gives the focus to
                 //     Install.
                 if (!focusedRow) return;
@@ -352,7 +513,48 @@
             document.querySelector("#install").addEventListener("click", () => ladybird.sendMessage("installFromFile"));
 
             document.addEventListener("WebUIMessage", event => {
-                if (event.detail.name === "loadExtensions") render(event.detail.data);
+                const { name, data } = event.detail;
+                if (name === "loadExtensions") {
+                    pendingExtensions = data;
+                    clearTimeout(renderTimer);
+                    render();
+                    return;
+                }
+                if (name === "focusShortcuts") {
+                    if (location.href === data) requestShortcutFocus();
+                    return;
+                }
+                if (name === "commandsChanged") {
+                    // A newly enabled extension can update its shortcuts before its row is ready.
+                    const pending = pendingExtensions?.find(extension => extension.loadSerial === data.loadSerial);
+                    if (pending) pending.commands = data.commands;
+                } else if (name !== "shortcutResult") return;
+                const row = [...rows.values()].find(row => row.extension.loadSerial === data.loadSerial);
+                if (!row) return;
+                if (name === "commandsChanged") {
+                    for (const command of data.commands) {
+                        const form = row.shortcutForms.get(command.name);
+                        if (form) setCommand(form, command);
+                    }
+                }
+                if (name === "shortcutResult") {
+                    const form = row.shortcutForms.get(data.name);
+                    if (!form?.pendingSave || form.pendingSave.requestId !== data.requestId) return;
+                    const input = form.querySelector("input");
+                    const edited = shortcutText(input) !== form.pendingSave.shortcut;
+                    delete form.pendingSave;
+                    if (!edited) {
+                        form.querySelector(".shortcut-error").textContent = data.error ?? "";
+                        if (data.error) {
+                            input.setAttribute("aria-invalid", "true");
+                            if (form.contains(document.activeElement)) input.focus();
+                        } else {
+                            input.removeAttribute("aria-invalid");
+                            input.value = input.defaultValue;
+                        }
+                    }
+                    updateSaveButton(form);
+                }
             });
 
             document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadExtensions"));

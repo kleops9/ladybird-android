@@ -17,18 +17,17 @@ use super::compositor_update::{
 use super::document_animations::{CssAnimationsBegin, DocumentAnimationSetKind, DocumentAnimations};
 use super::effect::{EffectFlag, EffectHandle, ObservationSampleRequest};
 use super::element_animations::ElementAnimations;
-use super::ffi::{
-    AnimationRoots, FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure,
-    web_animation_perform_host_effect,
-};
+use super::ffi::{element_tree_order, run_procedure};
+use super::host_effects::AnimationRoots;
 use super::host_timing::FfiAnimationKind;
 use super::throttling::{
     can_skip_per_frame_animation_tick, can_skip_per_frame_style_update, is_held_in_skipped_contents,
 };
 use super::timing::{AnimationPlayState, TimeValueType};
+use crate::dom::entry_node::EntryNode;
+use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::stage::MainThread;
-use std::ffi::c_void;
 
 /// Samples the effects whose animated style the next animated style update of `document` samples, in the composite order
 /// of their animations, or, where `force_throttled`, those of every animation associated with it that is not idle,
@@ -106,7 +105,7 @@ pub(super) fn sample_effects(
             if is_only_animation_of_target(animation) {
                 continue;
             }
-            run_procedure(animation, web_animation_perform_host_effect, |procedures| {
+            run_procedure(animation, |procedures| {
                 procedures.leave_target_if_inert();
             });
         }
@@ -222,41 +221,30 @@ pub(super) fn request_observation_samples(
     }
 }
 
-/// Something a document asks of the animations associated with it.
-#[expect(dead_code, reason = "C++ constructs the variants")]
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum DocumentAnimationsQuery {
-    /// The number of the animations associated with the document.
-    AssociatedCount,
-    /// Whether a scroll timeline is associated with the document, or an animation looked up the timelines its elements
-    /// declare by name, as one or zero.
-    AnyScrollTimeline,
+/// Whether animations are associated with `document`.
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_document_has_associated_animations(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
+    // SAFETY: The document is live, and the borrow ends here.
+    unsafe { &mut *animations_of(document) }
+        .set_mut(DocumentAnimationSetKind::Associated)
+        .iter()
+        .next()
+        .is_some()
 }
 
-/// Answers `query` of the animations associated with a document.
-///
-/// # Safety
-/// `animations` must be what a live document knows of animations.
+/// Whether a scroll timeline is associated with `document`, or an animation looked up the timelines its elements
+/// declare by name.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_animations_query(
-    animations: *mut DocumentAnimations,
-    query: DocumentAnimationsQuery,
-) -> usize {
-    // SAFETY: Guaranteed by the caller, and the borrow ends before the host is called.
-    let document = unsafe { &mut *animations };
-    match query {
-        DocumentAnimationsQuery::AssociatedCount => {
-            document.set_mut(DocumentAnimationSetKind::Associated).iter().count()
-        }
-        DocumentAnimationsQuery::AnyScrollTimeline => usize::from(
-            document
-                .timelines
-                .iter()
-                .any(|timeline| timeline.borrow().scroll().is_some())
-                || document.named_timelines.is_some(),
-        ),
-    }
+pub extern "C" fn animations_document_has_scroll_timelines(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
+    // SAFETY: The document is live, and the borrow ends with this function.
+    let animations = unsafe { &*animations_of(document) };
+    animations.named_timelines.is_some()
+        || animations
+            .timelines
+            .iter()
+            .any(|timeline| timeline.borrow().scroll().is_some())
 }
 
 /// What keeps the rendering updates of a document coming while its animations run.
@@ -352,22 +340,23 @@ pub enum EndsRenderingUpdate {
     Yes,
 }
 
-/// Runs the pending play tasks of the CSS animations and transitions associated with the timelines of a document whose
-/// animations are `animations` that the style of a rendering update began, which the update makes ready once its style
-/// and layout are done, having the host keep each alive through `keep_alive` with `context`.
-///
-/// # Safety
-/// `animations` must be what a live document knows of animations, and `keep_alive` must keep alive an animation it is
-/// handed with `context` for as long as the call lasts.
+/// Runs the pending play tasks of the CSS animations and transitions associated with the timelines of `document` that
+/// the style of a rendering update began, which the update makes ready once its style and layout are done.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
-    animations: *mut DocumentAnimations,
+pub extern "C" fn animations_document_run_pending_css_play_tasks(
+    document: EntryNode<'_>,
     ends_rendering_update: EndsRenderingUpdate,
-    context: *mut c_void,
-    keep_alive: FfiKeepAlive,
-    perform: HostEffectPerformer,
 ) {
-    // SAFETY: Guaranteed by the caller, and the borrow ends here.
+    let (mut main_thread, document) = document.enter();
+    // NB: A play task resolves the animation's ready promise.
+    with_temporary_execution_context(&mut main_thread, document, |_| {
+        run_pending_css_play_tasks(document, ends_rendering_update);
+    });
+}
+
+fn run_pending_css_play_tasks(document: NodeRef, ends_rendering_update: EndsRenderingUpdate) {
+    let animations = animations_of(document);
+    // SAFETY: The document is live, and the borrow ends here.
     let timelines = unsafe { &*animations }.timelines.clone();
     let mut pending: Vec<AnimationHandle> = Vec::new();
     // NB: An animation with a pending task needs updates, so only those are looked at.
@@ -386,47 +375,57 @@ pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
         );
     }
     if ends_rendering_update == EndsRenderingUpdate::Yes {
-        // SAFETY: Guaranteed by the caller, and the borrow ends here.
+        // SAFETY: The document is live, and the borrow ends here.
         unsafe { &mut *animations }.note_end_of_rendering_update();
-        // SAFETY: Guaranteed by the caller.
+        // SAFETY: The document is live.
         unsafe { DocumentAnimations::resume_animations_in_shown_contents(animations) };
     }
-    for animation in &pending {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { keep_alive(context, animation) };
-    }
-    for animation in &pending {
-        run_procedure(animation, perform, |procedures| {
-            procedures.run_pending_play_task_if_ready();
-        });
-    }
+    // NB: Running a play task can run script, which the animations stay alive through.
+    AnimationRoots::scope(|roots| {
+        for animation in &pending {
+            roots.keep_alive(animation);
+        }
+        for animation in &pending {
+            run_procedure(animation, |procedures| {
+                procedures.run_pending_play_task_if_ready();
+            });
+        }
+    });
 }
 
 /// Has the CSS animations that a task beside the last rendering update began, which wait for the next one, wait no more:
 /// the style read that comes now would have created them.
 #[unsafe(no_mangle)]
-pub extern "C" fn animations_document_note_style_read(animations: &mut DocumentAnimations) {
-    animations.note_style_read();
+pub extern "C" fn animations_document_note_style_read(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
+    // SAFETY: The document is live, and the borrow ends here.
+    unsafe { &mut *animations_of(document) }.note_style_read();
 }
 
-/// Has the CSS animations that are associated with a document whose animations are `animations` from now on begin with
+/// Has the CSS animations that are associated with `document` from now on begin with
 /// the rendering update `begin` says, and answers which one they began with so far.
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_document_set_css_animations_begin(
-    animations: &mut DocumentAnimations,
+    document: EntryNode<'_>,
     begin: CssAnimationsBegin,
 ) -> CssAnimationsBegin {
+    let (_, document) = document.enter();
+    // SAFETY: The document is live, and the borrow ends with this function.
+    let animations = unsafe { &mut *animations_of(document) };
     std::mem::replace(&mut animations.css_animations_begin, begin)
 }
 
-/// Whether an animation associated with a timeline of a document whose animations are `animations` has a rendering
+/// Whether an animation associated with a timeline of `document` has a rendering
 /// update hold the tasks of the document until the whole of it has run: any, where the update did not take in the style
 /// of the document, or else one the update makes ready or one the compositor runs, which the update's frame publishes.
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_document_timelines_hold_rendering_update_tasks(
-    animations: &DocumentAnimations,
+    document: EntryNode<'_>,
     style_taken_in: bool,
 ) -> bool {
+    let (_, document) = document.enter();
+    // SAFETY: The document is live, and the borrow ends with this function.
+    let animations = unsafe { &*animations_of(document) };
     animations.timelines.iter().any(|timeline| {
         timeline.associated_animations().borrow().iter().any(|animation| {
             !style_taken_in

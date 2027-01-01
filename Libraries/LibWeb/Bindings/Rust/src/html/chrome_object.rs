@@ -13,13 +13,21 @@ use libjs_rust::api::{
 
 use crate::bindings::Exception;
 use crate::bindings::callback::CallbackFunction;
+use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
+use crate::bindings::interface::{NavigatorCompatibilityMode, navigator_compatibility_mode_is};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world_boundary::web_native;
 use crate::html::exception_reporting::report_exception_to_console;
 use crate::navigation_timing::performance_navigation_timing::NavigationTimingType;
 use crate::navigation_timing::performance_timing::PerformanceTiming;
+
+unsafe extern "C" {
+    /// Whether the process hosts the pages of an extension.
+    safe fn web_extensions_process_hosts_extension_pages() -> bool;
+}
 
 const INSTALL_STATE_NOT_INSTALLED: &str = "not_installed";
 const RUNNING_STATE_CANNOT_RUN: &str = "cannot_run";
@@ -148,7 +156,7 @@ fn csi(vm: &Vm) -> ThrowCompletionOr<Value> {
         NavigationTimingType::BackForward => 6,
         NavigationTimingType::Navigate => 15,
     };
-    let page_time = crate::bindings::event_target::current_high_resolution_time(realm);
+    let page_time = relevant_settings_object(realm.global_object()).current_high_resolution_time();
     let object = plain_object(
         vm,
         realm,
@@ -265,9 +273,17 @@ fn app_object(vm: &Vm, realm: Gc<Realm>) -> Gc<Object> {
     )
 }
 
-pub(crate) fn define_chrome_property(realm: Gc<Realm>) {
-    let vm = Vm::of_this_thread();
-    let chrome = plain_object(
+/// Whether the global object of the realm, a window, has a chrome property.
+pub(crate) fn realm_has_chrome_object(vm: &Vm, realm: Gc<Realm>) -> bool {
+    // The pages of an extension and its content scripts get the extension API's chrome object instead.
+    !web_extensions_process_hosts_extension_pages()
+        && wrapper_world_of(vm, realm).is_main_world()
+        && navigator_compatibility_mode_is(NavigatorCompatibilityMode::Chrome)
+}
+
+/// The chrome object of the realm, for the first lookup of the property that holds it.
+pub(crate) fn make_chrome_object(vm: &Vm, realm: Gc<Realm>) -> Value {
+    Value::from_object(plain_object(
         vm,
         realm,
         &[
@@ -275,11 +291,5 @@ pub(crate) fn define_chrome_property(realm: Gc<Realm>) {
             ("csi", function(vm, realm, "", web_native!(csi))),
             ("app", Value::from_object(app_object(vm, realm))),
         ],
-    );
-    realm.global_object().define_direct_property(
-        vm,
-        const { &PropertyKey::from_constant_string("chrome") },
-        Value::from_object(chrome),
-        DEFAULT_ATTRIBUTES,
-    );
+    ))
 }

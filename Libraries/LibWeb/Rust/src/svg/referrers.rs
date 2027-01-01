@@ -5,41 +5,47 @@
  */
 
 //! The SVG elements of a document whose rendering depends on what an ID names: the patterns that inherit from the
-//! pattern their href names, and the elements whose style names markers, masks or clip paths.
+//! pattern their href names, the elements whose style names markers, masks or clip paths, and the text that follows the
+//! shape its href names.
 
 use crate::dom::element::as_element;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
+use crate::dom::layout_invalidation::{
+    LayoutTreeUpdateReason, LayoutUpdateReason, set_needs_layout_tree_update, set_needs_layout_update,
+};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal};
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::stage::MainThread;
 use crate::svg::geometry::republish_attribute_facts;
 use crate::svg::paint_servers::referenced_id;
+use crate::svg::svg_svg_element::is_active_view_of;
 use crate::svg::use_element::{document_references, ensure_document_references};
 use ak::{Utf16FlyString, Utf16StringUnits};
 use core::cell::{Cell, RefCell};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
-/// The IDs of the resources that the style of an element names: its markers, and the masks and the clip path of its CSS
-/// box.
+/// The IDs of the resources that an element names: with its style, its markers, and the masks and the clip path of its
+/// CSS box, or with its href, the shape that its text follows.
 pub(crate) type ResourceIds = SmallVec<[Utf16FlyString; 3]>;
 
-/// Whose style names resources.
+/// What of an element names resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ReferencingStyle {
     /// The style of the element.
     Element,
     /// The styles of the `::before` and `::after` of the element.
     PseudoElements,
+    /// The href of a `<textPath>`.
+    Href,
 }
 
-/// An element, by its address, and which of its styles is meant.
+/// An element, by its address, and what of it names resources.
 type StyleKey = (NodePointer, ReferencingStyle);
 
 /// The elements whose styles name an ID.
@@ -205,19 +211,25 @@ pub(crate) fn view_attribute_change_steps(
     _old_value: Option<BorrowedString>,
     _value_changed: bool,
 ) {
-    // NB: An <svg> that has made this element its active view takes its view box from here, so the change has to reach
-    //     that element's published facts as well as this one's.
-    if name.local_name().raw_identity() != ak::fly_string_raw!("viewBox") {
+    // NB: An <svg> that has made this element its active view takes its view box and its preserveAspectRatio from here,
+    //     so the change has to reach that element's published facts as well as this one's.
+    if !matches!(
+        name.local_name().raw_identity(),
+        ak::fly_string_raw!("viewBox") | ak::fly_string_raw!("preserveAspectRatio")
+    ) {
         return;
     }
     with_rooted_nodes(main_thread, |main_thread, svg_elements| {
-        for node in view.document().descendants() {
+        for node in view.root().inclusive_descendants() {
             if node.class_id() == NodeClassId::SVGSVGElement {
                 svg_elements.push(node);
             }
         }
         for &svg_element in svg_elements.as_slice() {
             republish_attribute_facts(main_thread, svg_element);
+            if is_active_view_of(view, svg_element) {
+                set_needs_layout_update(main_thread, svg_element, LayoutUpdateReason::SVGViewBoxChange);
+            }
         }
     });
 }
@@ -284,19 +296,39 @@ pub(crate) fn resource_id_changed(main_thread: &mut MainThread<'_>, document: No
     };
     republish_patterns_inheriting_from(main_thread, references, id.as_units());
 
-    let referrers: Vec<NodeRef> = references
-        .resource_referrers
-        .borrow()
-        .get(id)
-        .map(|referrers| {
-            referrers
-                .values()
-                .filter_map(WeakNode::get)
-                .filter(|referrer| referrer.is_connected())
-                .collect()
-        })
-        .unwrap_or_default();
-    for referrer in referrers {
+    for referrer in connected_referrers(references, id, |_| true) {
         set_needs_layout_tree_update(main_thread, referrer, LayoutTreeUpdateReason::SVGResourceContentChange);
+    }
+}
+
+/// The connected elements that name `id` with what of them `names` takes.
+fn connected_referrers(
+    references: &DocumentReferrers,
+    id: &Utf16FlyString,
+    names: impl Fn(ReferencingStyle) -> bool,
+) -> Vec<NodeRef> {
+    let referrers = references.resource_referrers.borrow();
+    let Some(referrers) = referrers.get(id) else {
+        return Vec::new();
+    };
+    referrers
+        .iter()
+        .filter(|((_, style), _)| names(*style))
+        .filter_map(|(_, referrer)| referrer.get())
+        .filter(|referrer| referrer.is_connected())
+        .collect()
+}
+
+/// Has the text that follows the shape `shape` laid out again, for the shape changed.
+// NB: The shape may have no box, such as one in a <defs>, or be in another <svg> than the text.
+pub(crate) fn followed_shape_changed(main_thread: &mut MainThread<'_>, shape: NodeRef) {
+    let Some(references) = document_references(shape.document()) else {
+        return;
+    };
+    let Some(id) = id_of(main_thread, shape) else {
+        return;
+    };
+    for text_path in connected_referrers(references, &id, |style| style == ReferencingStyle::Href) {
+        set_needs_layout_update(main_thread, text_path, LayoutUpdateReason::StyleChange);
     }
 }

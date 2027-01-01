@@ -101,17 +101,10 @@ impl Accessor {
         self.flags.get() & (accessor_flag::SHARED | accessor_flag::LAZY_GETTER | accessor_flag::LAZY_SETTER) != 0
     }
 
-    /// Whether the accessor stands in a property for a native method that no lookup has made yet.
-    pub fn is_function_placeholder(&self) -> bool {
-        self.flags.get() & accessor_flag::FUNCTION_PLACEHOLDER != 0
-    }
-
-    /// Makes the native method that this placeholder stands for, in `realm`.
-    pub fn make_function_of_placeholder(&self, vm: &Vm, realm: Gc<Realm>) -> Gc<FunctionObject> {
-        assert!(self.is_function_placeholder());
-        let native_accessor: &NativeAccessor = cast_ref(self);
-        vm.native_accessor_records()
-            .make_function(vm, native_accessor.record.get(), realm, AccessorPart::Getter)
+    /// Whether the accessor stands in a property of a static property table for a value that no lookup has made yet.
+    #[inline]
+    pub fn is_static_placeholder(&self) -> bool {
+        self.flags.get() & accessor_flag::STATIC_PLACEHOLDER != 0
     }
 
     /// Whether the getter of the accessor is the raw native function `function`, which makes nothing.
@@ -208,6 +201,10 @@ libgc_api::trace_fields!(unsafe NativeAccessor { base, realm; untraced: record }
 impl NativeAccessor {
     fn new(vm: &Vm, realm: Option<Gc<Realm>>, record: u32, flags: u8) -> Gc<NativeAccessor> {
         let flags = flags | vm.native_accessor_records().lazy_flags(record);
+        Self::new_with_flags(vm, realm, record, flags)
+    }
+
+    fn new_with_flags(vm: &Vm, realm: Option<Gc<Realm>>, record: u32, flags: u8) -> Gc<NativeAccessor> {
         vm.heap().allocate(|_| NativeAccessor {
             base: Accessor {
                 header: CellHeader::for_class(Self::CLASS),
@@ -237,27 +234,24 @@ impl NativeAccessor {
         accessor
     }
 
-    /// The placeholder of the native method `key` that runs `function`, which the properties of every realm share.
-    pub fn function_placeholder(
-        vm: &Vm,
-        key: &PropertyKey,
-        function: RawNativeFunctionPointer,
-        length: i32,
-    ) -> Gc<NativeAccessor> {
-        let record = vm
-            .native_accessor_records()
-            .index_of_source(key, RecordSource::Method { function, length });
-        if let Some(placeholder) = vm.native_accessor_records().shared_accessor(record, false) {
+    /// The placeholder that the properties of every static property table hold (see StaticPropertyTable).
+    pub fn static_placeholder(vm: &Vm) -> Gc<NativeAccessor> {
+        let slot = &vm.native_accessor_records().static_placeholder;
+        if let Some(placeholder) = slot.get() {
             return placeholder;
         }
-        let placeholder = Self::new(
+        // NB: The flags of the functions send the code that finds the placeholder where a cache led it to the lookup
+        //     without the cache, which makes the value.
+        let placeholder = Self::new_with_flags(
             vm,
             None,
-            record,
-            accessor_flag::SHARED | accessor_flag::FUNCTION_PLACEHOLDER,
+            NO_RECORD,
+            accessor_flag::SHARED
+                | accessor_flag::STATIC_PLACEHOLDER
+                | accessor_flag::LAZY_GETTER
+                | accessor_flag::LAZY_SETTER,
         );
-        vm.native_accessor_records()
-            .set_shared_accessor(record, false, placeholder);
+        slot.set(Some(placeholder));
         placeholder
     }
 
@@ -273,7 +267,7 @@ impl NativeAccessor {
 
     /// The accessor of its own that a property holding this shared accessor gets, in the realm of its object.
     pub fn own_copy(&self, vm: &Vm, realm: Gc<Realm>) -> Gc<NativeAccessor> {
-        assert!(self.base.is_shared());
+        assert!(self.base.is_shared() && !self.base.is_static_placeholder());
         Self::new(
             vm,
             Some(realm),
@@ -286,6 +280,9 @@ impl NativeAccessor {
 /// Makes the getter or the setter of the property `key` in a realm, from the payload of its record.
 pub type NativeAccessorFunctionMaker = fn(&Vm, Gc<Realm>, &PropertyKey, u32, AccessorPart) -> Gc<FunctionObject>;
 
+/// Gives the behaviour and the field description of a direct getter.
+pub type DirectGetterMaker = fn() -> (RawNativeFunctionPointer, &'static DirectGetter);
+
 /// How to make the functions of a native accessor.
 #[derive(Clone, Copy)]
 pub enum NativeAccessorFunctions {
@@ -297,7 +294,7 @@ pub enum NativeAccessorFunctions {
     /// A getter with a field description and an optional ordinary native setter. Build the description only
     /// when the getter is first requested, without storing it in every native accessor record.
     Direct {
-        getter: fn() -> (RawNativeFunctionPointer, &'static DirectGetter),
+        getter: DirectGetterMaker,
         setter: RawNativeFunctionPointer,
     },
     /// Functions that an embedder makes, both of which exist.
@@ -331,21 +328,10 @@ impl NativeAccessorFunctions {
     }
 }
 
-/// What the cells of a record are made from.
-#[derive(Clone, Copy)]
-enum RecordSource {
-    Accessor(NativeAccessorFunctions),
-    /// The native method that a function placeholder stands for.
-    Method {
-        function: RawNativeFunctionPointer,
-        length: i32,
-    },
-}
-
 /// What a NativeAccessor makes its functions from: the name of its property and how to make them.
 struct NativeAccessorRecord {
     key: PropertyKey,
-    source: RecordSource,
+    functions: NativeAccessorFunctions,
     /// The accessor that the properties of the record share, once one was defined: that of the properties of objects
     /// that are no global object, then that of the properties of global objects.
     shared_accessors: [NullableMember<NativeAccessor>; 2],
@@ -353,6 +339,9 @@ struct NativeAccessorRecord {
 
 /// What a record is found by: its key and the addresses and payload of its functions.
 type RecordIdentity = (PropertyKey, usize, usize, u32);
+
+/// The record index of the static placeholder, which has no record.
+const NO_RECORD: u32 = u32::MAX;
 
 /// The records of the native accessors of a VM. A property defined in many realms has one record.
 #[derive(Default)]
@@ -362,6 +351,8 @@ pub struct NativeAccessorRecords {
     /// NB: Functions that share an address run the same code, so one record serves them, and a function that has
     ///     more than one address only gets a record for each.
     indices: RefCell<HashMap<RecordIdentity, u32, foldhash::fast::RandomState>>,
+    /// See NativeAccessor::static_placeholder().
+    static_placeholder: NullableMember<NativeAccessor>,
 }
 
 // SAFETY: Visits the key and the shared accessors of every record, which are all the cells the records hold. The keys
@@ -375,6 +366,7 @@ unsafe impl Trace for NativeAccessorRecords {
                 shared_accessor.trace(visitor);
             }
         }
+        self.static_placeholder.trace(visitor);
     }
 }
 
@@ -382,32 +374,19 @@ impl NativeAccessorRecords {
     /// The index of the record of the property `key` with `functions`. The key must be a string, which the record
     /// keeps alive by itself.
     pub fn index_of(&self, key: &PropertyKey, functions: NativeAccessorFunctions) -> u32 {
-        self.index_of_source(key, RecordSource::Accessor(functions))
-    }
-
-    fn index_of_source(&self, key: &PropertyKey, source: RecordSource) -> u32 {
         assert!(key.is_string());
         let address = |function: RawNativeFunctionPointer| function.map_or(0, |function| function as usize);
-        let identity = match source {
-            RecordSource::Accessor(NativeAccessorFunctions::Raw { getter, setter }) => {
-                (key.clone(), address(getter), address(setter), 0)
-            }
-            RecordSource::Accessor(NativeAccessorFunctions::Direct { getter, setter }) => {
-                (key.clone(), getter as usize, address(setter), 1)
-            }
-            RecordSource::Accessor(NativeAccessorFunctions::Made { maker, payload }) => {
-                (key.clone(), maker as usize, usize::MAX, payload)
-            }
-            RecordSource::Method { function, length } => {
-                (key.clone(), address(function), usize::MAX - 1, length as u32)
-            }
+        let identity = match functions {
+            NativeAccessorFunctions::Raw { getter, setter } => (key.clone(), address(getter), address(setter), 0),
+            NativeAccessorFunctions::Direct { getter, setter } => (key.clone(), getter as usize, address(setter), 1),
+            NativeAccessorFunctions::Made { maker, payload } => (key.clone(), maker as usize, usize::MAX, payload),
         };
         *self.indices.borrow_mut().entry(identity).or_insert_with(|| {
             let mut records = self.records.borrow_mut();
             let index = u32::try_from(records.len()).expect("the native accessor record count fits in u32");
             records.push(NativeAccessorRecord {
                 key: key.clone(),
-                source,
+                functions,
                 shared_accessors: [NullableMember::new(None), NullableMember::new(None)],
             });
             index
@@ -416,15 +395,10 @@ impl NativeAccessorRecords {
 
     /// The flags of the parts that an accessor of the record has, none of which is made yet.
     fn lazy_flags(&self, index: u32) -> u8 {
-        let (has_getter, has_setter) = match self.records.borrow()[index as usize].source {
-            RecordSource::Accessor(NativeAccessorFunctions::Raw { getter, setter }) => {
-                (getter.is_some(), setter.is_some())
-            }
-            RecordSource::Accessor(NativeAccessorFunctions::Direct { setter, .. }) => (true, setter.is_some()),
-            RecordSource::Accessor(NativeAccessorFunctions::Made { .. }) => (true, true),
-            // NB: The flag sends the code that finds a placeholder where a cache led it to the lookup without the
-            //     cache, which makes the method.
-            RecordSource::Method { .. } => (true, false),
+        let (has_getter, has_setter) = match self.records.borrow()[index as usize].functions {
+            NativeAccessorFunctions::Raw { getter, setter } => (getter.is_some(), setter.is_some()),
+            NativeAccessorFunctions::Direct { setter, .. } => (true, setter.is_some()),
+            NativeAccessorFunctions::Made { .. } => (true, true),
         };
         (if has_getter { accessor_flag::LAZY_GETTER } else { 0 })
             | (if has_setter { accessor_flag::LAZY_SETTER } else { 0 })
@@ -439,8 +413,8 @@ impl NativeAccessorRecords {
     }
 
     fn getter_is_raw_native_function(&self, index: u32, function: RawNativeFunctionPointer) -> bool {
-        match self.records.borrow()[index as usize].source {
-            RecordSource::Accessor(NativeAccessorFunctions::Raw { getter, .. }) => match (getter, function) {
+        match self.records.borrow()[index as usize].functions {
+            NativeAccessorFunctions::Raw { getter, .. } => match (getter, function) {
                 (Some(getter), Some(function)) => core::ptr::fn_addr_eq(getter, function),
                 _ => false,
             },
@@ -450,18 +424,13 @@ impl NativeAccessorRecords {
 
     fn make_function(&self, vm: &Vm, index: u32, realm: Gc<Realm>, part: AccessorPart) -> Gc<FunctionObject> {
         // NB: Making a function may define the accessors of other objects, so no borrow is held while it runs.
-        let (key, source) = {
+        let (key, functions) = {
             let records = self.records.borrow();
             let record = &records[index as usize];
-            (record.key.clone(), record.source)
+            (record.key.clone(), record.functions)
         };
-        match source {
-            RecordSource::Accessor(functions) => functions
-                .make_function(vm, realm, &key, part)
-                .expect("a lazy accessor part has a function"),
-            RecordSource::Method { function, length } => {
-                RawNativeFunction::create(vm, function, length, &key, Some(realm), None, None).upcast()
-            }
-        }
+        functions
+            .make_function(vm, realm, &key, part)
+            .expect("a lazy accessor part has a function")
     }
 }

@@ -817,6 +817,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
             ImageContent::Vector {
                 image,
                 has_active_view_box,
+                ..
             } => {
                 // https://drafts.csswg.org/css-backgrounds-3/#border-image-source
                 // An image without a natural size is sized to the border image area.
@@ -842,7 +843,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
                     size,
                 )
             }
-            ImageContent::None => return false,
+            ImageContent::None | ImageContent::Captured(_) => return false,
         }
     };
     // Numeric gradient slices use CSS coordinates; the generated image and percentage slices already include zoom.

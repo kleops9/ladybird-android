@@ -17,6 +17,7 @@
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/String.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Rect.h>
@@ -28,6 +29,7 @@
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/ExtensionButton.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/Forward.h>
@@ -41,6 +43,8 @@ struct WindowModel;
 }
 
 namespace WebView {
+
+class ExtensionToolbarIcons;
 
 // Which files of an extension a request may load.
 enum class ExtensionResourceAccess : u8 {
@@ -79,6 +83,7 @@ struct ExtensionAPIAnswer {
         // The browser looks up the hostname in the value, and the call resolves with dns_record().
         ResolveHost,
         DetectLanguage,
+        RemoveBrowsingData,
         Notification,
         Omnibox,
         LaunchWebAuthFlow,
@@ -460,6 +465,13 @@ public:
     void pages_process_lost();
 
     bool has_browser_action() const { return m_has_browser_action; }
+    bool has_page_action() const { return m_has_page_action; }
+    ExtensionButton primary_button() const
+    {
+        if (has_browser_action())
+            return ExtensionButton::Action;
+        return has_page_action() ? ExtensionButton::PageAction : ExtensionButton::Sidebar;
+    }
     bool has_sidebar_action() const { return m_has_sidebar_action; }
     bool has_side_panel_permission() const { return m_has_side_panel_permission; }
     bool opens_sidebar_on_click() const;
@@ -467,30 +479,33 @@ public:
     void duplicate_tab_values(u64 source, u64 destination);
     void keep_session_values(u64 source, bool is_window);
     void release_session_values(u64 source, bool is_window, Optional<u64> destination);
-    void did_change_placement(FFI::FfiPlacementEvent const&);
+    // Returns whether the toolbar needs the new values of a tab that changed windows or became active.
+    bool did_change_placement(FFI::FfiPlacementEvent const&);
     bool has_side_panel_registration(u64 window_id, Optional<u64> tab_id) const;
     bool has_sidebar() const { return has_sidebar_action() || has_side_panel_permission(); }
+    ExtensionToolbarIcons& menu_icons() const;
     Optional<String> const& action_icon_url_path(Web::CSS::PreferredColorScheme) const;
+    Optional<String> const& page_action_icon_url_path() const { return m_page_action_icon_url_path; }
     Optional<String> const& sidebar_icon_url_path() const { return m_sidebar_icon_url_path; }
     // The URL of the page that the extension's toolbar button opens in a popup for the tab, or for any tab without
     // one of its own, if the extension or the manifest names a file of the extension for it, or why it has none.
-    ErrorOr<URL::URL, String> popup_url(Optional<u64> tab_id = {}) const;
+    ErrorOr<URL::URL, String> popup_url(Optional<u64> tab_id, ExtensionButton) const;
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/options_ui
     Optional<URL::URL> options_url() const;
 
     // Runs the function of the action API that a page of the extension called, with its arguments as a JSON array. The
     // tabs are those that the extension sees.
-    ExtensionActionAnswer handle_action_request(StringView namespace_name, StringView function_name, StringView arguments_json, ReadonlySpan<u64> tab_ids);
+    ExtensionActionAnswer handle_action_request(StringView namespace_name, StringView function_name, StringView arguments_json, ReadonlySpan<u64> tab_ids, Optional<u64> current_window = {});
     // The name of the API of the extension's toolbar button, if it has one: action, browserAction or pageAction.
-    Optional<String> action_namespace() const;
+    Optional<String> action_namespace(ExtensionButton = ExtensionButton::Action) const;
     // The URL that runtime.setUninstallURL() set, which opens once the user removes the extension.
     Optional<String> uninstall_url() const;
     // What the extension's toolbar button shows for the tab, or for any tab without values of its own.
-    Optional<ExtensionActionState> toolbar_state(Optional<u64> tab_id, bool sidebar) const;
+    Optional<ExtensionActionState> toolbar_state(Optional<u64> tab_id, ExtensionButton) const;
     bool has_side_panel(Optional<u64> tab_id) const;
-    Optional<ExtensionSidebarState> sidebar_state(Optional<u64> tab_id) const;
-    Optional<ExtensionActionState> action_state(Optional<u64> tab_id) const;
-    Vector<u64> action_tabs() const;
+    Optional<ExtensionSidebarState> sidebar_state(Optional<u64> tab_id, Optional<u64> window_id = {}) const;
+    Optional<ExtensionActionState> action_state(Optional<u64> tab_id, ExtensionButton = ExtensionButton::Action) const;
+    Vector<u64> action_tabs(ExtensionButton) const;
     // Forgets what the extension set its toolbar button to show for the tab. Returns whether it set anything.
     bool clear_action_tab(u64 tab_id);
 
@@ -499,7 +514,7 @@ public:
     // Reads the file that the path of an extension URL names, if the access allows it for the requester, off the main
     // thread, and calls back on this thread later. A file that the access does not allow is missing, as one that does
     // not exist is.
-    void read_resource_in_background(StringView url_path, ExtensionResourceAccess, ExtensionResourceRequester const&, Function<void(Optional<ExtensionResource>)> on_complete) const;
+    void read_resource_in_background(StringView url_path, ExtensionResourceAccess, ExtensionResourceRequester const&, Function<void(Optional<ExtensionResource>)> on_complete, size_t size_limit = maximum_resource_size) const;
     // Whether the access lets the requester load the file that the path of an extension URL names.
     bool may_load_resource(StringView url_path, ExtensionResourceAccess, ExtensionResourceRequester const&) const;
     // Narrows the access and the requester of a load that a redirect led to the file that the path names. Returns
@@ -577,16 +592,21 @@ public:
     ErrorOr<Optional<String>, String> bookmarks_request(StringView function_name, StringView arguments_json) const;
     // The answer to the call, from the tree or the single edited item returned by the UI.
     static ExtensionAPIAnswer bookmarks_result(StringView function_name, StringView arguments_json, StringView items_json);
-    // What a call of the sessions API asks the UI for: the closed tabs, at most max_results, or to reopen the closed tab
-    // with the ID, or else the most recently closed tab.
-    struct SessionsRequest {
-        bool restore { false };
-        u64 max_results { 0 };
-        Optional<u64> closed_tab_id;
+    struct GetRecentlyClosed {
+        u64 max_results;
     };
+    struct RestoreClosedSession {
+        Optional<u64> closed_session_id;
+    };
+    struct ForgetClosedSession {
+        i64 window_id;
+        u64 closed_session_id;
+        bool is_window;
+    };
+    using SessionsRequest = Variant<GetRecentlyClosed, RestoreClosedSession, ForgetClosedSession>;
     ErrorOr<SessionsRequest, String> sessions_request(StringView function_name, StringView arguments_json) const;
-    // The answer of sessions.getRecentlyClosed() from the JSON of the closed tabs that the UI gave, see ExtensionPlaces.h.
-    ExtensionAPIAnswer sessions_recently_closed_result(StringView closed_tabs_json, u64 max_results);
+    // The answer of sessions.getRecentlyClosed() from the UI's list of closed sessions, see ExtensionPlaces.h.
+    ExtensionAPIAnswer sessions_recently_closed_result(StringView closed_sessions_json, u64 max_results);
     // The JSON of the arguments of cookies.onChanged for a change of the cookie, if the extension sees it.
     // The arguments of the onChange event of the setting, "namespace.name", if the extension may read it.
     Optional<String> setting_change_event(StringView setting) const;
@@ -687,8 +707,8 @@ public:
     // The user acted on the UI of the extension for the tab, which grants it host access to the tab with the activeTab
     // permission, until the tab shows a page of another origin or goes away, see tab_did_change().
     void grant_active_tab(ViewImplementation const& tab) const;
-    // The tab shows a page with the URL now, or with none, is gone.
-    void tab_did_change(u64 tab_id, Optional<URL::URL> const&) const;
+    // The tab now shows this URL, or is gone. Returns whether its page action default changed.
+    bool tab_did_change(u64 tab_id, Optional<URL::URL> const&) const;
 
     // A token for an event that the Hub sends to the documents of extensions, which they answer with.
     static u64 allocate_event_token();
@@ -730,15 +750,18 @@ private:
     u64 m_load_serial { 0 };
     Optional<URL::URL> m_background_page_url;
     bool m_has_browser_action { false };
+    bool m_has_page_action { false };
     bool m_has_sidebar_action { false };
     bool m_has_side_panel_permission { false };
     HashTable<u64> m_side_panel_windows;
     HashTable<u64> m_side_panel_tabs;
     Optional<String> m_action_icon_url_path;
     Optional<String> m_dark_theme_action_icon_url_path;
+    Optional<String> m_page_action_icon_url_path;
     Optional<String> m_sidebar_icon_url_path;
     Optional<String> m_options_url_path;
     OwnPtr<ExtensionBackgroundPage> m_background_page;
+    mutable OwnPtr<ExtensionToolbarIcons> m_menu_icons;
     String m_api_bootstrap_json;
     String m_private_api_bootstrap_json;
     RefPtr<Core::Timer> m_alarm_timer;

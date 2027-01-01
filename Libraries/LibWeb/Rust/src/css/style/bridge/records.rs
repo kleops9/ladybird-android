@@ -5,16 +5,14 @@
  */
 
 use super::*;
-use crate::css::ffi_support::{ArcRef, OwnedArc};
+use crate::css::ffi_support::OwnedArc;
+use crate::css::selector::pseudo_element_from_ffi;
+use crate::css::style::element_facts::box_type_adjustment_facts;
 use crate::css::style::pipeline::Record;
-
-/// Whether a box with these groups loads or observes images, when the caller has no record flags.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_groups_hold_image_values(
-    groups: Option<&crate::css::computed_value_views::StyleRecordGroups>,
-) -> bool {
-    groups.is_some_and(|groups| groups.0.holds_image_values())
-}
+use crate::css::style::presentational_hints::declared_hints;
+use crate::dom::element::inline_style_declarations;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::MainThread;
 
 /// The record `engine` holds for the host for `style_record`, or null.
 pub(in crate::css::style) fn host_record(engine: &StyleEngine, style_record: u64) -> *const Record {
@@ -24,36 +22,8 @@ pub(in crate::css::style) fn host_record(engine: &StyleEngine, style_record: u64
         .map_or(std::ptr::null(), std::sync::Arc::as_ptr)
 }
 
-/// The groups beneath the animation overlay of the record `view` views, which are its own groups
-/// where it carries none, or null where the view is missing.
-///
-/// # Safety
-/// `view` must be a view of a record the host holds live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_view_base_groups(
-    view: &FfiStyleRecordView,
-) -> *const crate::css::computed_value_views::StyleRecordGroups {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { view.base_groups() }.map_or(std::ptr::null(), |groups| {
-        crate::css::computed_value_views::StyleRecordGroups::of(groups)
-    })
-}
-
-/// The view of `record`, a record the host holds, which reads nothing but the record.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_view(record: &Record) -> FfiStyleRecordView {
-    FfiStyleRecordView::of_record(record)
-}
-
 /// The identity the engine names `record`, a record the host holds, by: that of the slot holding
 /// it, or of the sample it is, or zero for a record no slot holds any longer.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_identity(record: &Record) -> u64 {
-    host_record_identity(record)
-}
-
-/// The identity the engine names `record`, a record the host holds, by, as
-/// [`style_engine_record_identity`] answers it.
 pub(crate) fn host_record_identity(record: &Record) -> u64 {
     match record.sample_of_animations() {
         Some(sample) => sample.identity.raw(),
@@ -72,12 +42,6 @@ pub(crate) fn host_record_custom_property_environment(record: &Record) -> u64 {
         .custom_property_environment()
 }
 
-/// Takes one more reference to `record`, a style record a view named.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_retain(record: ArcRef<'_, Record>) {
-    let _ = std::sync::Arc::into_raw(record.to_arc());
-}
-
 /// A reference of the engine's own to `record`, a record the host holds, or none for null.
 ///
 /// # Safety
@@ -93,50 +57,30 @@ pub(crate) unsafe fn retain_host_record(
     })
 }
 
-/// Lets go of a reference taken with `style_engine_record_retain`.
+/// Lets go of the reference to `record` that an installed style held.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_record_release(record: OwnedArc<Record>) {
     drop(record);
 }
 
 /// What a read of one element's style the host makes before the next style update asks of the
-/// engine; see `StyleEngine::answer_record_demand`. A read-only demand leaves the engine as it
-/// was: its record is only for the host to read. Any other is installed and acknowledged as a
-/// style update's would be.
+/// engine; see `StyleEngine::answer_record_demand`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 #[expect(clippy::enum_variant_names, reason = "each is a read of the element")]
-pub enum FfiRecordDemand {
+pub enum ElementRecordDemand {
     /// A read-only read of the element's record.
     ElementRead,
     /// A read-only read of what the element computes to as though it had no inline declaration,
     /// driven in full against the parent as it is now.
     ElementReadWithoutInlineStyle,
-    /// A read-only read of the element's record, driven in full against the parent as it is now,
-    /// which the reader assigned a record of its own.
-    ElementReadAgainstParent,
     /// A read-only read of the element's starting style: what it computes to with the rules inside
     /// `@starting-style` applied as well, driven in full against the parent as it is now.
     /// https://drafts.csswg.org/css-transitions-2/#starting-style
     ElementStartingStyle,
 }
 
-impl FfiRecordDemand {
-    const ALL: [Self; 4] = [
-        Self::ElementRead,
-        Self::ElementReadWithoutInlineStyle,
-        Self::ElementReadAgainstParent,
-        Self::ElementStartingStyle,
-    ];
-
-    /// The demand numbered `raw`, as the host passes it.
-    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|&value| value as u32 == raw)
-    }
-}
-
 /// What a read of one of an element's pseudo-elements the host makes before the next style update
-/// asks of the engine, as `FfiRecordDemand` does of an element.
+/// asks of the engine, as `ElementRecordDemand` does of an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PseudoElementRecordDemand {
     /// A CSSOM read of the pseudo-element, settled against its element's installed record.
@@ -150,72 +94,14 @@ pub enum PseudoElementRecordDemand {
     StartingStyle,
 }
 
-/// A pseudo-element a record demand may read: a synthetic one, which the engine settles beside its
-/// element, or, for a read-only read, one an element in the shadow tree backs or a named view
-/// transition one, which it computes from the element's rules for it. Each is numbered as its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiDemandedPseudoElement {
-    After = 0,
-    Backdrop = 1,
-    Before = 2,
-    FirstLetter = 3,
-    FirstLine = 4,
-    Marker = 5,
-    SearchText = 6,
-    SearchTextCurrent = 7,
-    Selection = 8,
-    SpellingError = 9,
-    ViewTransition = 10,
-    WebkitColorSwatchWrapper = 11,
-    WebkitSearchCancelButton = 12,
-    ColorSwatch = 13,
-    DetailsContent = 14,
-    FileSelectorButton = 15,
-    Placeholder = 16,
-    SliderFill = 17,
-    SliderThumb = 18,
-    SliderTrack = 19,
-    Highlight = 20,
-    ViewTransitionGroup = 23,
-    ViewTransitionImagePair = 24,
-    ViewTransitionNew = 25,
-    ViewTransitionOld = 26,
-}
-
-impl FfiDemandedPseudoElement {
-    const ALL: [Self; 25] = [
-        Self::After,
-        Self::Backdrop,
-        Self::Before,
-        Self::FirstLetter,
-        Self::FirstLine,
-        Self::Marker,
-        Self::SearchText,
-        Self::SearchTextCurrent,
-        Self::Selection,
-        Self::SpellingError,
-        Self::ViewTransition,
-        Self::WebkitColorSwatchWrapper,
-        Self::WebkitSearchCancelButton,
-        Self::ColorSwatch,
-        Self::DetailsContent,
-        Self::FileSelectorButton,
-        Self::Placeholder,
-        Self::SliderFill,
-        Self::SliderThumb,
-        Self::SliderTrack,
-        Self::Highlight,
-        Self::ViewTransitionGroup,
-        Self::ViewTransitionImagePair,
-        Self::ViewTransitionNew,
-        Self::ViewTransitionOld,
-    ];
-
-    /// The pseudo-element numbered `raw`, as the host passes it.
-    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|&value| value as u32 == raw)
-    }
+/// The pseudo-element numbered `raw`, if a record demand may read it: a synthetic one, which the engine settles beside
+/// its element, or, for a read-only read, one an element in the shadow tree backs, a highlight or a named view
+/// transition one, which it computes from the element's rules for it.
+pub(crate) fn demanded_pseudo_element(raw: u8) -> Option<PseudoElementType> {
+    let is_known = raw < PseudoElementType::UnknownWebKit as u8;
+    is_known
+        .then(|| pseudo_element_from_ffi(raw))
+        .filter(|pseudo_element| !matches!(pseudo_element, PseudoElementType::Part | PseudoElementType::Slotted))
 }
 
 /// The answer to a record demand: the record, or that the pseudo-element read generates no box
@@ -267,46 +153,27 @@ pub(in crate::css::style) fn ffi_record_demand_answer(
 
 /// The record of an element no rule reaches, computed from its presentational hints and its
 /// inline style alone over the initial values, its custom properties among them; see
-/// `declared_only_record`. `subject` is the document's style node. Returns the record with a
-/// reference the host takes over, or null where the engine computes none.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread. `hints` must borrow `hint_count`
-/// `FfiDeclaredProperty` entries whose values point at live, Arc-backed `StyleValueData` roots. A
-/// non-null `inline_block` must borrow a live `DeclarationBlock`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_declared_only_record(
+/// `declared_only_record`. `subject` is the document's style node. None where the engine computes
+/// none.
+pub(crate) fn declared_only_record(
+    main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    subject: u32,
-    facts: u32,
-    hint_kind: FfiElementDeclarationKind,
-    hints: *const c_void,
-    hint_count: usize,
-    inline_block: *const c_void,
-) -> *const Record {
-    // SAFETY: Guaranteed by the caller.
-    let record = with_engine(read, host, |engine| {
-        use crate::css::declaration_block::{DeclarationBlock, FfiDeclaredProperty, declaration_from_view};
+    subject: StyleNodeID,
+    element: NodeRef,
+) -> Option<std::sync::Arc<Record>> {
+    let facts = box_type_adjustment_facts(main_thread, element);
+    let hints = declared_hints(main_thread, element);
+    let inline_data = inline_style_declarations(main_thread, element);
+    with_engine(read, host, |engine| {
         abort_on_panic(|| {
-            let subject = StyleNodeID::from_raw(subject)?;
-            let hints = if hint_count == 0 {
-                &[]
-            } else {
-                unsafe { ak::slice_from_raw_parts(hints.cast::<FfiDeclaredProperty>(), hint_count) }
-            };
-            let hints = hints
-                .iter()
-                .map(|hint| unsafe { declaration_from_view(hint) })
-                .collect::<Vec<_>>();
-            let inline_data = unsafe { inline_block.cast::<DeclarationBlock>().as_ref() }.map(DeclarationBlock::data);
-            let hint_kind = decode_element_declaration_kind(hint_kind);
             let mut by_kind: [Vec<_>; ElementDeclarationKind::COUNT] = Default::default();
-            by_kind[hint_kind.index()] = crate::css::style::specified_value::element_declared_properties(
-                hints
-                    .iter()
-                    .map(crate::css::declaration_block::DeclaredProperty::borrowed),
-            );
+            by_kind[ElementDeclarationKind::PresentationalHint.index()] =
+                crate::css::style::specified_value::element_declared_properties(
+                    hints
+                        .iter()
+                        .map(crate::css::declaration_block::DeclaredProperty::borrowed),
+                );
             if let Some(data) = &inline_data {
                 by_kind[ElementDeclarationKind::InlineStyle.index()] =
                     crate::css::style::specified_value::element_declared_properties(data.properties().iter());
@@ -333,6 +200,5 @@ pub unsafe extern "C" fn style_engine_declared_only_record(
             }
             engine.declared_only_record(subject, declared)
         })
-    });
-    record.map_or(std::ptr::null(), std::sync::Arc::into_raw)
+    })
 }

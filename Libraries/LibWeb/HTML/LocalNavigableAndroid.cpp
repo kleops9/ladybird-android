@@ -4,10 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/Keyword.h>
-#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/Page.h>
@@ -33,13 +31,7 @@ void LocalNavigable::note_whether_page_keeps_overscroll(DOM::Document const& doc
     if (!is_top_level_traversable())
         return;
     auto keeps_overscroll = [](DOM::Element const* element) {
-        if (!element)
-            return false;
-        auto style = element->computed_style();
-        if (!style)
-            return false;
-        auto value = style->computed_style_value(CSS::PropertyID::OverscrollBehaviorY);
-        return value && !(value->tag == CSS::StyleValueFFI::StyleValueData::Tag::Keyword && value->keyword.keyword == to_underlying(CSS::Keyword::Auto));
+        return element && DOM::RustFFI::rust_dom_element_keeps_overscroll(element);
     };
     m_page_keeps_overscroll = keeps_overscroll(document.document_element()) || keeps_overscroll(document.body());
     report_whether_scrolled_to_top(false);

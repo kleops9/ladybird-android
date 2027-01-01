@@ -18,11 +18,17 @@ use crate::html::structured_serialize::exports::structured_serialize_to_ipc_writ
 unsafe extern "C" {
     fn web_fetch_controller_create() -> *mut c_void;
     fn web_fetch_controller_terminate(controller: *mut c_void);
+    fn web_fetch_controller_stop(controller: *mut c_void);
     fn web_fetch_controller_set_state_to_aborted(controller: *mut c_void) -> bool;
     fn web_fetch_controller_reset_serialized_abort_reason(controller: *mut c_void) -> *mut c_void;
     fn web_fetch_controller_stop_request(controller: *mut c_void);
     fn web_fetch_controller_has_report_timing_steps(controller: *mut c_void) -> bool;
     fn web_fetch_controller_set_stop_steps(
+        controller: *mut c_void,
+        cell: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void),
+    );
+    fn web_fetch_controller_set_fetch_ended_steps(
         controller: *mut c_void,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
@@ -103,6 +109,12 @@ impl CppFetchController {
         unsafe { web_fetch_controller_terminate(self.as_ptr()) };
     }
 
+    /// Stops the fetch without a network error: none of its callbacks run from here on.
+    pub(crate) fn stop(&self) {
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_stop(self.as_ptr()) };
+    }
+
     /// https://fetch.spec.whatwg.org/#fetch-controller-abort, without an error.
     pub(crate) fn abort(&self, realm: Gc<Realm>) {
         self.abort_with_error(Vm::of_this_thread(), realm, None);
@@ -154,6 +166,13 @@ impl CppFetchController {
         let cell = pending_steps(vm, captures, steps);
         // SAFETY: The fetch controller and the cell are live.
         unsafe { web_fetch_controller_set_stop_steps(self.as_ptr(), cell, run_pending_steps) };
+    }
+
+    /// Sets the steps to run, once, when the fetch engine is done with the fetch, if there is nothing left to stop.
+    pub(crate) fn set_fetch_ended_steps<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
+        let cell = pending_steps(vm, captures, steps);
+        // SAFETY: The fetch controller and the cell are live.
+        unsafe { web_fetch_controller_set_fetch_ended_steps(self.as_ptr(), cell, run_pending_steps) };
     }
 
     pub(crate) fn has_report_timing_steps(&self) -> bool {

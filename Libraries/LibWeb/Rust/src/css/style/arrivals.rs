@@ -23,12 +23,12 @@ use std::sync::Arc;
 
 use super::RelationalArrivalKeys;
 use super::boundary::StyleChange;
-use super::bridge::FfiStateFact;
 use super::document_style::is_in_style_stabilization_epoch;
-use super::engine_calls::with_engine;
+use super::engine_calls::{mint_style_nodes, with_engine};
 use super::host_atoms;
 use super::input_types::StateFact;
 use super::pipeline::projection::StructuralFlags;
+use super::sheet_input::host_of;
 use super::style_computer::record_published_style_to_recompute;
 use super::{element_parts, language_inputs};
 use crate::css::selector::PseudoElementType;
@@ -39,11 +39,13 @@ use crate::dom::node_core::{
     CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, CPP_NODE_STYLE_ARRIVAL_PENDING,
     DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN,
 };
+use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_before;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::html::directionality::has_auto_directionality;
+use crate::layout::tree_update_marks::render_state_clear_layout_tree_update_marks;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
@@ -54,7 +56,6 @@ unsafe extern "C" {
         document: &NodeCell,
         flush_deferred_geometry_transaction: bool,
     );
-    pub(crate) fn web_css_record_element_id_changed(element: &NodeCell);
 }
 
 /// How a take-in treats the children of an element that arrives in a display:none subtree. They have no boxes, and their
@@ -188,7 +189,7 @@ impl Arrivals {
         );
     }
 
-    pub(super) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
+    pub(crate) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
         let flush = flush && document.document_core().may_have_deferred_style_change_event();
         if !flush && (self.pending.get() > 0 || host.engine_memo().has_unpublished_element_writes()) {
             return;
@@ -271,7 +272,7 @@ pub(super) fn set(node: NodeRef, flag: u8, value: bool) {
     node.cpp_flags().set(flag, value);
 }
 
-pub(super) fn has_associated_animations(element: NodeRef) -> bool {
+pub(crate) fn has_associated_animations(element: NodeRef) -> bool {
     element
         .element_animations()
         .is_some_and(|animations| !animations.associated().is_empty())
@@ -345,6 +346,7 @@ fn name_answers_to_keys(raw: usize, folds: bool, keys: &RelationalArrivalKeys) -
 /// the top layer has an effect beyond its subtree, or a place in the engine's tree other than its parent's child, even
 /// while it is hidden. An animated element keeps its style while hidden.
 fn element_can_wait_to_arrive(main_thread: &MainThread<'_>, element: NodeRef, keys: &RelationalArrivalKeys) -> bool {
+    note_unpublished_inline_style_that_may_follow_scrolling(main_thread, element);
     let class = element.class_id();
     if keys.reached_by_any_arrival
         || class.is_a(NodeClassId::SVGElement)
@@ -590,32 +592,41 @@ fn collect_pending_style_arrival_roots(
     decision: &mut HiddenChildArrivalDecision<'_>,
 ) -> bool {
     let mut waits_below = false;
-    let mut visit = |child: NodeRef, roots: &mut PendingArrivalRoots<'_, '_>| {
-        if child.is_element() && has(child, CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT) {
-            if decision.waiting_children_can_go_on_waiting(main_thread, child) {
-                waits_below = true;
-                return;
-            }
-            release_waiting_children(&decision.host.engine_memo().arrivals, child);
-        }
-        if has(child, CPP_NODE_STYLE_ARRIVAL_PENDING) {
-            let children_wait = decision.children_of_arrival_can_wait(main_thread, child);
-            roots.push(child, children_wait);
-            waits_below |= children_wait;
-        } else if has(child, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
-            waits_below |= collect_pending_style_arrival_roots(main_thread, child, roots, decision);
-        }
-    };
     if let Some(shadow_root) = node.shadow_root() {
-        visit(shadow_root, roots);
+        waits_below |= collect_pending_style_arrival_roots_of_child(main_thread, shadow_root, roots, decision);
     }
     let mut child = node.first_child();
     while let Some(current) = child {
-        visit(current, roots);
+        waits_below |= collect_pending_style_arrival_roots_of_child(main_thread, current, roots, decision);
         child = current.next_sibling();
     }
     set(node, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, waits_below);
     waits_below
+}
+
+/// The subtrees waiting to arrive at or below `child`, a child or shadow root of a node on the path the walk of
+/// [`collect_pending_style_arrival_roots`] follows, and whether anything still waits below it once they arrive.
+fn collect_pending_style_arrival_roots_of_child(
+    main_thread: &mut MainThread<'_>,
+    child: NodeRef,
+    roots: &mut PendingArrivalRoots<'_, '_>,
+    decision: &mut HiddenChildArrivalDecision<'_>,
+) -> bool {
+    if child.is_element() && has(child, CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT) {
+        if decision.waiting_children_can_go_on_waiting(main_thread, child) {
+            return true;
+        }
+        release_waiting_children(&decision.host.engine_memo().arrivals, child);
+    }
+    if has(child, CPP_NODE_STYLE_ARRIVAL_PENDING) {
+        let children_wait = decision.children_of_arrival_can_wait(main_thread, child);
+        roots.push(child, children_wait);
+        children_wait
+    } else if has(child, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
+        collect_pending_style_arrival_roots(main_thread, child, roots, decision)
+    } else {
+        false
+    }
 }
 
 /// The closest common ancestor, including either node, of two nodes in one tree.
@@ -776,7 +787,17 @@ pub(super) fn take_in_pending_style_arrivals(
             take_listed_arrival_roots(main_thread, document, &listed, &mut roots, &mut decision)
         };
         if let Some(root) = walk_from {
-            let waits_below = collect_pending_style_arrival_roots(main_thread, root, &mut roots, &mut decision);
+            let mut waits_below = collect_pending_style_arrival_roots(main_thread, root, &mut roots, &mut decision);
+            // NB: The view transition tree hangs off the document element, but is no shadow-including descendant of
+            //     it, and arrives after it. A node that waits in it starts the walk at the document, as a node of a
+            //     shadow tree does.
+            if root == document
+                && let Some(tree_root) = crate::dom::view_transition_tree::view_transition_tree_root(document)
+                && collect_pending_style_arrival_roots_of_child(main_thread, tree_root, &mut roots, &mut decision)
+            {
+                waits_below = true;
+                set(document, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, true);
+            }
             for ancestor in root.ancestors() {
                 set(ancestor, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, waits_below);
             }
@@ -888,11 +909,45 @@ pub(crate) fn record_connected_node_waits_to_arrive(main_thread: &MainThread<'_>
     }
 }
 
-/// See [`record_subtree_connecting`], for C++.
+/// Has the style engine of `document` track its tree from now on, where it does not already.
+///
+/// A document without a browsing context never updates style, so its tree is not tracked until the style of an element
+/// in it is asked for.
+pub(super) fn track_document_tree(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    if document.document_core().style_engine_host().is_some() {
+        return;
+    }
+    let host = host_of(document);
+    document.document_core().set_style_engine_host(host);
+    // NB: No engine was told of a quirks mode that was set before.
+    if document.document_core().in_quirks_mode() {
+        host.queue_change(ArenaChange::Style(StyleChange::SetFoldIdAndClassNameCase {
+            fold: true,
+        }));
+    }
+    // The document is not an element and gets no style, but it is the parent the document element's place in the DOM
+    // child sequence names, and so the root the sequence can be walked from. It is deliberately kept out of the
+    // element-only relation columns: a selector that reaches for the document element's parent must still find nothing.
+    let node = mint_style_nodes(host, 1).only();
+    // The identity may have named a node that has since left, and the layout arena keys layout tree update marks by
+    // identity alone, so the document starts with none.
+    render_state_clear_layout_tree_update_marks(host, node);
+    document.set_style_node_id(Some(node));
+    host.queue_change(ArenaChange::Style(StyleChange::MarkRelationOnlyStyleNode { node }));
+    // The viewport's row answers by the document's name, which the document's identity carries.
+    host.queue_change(ArenaChange::Style(StyleChange::SetElementUniqueNodeId {
+        node,
+        unique_node_id: unique_id(main_thread, document),
+    }));
+    for child in document.children() {
+        record_subtree_connecting(child);
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_subtree_connecting(root: EntryNode<'_>) {
-    let (_, root) = root.enter();
-    record_subtree_connecting(root);
+pub extern "C" fn rust_css_track_document_tree(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    track_document_tree(&mut main_thread, document);
 }
 
 /// Notes that the subtree under `root`, which connects, waits to arrive.
@@ -920,20 +975,15 @@ fn record_waiting_element_change(element: NodeRef, reaches_anchor: impl FnOnce(&
     }
 }
 
-/// Notes that `element` took the name whose raw identity is `name`, as its ID or as the name of an attribute, which
-/// is folded where `fold_always` or the document is in quirks mode.
-///
-/// # Safety
-///
-/// `name` must be the raw identity of a live `AK::Utf16FlyString`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_waiting_element_name_changed(
-    element: EntryNode<'_>,
-    name: usize,
-    fold_always: bool,
-) {
-    let (_, element) = element.enter();
-    let folds = fold_always || element.document_core().in_quirks_mode();
+/// Notes that the ID of `element` changed.
+pub(crate) fn record_waiting_element_id_changed(element: NodeRef) {
+    if let Some(id) = element.element_core().and_then(|core| core.id()) {
+        record_waiting_element_name_changed(element, id.raw_identity(), element.document_core().in_quirks_mode());
+    }
+}
+
+/// Notes that `element` took the live name whose raw identity is `name`, which is folded where `folds`.
+pub(super) fn record_waiting_element_name_changed(element: NodeRef, name: usize, folds: bool) {
     record_waiting_element_change(element, |keys| {
         keys.reached_by_any_arrival || (!keys.names.is_empty() && name_answers_to_keys(name, folds, keys))
     });
@@ -953,6 +1003,18 @@ pub(crate) fn record_waiting_element_classes_changed(main_thread: &MainThread<'_
                     .iter()
                     .any(|class| name_answers_to_keys(class.raw_identity(), folds, keys)))
     });
+}
+
+/// The style update that shows a waiting element publishes its inline style only once the event loop has decided which
+/// tasks wait for that update, so what the decision needs is noted ahead of it.
+pub(crate) fn note_unpublished_inline_style_that_may_follow_scrolling(main_thread: &MainThread<'_>, element: NodeRef) {
+    if element.style_node_id().is_none()
+        && let Some(host) = tracking_host(&element)
+        && !host.engine_memo().style_may_follow_scrolling.get()
+        && let Some(declarations) = crate::dom::element::inline_style_declarations(main_thread, element)
+    {
+        host.engine_memo().note_style_that_may_follow_scrolling(&declarations);
+    }
 }
 
 /// Notes that `element` took or left the state of the state fact `fact`.
@@ -1004,25 +1066,6 @@ pub(crate) fn record_element_input_changed(
     }
 }
 
-/// Records that `element` took the value `new_value` of the state `fact`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_state_changed(
-    element: EntryNode<'_>,
-    fact: FfiStateFact,
-    new_value: bool,
-) {
-    let (_, element) = element.enter();
-    super::dom_inputs::record_element_state_changed(element, fact, new_value);
-}
-
-/// Whether a state `element`, an element waiting in a display:none subtree, takes matters: where a `:has()` argument
-/// may reach the element by a state, for the children waiting with it to be released.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_waiting_element_state_change_matters(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
-    waiting_element_state_change_matters(element)
-}
-
 /// Whether a state that `element`, which waits to arrive, takes may release the children waiting with it.
 pub(crate) fn waiting_element_state_change_matters(element: NodeRef) -> bool {
     let Some(host) = tracking_host(&element) else {
@@ -1044,9 +1087,7 @@ pub(super) fn record_shadow_host_connected(host: &DocumentHost, shadow_host: Nod
 
 /// An animated element keeps its style while hidden, so it cannot wait to arrive itself, and an animation can hold a
 /// display:none element visible, revealing whatever waited to arrive below it.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_associated_with_animation(element: EntryNode<'_>) {
-    let (main_thread, element) = element.enter();
+pub(crate) fn record_element_associated_with_animation(main_thread: &MainThread<'_>, element: NodeRef) {
     let Some(host) = tracking_host(&element) else {
         return;
     };
@@ -1058,7 +1099,7 @@ pub extern "C" fn style_engine_record_element_associated_with_animation(element:
     }
     // NB: A list item without animations may hold no style for its ::marker, which the animation applies to.
     if has_marker_animation(element) {
-        record_published_style_to_recompute(&main_thread, element);
+        record_published_style_to_recompute(main_thread, element);
     }
 }
 

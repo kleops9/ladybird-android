@@ -635,10 +635,9 @@ impl StyleRecordGroups {
     }
 }
 
-/// A borrowed view over one node's computed style groups: the Rust twin of the C++
-/// ComputedValues accessor surface, one thin pointer to the style. Every read hands out payload
-/// references or lazy views; the groups must stay alive and unchanged while the view or anything
-/// borrowed from it is in use.
+/// A borrowed view over one node's computed style groups: one thin pointer to the style. Every read
+/// hands out payload references or lazy views; the groups must stay alive and unchanged while the
+/// view or anything borrowed from it is in use.
 #[derive(Clone, Copy)]
 pub(crate) struct ComputedValuesView<'a>(&'a StyleRecordGroups);
 
@@ -835,6 +834,11 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn record_groups(self) -> &'a StyleRecordGroups {
         self.0
+    }
+
+    /// Whether a box with this style loads and observes images.
+    pub(crate) fn holds_image_values(self) -> bool {
+        self.0.0.holds_image_values()
     }
 
     /// Whether both records hold the same computed groups and bits, even when the custom properties

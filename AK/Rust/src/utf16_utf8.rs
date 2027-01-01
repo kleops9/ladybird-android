@@ -669,6 +669,18 @@ mod tests {
     }
 
     #[test]
+    fn repair_surrogates_across_vector_and_tail_boundaries() {
+        let pattern = [0x61, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0x800, 0xd800, 0xdfff, 0xdbff];
+        let input = pattern.repeat(16);
+        for offset in 0..pattern.len() {
+            for length in 63..=128 {
+                let units = &input[offset..offset + length];
+                check_repair(units, &String::from_utf16_lossy(units));
+            }
+        }
+    }
+
+    #[test]
     fn utf8_pairs_and_lone_surrogates_across_block_boundaries() {
         for position in 0..=99 {
             for sequence in [
@@ -687,6 +699,17 @@ mod tests {
         }
         check_utf16(&[0xdc00; 257]);
         check_utf16(&[0xd800; 257]);
+
+        // A successful block can end in a high surrogate. Check where
+        // validation stops when the following block has a broken pair.
+        let mut units = vec![0x61; 129];
+        units.extend([0xd800, 0xdc00].repeat(128));
+        for index in 190..=260 {
+            let original = units[index];
+            units[index] = 0x800;
+            check_utf16(&units);
+            units[index] = original;
+        }
 
         // Cross a reduction boundary with a pair, and exceed the range of
         // a single 16-bit accumulator.

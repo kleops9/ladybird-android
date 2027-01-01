@@ -42,7 +42,6 @@ enum InputValue {
 pub use call_stub::generate_call_stub;
 pub use call_stub::generate_construct_stub;
 pub use entry::generate_entry_trampoline;
-pub use named_storage::generate_storage_growth_stub;
 mod array_iterators;
 mod arrays;
 mod atomics;
@@ -54,7 +53,6 @@ mod direct_getter;
 mod elements;
 mod environments;
 mod float64;
-mod named_storage;
 mod probes;
 mod property_iterator;
 pub(crate) mod sites;
@@ -390,11 +388,9 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     annotations: Option<ZoneVec<'a, (u32, CodeAnnotation)>>,
     /// The block being emitted.
     block: BlockId,
-    deferred_cache_probes: ZoneVec<'a, probes::DeferredCacheProbe>,
-    deferred_vm_cache_probes: ZoneVec<'a, probes::DeferredVmCacheProbe>,
+    deferred_property_tests: ZoneVec<'a, probes::DeferredPropertyTest>,
     deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
-    deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
     deferred_equality_calls: ZoneVec<'a, (NodeId, Label, ComparisonUse)>,
     /// The `LoadElementsCapacity` nodes, with where they go without storage and where they go on.
     deferred_missing_elements: ZoneVec<'a, (NodeId, Label, Label)>,
@@ -576,11 +572,9 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         exit_site_stubs: ZoneVec::new_in(work),
         annotations: snapshot.options.dump_asm.then(|| ZoneVec::new_in(work)),
         block: BlockId(0),
-        deferred_cache_probes: ZoneVec::new_in(work),
-        deferred_vm_cache_probes: ZoneVec::new_in(work),
+        deferred_property_tests: ZoneVec::new_in(work),
         deferred_direct_calls: ZoneVec::new_in(work),
         deferred_allocations: ZoneVec::new_in(work),
-        deferred_storage_growths: ZoneVec::new_in(work),
         deferred_equality_calls: ZoneVec::new_in(work),
         deferred_missing_elements: ZoneVec::new_in(work),
         deferred_large_conversions: ZoneVec::new_in(work),
@@ -2151,6 +2145,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm
                     .branch32_imm(Condition::LessThan, self.input(node_id, 0), 0, exit);
             }
+            Op::CheckTypedArrayLength => {
+                let exit = self.exit_site(node_id);
+                self.masm
+                    .branch32_imm(Condition::LessThanOrEqual, self.input(node_id, 0), 0, exit);
+            }
             Op::LoadTypedArrayLength => self.emit_load_typed_array_length(node_id),
             Op::CheckTypedArrayStorage => {
                 let exit = self.exit_site(node_id);
@@ -2185,7 +2184,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     }
                 }
             }
-            Op::CheckBounds => self.emit_check_bounds(node_id),
+            Op::CheckBounds => self.emit_check_bounds(node_id, Condition::AboveOrEqual, Condition::BelowOrEqual),
+            Op::CheckLoopLimit => self.emit_check_bounds(node_id, Condition::Above, Condition::Below),
             Op::CheckBothBounds => self.emit_check_both_bounds(node_id),
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
@@ -2219,15 +2219,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::ToBoolean => {
                 self.masm.call_absolute(self.runtime.to_boolean);
             }
-            Op::CallIntrinsic {
-                intrinsic: intrinsic @ (Intrinsic::StringPrototypeToLowerCase | Intrinsic::StringPrototypeToUpperCase),
-            } if self.runtime.layout.fly_string_cache != 0 && self.runtime.short_string_cache_miss != 0 => {
-                let helper = (self.runtime.helper_calls.0)(*intrinsic);
-                if helper == 0 {
-                    return Err(CompileFailure::MissingRuntimeHelper { opcode: None });
-                }
-                self.emit_short_ascii_case(node_id, *intrinsic == Intrinsic::StringPrototypeToUpperCase, helper);
-            }
             Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
                 let function = match node.op {
                     Op::PrimitiveToString => self.runtime.primitive_to_string,
@@ -2238,17 +2229,45 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 if function == 0 {
                     return Err(CompileFailure::MissingRuntimeHelper { opcode: None });
                 }
-                let values = match node.op {
-                    Op::CallIntrinsic { intrinsic } => intrinsic.helper_call().and_then(|call| call.values_input()),
+                let intrinsic = match node.op {
+                    Op::CallIntrinsic { intrinsic } => Some(intrinsic),
                     _ => None,
                 };
-                // NB: The values of a last `HelperOperand::Values` go on the native stack, and their address and count
-                //     in the argument registers after those of the inputs before them.
-                let bytes = values.map_or(0, |first| self.push_input_values(node_id, first, first + 1));
-                self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
-                self.masm.call_absolute(function);
-                if bytes != 0 {
-                    self.masm.add64_imm(M::STACK_POINTER, M::STACK_POINTER, bytes);
+                let layout = self.runtime.layout;
+                match intrinsic {
+                    Some(
+                        method @ (Intrinsic::StringPrototypeSlice
+                        | Intrinsic::StringPrototypeSubstring
+                        | Intrinsic::StringPrototypeSubstr),
+                    ) if self.can_allocate_substring(node_id) => {
+                        self.emit_substring(method, function)?;
+                    }
+                    Some(Intrinsic::StringFromWideCodeUnit) if layout.fly_string_cache != 0 => {
+                        self.emit_wide_character_string(node_id, function);
+                    }
+                    Some(Intrinsic::StringIteratorStep)
+                        if layout.string_iterator_class != 0 && layout.single_latin1_character_strings != 0 =>
+                    {
+                        self.emit_string_iterator_step(node_id, function);
+                    }
+                    Some(method @ (Intrinsic::StringPrototypeToLowerCase | Intrinsic::StringPrototypeToUpperCase))
+                        if layout.fly_string_cache != 0 && self.runtime.short_string_cache_miss != 0 =>
+                    {
+                        self.emit_short_ascii_case(node_id, method == Intrinsic::StringPrototypeToUpperCase, function);
+                    }
+                    _ => {
+                        // NB: The values of a last `HelperOperand::Values` go on the native stack, and their address and count
+                        //     in the argument registers after those of the inputs before them.
+                        let values = intrinsic
+                            .and_then(|method| method.helper_call())
+                            .and_then(|call| call.values_input());
+                        let bytes = values.map_or(0, |first| self.push_input_values(node_id, first, first + 1));
+                        self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
+                        self.masm.call_absolute(function);
+                        if bytes != 0 {
+                            self.masm.add64_imm(M::STACK_POINTER, M::STACK_POINTER, bytes);
+                        }
+                    }
                 }
             }
             Op::Generic {
@@ -2368,14 +2387,18 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm.move_imm64(output, value::UNDEFINED);
                 self.masm.bind(done);
             }
-            Op::CheckObject => {
+            Op::CheckString | Op::CheckObject => {
                 let exit = self.exit_site(node_id);
-                let scratch = self.pinned.scratch;
+                let tag = if matches!(self.graph.node(node_id).op, Op::CheckString) {
+                    value::STRING_TAG
+                } else {
+                    value::OBJECT_TAG
+                };
                 self.branch_on_tag(
                     Condition::NotEqual,
                     self.input(node_id, 0),
-                    value::OBJECT_TAG,
-                    scratch,
+                    tag,
+                    self.pinned.scratch,
                     exit,
                 );
             }
@@ -2505,11 +2528,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::ProbeGlobalStore { cache } => self.emit_probe_global_store(node_id, *cache)?,
             Op::ProbePropertyStore {
                 executable,
-                pc,
                 cache,
                 property,
             } => {
-                self.emit_probe_property_store(node_id, *executable, *pc, *cache, *property)?;
+                self.emit_probe_property_store(node_id, *executable, *cache, *property)?;
             }
             Op::CallSlowPath {
                 opcode,
@@ -2589,7 +2611,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.emit_unbox_cell(output, input);
             }
             Op::StringLength => self.emit_string_length(node_id),
-            Op::LoadStringCodeUnit => self.emit_load_string_code_unit_node(node_id),
+            Op::LoadStringCodeUnit | Op::LoadStringCodePoint => self.emit_string_read_node(node_id),
             Op::SingleCharacterString => self.emit_single_character_string(node_id),
             Op::CheckAppendableArray => self.emit_check_appendable_array(node_id),
             Op::LoadElementsLength => {
@@ -3265,7 +3287,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::Shape(_) => unreachable!("only refinements of shape switch cases test one shape"),
             BranchCondition::Float64(_) => unreachable!("float64 comparisons branch above"),
-            BranchCondition::ArrayIterator => self.emit_branch_on_array_iterator(input, target, invert),
+            BranchCondition::ArrayIterator(kind) => self.emit_branch_on_array_iterator(input, kind, target, invert),
             BranchCondition::Date => self.emit_branch_on_date(node, target, invert),
             BranchCondition::ProxyObject => {
                 self.emit_load_class(scratch, input);
@@ -3345,6 +3367,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             BranchCondition::Int32Value => {
                 self.branch_on_tag(when(Condition::Equal), input, value::INT32_TAG, scratch, target);
             }
+            BranchCondition::Int32Payload => {
+                // NB: As signed bits, int32s, booleans, null and undefined are above every other
+                //     JS value. Keep NaN a double, as a boxed double passing this test must be an
+                //     exact int32 (see Int32ToFloat64 in simplification).
+                self.masm
+                    .branch64_imm(when(Condition::GreaterThan), input, value::CANONICAL_NAN as i64, target);
+            }
             BranchCondition::Int32OrBoolean => {
                 // NB: The int32 tag follows the boolean tag.
                 const _: () = assert!(value::INT32_TAG == value::BOOLEAN_TAG + 1);
@@ -3378,11 +3407,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     self.masm
                         .branch32_memory_cell(Condition::NotEqual, &address, getter.compressed(), no);
                 }
-                self.jump_to(if_true);
-                return;
-            }
-            BranchCondition::ResolvedString => {
-                self.emit_resolved_string_test(input, self.label(if_true), self.label(if_false));
                 self.jump_to(if_true);
                 return;
             }

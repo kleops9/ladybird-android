@@ -13,11 +13,8 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/Autofill.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElementInlines.h>
 #include <LibWeb/HTML/HTMLElementInlines.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLFormElementInlines.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/Page.h>
@@ -32,6 +29,11 @@ Utf16FlyString input_type_keyword(HTMLInputElement const& input)
 static HTMLFormElement* form_owner(HTMLInputElement const& input)
 {
     return static_cast<HTMLFormElement*>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_input_form_owner(&input)));
+}
+
+static Utf16String relevant_value(HTMLInputElement const& input)
+{
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_html_input_relevant_value(&input));
 }
 
 static bool is_autofill_field(HTMLInputElement const& input)
@@ -67,7 +69,7 @@ static Optional<AutofillField> autofill_field_for(HTMLInputElement& input)
         .html_id = limited(input.get_attribute_value(AttributeNames::id)),
         .autocomplete = limited(input.get_attribute_value(AttributeNames::autocomplete)),
         .placeholder = limited(input.get_attribute_value(AttributeNames::placeholder)),
-        .value = limited(text_control_relevant_value(input)),
+        .value = limited(relevant_value(input)),
         .is_focused = input.document().focused_area().ptr() == &input,
         .rect = input.document().page().enclosing_device_rect(navigable->to_page_rect(bounds)),
     };
@@ -82,8 +84,9 @@ static AutofillForm autofill_form_for(DOM::Document& document, HTMLFormElement* 
     };
 
     if (form) {
-        for (auto const& element : form_submittable_elements(*form))
-            add(*element);
+        DOM::RustFFI::rust_html_form_for_each_submittable_element(form, &add, [](void* context, DOM::Node const* element) {
+            (*static_cast<decltype(add)*>(context))(const_cast<DOM::Node&>(*element));
+        });
     } else {
         document.for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
             add(node);

@@ -15,9 +15,13 @@ use super::node_ref::NodeRef;
 use super::trace::InterfaceObjectRef;
 use crate::bindings_hooks::bindings_hooks;
 use crate::css::declaration_block::{DeclarationBlock, SharedDeclarationBlock};
+use crate::html::html_canvas_element::ShownCanvas;
 use crate::html::html_track_element::TrackElementAttribute;
 use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::stage::MainThread;
+
+/// What is called with the declarations of a CSSStyleProperties.
+pub type DeclarationBlockCallback<'a> = &'a mut dyn FnMut(&DeclarationBlock);
 
 pub struct NodeObjectHooks {
     /// Preserves the wrapper of the node in the main world, so that the node keeps the realm it was created in.
@@ -35,6 +39,9 @@ pub struct NodeObjectHooks {
     /// A new CSSStyleProperties of the declarations of the style attribute of the element.
     pub create_css_style_properties: fn(element: &NodeCell, DeclarationBlock) -> InterfaceObjectRef,
     pub css_style_properties_declarations: fn(properties: InterfaceObjectRef) -> SharedDeclarationBlock,
+    pub with_css_style_properties_block: fn(properties: InterfaceObjectRef, DeclarationBlockCallback<'_>),
+    /// Sets the property to the text, or removes it if the text is empty.
+    pub set_css_style_property: fn(properties: InterfaceObjectRef, property: u16, value: &ak::Utf16String),
     /// https://drafts.csswg.org/cssom/#cssstyledeclaration-updating-flag
     pub css_style_properties_is_updating: fn(properties: InterfaceObjectRef) -> bool,
     /// A new StylePropertyMap of the declarations of the CSSStyleProperties.
@@ -58,6 +65,7 @@ pub struct NodeObjectHooks {
     pub clear_adopted_style_sheets: fn(shadow_root: &NodeCell),
     /// Gives the bitmap of the canvas the size that its dimensions have now, and resets its context.
     pub canvas_dimensions_changed: fn(canvas: &NodeCell),
+    pub shown_canvas: fn(canvas: &NodeCell) -> ShownCanvas,
     /// Gives up the canvas of the canvas element in the Compositor, as the collector finalizes the element.
     pub finalize_canvas: fn(canvas: &NodeCell),
     /// Runs the steps with a temporary execution context of the relevant realm of the node document of the node.

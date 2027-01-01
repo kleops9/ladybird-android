@@ -5,7 +5,6 @@
  */
 
 #include <AK/ScopeGuard.h>
-#include <LibWeb/Animations/RustFFI.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
@@ -21,7 +20,6 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/PaintFacts.h>
 
 namespace Web::DOM {
 
@@ -36,96 +34,32 @@ static bool is_shown_by_embed_or_object(HTML::LocalNavigable const& navigable)
     return local_name == HTML::TagNames::embed || local_name == HTML::TagNames::object;
 }
 
-// The document-side steps of the layout update, which the Rust loop drives through this table.
-Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callbacks()
+}
+
+namespace Web::Layout {
+
+RustFFI::FfiLayoutUpdateHostFacts RustFFI::web_dom_document_layout_update_host_facts(DOM::Node* node)
 {
+    auto& document = as<DOM::Document>(*node);
+    auto navigable = document.navigable();
+    bool document_is_active = navigable && navigable->active_document().ptr() == &document;
+    auto viewport_rect = document_is_active ? navigable->viewport_rect() : CSSPixelRect {};
     return {
-        .context = this,
-        .update_style = [](void* context, Layout::BegunRead const*) { static_cast<Document*>(context)->update_style(); },
-        .process_pending_list_item_renumbers = [](void* context, Layout::BegunRead const* read) { RustFFI::rust_dom_document_process_pending_list_item_renumbers(static_cast<Document*>(context), read); },
-        .process_pending_top_layer_layout_changes = [](void* context, Layout::BegunRead const*) { RustFFI::rust_dom_document_process_pending_top_layer_changes(static_cast<Document*>(context)); },
-        .document_facts = [](void* context, Layout::BegunRead const*) -> Layout::RustFFI::FfiLayoutUpdateDocumentFacts {
-            auto& document = *static_cast<Document*>(context);
-            auto navigable = document.navigable();
-            bool document_is_active = navigable && navigable->active_document().ptr() == &document;
-            auto viewport_rect = document_is_active ? navigable->viewport_rect() : CSSPixelRect {};
-            return {
-                .document_is_active = document_is_active,
-                .document_needs_layout_tree_build = document.layout_node_arena_if_created() && Layout::RustFFI::render_state_layout_tree_update_marks_need_build(document.layout_node_arena_if_created()->host()),
-                .top_layer_work_pending = RustFFI::rust_dom_document_has_pending_top_layer_changes(&document),
-                .should_collect_devtools_layout_data = document.page().client().has_active_devtools_client(),
-                .document_in_quirks_mode = document.in_quirks_mode(),
-                .document_in_limited_quirks_mode = document.in_limited_quirks_mode(),
-                .document_svg_fills_viewport = document.is_decoded_svg() || (document_is_active && is_shown_by_embed_or_object(*navigable)),
-                .suppresses_viewport_scrolling = document_is_active && navigable->container_suppresses_viewport_scrolling(),
-                .viewport_inline_size_raw = viewport_rect.width().raw_value(),
-                .viewport_block_size_raw = viewport_rect.height().raw_value(),
-                // NB: The popup of an extension is as big as its content, which its layout measures.
-                .measures_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
-                .document_style_node = document.style_node_id().value(),
-                .has_stale_list_item_counters = RustFFI::rust_dom_document_has_stale_list_item_counters(&document),
-            }; },
-        .needs_style_update_after_layout = [](void* context, Layout::BegunRead const* read) -> bool { return static_cast<Document*>(context)->needs_style_update_after_layout(*read); },
-        .prepare_layout_tree_build = [](void* context, Layout::BegunRead const* read, bool may_create_viewport) -> u64 {
-            auto& document = *static_cast<Document*>(context);
-            // The viewport's style is the document's, which the style computer makes rather than publishes, so a build
-            // that may build the viewport is handed it before it starts.
-            CSS::StyleRecordID document_style_record;
-            if (may_create_viewport)
-                document_style_record = document.style_computer().intern_document_style(*read);
-            // The viewport's row holds what the navigable has scrolled the viewport to, which the navigable publishes as
-            // it scrolls. A new document has not heard from it yet.
-            if (auto navigable = document.navigable())
-                Layout::RustFFI::render_state_set_viewport_scroll_offset(document.layout_node_arena().host(), navigable->viewport_scroll_offset());
-            return document_style_record.value(); },
-        .finish_layout_tree_build = [](void* context, bool replaced_tree) {
-            auto& document = *static_cast<Document*>(context);
-            Animations::RustFFI::animations_document_note_layout_tree_build(&document);
-            if (replaced_tree)
-                document.m_has_paint_state = true; },
-        .reconcile_stale_list_item_counters_after_tree_build = [](void* context, Layout::RustFFI::FfiNodeIdentity const* rebuilt_roots, size_t count) -> bool { return RustFFI::rust_dom_document_reconcile_stale_list_item_counters_after_tree_build(static_cast<Document*>(context), rebuilt_roots, count); },
-        .after_layout_commit = [](void* context, Layout::BegunRead const* read, bool layout_tree_changed) { static_cast<Document*>(context)->after_layout_commit(*read, layout_tree_changed ? LayoutTreeChanged::Yes : LayoutTreeChanged::No); },
-        .evaluate_pending_container_queries = [](void* context, Layout::BegunRead const* read) { static_cast<Document*>(context)->style_computer().style_engine().evaluate_size_containers_needing_evaluation_after_layout(*read); },
-        .record_stabilization_bound_failure = [](void* context, Layout::BegunRead const* read) -> Layout::RustFFI::FfiStabilizationBoundFailureHostFacts {
-            auto& document = *static_cast<Document*>(context);
-            auto navigable = document.navigable();
-            return {
-                .document_is_top_level = navigable && navigable->is_top_level_traversable(),
-                .needs_animated_style_update = document.needs_animated_style_update(),
-                .has_pending_style_update = document.style_computer().style_engine().has_pending_transaction(*read),
-                .has_flown_style_update = document.has_flown_style_update(),
-                .list_items_await_renumbering = RustFFI::rust_dom_document_has_pending_list_item_renumbers(&document),
-                .top_layer_membership_changes_pending = RustFFI::rust_dom_document_has_pending_top_layer_changes(&document),
-                .document_needs_layout_tree_update = document.needs_layout_tree_update(),
-            }; },
-        .owes_image_resources = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, u32 generator) -> bool {
-            auto& document = *static_cast<Document*>(context);
-            if (generator)
-                return document.style_computer().element_for_style_node(CSS::StyleNodeID { generator }) != nullptr;
-            auto* layout_node = static_cast<Layout::Node*>(Layout::RustFFI::render_state_node_shell_if_live(document.layout_node_arena().host(), read, slot));
-            VERIFY(layout_node);
-            return layout_node->is_anonymous() || layout_node->dom_node(); },
-        .attach_generated_image = [](void* context, Compositing::RustFFI::NodeSlotId slot, void const* image) {
-            auto& document = *static_cast<Document*>(context);
-            if (Layout::RustFFI::layout_attach_generated_image(document.layout_node_arena().host(), slot, &document, &document.css_image_resources(), image, document.page().client().device_pixels_per_css_pixel_for_style()))
-                document.m_owed_image_provider_arrived_with_image = true; },
-        .attach_style_resources = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, Layout::RustFFI::FfiStyleImageFacts images) {
-            auto& document = *static_cast<Document*>(context);
-            auto& layout_node = as<Layout::NodeWithStyle>(*static_cast<Layout::Node*>(Layout::RustFFI::render_state_node_shell_if_live(document.layout_node_arena().host(), read, slot)));
-            layout_node.attach_style_resources(CSS::StyleRecordID { images.style_record }, images.holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No, layout_node.dom_node()); },
-        .attach_style_images = [](void* context, Compositing::RustFFI::NodeSlotId slot, CSS::ComputedValuesFFI::StyleRecordGroups const* style, DOM::Node const* element) {
-            auto& document = *static_cast<Document*>(context);
-            Layout::RustFFI::layout_attach_style_images(document.layout_node_arena().host(), slot, style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel_for_style(), element); },
+        .document_is_active = document_is_active,
+        .should_collect_devtools_layout_data = document.page().client().has_active_devtools_client(),
+        .is_shown_by_embed_or_object = document_is_active && DOM::is_shown_by_embed_or_object(*navigable),
+        .suppresses_viewport_scrolling = document_is_active && navigable->container_suppresses_viewport_scrolling(),
+        .force_dark_enabled = document_is_active && navigable->force_dark_enabled(),
+        .viewport_inline_size_raw = viewport_rect.width().raw_value(),
+        .viewport_block_size_raw = viewport_rect.height().raw_value(),
+        // NB: The popup of an extension is as big as its content, which its layout measures.
+        .measures_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
     };
 }
 
-Layout::RustFFI::FfiLayoutUpdateInputs Document::first_layout_round_inputs() const
-{
-    return {
-        .reason_is_inspect_devtools_layout_data = false,
-        .is_template_contents_document = created_for_appropriate_template_contents(),
-    };
 }
+
+namespace Web::DOM {
 
 // The style a rendering update's layout lays out is brought up to date first, as the layout update would: the round then
 // reads it as it is, and what is written beside the round is the next layout update's. The round takes in the list items
@@ -216,8 +150,7 @@ Document::FirstLayoutRound Document::let_first_layout_round_fly()
     Layout::ForcedReadScope read { *this };
     update_highlight_states_if_needed(read);
     bool focus_fixup_rule_may_apply = DOM::RustFFI::rust_html_focus_fixup_rule_may_apply_after_layout(focused_area().ptr());
-    auto inputs = first_layout_round_inputs();
-    auto flight = Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker);
+    auto flight = Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, blocker);
     if (flight == Layout::RustFFI::FfiFirstLayoutRoundFlight::DoesNotFly)
         return FirstLayoutRound::DoesNotFly;
     // NB: Intersections are observed in the layout that flies, so no read has it skipped.
@@ -251,12 +184,12 @@ Document::FlownLayout Document::take_flown_layout_in(StyleLeftNothingToLayOut st
     // lay the document out.
     if (CSS::web_css_request_wanted_pending_faces())
         m_requested_wanted_font_faces = true;
-    if (!laid_out || m_owed_image_provider_arrived_with_image)
+    if (!laid_out || m_document_core.owed_image_arrived)
         return FlownLayout::GoesOn;
     // As after a layout update, the scroll offsets follow the layout before intersections are observed in it.
     navigable->clamp_viewport_scroll_offset();
-    if (m_needs_scroll_container_resnap) {
-        navigable->re_snap_scroll_containers_after_layout_change(read);
+    if (m_document_core.needs_scroll_container_resnap) {
+        RustFFI::rust_dom_document_re_snap_scroll_containers(this);
         page().client().flush_pending_dom_mutations();
     }
     return m_requested_wanted_font_faces ? FlownLayout::RequestedFontFaces : FlownLayout::LaidOut;
@@ -267,7 +200,7 @@ bool Document::layout_may_move_scroll_offsets() const
     auto navigable = this->navigable();
     if (!navigable || !m_layout_node_arena)
         return false;
-    return m_may_have_scroll_snap_areas || !navigable->viewport_scroll_offset().is_zero()
+    return may_have_scroll_snap_areas() || !navigable->viewport_scroll_offset().is_zero()
         || Layout::RustFFI::document_host_may_have_scrolled_boxes(m_layout_node_arena->host());
 }
 

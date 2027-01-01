@@ -5,7 +5,6 @@
  */
 
 use crate::css::css_string::CssString;
-use crate::css::ffi_support::{FfiUtf16View, OwnedBox};
 use crate::css::parser::syntax_parser::{RuleContext, parse_declaration_block_contents};
 use crate::css::parser::value_parser::{ParseContext, RandomFunctionIndex};
 use crate::css::property_metadata::{
@@ -23,7 +22,6 @@ use crate::css::style_value_arc::StyleValueArc;
 use ak::Utf16String;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -454,14 +452,15 @@ impl DeclarationBlockHeader {
     pub(crate) fn to_builder(&self) -> DeclarationBlockBuilder {
         DeclarationBlockBuilder {
             properties: self.properties().iter().map(DeclarationRef::to_declared).collect(),
-            custom_properties: self
-                .custom_properties()
-                .iter()
-                .map(|property| CustomProperty {
-                    name: property.name.clone(),
-                    declaration: property.declaration.to_declared(),
-                })
-                .collect(),
+            custom_properties: CustomPropertyList::Small(
+                self.custom_properties()
+                    .iter()
+                    .map(|property| CustomProperty {
+                        name: property.name.clone(),
+                        declaration: property.declaration.to_declared(),
+                    })
+                    .collect(),
+            ),
         }
     }
 }
@@ -627,11 +626,142 @@ fn value_pends_shorthand(value: &StyleValueData, declaration: &DeclaredProperty)
         || value_pends_shorthand(original_shorthand_value.data(), declaration)
 }
 
-/// What a block is built from and edited as, frozen into a `SharedDeclarationBlock`.
+#[derive(Clone)]
+pub enum CustomPropertyList {
+    Small(Vec<CustomProperty>),
+    Indexed(Box<CustomPropertyIndex>),
+}
+
+#[derive(Clone)]
+pub struct CustomPropertyIndex {
+    entries: Vec<Option<CustomProperty>>,
+    positions: hashbrown::HashMap<CssString, usize>,
+}
+
+const _: () = assert!(size_of::<CustomPropertyList>() == size_of::<Vec<CustomProperty>>());
+
+impl Default for CustomPropertyList {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl CustomPropertyList {
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(values) => values.len(),
+            Self::Indexed(index) => index.positions.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &CustomProperty> {
+        let (small, indexed): (&[_], &[_]) = match self {
+            Self::Small(values) => (values, &[]),
+            Self::Indexed(index) => (&[], &index.entries),
+        };
+        small.iter().chain(indexed.iter().flatten())
+    }
+
+    fn get(&self, name: &CssString) -> Option<&DeclaredProperty> {
+        let property = match self {
+            Self::Small(values) => values.iter().find(|property| property.name == *name)?,
+            Self::Indexed(index) => index.entries[*index.positions.get(name)?].as_ref()?,
+        };
+        Some(&property.declaration)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Small(values) => values.capacity().saturating_mul(size_of::<CustomProperty>()),
+            Self::Indexed(index) => size_of_val(&**index)
+                .saturating_add(index.positions.allocation_size())
+                .saturating_add(
+                    index
+                        .entries
+                        .capacity()
+                        .saturating_mul(size_of::<Option<CustomProperty>>()),
+                ),
+        }
+    }
+
+    fn unindexed_mut(&mut self) -> &mut Vec<CustomProperty> {
+        if let Self::Indexed(index) = self {
+            *self = Self::Small(std::mem::take(&mut index.entries).into_iter().flatten().collect());
+        }
+        let Self::Small(values) = self else { unreachable!() };
+        values
+    }
+
+    fn ensure_index(&mut self) {
+        if let Self::Small(values) = self
+            && values.len() >= 64
+        {
+            let positions = values.iter().enumerate().map(|(i, p)| (p.name.clone(), i)).collect();
+            let entries = std::mem::take(values).into_iter().map(Some).collect();
+            *self = Self::Indexed(Box::new(CustomPropertyIndex { entries, positions }));
+        }
+    }
+
+    fn remove(&mut self, name: &CssString) -> bool {
+        match self {
+            Self::Small(values) => {
+                let Some(index) = values.iter().position(|property| &property.name == name) else {
+                    return false;
+                };
+                values.remove(index);
+            }
+            Self::Indexed(index) => {
+                let Some(position) = index.positions.remove(name) else {
+                    return false;
+                };
+                index.entries[position] = None;
+                if index.positions.len() <= index.entries.len() / 2 {
+                    self.unindexed_mut();
+                }
+            }
+        }
+        true
+    }
+
+    fn put(&mut self, name: CssString, declaration: DeclaredProperty, parsing: bool) -> bool {
+        let existing = match self {
+            Self::Small(values) => values.iter_mut().find(|property| property.name == name),
+            Self::Indexed(index) => index.positions.get(&name).and_then(|&at| index.entries[at].as_mut()),
+        };
+        if let Some(property) = existing {
+            if !parsing {
+                let existing = &mut property.declaration;
+                if existing.important == declaration.important && existing.value.as_ref() == declaration.value.as_ref()
+                {
+                    return false;
+                }
+                *existing = declaration;
+                return true;
+            }
+            if property.declaration.important && !declaration.important {
+                return false;
+            }
+            self.remove(&name);
+        }
+        match self {
+            Self::Small(values) => values.push(CustomProperty { name, declaration }),
+            Self::Indexed(index) => {
+                index.positions.insert(name.clone(), index.entries.len());
+                index.entries.push(Some(CustomProperty { name, declaration }));
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct DeclarationBlockBuilder {
     pub properties: Vec<DeclaredProperty>,
-    pub custom_properties: Vec<CustomProperty>,
+    pub custom_properties: CustomPropertyList,
 }
 
 impl DeclarationBlockBuilder {
@@ -641,9 +771,10 @@ impl DeclarationBlockBuilder {
 
     /// Freezes the declarations into a block, and keeps the memory of the builder for the next one.
     pub(crate) fn finish_and_reuse(&mut self) -> SharedDeclarationBlock {
+        let custom_properties = self.custom_properties.unindexed_mut();
         let property_count = u32::try_from(self.properties.len()).expect("declaration block too large");
-        let custom_property_count = u32::try_from(self.custom_properties.len()).expect("declaration block too large");
-        let layout = block_layout(self.properties.len(), self.custom_properties.len());
+        let custom_property_count = u32::try_from(custom_properties.len()).expect("declaration block too large");
+        let layout = block_layout(self.properties.len(), custom_properties.len());
         // SAFETY: The layout is never zero-sized, and the header and each array element are
         //         written once.
         unsafe {
@@ -659,11 +790,7 @@ impl DeclarationBlockBuilder {
                 .properties
                 .iter()
                 .map(|property| &property.value)
-                .chain(
-                    self.custom_properties
-                        .iter()
-                        .map(|property| &property.declaration.value),
-                )
+                .chain(custom_properties.iter().map(|property| &property.declaration.value))
                 .any(|value| crate::css::style::value_reads_attributes(value));
             base.cast::<DeclarationBlockHeader>().write(DeclarationBlockHeader {
                 references: AtomicU32::new(1),
@@ -676,8 +803,7 @@ impl DeclarationBlockBuilder {
             let values = base.add(layout.values).cast::<StyleValueArc>();
             let names = base.add(layout.names).cast::<CssString>();
             let entries = base.add(layout.entries).cast::<DeclarationEntry>();
-            let custom_properties = self
-                .custom_properties
+            let custom_properties = custom_properties
                 .drain(..)
                 .map(|property| (Some(property.name), property.declaration));
             let declarations = self
@@ -804,22 +930,13 @@ impl DeclarationBlockBuilder {
     }
 
     pub(crate) fn append_custom_property(&mut self, name: CssString, declaration: DeclaredProperty) {
-        if let Some(property) = self.custom_properties.iter_mut().find(|property| property.name == name) {
-            if property.declaration.important && !declaration.important {
-                return;
-            }
-            property.declaration = declaration;
-        } else {
-            self.custom_properties.push(CustomProperty { name, declaration });
-        }
+        self.custom_properties.ensure_index();
+        self.custom_properties.put(name, declaration, true);
     }
 
     pub fn set_custom_property(&mut self, name: CssString, declaration: DeclaredProperty) {
-        if let Some(property) = self.custom_properties.iter_mut().find(|property| property.name == name) {
-            property.declaration = declaration;
-        } else {
-            self.custom_properties.push(CustomProperty { name, declaration });
-        }
+        self.custom_properties.ensure_index();
+        self.custom_properties.put(name, declaration, false);
     }
 
     /// Sets a CSS declaration, returning the declaration written, if any.
@@ -889,14 +1006,6 @@ impl DeclarationBlockBuilder {
             self.properties.last()
         }
     }
-}
-
-#[repr(C)]
-pub struct FfiDeclaredProperty<'a> {
-    pub property_id: u16,
-    pub important: bool,
-    pub value: *const c_void,
-    pub name: FfiUtf16View<'a>,
 }
 
 const PROPERTY_BITSET_WORDS: usize = 10;
@@ -1098,13 +1207,8 @@ impl MutableDeclarationBlock {
             .properties
             .capacity()
             .saturating_mul(size_of::<DeclaredProperty>())
-            .saturating_add(
-                self.builder
-                    .custom_properties
-                    .capacity()
-                    .saturating_mul(size_of::<CustomProperty>()),
-            );
-        for property in &self.builder.custom_properties {
+            .saturating_add(self.builder.custom_properties.heap_bytes());
+        for property in self.builder.custom_properties.iter() {
             size = size.saturating_add(size_of_val(property.name.units()));
         }
         size
@@ -1295,65 +1399,6 @@ impl DeclarationBlock {
     }
 }
 
-/// The block serialized, as a raw AK::Utf16String the caller adopts.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_serialize(block: &DeclarationBlock) -> usize {
-    crate::css::serialize::sink_into_raw(crate::css::serialize::serialize_a_css_declaration_block(&block.data()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_is_empty(block: &DeclarationBlock) -> bool {
-    block.is_empty()
-}
-
-unsafe fn retain_value(value: *const c_void) -> StyleValueArc {
-    let value = value.cast::<StyleValueData>();
-    assert!(!value.is_null());
-    unsafe {
-        StyleValueArc::increment_strong_count(value);
-        StyleValueArc::from_raw(value)
-    }
-}
-
-/// # Safety
-/// `property.value` must point to a live shared style value.
-pub unsafe fn declaration_from_view(property: &FfiDeclaredProperty) -> DeclaredProperty {
-    DeclaredProperty {
-        property_id: property.property_id,
-        important: property.important,
-        value: unsafe { retain_value(property.value) },
-    }
-}
-
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rust_declaration_block_create(
-    properties: *const FfiDeclaredProperty,
-    property_count: usize,
-    custom_properties: *const FfiDeclaredProperty,
-    custom_property_count: usize,
-) -> *mut DeclarationBlock {
-    let mut data = DeclarationBlockBuilder::from_specified_properties(
-        (0..property_count).map(|index| unsafe { declaration_from_view(&*properties.add(index)) }),
-    );
-    for index in 0..custom_property_count {
-        let property = unsafe { &*custom_properties.add(index) };
-        data.set_custom_property(CssString::from_utf16(&property.name.to_utf16().unwrap()), unsafe {
-            declaration_from_view(property)
-        });
-    }
-    Box::into_raw(Box::new(DeclarationBlock::new(data.finish())))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_share(block: &DeclarationBlock) -> *mut DeclarationBlock {
-    Box::into_raw(Box::new(DeclarationBlock::new(block.data())))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_destroy(block: OwnedBox<DeclarationBlock>) {
-    drop(block);
-}
-
 /// Visit the declaration itself for a longhand, or the longhands a shorthand expands to in order.
 fn for_each_declaration(declaration: DeclaredProperty, mut visit: impl FnMut(DeclaredProperty)) {
     if !property_is_shorthand(declaration.property_id) {
@@ -1430,49 +1475,62 @@ impl DeclarationBlock {
         removed
     }
 
-    fn set_custom(&self, name: &[u16], declaration: DeclaredProperty) {
-        let name = CssString::from_utf16(name);
-        self.mutate_indexed(|data| {
-            if !data.reads_attributes && crate::css::style::value_reads_attributes(&declaration.value) {
-                data.reads_attributes = true;
-            }
-            data.builder.set_custom_property(name, declaration);
-            true
-        });
-    }
-
-    pub(crate) fn remove_custom(&self, name: &[u16]) -> bool {
-        if let DeclarationBlockState::Immutable(data) = &*self.state.borrow()
-            && !data
-                .custom_properties()
-                .iter()
-                .any(|property| property.name.units() == name)
-        {
-            return false;
-        }
-        self.mutate_indexed(|data| {
-            let Some(index) = data
-                .builder
-                .custom_properties
-                .iter()
-                .position(|property| property.name.units() == name)
-            else {
-                return false;
-            };
-            data.builder.custom_properties.remove(index);
-            true
-        })
-    }
-
-    fn declaration(&self, property_id: u16, name: &[u16]) -> Option<(StyleValueArc, bool)> {
-        let data = self.data();
-        if property_id == property_id::CUSTOM {
+    fn custom_declaration(&self, name: &[u16]) -> Option<(StyleValueArc, bool)> {
+        let shared = |data: &SharedDeclarationBlock| {
             let property = data
                 .custom_properties()
                 .iter()
                 .find(|property| property.name.units() == name)?;
-            return Some((property.declaration.value.clone(), property.declaration.important));
+            Some((property.declaration.value.clone(), property.declaration.important))
+        };
+        match &*self.state.borrow() {
+            DeclarationBlockState::Immutable(data) => shared(data),
+            DeclarationBlockState::Mutable(owner) => match &*owner.borrow() {
+                OwnerData::Shared(data) => shared(data),
+                OwnerData::Mutable(data) => {
+                    let declaration = data.builder.custom_properties.get(&CssString::from_utf16(name))?;
+                    Some((declaration.value.clone(), declaration.important))
+                }
+            },
         }
+    }
+
+    fn mutate_custom(&self, mutation: impl FnOnce(&mut MutableDeclarationBlock) -> bool) -> bool {
+        let owner = self.owner();
+        let mut owner = owner.borrow_mut();
+        // Publishing a style freezes its declarations after each edit. Only a second edit can reuse an index.
+        if let OwnerData::Mutable(data) = &mut *owner {
+            data.builder.custom_properties.ensure_index();
+        }
+        mutation(owner.mutable())
+    }
+
+    fn set_custom(&self, name: &[u16], declaration: DeclaredProperty) -> bool {
+        if self.custom_declaration(name).is_some_and(|(value, important)| {
+            important == declaration.important && value.as_ref() == declaration.value.as_ref()
+        }) {
+            return false;
+        }
+        let name = CssString::from_utf16(name);
+        self.mutate_custom(|data| {
+            data.note_added_declaration(property_id::CUSTOM, &declaration.value);
+            data.builder.custom_properties.put(name, declaration, false)
+        })
+    }
+
+    pub(crate) fn remove_custom(&self, name: &[u16]) -> bool {
+        if self.custom_declaration(name).is_none() {
+            return false;
+        }
+        let name = CssString::from_utf16(name);
+        self.mutate_custom(|data| data.builder.custom_properties.remove(&name))
+    }
+
+    fn declaration(&self, property_id: u16, name: &[u16]) -> Option<(StyleValueArc, bool)> {
+        if property_id == property_id::CUSTOM {
+            return self.custom_declaration(name);
+        }
+        let data = self.data();
 
         // 1. If property is not a custom property, follow these substeps:
         //    1. Let property be property converted to ASCII lowercase.
@@ -1514,6 +1572,11 @@ impl DeclarationBlock {
     }
 
     pub fn cssom_length(&self) -> usize {
+        if let DeclarationBlockState::Mutable(owner) = &*self.state.borrow()
+            && let OwnerData::Mutable(data) = &*owner.borrow()
+        {
+            return data.builder.properties.len() + data.builder.custom_properties.len();
+        }
         let data = self.data();
         data.properties().entries().len() + data.custom_properties().len()
     }
@@ -1579,24 +1642,14 @@ impl DeclarationBlock {
                 value,
             });
         }
-        let name = name.to_utf16();
-        if self
-            .declaration(property_id, &name)
-            .is_some_and(|(existing, existing_important)| {
-                existing_important == important && existing.as_ref() == value.as_ref()
-            })
-        {
-            return false;
-        }
         self.set_custom(
-            &name,
+            &name.to_utf16(),
             DeclaredProperty {
                 property_id,
                 important,
                 value,
             },
-        );
-        true
+        )
     }
 
     /// Appends the declaration, as setting a value through a StylePropertyMap does.
@@ -1610,9 +1663,13 @@ impl DeclarationBlock {
             self.append_expanding_shorthands(declaration);
             return;
         }
-        let name = name.to_utf16();
-        self.remove_custom(&name);
-        self.set_custom(&name, declaration);
+        let name = CssString::from_utf16(&name.to_utf16());
+        self.mutate_custom(|data| {
+            data.note_added_declaration(property_id, &declaration.value);
+            let properties = &mut data.builder.custom_properties;
+            properties.remove(&name);
+            properties.put(name, declaration, false)
+        });
     }
 
     /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
@@ -1639,29 +1696,6 @@ impl DeclarationBlock {
     /// Takes the declarations of `source` as they are, sharing them until either side changes.
     pub fn cssom_replace(&self, source: &Self) {
         self.replace(source);
-    }
-
-    /// Sets each of the declarations of `source`, and returns whether the declarations were updated.
-    pub fn cssom_set_all(&self, source: &Self) -> bool {
-        let source = source.data();
-        let mut updated = false;
-        for property in source.properties() {
-            updated |= self.cssom_set(
-                property.property_id,
-                &Utf16String::default(),
-                RetainedStyleValueData::from_arc(property.value.clone()),
-                property.important,
-            );
-        }
-        for property in source.custom_properties().iter() {
-            updated |= self.cssom_set(
-                property_id::CUSTOM,
-                &Utf16String::from_utf16(property.name.units()),
-                RetainedStyleValueData::from_arc(property.declaration.value.clone()),
-                property.declaration.important,
-            );
-        }
-        updated
     }
 
     /// Empties the declarations, and inserts those that `text` parses as.
@@ -1699,9 +1733,7 @@ pub enum CssomDeclarationContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::css::parser::syntax_parser::{
-        Nested, RuleContext, parse_shared_block, parse_shared_stylesheet, rust_css_syntax_parse_declaration_block,
-    };
+    use crate::css::parser::syntax_parser::{Nested, RuleContext, parse_shared_block, parse_shared_stylesheet};
     use crate::css::parser::value_parser::ParseContext;
     use crate::css::property_metadata::property_id;
     use crate::css::serialize::serialize_style_value_to_utf16;
@@ -1715,6 +1747,32 @@ mod tests {
         let rules = crate::css::rule::NativeRuleList::from_parsed(parse);
         let rule = &rules.rule_at(0);
         rule.cascade_declarations().unwrap()
+    }
+
+    #[test]
+    fn custom_property_edits_only_index_a_block_that_stays_editable() {
+        let text: String = (0..128).map(|i| format!("--p{i}:1;")).collect();
+        let snapshot = parsed_declarations(&text);
+        let block = DeclarationBlock::new(snapshot.clone());
+        let first = snapshot.custom_properties().get(0).unwrap();
+        assert!(!block.set_custom(first.name.units(), first.declaration.to_declared()));
+        assert!(block.is_immutable());
+        let owner = block.owner();
+        for i in 0..32 {
+            let name = snapshot.custom_properties().get(i).unwrap().name;
+            assert!(block.declaration(property_id::CUSTOM, name.units()).is_some());
+            assert!(block.remove_custom(name.units()));
+            assert_eq!(block.cssom_length(), 127 - i);
+            let owner = owner.borrow();
+            let OwnerData::Mutable(data) = &*owner else {
+                panic!("a lookup froze the block")
+            };
+            let list = &data.builder.custom_properties;
+            assert_eq!(matches!(list, CustomPropertyList::Indexed(_)), i > 0);
+            assert_eq!(list.iter().count(), 127 - i);
+        }
+        assert_eq!(block.data().custom_properties().len(), 96);
+        assert_eq!(snapshot.custom_properties().len(), 128);
     }
 
     fn declaration_at(block: &DeclarationBlock, index: usize) -> DeclaredProperty {
@@ -1876,15 +1934,14 @@ mod tests {
 
     fn block_of(source: &str) -> SharedDeclarationBlock {
         let units: Vec<_> = source.encode_utf16().collect();
-        let parsed = parse_shared_block(
+        parse_shared_block(
             crate::css::css_tokenizer::TokenizerInput::Utf16(&units),
             vec![RuleContext::Style],
             Nested::No,
             Some(&ParseContext::default()),
             false,
-        );
-        // SAFETY: The call hands over the block.
-        unsafe { Box::from_raw(rust_css_syntax_parse_declaration_block(&parsed)) }.data()
+        )
+        .block_declarations()
     }
 
     /// The property, its importance and its value for each declaration of the block, and the name and value of each
@@ -1930,7 +1987,7 @@ mod tests {
         );
         assert_eq!(
             custom_properties,
-            [("--色", "last"), ("--other", "second")].map(|(name, value)| (name.to_string(), value.to_string()))
+            [("--other", "second"), ("--色", "last")].map(|(name, value)| (name.to_string(), value.to_string()))
         );
     }
 
@@ -1977,9 +2034,9 @@ mod tests {
         let borrowed = block.data();
         assert_eq!(borrowed.properties().len(), 1);
         assert_eq!(borrowed.custom_properties().len(), 1);
-        assert!(!rust_declaration_block_is_empty(block));
+        assert!(!block.is_empty());
         assert!(block.cssom_external_memory_size() > 0);
-        let fork = unsafe { Box::from_raw(rust_declaration_block_share(block)) };
+        let fork = DeclarationBlock::new(block.data());
         assert!(!fork.remove_expanding_shorthands(property_id::HEIGHT));
         assert!(matches!(*block.state.borrow(), DeclarationBlockState::Immutable(_)));
         assert!(matches!(*fork.state.borrow(), DeclarationBlockState::Immutable(_)));

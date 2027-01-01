@@ -41,6 +41,7 @@ use libgc_api::Trace;
 use super::character_data::SegmentersField;
 use super::collection::CachedCollections;
 use super::collection::CollectionsByTagName;
+use super::collection::CollectionsOfNamedElements;
 use super::cssom_view::ElementScrollState;
 use super::element::ElementStyleExtras;
 use super::fullscreen::PendingFullscreenEventsField;
@@ -53,8 +54,11 @@ use super::node_ref::NodeRef;
 use super::pseudo_element::PseudoElementsField;
 use super::top_layer::TopLayerField;
 use super::trace::WrappableMember;
+use super::view_transition_tree::ViewTransitionField;
+use super::weak_node::WeakNode;
 use crate::css::scroll_state::DocumentScrollStateField;
 use crate::css::style::element_parts::PartNamesField;
+use crate::dom::inspector_overlays::InspectorOverlaysField;
 use crate::html::attr_associated::AriaReferencesField;
 use crate::html::attr_associated::ExplicitlySetAttrElements;
 use crate::html::constraint_validation::ConstraintValidationState;
@@ -63,16 +67,17 @@ use crate::html::custom_element_registry::CustomElementFields;
 use crate::html::custom_states::CustomStatesField;
 use crate::html::date_time_fields::DateTimeFieldsField;
 use crate::html::dialog::DialogListsField;
+use crate::html::document_followers::DocumentFollowersField;
 use crate::html::focus::DocumentFocusField;
 use crate::html::form_associated_custom_element::FormValuesField;
 use crate::html::form_owner::FormAssociation;
 use crate::html::form_owner::FormListsField;
 use crate::html::fragment_scrolling::DocumentFragmentField;
 use crate::html::html_canvas_element::CanvasContextField;
-use crate::html::html_image_element::ImageElementsField;
 use crate::html::html_or_svg_element::NonceField;
 use crate::html::hyperlink::HyperlinkUrlField;
 use crate::html::input_extras::InputExtrasField;
+use crate::html::marquee::PendingMarqueeFrames;
 use crate::html::navigable_container::NavigableContainerField;
 use crate::html::popover::PopoverField;
 use crate::html::popover::PopoverListsField;
@@ -168,6 +173,8 @@ pub(crate) struct RarerExtras {
     /// The elements that the ARIA attributes of an element and of its ElementInternals refer to, and the internal
     /// content attribute map of an element.
     pub(crate) aria_references: AriaReferencesField,
+    /// The collections that the named properties of a document and of its window are.
+    pub(super) collections_of_named_elements: OnceCell<Box<CollectionsOfNamedElements>>,
     /// The state of an HTML element that was shown as a popover.
     pub(crate) popover: PopoverField,
     /// The showing popover lists of a document.
@@ -212,8 +219,16 @@ pub(crate) struct RarerExtras {
     pub(crate) document_fragment: DocumentFragmentField,
     /// The list of speculative fetch URLs of a document.
     pub(crate) speculative_fetch_urls: SpeculativeFetchUrlsField,
-    /// The img elements whose node document a document is.
-    pub(crate) image_elements: ImageElementsField,
+    /// What follows a document, see html/document_followers.rs.
+    pub(crate) document_followers: DocumentFollowersField,
+    /// The node that a document last repainted its cursor in.
+    pub(super) last_repainted_cursor_node: Cell<Option<WeakNode>>,
+    /// The frames of marquees that the next rendering update of a document runs.
+    pub(crate) pending_marquee_frames: PendingMarqueeFrames,
+    /// The element that an assistive technology shows its focus ring on in a document.
+    pub(crate) accessibility_focus_target: ElementMember,
+    /// What the developer tools have a document paint over its boxes.
+    pub(crate) inspector_overlays: InspectorOverlaysField,
     /// What an element has scrolled to.
     pub(crate) element_scroll: OnceCell<Box<ElementScrollState>>,
     /// The pending scroll events, the snapped areas and the scroll-state() query containers of a document.
@@ -229,6 +244,8 @@ pub(crate) struct RarerExtras {
     pub(super) manual_slot_assignment: ElementMember,
     /// The CONTENT_VISIBILITY_AUTO_* flags of an element, see element_visibility.rs.
     pub(super) content_visibility_auto_state: Cell<u8>,
+    /// The view transition tree of a document, or the pseudo-element an element of such a tree stands for.
+    pub(crate) view_transition: ViewTransitionField,
 }
 
 impl RareExtras {
@@ -265,6 +282,7 @@ unsafe impl Trace for RareExtrasField {
             extras.custom_element_reaction_queue.trace(visitor);
             extras.pseudo_elements.trace(visitor);
             if let Some(rarer) = extras.rarer() {
+                rarer.accessibility_focus_target.trace(visitor);
                 rarer.popover.trace(visitor);
                 rarer.popover_lists.trace(visitor);
                 rarer.dialog_lists.trace(visitor);
@@ -285,6 +303,7 @@ unsafe impl Trace for RareExtrasField {
                 rarer.document_translator.trace(visitor);
                 rarer.navigable_container.trace(visitor);
                 rarer.manual_slot_assignment.trace(visitor);
+                rarer.view_transition.trace(visitor);
             }
         }
     }

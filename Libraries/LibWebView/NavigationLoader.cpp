@@ -43,10 +43,10 @@
 namespace WebView {
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#read-ua-inline
-NavigationParams NavigationLoader::create_navigation_params_for_inline_content(URL::URL const& url, Web::HTML::SandboxingFlagSet sandboxing_flags) const
+NavigationParams NavigationLoader::create_navigation_params_for_inline_content(URL::URL const& url, Web::HTML::SandboxingFlagSet sandboxing_flags, Optional<URL::Origin> const& source_origin) const
 {
     // 1. Let origin be a new opaque origin.
-    auto origin = URL::Origin::create_opaque();
+    auto origin = URL::Origin::create_an_opaque_origin(source_origin);
 
     // 2. Let coop be a new opener policy.
     Web::HTML::OpenerPolicy coop;
@@ -106,7 +106,7 @@ NavigationLoader::DocumentToPlace NavigationLoader::choose_the_document(Web::HTM
     //        The inline content should indicate to the user the sort of error that occurred.
     if (content.has<Web::HTML::NavigationErrorPage>()) {
         m_document_content = move(content);
-        m_inline_document_params = create_navigation_params_for_inline_content(URL::about_error(), {});
+        m_inline_document_params = create_navigation_params_for_inline_content(URL::about_error(), {}, {});
         return { *m_inline_document_params, m_inline_document_params->origin, initiator_origin, true };
     }
 
@@ -119,7 +119,7 @@ NavigationLoader::DocumentToPlace NavigationLoader::choose_the_document(Web::HTM
 
     // NB: The viewer displays the PDF's final URL and keeps the target's sandboxing flags.
     m_document_content = Web::HTML::NavigationPDFViewer {};
-    m_inline_document_params = create_navigation_params_for_inline_content(fetched_navigation_params.response->url().value(), m_request.target_snapshot_params.sandboxing_flags);
+    m_inline_document_params = create_navigation_params_for_inline_content(fetched_navigation_params.response->url().value(), m_request.target_snapshot_params.sandboxing_flags, fetched_navigation_params.origin);
     // NB: The PDF viewer keeps the iframe element referrer policy and fetch timing of the navigation params.
     m_inline_document_params->iframe_element_referrer_policy = fetched_navigation_params.iframe_element_referrer_policy;
     m_inline_document_params->fetch_timing_info = fetched_navigation_params.fetch_timing_info;
@@ -141,7 +141,15 @@ Variant<Web::HTML::NavigationResponseHandling, NavigationLoader::ResponseBodyByt
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
     // 1. Let type be the computed type of navigationParams's response.
-    auto type = Web::HTML::computed_type_of_a_navigation_response(*header_list, resource_header);
+    // AD-HOC: An embed element displays binary data that is served as text, since other browsers do not download it.
+    auto container_local_name = [&]() -> Optional<Utf16FlyString> {
+        if (!m_navigable)
+            return {};
+        auto container = m_navigable->container();
+        return container.has_value() ? container->element.local_name : Optional<Utf16FlyString> {};
+    }();
+    auto scheme = container_local_name == "embed"_utf16_fly_string ? ""sv : response.url()->scheme();
+    auto type = Web::HTML::computed_type_of_a_navigation_response(scheme, *header_list, resource_header);
     if (!type.has_value())
         return ResponseBodyBytesToRead { Web::MimeSniff::MAXIMUM_RESOURCE_HEADER_SIZE };
 
@@ -253,16 +261,7 @@ bool NavigationLoader::attempt_to_populate_the_history_entrys_document(Canonical
         m_source_origin = source->client_context->origin;
     else if (m_request.source_snapshot_params.fetch_client.has_value())
         m_source_origin = m_request.history_entry.document_state.initiator_origin;
-    // NB: A traversal's source is the document that started the traversal, or the one it leaves, so only the source
-    //     that has the entry's initiator origin tells what stands for that origin when it is opaque.
     m_creator_origin = m_request.history_entry.document_state.initiator_origin;
-    if (m_creator_origin.has_value() && m_creator_origin->is_opaque()) {
-        auto& precursor = entry.document_state->initiator_content_script_precursor;
-        if (source && source->client_context->origin.is_same_origin(*m_creator_origin))
-            precursor = CanonicalDocumentState::InitiatorContentScriptPrecursor { *m_creator_origin, source->content_script_precursor };
-        if (precursor.has_value() && precursor->initiator_origin.is_same_origin(*m_creator_origin))
-            m_creator_content_script_precursor = precursor->precursor;
-    }
     m_population_completion_steps = move(completion_steps);
     m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, m_expected_ongoing_navigation, initiator, allow_POST, may_read_local_file, entry.document_state->held_extension_uuid, [weak_this = make_weak_ptr()](NavigationPopulationResult result) {
         if (weak_this)

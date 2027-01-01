@@ -18,7 +18,6 @@ use crate::debugger::PauseReason;
 use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
@@ -48,6 +47,7 @@ use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_object::{RegExpFlags, RegExpObject};
 use crate::runtime::set::Set;
 use crate::runtime::set_iterator::set_iteration_is_unobservable;
+use crate::runtime::string_iterator::StringIterator;
 use crate::utf16::{Utf16Display, Utf16View};
 
 fn current_realm(vm: &Vm) -> Gc<Realm> {
@@ -66,7 +66,7 @@ fn create_reference_error(vm: &Vm, realm: Gc<Realm>, message: &Utf16FlyString) -
         .upcast()
 }
 
-/// Reconstruct an iterator record outside fast array mode after the caller has ruled out exhaustion.
+/// Reconstruct an iterator record outside indexed mode after the caller has ruled out exhaustion.
 fn iterator_record_from_registers(iterator_object: Value, iterator_next: Value) -> IteratorRecordImpl {
     assert!(iterator_object.is_object());
     IteratorRecordImpl::new(Some(iterator_object.as_object()), iterator_next, false)
@@ -161,8 +161,20 @@ pub fn array_append(
     let lhs_size = lhs_array.indexed_array_like_size();
 
     if instruction.is_spread {
+        if rhs.is_string()
+            && (lhs_size == 0
+                || (lhs_array.indexed_storage_kind() == IndexedStorageKind::Packed
+                    && rhs.as_string().length_in_utf16_code_units() <= (u32::MAX - lhs_size) as usize))
+            && realm_watchpoints::strings_are_iterated_with_builtin_iterators(vm, current_realm(vm))
+        {
+            if lhs_size == 0 {
+                StringIterator::fill_array(vm, &lhs_array, rhs.as_string(), 0);
+            } else {
+                StringIterator::append_to_array(vm, &lhs_array, rhs.as_string());
+            }
+            return SlowPathControl::continue_at(pc + op::ArrayAppend::LENGTH);
+        }
         let source = rhs.is_object().then(|| rhs.as_object());
-        let rhs_array = source.and_then(|object| object.downcast::<Array>());
         let rhs_set = source.and_then(|object| object.downcast::<Set>());
         let rhs_map = source.and_then(|object| object.downcast::<Map>());
         let mut iterator_record = None;
@@ -190,11 +202,10 @@ pub fn array_append(
             //               or unmapped arguments whose length still matches the number of elements.
             let realm = current_realm(vm);
             if uses_builtin_array_iterator(vm, realm, iterator_method)
-                && (rhs_array.is_some_and(|array| array.is_simple_packed_array())
-                    || is_packed_unmapped_arguments(realm, &source))
+                && (source.is_simple_packed_array() || is_packed_unmapped_arguments(realm, &source))
                 && source.indexed_packed_element_count() <= u32::MAX - lhs_size
             {
-                lhs_array.indexed_append_packed_elements_of(&source);
+                lhs_array.indexed_append_dense_elements_of(&source);
                 return SlowPathControl::continue_at(pc + op::ArrayAppend::LENGTH);
             }
 
@@ -358,26 +369,15 @@ pub fn new_type_error(
     SlowPathControl::continue_at(pc + op::NewTypeError::LENGTH)
 }
 
-// NB: In fast array mode, GetIterator makes no iterator for an array, a typed array or another object that iterates
-//     with a builtin array iterator, like a list of DOM nodes. The iterator register holds the index of the next
-//     element as a number, and the next register holds the object. The done register tells when the iteration is done.
-//     IteratorNextUnpack, IteratorStep and IteratorToArray step it like an array iterator, and IteratorClose closes it
-//     like one. Other iterator records always hold an object in the iterator register.
+// NB: Where GetIterator can skip making an array or string iterator, the iterator register holds the
+//     index of the next element as a number, and the next register holds the object or string. The done
+//     register tells when the iteration is done. IteratorNextUnpack, IteratorStep and IteratorToArray step
+//     the iterable directly. IteratorClose can materialize the iterator at the current index for a return
+//     method. Other iterator records always hold an object in the iterator register.
 
-/// The index of the next element in fast array mode, if the iterator register is in that mode.
-fn fast_array_mode_index(iterator_object: Value) -> Option<f64> {
+/// The index of the next element in an iteration kept in registers.
+fn iteration_index(iterator_object: Value) -> Option<f64> {
     iterator_object.is_number().then(|| iterator_object.as_f64())
-}
-
-/// The array of an iteration in fast array mode, or `None` if GetIterator must make an iterator for `iterable` whose
-/// iterator method is `method`. The array iterator that the method would make has the builtin next method, and only
-/// that method reads the array.
-fn fast_array_mode_array(vm: &Vm, iterable: Value, method: Gc<FunctionObject>) -> Option<Gc<Object>> {
-    if !iterable.is_object() {
-        return None;
-    }
-    let array = iterable.as_object();
-    makes_builtin_array_iterator(vm, current_realm(vm), &array, method).then_some(array)
 }
 
 /// The next step of an iteration in fast array mode at `index`, like %ArrayIteratorPrototype%.next ( ): the element
@@ -392,16 +392,31 @@ fn fast_array_mode_step(vm: &Vm, array: &Object, index: f64) -> ThrowCompletionO
     Ok(Some((element, Value::from_f64((index + 1) as f64))))
 }
 
-/// The next element of an iteration in fast array mode at `index`, which also moves the iterator and done registers on.
-fn fast_array_mode_next(
+/// Advance the iterator in registers or step its iterator record. Propagate
+/// the done flag even when advancing the iterator throws.
+fn advance_iterator(
     vm: &Vm,
-    index: f64,
     iterator_object: &mut Value,
     iterator_next: Value,
     iterator_done: &mut Value,
+    step_record: impl FnOnce(&Vm, &IteratorRecordImpl) -> ThrowCompletionOr<Option<Value>>,
 ) -> ThrowCompletionOr<Option<Value>> {
     debug_assert!(!iterator_done.as_bool());
-    match fast_array_mode_step(vm, &iterator_next.as_object(), index) {
+    let Some(index) = iteration_index(*iterator_object) else {
+        let record = iterator_record_from_registers(*iterator_object, iterator_next);
+        let result = step_record(vm, &record);
+        if record.done() {
+            *iterator_done = Value::TRUE;
+        }
+        return result;
+    };
+    let result = if iterator_next.is_string() {
+        Ok(StringIterator::step_at(vm, iterator_next.as_string(), index as u32)
+            .map(|(value, next)| (value, Value::from_i32(next as i32))))
+    } else {
+        fast_array_mode_step(vm, &iterator_next.as_object(), index)
+    };
+    match result {
         Ok(Some((element, next_index))) => {
             *iterator_object = next_index;
             Ok(Some(element))
@@ -421,43 +436,43 @@ pub fn get_iterator(
 ) -> SlowPathControl {
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    if instruction.mode == GetIteratorMode::Async as u8 {
-        let iterator_record = asm_try!(
+    let iterable = values.iterable;
+    let iterator_record = if instruction.mode == GetIteratorMode::Async as u8 {
+        asm_try!(
             vm,
             pc,
-            get_iterator_impl_with_cache(vm, values.iterable, IteratorHint::Async, cache)
-        );
-        super::feedback::record_iterator_kind(
-            vm,
-            instruction.keyed_feedback,
-            values.iterable,
-            Some(iterator_record.iterator()),
-        );
-        values.dst_iterator_object = Value::from_object(iterator_record.iterator());
-        values.dst_iterator_next = iterator_record.next_method();
-        values.dst_iterator_done = Value::from_bool(iterator_record.done());
-        return SlowPathControl::continue_at(pc + op::GetIterator::LENGTH);
-    }
-
-    let method = asm_try!(vm, pc, get_sync_iterator_method(vm, values.iterable, cache));
-
-    // OPTIMIZATION: Calling %Array.prototype.values% and getting the next method of the array iterator it makes
-    //               cannot be observed, so fast array mode skips both.
-    if instruction.mode == GetIteratorMode::SyncAllowFastArray as u8
-        && let Some(array) = fast_array_mode_array(vm, values.iterable, method)
-    {
-        super::feedback::record_iterator_kind(vm, instruction.keyed_feedback, values.iterable, None);
-        values.dst_iterator_object = Value::from_i32(0);
-        values.dst_iterator_next = Value::from_object(array);
-        values.dst_iterator_done = Value::FALSE;
-        return SlowPathControl::continue_at(pc + op::GetIterator::LENGTH);
-    }
-
-    let iterator_record = asm_try!(vm, pc, get_iterator_from_method_impl(vm, values.iterable, method));
+            get_iterator_impl_with_cache(vm, iterable, IteratorHint::Async, cache)
+        )
+    } else {
+        // OPTIMIZATION: The same sites can keep either a string or an array and its index
+        //               in registers. For a string, the watchpoint also guards the method lookup.
+        let allow_index = instruction.mode == GetIteratorMode::SyncAllowFastArray as u8;
+        let mut start_indexed_iteration = || {
+            super::feedback::record_iterator_kind(vm, instruction.keyed_feedback, iterable, None);
+            values.dst_iterator_object = Value::from_i32(0);
+            values.dst_iterator_next = iterable;
+            values.dst_iterator_done = Value::FALSE;
+            SlowPathControl::continue_at(pc + op::GetIterator::LENGTH)
+        };
+        if allow_index
+            && iterable.is_string()
+            && realm_watchpoints::strings_are_iterated_with_builtin_iterators(vm, current_realm(vm))
+        {
+            return start_indexed_iteration();
+        }
+        let method = asm_try!(vm, pc, get_sync_iterator_method(vm, iterable, cache));
+        if allow_index
+            && iterable.is_object()
+            && makes_builtin_array_iterator(vm, current_realm(vm), &iterable.as_object(), method)
+        {
+            return start_indexed_iteration();
+        }
+        asm_try!(vm, pc, get_iterator_from_method_impl(vm, iterable, method))
+    };
     super::feedback::record_iterator_kind(
         vm,
         instruction.keyed_feedback,
-        values.iterable,
+        iterable,
         Some(iterator_record.iterator()),
     );
     values.dst_iterator_object = Value::from_object(iterator_record.iterator());
@@ -481,18 +496,25 @@ pub fn iterator_close_slow_path(
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
 
-    let iterator_record = if let Some(index) = fast_array_mode_index(values.iterator_object) {
-        // NB: Without a return method, closing an array iterator does nothing.
+    let iterator_record = if let Some(index) = iteration_index(values.iterator_object) {
+        // NB: Without a return method, closing an indexed iterator does nothing.
         let realm = current_realm(vm);
-        if realm_watchpoints::array_iterators_have_no_return(vm, realm) {
-            return SlowPathControl::continue_at(pc + op::IteratorClose::LENGTH);
-        }
-
-        // A return method appeared during the iteration. It gets the array iterator that GetIterator would have
-        // made, at the same position.
-        let iterator = ArrayIterator::create(vm, realm, values.iterator_next, PropertyKind::Value);
-        iterator.index.set(index as u64);
-        IteratorRecordImpl::new(Some(iterator.upcast()), Value::UNDEFINED, false)
+        let iterator = if values.iterator_next.is_string() {
+            if realm_watchpoints::string_iterator_return_watchpoint_set(vm, realm).is_some() {
+                return SlowPathControl::continue_at(pc + op::IteratorClose::LENGTH);
+            }
+            let iterator = StringIterator::create(vm, realm, values.iterator_next.as_string());
+            iterator.position.set(index as u32);
+            iterator.upcast()
+        } else {
+            if realm_watchpoints::array_iterators_have_no_return(vm, realm) {
+                return SlowPathControl::continue_at(pc + op::IteratorClose::LENGTH);
+            }
+            let iterator = ArrayIterator::create(vm, realm, values.iterator_next, PropertyKind::Value);
+            iterator.index.set(index as u64);
+            iterator.upcast()
+        };
+        IteratorRecordImpl::new(Some(iterator), Value::UNDEFINED, false)
     } else {
         iterator_record_from_registers(values.iterator_object, values.iterator_next)
     };
@@ -516,27 +538,14 @@ pub fn iterator_next_unpack(
         return SlowPathControl::continue_at(pc + op::IteratorNextUnpack::LENGTH);
     }
 
-    if let Some(index) = fast_array_mode_index(values.iterator_object) {
-        let element = fast_array_mode_next(
-            vm,
-            index,
-            &mut values.iterator_object,
-            values.iterator_next,
-            &mut values.iterator_done,
-        );
-        let element = asm_try!(vm, pc, element);
-        values.dst_value = element.unwrap_or(Value::UNDEFINED);
-        return SlowPathControl::continue_at(pc + op::IteratorNextUnpack::LENGTH);
-    }
-
-    let iterator_record = iterator_record_from_registers(values.iterator_object, values.iterator_next);
-    let iteration_result_or_error = iterator_step_value(vm, &iterator_record);
-    if iterator_record.done() {
-        values.iterator_done = Value::TRUE;
-    }
-
-    values.dst_value = asm_try!(vm, pc, iteration_result_or_error).unwrap_or(Value::UNDEFINED);
-
+    let element = advance_iterator(
+        vm,
+        &mut values.iterator_object,
+        values.iterator_next,
+        &mut values.iterator_done,
+        iterator_step_value,
+    );
+    values.dst_value = asm_try!(vm, pc, element).unwrap_or(Value::UNDEFINED);
     SlowPathControl::continue_at(pc + op::IteratorNextUnpack::LENGTH)
 }
 
@@ -546,26 +555,15 @@ pub fn iterator_step_slow_path(
     _instruction: &op::IteratorStep,
     values: &mut op::IteratorStepValues,
 ) -> SlowPathControl {
-    // The generator skips elisions once the iterator is exhausted.
-    debug_assert!(!values.iterator_done.as_bool());
-    if let Some(index) = fast_array_mode_index(values.iterator_object) {
-        let element = fast_array_mode_next(
-            vm,
-            index,
-            &mut values.iterator_object,
-            values.iterator_next,
-            &mut values.iterator_done,
-        );
-        asm_try!(vm, pc, element);
-        return SlowPathControl::continue_at(pc + op::IteratorStep::LENGTH);
-    }
-
-    let iterator_record = iterator_record_from_registers(values.iterator_object, values.iterator_next);
-    let result = iterator_step(vm, &iterator_record);
-    if iterator_record.done() {
-        values.iterator_done = Value::TRUE;
-    }
-    asm_try!(vm, pc, result);
+    // NB: An elision advances the iterator without accessing the result's value.
+    let step = advance_iterator(
+        vm,
+        &mut values.iterator_object,
+        values.iterator_next,
+        &mut values.iterator_done,
+        |vm, record| iterator_step(vm, record).map(|_| None),
+    );
+    asm_try!(vm, pc, step);
     SlowPathControl::continue_at(pc + op::IteratorStep::LENGTH)
 }
 
@@ -579,43 +577,44 @@ pub fn iterator_to_array(vm: &Vm, pc: u32, values: &mut op::IteratorToArrayValue
         return SlowPathControl::continue_at(pc + op::IteratorToArray::LENGTH);
     }
 
-    if let Some(mut iterated_index) = fast_array_mode_index(values.iterator_object) {
-        let iterated_array = values.iterator_next_method.as_object();
-        // OPTIMIZATION: Reading packed elements cannot be observed, so copy them all at once.
-        if let Some(packed_array) = iterated_array.downcast::<Array>()
-            && packed_array.is_simple_packed_array()
-        {
-            let length = packed_array.indexed_array_like_size();
-            let start = (iterated_index as u32).min(length);
-            array.set_packed_slice(&packed_array, start, length - start);
+    if let Some(mut iterated_index) = iteration_index(values.iterator_object) {
+        if values.iterator_next_method.is_string() {
+            StringIterator::fill_array(
+                vm,
+                &array,
+                values.iterator_next_method.as_string(),
+                iterated_index as usize,
+            );
         } else {
-            while let Some((element, next_index)) =
-                asm_try!(vm, pc, fast_array_mode_step(vm, &iterated_array, iterated_index))
-            {
-                array
-                    .create_data_property_or_throw(vm, &PropertyKey::from_number(index), element)
-                    .must();
-                index += 1;
-                iterated_index = next_index.as_f64();
+            let iterated_array = values.iterator_next_method.as_object();
+            // OPTIMIZATION: Reading packed elements cannot be observed, so copy them all at once.
+            if iterated_array.is_simple_packed_array() {
+                let length = iterated_array.indexed_array_like_size();
+                let start = (iterated_index as u32).min(length);
+                array.set_dense_slice(&iterated_array, start, length - start);
+            } else {
+                while let Some((element, next_index)) =
+                    asm_try!(vm, pc, fast_array_mode_step(vm, &iterated_array, iterated_index))
+                {
+                    array
+                        .create_data_property_or_throw(vm, &PropertyKey::from_number(index), element)
+                        .must();
+                    index += 1;
+                    iterated_index = next_index.as_f64();
+                }
             }
         }
-        values.dst = Value::from_object(array);
-        return SlowPathControl::continue_at(pc + op::IteratorToArray::LENGTH);
+    } else {
+        let iterator_record = iterator_record_from_registers(values.iterator_object, values.iterator_next_method);
+        while let Some(value) = asm_try!(vm, pc, iterator_step_value(vm, &iterator_record)) {
+            array
+                .create_data_property_or_throw(vm, &PropertyKey::from_number(index), value)
+                .must();
+            index += 1;
+        }
     }
-
-    let iterator_record = iterator_record_from_registers(values.iterator_object, values.iterator_next_method);
-
-    loop {
-        let Some(value) = asm_try!(vm, pc, iterator_step_value(vm, &iterator_record)) else {
-            values.dst = Value::from_object(array);
-            return SlowPathControl::continue_at(pc + op::IteratorToArray::LENGTH);
-        };
-
-        array
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(index), value)
-            .must();
-        index += 1;
-    }
+    values.dst = Value::from_object(array);
+    SlowPathControl::continue_at(pc + op::IteratorToArray::LENGTH)
 }
 
 pub fn create_async_from_sync_iterator_slow_path(

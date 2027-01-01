@@ -25,14 +25,12 @@ use crate::css::color_conversion;
 use crate::css::color_resolution::{
     ColorResolutionInput, PREFERRED_COLOR_SCHEME_LIGHT, Rgba, resolve_color_for_interpolation, to_color,
 };
-pub use crate::css::computed_color::FfiColorResolutionStyle;
-use crate::css::computed_value_types::{InheritedTextValues, InheritedUIValues};
 use crate::css::css_enums::{font_style_keyword, keyword};
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::parser::value_parser::{
-    FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, ParseOutcome, RandomFunctionIndex,
-    parse_css_value_from_source, parse_entire_css_primitive_from_source,
+    FfiValueParsingContext, ParseContext, RandomFunctionIndex, SpecialContext, parse_entire_css_primitive_from_source,
+    parse_property_value_in_special_context,
 };
 use crate::css::property_metadata::property_id;
 use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
@@ -40,13 +38,15 @@ use crate::css::style::bridge::{
     FONT_RESOLUTION_FEATURE_INPUT_COUNT, FfiHostHandle, FontResolutionFeatureInput, FontResolutionRequest,
     FontSizeAdjustKind,
 };
+use crate::css::style::computed_style_read::handle_value;
 use crate::css::style::reaction_application::FfiStyleUpdateMode;
-use crate::css::style::style_update::update_style_for_element;
+use crate::css::style::style_computer::DEFAULT_USER_FONT_SIZE;
+use crate::css::style::style_update::{update_style_even_if_hidden, update_style_for_element};
 use crate::css::style::{FontRequest, PublishedFontFaces, ResolvedFor};
 use crate::css::style_compute::{
     FfiComputedNumber, FfiFontMetrics, FfiLengthResolutionContext, collect_external_value_dependencies,
     compute_font_style, initial_value_handle, length_unit_is_absolute, px_length_unit, rust_compute_font_size,
-    rust_compute_font_weight, rust_compute_font_width,
+    rust_compute_font_weight, rust_compute_font_width, value_is_computationally_independent,
 };
 use crate::css::style_value::{
     RetainedPropertyIdList, RetainedStyleValueData, RetainedStyleValueDataList, ShadowPayload, ShorthandPayload,
@@ -57,16 +57,15 @@ use crate::css::value_codes::{VALUE_TYPE_COLOR, VALUE_TYPE_LENGTH};
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::bindings;
 use crate::dom::bindings::main_thread_and_node;
+use crate::dom::cssom_view::viewport_rect;
+use crate::dom::document::{UpdateLayoutReason, update_layout};
 use crate::dom::node::NodeCell;
+use crate::html::navigable_container::node_navigable;
 use crate::platform::font_plugin::FontPlugin;
 use crate::stage::OnMainThread;
 
 /// A parsed CSS value of a canvas context, which it keeps to resolve again on every use.
 pub type CanvasStyleValue = RetainedStyleValueData;
-
-// The `CSS::Parser::SpecialContext`s that the values of a canvas context are parsed in.
-const SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE: u16 = 0;
-const SPECIAL_CONTEXT_ON_SCREEN_CANVAS_CONTEXT_FONT_VALUE: u16 = 3;
 
 // The kinds of a `StyleValueData::Filter`.
 const FILTER_KIND_BLUR: u8 = 0;
@@ -82,49 +81,26 @@ const PREDEFINED_COLOR_SPACE_COLOR_TYPES: [u8; 4] = [
     color_conversion::DISPLAY_P3_LINEAR,
 ];
 
-/// Parses the text with the parser state of the values of a canvas context, as a value of the property if there is
-/// one.
-fn with_canvas_parse_context<R>(
-    special_context: u16,
-    property: Option<u16>,
-    parse: impl FnOnce(&ParseContext) -> R,
-) -> R {
-    let special = FfiValueParsingContext {
-        kind: FfiValueParsingContextKind::Special,
-        value: special_context,
-        secondary_value: 0,
-        name: Default::default(),
-    };
-    let value_contexts = match property {
-        Some(property) => [
-            special,
-            FfiValueParsingContext {
-                kind: FfiValueParsingContextKind::Property,
-                value: property,
-                ..special
-            },
-        ],
-        None => [special, special],
-    };
-    let random_function_index = RandomFunctionIndex::new(0);
-    let context = ParseContext {
-        value_contexts: ak::Span::new(&value_contexts[..if property.is_some() { 2 } else { 1 }]),
-        random_function_index: Some(&random_function_index),
-        ..Default::default()
-    };
-    parse(&context)
-}
-
 /// The text parsed as one value of the primitive CSS value type, as a canvas context parses it.
 fn parse_primitive(text: &ak::Utf16String, value_type: u8) -> Option<CanvasStyleValue> {
     if text.is_empty() {
         return None;
     }
-    let source: TokenizerInput = text.as_units().into();
-    with_canvas_parse_context(SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE, None, |context| {
-        // NB: This is CSS::infinite_range, the range of a single precision float.
-        parse_entire_css_primitive_from_source(context, value_type, source, f64::from(f32::MIN), f64::from(f32::MAX))
-    })
+    let special = FfiValueParsingContext::special(SpecialContext::CanvasContextGenericValue);
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        value_contexts: ak::Span::new(core::slice::from_ref(&special)),
+        random_function_index: Some(&random_function_index),
+        ..Default::default()
+    };
+    // NB: This is CSS::infinite_range, the range of a single precision float.
+    parse_entire_css_primitive_from_source(
+        &context,
+        value_type,
+        text.as_units().into(),
+        f64::from(f32::MIN),
+        f64::from(f32::MAX),
+    )
     .map(RetainedStyleValueData::from_arc)
 }
 
@@ -132,6 +108,12 @@ fn parse_primitive(text: &ak::Utf16String, value_type: u8) -> Option<CanvasStyle
 /// The text parsed as a CSS <color>, unless it is not one.
 pub fn parse_color(text: &ak::Utf16String) -> Option<CanvasStyleValue> {
     parse_primitive(text, VALUE_TYPE_COLOR)
+}
+
+/// Whether `color` resolves without an element, whose style lengths in it could be relative to.
+/// https://drafts.css-houdini.org/css-properties-values-api/#computationally-independent
+pub fn color_is_computationally_independent(color: &CanvasStyleValue) -> bool {
+    value_is_computationally_independent(color.data()) == Some(true)
 }
 
 /// The text parsed as a CSS <length> and the serialization of the length, unless it is not one.
@@ -160,43 +142,49 @@ pub struct CanvasEnvironment<'a> {
     pub viewport_height: f64,
     pub font: CanvasFontMetrics,
     /// Finds the computed style that colors resolve against. It is only asked for when a color is resolved.
-    pub color_style: &'a dyn Fn() -> CanvasColorStyle<'a>,
+    pub color_style: &'a dyn Fn() -> CanvasColorStyle,
 }
 
-/// The computed style that the colors of a canvas resolve against, which borrows the group payloads of the style.
-#[derive(Clone, Copy)]
-pub struct CanvasColorStyle<'a> {
-    inherited_ui_values: Option<&'a InheritedUIValues>,
-    inherited_text_values: Option<&'a InheritedTextValues>,
+/// The computed style that the colors of a canvas resolve against.
+pub struct CanvasColorStyle {
+    scheme: Option<u8>,
+    current_color: Option<Rgba>,
+    current_color_value: Option<RetainedStyleValueData>,
 }
 
-impl CanvasColorStyle<'_> {
+impl CanvasColorStyle {
     /// The style of no element, which colors of an OffscreenCanvas resolve against.
-    pub const NONE: CanvasColorStyle<'static> = CanvasColorStyle {
-        inherited_ui_values: None,
-        inherited_text_values: None,
+    pub const NONE: Self = Self {
+        scheme: None,
+        current_color: None,
+        current_color_value: None,
     };
-}
 
-impl<'a> CanvasColorStyle<'a> {
-    /// The style that C++ names with `style`.
-    ///
-    /// # Safety
-    ///
-    /// Each group payload of `style` must be null, or live and unchanged for `'a`.
-    pub unsafe fn from_ffi(style: FfiColorResolutionStyle) -> Self {
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            CanvasColorStyle {
-                inherited_ui_values: style.inherited_ui_values.cast::<InheritedUIValues>().as_ref(),
-                inherited_text_values: style.inherited_text_values.cast::<InheritedTextValues>().as_ref(),
+    /// The style of the canvas element, brought up to date.
+    pub fn of_element(cx: impl OnMainThread, canvas: &NodeCell) -> Self {
+        let (mut main_thread, canvas) = main_thread_and_node(cx, canvas);
+        let canvas = AbstractElement::of_element(canvas);
+        update_style_for_element(&mut main_thread, canvas, FfiStyleUpdateMode::OnlyIfNeeded);
+        canvas.installed_style(&main_thread).map_or(Self::NONE, |style| {
+            let style = style.computed_values();
+            Self {
+                scheme: Some(style.inherited_ui().color_scheme),
+                current_color: Some(Rgba::from_packed(style.inherited_text().color)),
+                current_color_value: handle_value(&style.inherited_text().color_style_value)
+                    .map(RetainedStyleValueData::from_arc),
             }
-        }
+        })
     }
 
     /// What a color resolves against in the style.
-    fn color_resolution_input(self) -> ColorResolutionInput<'a> {
-        crate::css::computed_color::for_style_groups(self.inherited_ui_values, self.inherited_text_values)
+    fn color_resolution_input(&self) -> ColorResolutionInput<'_> {
+        ColorResolutionInput {
+            scheme: self.scheme,
+            current_color: self.current_color,
+            current_color_value: self.current_color_value.as_ref().map(RetainedStyleValueData::data),
+            length: None,
+            channels: None,
+        }
     }
 }
 
@@ -272,7 +260,8 @@ fn color_in_predefined_color_space(
 /// (the underlying value of a Web::Bindings::PredefinedColorSpace).
 pub fn resolve_color(value: &CanvasStyleValue, environment: &CanvasEnvironment, color_space: u8) -> (Color, Color) {
     let absolutized = environment.absolutize(value);
-    let input = (environment.color_style)().color_resolution_input();
+    let style = (environment.color_style)();
+    let input = style.color_resolution_input();
     let srgb = to_color(absolutized.data(), &input).map_or(Color::default(), gfx_color);
     (
         srgb,
@@ -318,17 +307,11 @@ pub fn parse_filter(text: &ak::Utf16String, environment: &CanvasEnvironment) -> 
     // 2. Let parsedValue be the result of parsing the given values as a <filter-value-list>.
     //    If any property-independent style sheet syntax like 'inherit' or 'initial' is present,
     //    then this parsing must return failure.
-    if text.is_empty() {
-        return None;
-    }
-    let source: TokenizerInput = text.as_units().into();
-    let ParseOutcome::Parsed(value) = with_canvas_parse_context(
-        SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE,
-        Some(property_id::FILTER),
-        |context| parse_css_value_from_source(context, property_id::FILTER, source),
-    ) else {
-        return None;
-    };
+    let value = parse_property_value_in_special_context(
+        SpecialContext::CanvasContextGenericValue,
+        property_id::FILTER,
+        text.as_units().into(),
+    )?;
     let value = RetainedStyleValueData::from_arc(value);
     if !matches!(value.data(), StyleValueData::ValueList { .. }) {
         return None;
@@ -422,18 +405,57 @@ pub fn default_font_metrics() -> CanvasFontMetrics {
     }
 }
 
-/// What the font of a canvas context resolves against, which LibWeb finds for its canvas: `CanvasFontEnvironment` of
-/// Libraries/LibWeb/HTML/Canvas/Canvas2DContextBase.cpp.
-#[derive(Default)]
-#[repr(C)]
+/// What the font of a canvas context inherits: from a canvas element that is connected and has a navigable, its
+/// computed style, and otherwise the initial values with a font size of 10px.
 pub struct CanvasFontEnvironment {
-    /// What the font inherits: from a canvas element that is connected and has a navigable, its computed style, and
-    /// otherwise the initial values with a font size of 10px. The sizes are raw CSSPixels.
-    pub inherited_font_size_raw: i32,
-    pub inherited_math_depth: i32,
-    pub computed_math_depth: i32,
-    pub inherited_font_weight: f64,
-    pub default_user_font_size_raw: i32,
+    font_size: CssPixels,
+    math_depth: i32,
+    font_weight: f64,
+}
+
+impl Default for CanvasFontEnvironment {
+    fn default() -> Self {
+        Self {
+            font_size: CssPixels::from_integer(10),
+            math_depth: 0,
+            font_weight: 400.0,
+        }
+    }
+}
+
+impl CanvasFontEnvironment {
+    /// What `font` inherits from the canvas element, whose style, which the lengths of the font resolve against, this
+    /// brings up to date.
+    pub fn of_element(cx: impl OnMainThread, canvas: &NodeCell, font: &CanvasParsedFont) -> Self {
+        let (mut main_thread, canvas) = main_thread_and_node(cx, canvas);
+        // NB: Container query length units are relative to the size of a container, which layout decides.
+        if collect_external_value_dependencies(font.value.data()).container_relative_length_unit_mask != 0 {
+            update_layout(&mut main_thread, canvas.document(), UpdateLayoutReason::CanvasFont);
+        }
+        update_style_even_if_hidden(&mut main_thread, canvas);
+
+        if !canvas.is_connected() || node_navigable(canvas).is_none() {
+            return Self::default();
+        }
+        // NOTE: The canvas itself is considered the inheritance parent
+        AbstractElement::of_element(canvas)
+            .installed_style(&main_thread)
+            .map_or_else(Self::default, |style| {
+                let font = style.computed_values().font();
+                Self {
+                    font_size: font.font_size,
+                    math_depth: font.math_depth,
+                    font_weight: font.font_weight,
+                }
+            })
+    }
+}
+
+/// The size of the viewport that the lengths of the canvas element resolve against.
+pub fn viewport_size(cx: impl OnMainThread, canvas: &NodeCell) -> (f64, f64) {
+    let (_, canvas) = main_thread_and_node(cx, canvas);
+    let viewport = viewport_rect(canvas.document());
+    (viewport.width.to_double(), viewport.height.to_double())
 }
 
 /// The text drawing styles of a context that select the fonts of its text beside its font, by the indices of their
@@ -500,11 +522,6 @@ impl CanvasParsedFont {
     pub fn is_context_independent(&self) -> bool {
         self.is_context_independent
     }
-
-    /// Whether a length in the font is relative to the size of a query container.
-    pub fn uses_container_units(&self) -> bool {
-        collect_external_value_dependencies(self.value.data()).container_relative_length_unit_mask != 0
-    }
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
@@ -514,21 +531,15 @@ pub fn parse_font(text: &ak::Utf16String, is_on_screen: bool) -> Option<CanvasPa
     // The font IDL attribute, on setting, must be parsed as a CSS <'font'> value (but without supporting
     // property-independent style sheet syntax like 'inherit'),
     let special_context = if is_on_screen {
-        SPECIAL_CONTEXT_ON_SCREEN_CANVAS_CONTEXT_FONT_VALUE
+        SpecialContext::OnScreenCanvasContextFontValue
     } else {
-        SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE
+        SpecialContext::CanvasContextGenericValue
     };
-    let source: TokenizerInput = text.as_units().into();
-    let parsed = with_canvas_parse_context(special_context, Some(property_id::FONT), |context| {
-        parse_css_value_from_source(context, property_id::FONT, source)
-    });
+    let parsed = parse_property_value_in_special_context(special_context, property_id::FONT, text.as_units().into());
 
     // If the new value is syntactically incorrect (including using property-independent style sheet syntax like
     // 'inherit' or 'initial'), then it must be ignored, without assigning a new font value.
-    let ParseOutcome::Parsed(font) = parsed else {
-        return None;
-    };
-    let value = RetainedStyleValueData::from_arc(font);
+    let value = RetainedStyleValueData::from_arc(parsed?);
     if !matches!(value.data(), StyleValueData::Shorthand(_)) {
         return None;
     }
@@ -612,16 +623,18 @@ pub fn resolve_font(
         }
     };
 
-    let inherited_font_size = CssPixels::from_raw(environment.inherited_font_size_raw).to_double();
+    let inherited_font_size = environment.font_size.to_double();
     let font_size = computed_number(
         absolutized(property_id::FONT_SIZE),
         |value| {
             rust_compute_font_size(
                 value,
-                environment.computed_math_depth,
-                environment.inherited_font_size_raw,
-                environment.inherited_math_depth,
-                environment.default_user_font_size_raw,
+                // NOTE: Since we can't set a math depth directly here we always use the inherited value for the
+                //       computed value
+                environment.math_depth,
+                environment.font_size.raw_value(),
+                environment.math_depth,
+                DEFAULT_USER_FONT_SIZE.raw_value(),
             )
         },
         |calculation| resolve_calculated_length_without_context(calculation, inherited_font_size),
@@ -643,7 +656,7 @@ pub fn resolve_font(
     };
     let font_weight = computed_number(
         absolutized(property_id::FONT_WEIGHT),
-        |value| rust_compute_font_weight(value, environment.inherited_font_weight),
+        |value| rust_compute_font_weight(value, environment.font_weight),
         resolve_calculated_number_without_context,
         |value| StyleValueData::Number { value },
     )?;
@@ -832,16 +845,20 @@ mod tests {
     /// The color as a canvas resolves it when the fast path of its color cache leaves it to the full parser.
     fn parse_and_resolve(source: &str) -> [u8; 4] {
         // NB: The tests can't make the string that parse_color() takes, as C++ does.
-        let color = with_canvas_parse_context(SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE, None, |context| {
-            let (minimum, maximum) = (f64::from(f32::MIN), f64::from(f32::MAX));
-            parse_entire_css_primitive_from_source(
-                context,
-                VALUE_TYPE_COLOR,
-                source.as_bytes().into(),
-                minimum,
-                maximum,
-            )
-        });
+        let special = FfiValueParsingContext::special(SpecialContext::CanvasContextGenericValue);
+        let random_function_index = RandomFunctionIndex::new(0);
+        let context = ParseContext {
+            value_contexts: ak::Span::new(core::slice::from_ref(&special)),
+            random_function_index: Some(&random_function_index),
+            ..Default::default()
+        };
+        let color = parse_entire_css_primitive_from_source(
+            &context,
+            VALUE_TYPE_COLOR,
+            source.as_bytes().into(),
+            f64::from(f32::MIN),
+            f64::from(f32::MAX),
+        );
         let color = RetainedStyleValueData::from_arc(color.unwrap());
         let length = FfiLengthResolutionContext::default();
         let context = AbsolutizationContext {

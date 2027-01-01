@@ -61,6 +61,7 @@
     const ObjectCreate = Object.create;
     const ObjectDefineProperty = Object.defineProperty;
     const ObjectEntries = Object.entries;
+    const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
     const ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
     const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const ObjectGetPrototypeOf = Object.getPrototypeOf;
@@ -268,12 +269,15 @@
     const missingPermissionFunctions = new WeakSetConstructor();
     const onCommand = makeEvent();
     const onCommandChanged = makeEvent();
+    const onThemeUpdated = makeEvent();
     const onOmniboxInputStarted = makeEvent();
     const onOmniboxInputChanged = makeEvent();
     const onOmniboxInputCancelled = makeEvent();
     const onOmniboxInputEntered = makeEvent();
     const onDeleteSuggestion = makeEvent();
     const onActionClicked = makeEvent();
+    const onPageActionClicked = makeEvent();
+    const onUserSettingsChanged = makeEvent();
     const onPanelOpened = makeEvent();
     const onPanelClosed = makeEvent();
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onClicked
@@ -1661,8 +1665,20 @@
             dispatchClick(id, onCommand, JSONParse(json));
             return;
         }
+        if (text === "theme.onUpdated") {
+            dispatchJSONEvent(onThemeUpdated, json);
+            return;
+        }
         if (text === "commands.onChanged") {
             dispatchJSONEvent(onCommandChanged, json);
+            return;
+        }
+        if (text === "action.onUserSettingsChanged") {
+            dispatchJSONEvent(onUserSettingsChanged, json);
+            return;
+        }
+        if (bootstrap.pageAction && text === "pageAction.onClicked") {
+            dispatchClick(id, onPageActionClicked, JSONParse(json));
             return;
         }
         if (bootstrap.action !== null && text === `${bootstrap.action}.onClicked`) {
@@ -2323,12 +2339,49 @@
         }
     }
 
+    function topSitesArguments(args) {
+        const keys = [
+            "limit",
+            "includeBlocked",
+            "includeFavicon",
+            "includePinned",
+            "includeSearchShortcuts",
+            "newtab",
+            "onePerDomain",
+        ];
+        const options = args[0] ?? {};
+        if (!isPlainObject(options)) throw new TypeErrorConstructor("Incorrect argument types for topSites.get.");
+        checkPropertyNames(options, keys, "options", "topSites.get");
+        const values = { __proto__: null, ...options };
+        const limit = values.limit ?? 12;
+        if (!NumberIsInteger(limit) || limit < 1 || limit > 100)
+            throw new TypeErrorConstructor("limit must be an integer from 1 to 100");
+        for (let i = 1; i < keys.length; ++i) {
+            const value = values[keys[i]];
+            if (value != null && typeof value !== "boolean")
+                throw new TypeErrorConstructor(`${keys[i]} must be a boolean`);
+        }
+        // There are no pinned, blocked or search shortcut entries on Ladybird's new tab page.
+        const onePerDomain = values.newtab || (values.onePerDomain ?? true);
+        return [{ limit, onePerDomain, includeFavicon: values.includeFavicon ?? false }];
+    }
+
     // The query of history.search(), with its dates in milliseconds.
     function historyQuery(query) {
         const { text, startTime, endTime, maxResults } = query;
         if (maxResults != null && !NumberIsInteger(maxResults))
             throw new TypeErrorConstructor("maxResults must be an integer of at least 1");
         return { text, startTime: queryTime(startTime), endTime: queryTime(endTime), maxResults };
+    }
+
+    function checkedCalls(namespaceName) {
+        // Check before promiseFunction removes the callback; a null slot before it is still an extra argument.
+        return (name, count, takesCallback, invoke) =>
+            (...args) => {
+                if (args.length > count + (takesCallback ? 1 : 0))
+                    throw new TypeErrorConstructor(`Incorrect argument types for ${namespaceName}.${name}.`);
+                return ReflectApply(invoke, undefined, args);
+            };
     }
 
     // Validate the argument count before normalization drops extra arguments. A null or undefined callback
@@ -2408,6 +2461,91 @@
             call(ArrayPrototypePush, validated, name);
         }
         return validated;
+    }
+
+    // A malformed or inherited filter must not become an unfiltered removal during serialization.
+    // Check non-enumerable properties too, including filters we don't support.
+    function browsingDataKeys(input, allowed, method) {
+        if (!isPlainObject(input)) throw new TypeErrorConstructor(`Incorrect argument types for ${method}.`);
+        const keys = ObjectGetOwnPropertyNames(input);
+        for (let i = 0; i < keys.length; ++i) {
+            if (!call(ArrayPrototypeIncludes, allowed, keys[i]))
+                throw new TypeErrorConstructor(`Unexpected property "${keys[i]}" for ${method}.`);
+        }
+        for (let i = 0; i < allowed.length; ++i) {
+            const key = allowed[i];
+            if (key in input && !ObjectHasOwn(input, key))
+                throw new TypeErrorConstructor(`Inherited property "${key}" for ${method}.`);
+        }
+        return keys;
+    }
+
+    // A serializer on Array.prototype could drop an empty list of hostnames, turning a no-op into a full clear.
+    // Only shadow it on our copies, including the outer argument list.
+    function browsingDataArray(values) {
+        ObjectDefineProperty(values, "toJSON", { __proto__: null, value: undefined });
+        return values;
+    }
+
+    function browsingDataOptions(input, method) {
+        const invalid = "Invalid browsingData removal options";
+        const keys = browsingDataKeys(input, ["since", "hostnames", "originTypes", "cookieStoreId"], method);
+        if ("origins" in input || "excludeOrigins" in input) throw new TypeErrorConstructor(invalid);
+        const options = ObjectCreate(null);
+        for (let i = 0; i < keys.length; ++i) options[keys[i]] = input[keys[i]];
+        const { since, hostnames, originTypes, cookieStoreId } = options;
+        if (since != null && (!NumberIsSafeInteger(since) || since < 0)) throw new TypeErrorConstructor(invalid);
+        if (cookieStoreId != null && typeof cookieStoreId !== "string") throw new TypeErrorConstructor(invalid);
+        if (hostnames != null) {
+            if (!ArrayIsArray(hostnames)) throw new TypeErrorConstructor(invalid);
+            options.hostnames = browsingDataArray(checkedStrings(hostnames, invalid));
+        }
+        if (originTypes != null) {
+            const types = ObjectCreate(null);
+            const keys = browsingDataKeys(originTypes, ["unprotectedWeb", "protectedWeb", "extension"], method);
+            for (let i = 0; i < keys.length; ++i) {
+                const value = originTypes[keys[i]];
+                if (typeof value !== "boolean" && value != null) throw new TypeErrorConstructor(invalid);
+                types[keys[i]] = value;
+            }
+            options.originTypes = types;
+        }
+        return options;
+    }
+
+    function removeBrowsingDataArguments(args, method, type) {
+        const options = browsingDataOptions(args[0], method);
+        if (type !== null) return browsingDataArray([options, { __proto__: null, [type]: true }]);
+        const types = ObjectCreate(null);
+        const data = args[1];
+        const keys = browsingDataKeys(
+            data,
+            [
+                "appcache",
+                "cache",
+                "cacheStorage",
+                "cookies",
+                "downloads",
+                "fileSystems",
+                "formData",
+                "history",
+                "indexedDB",
+                "localStorage",
+                "passwords",
+                "pluginData",
+                "serverBoundCertificates",
+                "serviceWorkers",
+                "webSQL",
+            ],
+            method
+        );
+        for (let i = 0; i < keys.length; ++i) {
+            const value = data[keys[i]];
+            if (value != null && typeof value !== "boolean")
+                throw new TypeErrorConstructor("Invalid browsingData type selection");
+            if (value) types[keys[i]] = true;
+        }
+        return browsingDataArray([options, types]);
     }
 
     function dnsArguments(args) {
@@ -3110,17 +3248,15 @@
         return false;
     }
 
-    // A string of the manifest, which the Hub localized already, or an empty string for any other value.
-    // NB: A translation may itself read "__MSG_name__", which is no message to look up again.
-    function localizedManifestString(value) {
-        return typeof value === "string" ? value : "";
-    }
-
     // The types with an enum of the namespaces, as the schemas of the other browser define them, each a list of its
     // values. A namespace that the extension has gets an object per type, with each value under its name in upper case.
     // A value that is an array holds only for that manifest version. Values the browser does not support are listed too,
     // as the other browser lists them.
     const schemaEnums = {
+        bookmarks: {
+            BookmarkTreeNodeUnmodifiable: ["managed"],
+            BookmarkTreeNodeType: ["bookmark", "folder", "separator"],
+        },
         browserSettings: {
             ImageAnimationBehavior: ["normal", "none", "once"],
             ContextMenuMouseEvent: ["mouseup", "mousedown"],
@@ -3195,6 +3331,21 @@
             RunAt: ["document_start", "document_end", "document_idle"],
             ExecutionWorld: ["ISOLATED", "MAIN"],
             CSSOrigin: ["user", "author"],
+        },
+        history: {
+            TransitionType: [
+                "link",
+                "typed",
+                "auto_bookmark",
+                "auto_subframe",
+                "manual_subframe",
+                "generated",
+                "auto_toplevel",
+                "form_submit",
+                "reload",
+                "keyword",
+                "keyword_generated",
+            ],
         },
         idle: {
             IdleState: ["active", "idle"],
@@ -3430,42 +3581,6 @@
     function addStubs(api, isChrome) {
         const manifest = bootstrap.manifest;
 
-        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/pageAction
-        // FIXME: Give an extension with both kinds of action a separate button for its page action.
-        if (
-            (bootstrap.action === "browserAction" || bootstrap.action === "action") &&
-            manifest.page_action !== null &&
-            typeof manifest.page_action === "object"
-        ) {
-            const title =
-                localizedManifestString(manifest.page_action.default_title) || localizedManifestString(manifest.name);
-            api.pageAction = {
-                show: stubFunction(takesCallbacks, nothing),
-                hide: stubFunction(takesCallbacks, nothing),
-                isShown: stubFunction(takesCallbacks, () => false),
-                setTitle: stubFunction(takesCallbacks, nothing),
-                getTitle: stubFunction(takesCallbacks, () => title),
-                setIcon: stubFunction(takesCallbacks, nothing),
-                setPopup: stubFunction(isChrome, nothing),
-                getPopup: stubFunction(takesCallbacks, () => ""),
-                onClicked: makeEvent().event,
-            };
-        }
-
-        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/theme/getCurrent
-        // Every extension page can read the theme. With no theme installed Firefox gives null for
-        // each part, which lets extensions such as Tab Center Reborn use their default colors.
-        api.theme = {
-            getCurrent: async (...args) => {
-                const windowId = args[0];
-                if (args.length > 1 || (windowId != null && !NumberIsInteger(windowId)))
-                    throw new TypeErrorConstructor("Incorrect argument types for theme.getCurrent.");
-                if (windowId != null) await request("windows", "get", [windowId, null]);
-                return { colors: null, images: null, properties: null };
-            },
-            onUpdated: makeEvent().event,
-        };
-
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/contextualIdentities
         // Neither the default nor the private cookie store is a container. Extensions such as Sidebery
         // and Simple Tab Groups enumerate containers even when there are none.
@@ -3599,11 +3714,44 @@
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/commands
         if (manifest.commands !== null && typeof manifest.commands === "object") {
-            const command = hubFunctions("commands");
+            const invoke = hubFunctions("commands");
+            const checkedCall = checkedCalls("commands");
+            const command = (name, count, normalize, result, takesCallback) =>
+                checkedCall(
+                    name,
+                    count,
+                    takesCallback,
+                    invoke(
+                        name,
+                        atMostArguments(`commands.${name}`, count, normalize, takesCallback),
+                        result,
+                        takesCallback
+                    )
+                );
+            function updateArguments(args) {
+                const { name, description, shortcut } = queryObject(
+                    args,
+                    "commands.update",
+                    ["name", "description", "shortcut"],
+                    "detail"
+                );
+                if (typeof name !== "string") throw new TypeErrorConstructor("Expected a string for name");
+                if (description != null && typeof description !== "string")
+                    throw new TypeErrorConstructor("Expected a string for description");
+                if (shortcut != null && typeof shortcut !== "string")
+                    throw new TypeErrorConstructor("Expected a string for shortcut");
+                // Null leaves an optional field unchanged. An empty shortcut removes the binding.
+                return [{ name, description: description ?? undefined, shortcut: shortcut ?? undefined }];
+            }
+            function resetArguments(args) {
+                if (typeof args[0] !== "string") throw new TypeErrorConstructor("Expected a string for name");
+                return args;
+            }
             api.commands = {
-                getAll: command("getAll", () => []),
-                update: command("update", firstArgument, nothing, isChrome),
-                reset: command("reset", firstArgument, nothing, isChrome),
+                getAll: command("getAll", 0, null, null, true),
+                update: command("update", 1, updateArguments, nothing, isChrome),
+                reset: command("reset", 1, resetArguments, nothing, isChrome),
+                openShortcutSettings: command("openShortcutSettings", 0, null, nothing, isChrome),
                 onCommand: onCommand.event,
                 onChanged: onCommandChanged.event,
             };
@@ -4306,12 +4454,47 @@
                 onErased: onDownloadErased.event,
             };
         }
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browsingData
+        if (hasPermission("browsingData")) {
+            const browsingData = hubFunctions("browsingData");
+            const checkedCall = checkedCalls("browsingData");
+            const removal = (name, type = null) => {
+                const count = type === null ? 2 : 1;
+                const method = `browsingData.${name}`;
+                const normalize = atMostArguments(method, count, args =>
+                    removeBrowsingDataArguments(args, method, type)
+                );
+                return checkedCall(name, count, true, browsingData("remove", normalize, nothing));
+            };
+            api.browsingData = {
+                remove: removal("remove"),
+                removeCache: removal("removeCache", "cache"),
+                removeCacheStorage: removal("removeCacheStorage", "cacheStorage"),
+                removeCookies: removal("removeCookies", "cookies"),
+                removeDownloads: removal("removeDownloads", "downloads"),
+                removeHistory: removal("removeHistory", "history"),
+                removeIndexedDB: removal("removeIndexedDB", "indexedDB"),
+                removeLocalStorage: removal("removeLocalStorage", "localStorage"),
+                removeServiceWorkers: removal("removeServiceWorkers", "serviceWorkers"),
+            };
+        }
+
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/topSites/get
+        if (hasPermission("topSites")) {
+            api.topSites = {
+                get: hubFunctions("topSites")("get", atMostArguments("topSites.get", 1, topSitesArguments)),
+            };
+        }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history
         if (hasPermission("history")) {
-            const historyFunction = hubFunctions("history");
+            const invoke = hubFunctions("history");
+            const checkedCall = checkedCalls("history");
+            const historyFunction = (name, count, normalize, result) =>
+                checkedCall(name, count, true, invoke(name, normalize, result));
             api.history = {
                 search: historyFunction(
                     "search",
+                    1,
                     objectArgument(
                         "history.search",
                         ["text", "startTime", "endTime", "maxResults"],
@@ -4321,6 +4504,7 @@
                 ),
                 addUrl: historyFunction(
                     "addUrl",
+                    1,
                     objectArgument(
                         "history.addUrl",
                         ["url", "title", "transition", "visitTime"],
@@ -4332,8 +4516,10 @@
                     ),
                     nothing
                 ),
+                deleteAll: historyFunction("deleteAll", 0, atMostArguments("history.deleteAll", 0), nothing),
                 deleteUrl: historyFunction(
                     "deleteUrl",
+                    1,
                     objectArgument("history.deleteUrl", ["url"], "details", details => details.url),
                     nothing
                 ),
@@ -4399,6 +4585,14 @@
         // NB: Only closed tabs are kept, so no closed window is listed or restored.
         if (hasPermission("sessions")) {
             const sessionsFunction = hubFunctions("sessions");
+            const checkedCall = checkedCalls("sessions");
+            const closedSession = (name, count, normalize, result) =>
+                checkedCall(
+                    name,
+                    count,
+                    true,
+                    sessionsFunction(name, atMostArguments(`sessions.${name}`, count, normalize), result)
+                );
             // Firefox accepts an unused optional callback slot on value lookups and removals.
             const getOrRemoveValueArguments = args => {
                 if (args.length === 3 && args[2] == null) args.length = 2;
@@ -4413,8 +4607,39 @@
             const sessionValue = items => (items.length === 0 ? undefined : items[0]);
             api.sessions = {
                 MAX_SESSION_RESULTS: 25,
-                getRecentlyClosed: sessionsFunction("getRecentlyClosed"),
-                restore: sessionsFunction("restore"),
+                getRecentlyClosed: closedSession("getRecentlyClosed", 1, args => {
+                    if (args[0] == null) return [null];
+                    const filter = queryObject(args, "sessions.getRecentlyClosed", ["maxResults"], "filter");
+                    const maxResults = ObjectHasOwn(filter, "maxResults") ? filter.maxResults : undefined;
+                    if (maxResults != null && !NumberIsInteger(maxResults))
+                        throw new TypeErrorConstructor("maxResults must be an integer from 0 to 25");
+                    return [{ __proto__: null, maxResults }];
+                }),
+                restore: closedSession("restore", 1, args => {
+                    if (args[0] != null && typeof args[0] !== "string")
+                        throw new TypeErrorConstructor("The sessionId is not a string");
+                    return firstArgument(args);
+                }),
+                forgetClosedTab: closedSession(
+                    "forgetClosedTab",
+                    2,
+                    args => {
+                        if (!NumberIsInteger(args[0]) || typeof args[1] !== "string")
+                            throw new TypeErrorConstructor("Incorrect argument types for sessions.forgetClosedTab.");
+                        return args;
+                    },
+                    nothing
+                ),
+                forgetClosedWindow: closedSession(
+                    "forgetClosedWindow",
+                    1,
+                    args => {
+                        if (typeof args[0] !== "string")
+                            throw new TypeErrorConstructor("Incorrect argument types for sessions.forgetClosedWindow.");
+                        return args;
+                    },
+                    nothing
+                ),
                 getTabValue: sessionsFunction("getTabValue", getOrRemoveValueArguments, sessionValue),
                 setTabValue: sessionsFunction("setTabValue", setValueArguments, nothing),
                 removeTabValue: sessionsFunction("removeTabValue", getOrRemoveValueArguments, nothing),
@@ -4458,6 +4683,17 @@
                 ),
             };
         }
+        // Reading the theme and listening for changes require no permission.
+        const theme = hubFunctions("theme");
+        api.theme = {
+            getCurrent: theme("getCurrent", args => themeWindow(args, "getCurrent"), null, false),
+            onUpdated: onThemeUpdated.event,
+        };
+        if (hasPermission("theme")) {
+            api.theme.update = theme("update", themeUpdateArguments, nothing, false);
+            api.theme.reset = theme("reset", args => themeWindow(args, "reset"), nothing, false);
+        }
+
         addStubs(api, isChrome);
         // NB: Only an extension with the webNavigation permission has the webNavigation API.
         if (bootstrap.webNavigation === true) {
@@ -4580,10 +4816,12 @@
         }
         // NB: Only an extension with a toolbar button has the API of the button.
         if (bootstrap.action !== null) api[bootstrap.action] = buildAction(bootstrap.action, isChrome);
+        if (bootstrap.pageAction) api.pageAction = buildAction("pageAction", isChrome);
         if (bootstrap.sidebarAction) api.sidebarAction = buildSidebarAction(isChrome);
         if (hasPermission("sidePanel") || (isChrome && call(ArrayPrototypeIncludes, previousNames, "sidePanel"))) {
             const panel = hubFunctions("sidePanel");
             const openOptions = panelOptions("open", ["tabId", "windowId"]);
+            const closeOptions = panelOptions("close", ["tabId", "windowId"]);
             api.sidePanel = {
                 setOptions: panel("setOptions", panelOptions("setOptions", ["tabId", "path", "enabled"]), nothing),
                 getOptions: panel("getOptions", panelOptions("getOptions", ["tabId"])),
@@ -4602,7 +4840,9 @@
                         );
                     await request("sidePanel", "open", options);
                 }),
-                close: panel("close", panelOptions("close", ["tabId", "windowId"]), nothing),
+                close: promiseFunction(takesCallbacks, async args => {
+                    await request("sidePanel", "close", closeOptions(args));
+                }),
                 onOpened: onPanelOpened.event,
                 onClosed: onPanelClosed.event,
             };
@@ -4632,11 +4872,15 @@
     const HEX_BYTES = [];
     for (let i = 0; i < 256; ++i) HEX_BYTES[i] = (i < 16 ? "0" : "") + call(NumberPrototypeToString, i, 16);
 
-    // The bitmap of the image at the path, which is a file of the extension, relative to this page.
+    // An icon can be an extension file relative to this page or an inline image. Tab Center Reborn
+    // uses data: URLs to supply SVG icons in the colors of the current theme.
     async function loadIconBitmap(path) {
         if (typeof path !== "string") throw new TypeErrorConstructor("The path is not a string");
         const url = new URLConstructor(path, globalObject.location.href).href;
-        if (!call(StringPrototypeStartsWith, url, bootstrap.baseURL))
+        if (
+            !call(StringPrototypeStartsWith, url, bootstrap.baseURL) &&
+            !call(RegExpPrototypeExec, /^data:image\//i, url)
+        )
             throw new ErrorConstructor("The icon's path is not a file of the extension");
         let response;
         try {
@@ -4649,7 +4893,7 @@
         // NB: An image element decodes an SVG image as every image of a page is, with no scripts and no resources of its
         //     own, and the canvas rasterizes it at the size that the icon is drawn at. A page with no document has no
         //     image element, and gets the error of createImageBitmap() for an SVG image.
-        if (blob.type !== "image/svg+xml" || ImageConstructor === undefined)
+        if (!call(RegExpPrototypeExec, /^image\/svg\+xml(?:;|$)/i, blob.type) || ImageConstructor === undefined)
             return await call(createImageBitmapFunction, globalObject, blob);
         const image = new ImageConstructor();
         image.src = url;
@@ -4721,7 +4965,7 @@
                     const path = new URLConstructor(icon, bootstrap.baseURL).href;
                     image = await iconImageForHub(path, true);
                 } catch {
-                    // Show the notification without an icon if the extension file cannot be loaded.
+                    // Show the notification without an icon if its image cannot be loaded.
                 }
             }
             requestArgs[2] = image;
@@ -4757,20 +5001,15 @@
         return forHub;
     }
 
-    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserAction/ColorValue
-    // The details of a setter of a badge color, with a CSS color as the RGBA bytes that the Hub reads. The engine parses
-    // the color, as a canvas does its fill style, so that the Hub parses no CSS. A string that is no color goes to the
-    // Hub as it is, which refuses it.
-    function badgeColorDetailsForHub(args) {
-        const details = args[0] ?? null;
-        if (details === null || typeof details !== "object" || typeof details.color !== "string") return [details];
-        const context = new OffscreenCanvasConstructor(1, 1).getContext("2d");
+    // A canvas keeps its fill style when the assignment is invalid. Parse twice with different initial
+    // values to distinguish a CSS color from an ignored assignment. The Hub needs just the RGBA bytes.
+    function parseCSSColor(context, value) {
         context.fillStyle = "#000000";
-        context.fillStyle = details.color;
+        context.fillStyle = value;
         const serialized = context.fillStyle;
         context.fillStyle = "#ffffff";
-        context.fillStyle = details.color;
-        if (context.fillStyle !== serialized) return [details];
+        context.fillStyle = value;
+        if (context.fillStyle !== serialized) return null;
         let color;
         if (serialized[0] === "#") {
             const byte = i => NumberParseInt(call(StringPrototypeSlice, serialized, i, i + 2), 16);
@@ -4784,11 +5023,167 @@
             );
             color = [+components[0], +components[1], +components[2], MathRound(+components[3] * 255)];
         }
-        return [{ tabId: details.tabId ?? null, windowId: details.windowId ?? null, color }];
+        return color;
     }
 
-    // Check the target before normalizing a color or image data. Silently dropping a
-    // misspelt tabId or windowId would otherwise turn a per-tab or per-window change into a global one.
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/theme/Theme
+    const themeColors = [
+        "accentcolor",
+        "bookmark_text",
+        "button_background_active",
+        "button_background_hover",
+        "frame",
+        "frame_inactive",
+        "icons",
+        "icons_attention",
+        "ntp_background",
+        "ntp_card_background",
+        "ntp_text",
+        "popup",
+        "popup_border",
+        "popup_highlight",
+        "popup_highlight_text",
+        "popup_text",
+        "sidebar",
+        "sidebar_border",
+        "sidebar_highlight",
+        "sidebar_highlight_text",
+        "sidebar_text",
+        "tab_background_separator",
+        "tab_background_text",
+        "tab_line",
+        "tab_loading",
+        "tab_selected",
+        "tab_text",
+        "textcolor",
+        "toolbar",
+        "toolbar_bottom_separator",
+        "toolbar_field",
+        "toolbar_field_border",
+        "toolbar_field_border_focus",
+        "toolbar_field_focus",
+        "toolbar_field_highlight",
+        "toolbar_field_highlight_text",
+        "toolbar_field_separator",
+        "toolbar_field_text",
+        "toolbar_field_text_focus",
+        "toolbar_text",
+        "toolbar_top_separator",
+        "toolbar_vertical_separator",
+    ];
+
+    function themeWindow(args, method) {
+        const id = args[0] ?? null;
+        if (args.length > 1 || (id !== null && !NumberIsSafeInteger(id)))
+            throw new TypeErrorConstructor(`Incorrect argument types for theme.${method}.`);
+        return [id];
+    }
+
+    // Firefox returns the full object for a part that was given, filling in missing properties with null.
+    function themeUpdateArguments(args) {
+        const invalid = () => {
+            throw new TypeErrorConstructor("Incorrect argument types for theme.update.");
+        };
+        const windowId = args.length === 2 ? (args[0] ?? null) : null;
+        const details = args[args.length - 1];
+        const object = value => value !== null && typeof value === "object" && !ArrayIsArray(value);
+        if (
+            args.length < 1 ||
+            args.length > 2 ||
+            (windowId !== null && !NumberIsSafeInteger(windowId)) ||
+            !object(details)
+        )
+            invalid();
+
+        const { colors, images, properties, ...other } = details;
+        const normalized = { __proto__: null, colors: null, images: null, properties: null, ...other };
+        // Keep getCurrent() and onUpdated in sync with the colors sent to the UI.
+        if (typeof normalized.toJSON === "function") delete normalized.toJSON;
+        const parsed = ObjectCreate(null);
+        if (colors != null) {
+            if (!object(colors)) invalid();
+            normalized.colors = ObjectCreate(null);
+            let context;
+            for (let i = 0; i < themeColors.length; ++i) normalized.colors[themeColors[i]] = null;
+            // Preserve custom entries for readers, too. Send the UI only the recognized colors.
+            const keys = ObjectKeys(colors);
+            for (let i = 0; i < keys.length; ++i) {
+                const key = keys[i];
+                const known = key in normalized.colors;
+                let value = colors[key] ?? null;
+                if (known && typeof value === "string") {
+                    context ??= new OffscreenCanvasConstructor(1, 1).getContext("2d");
+                    const rgba = parseCSSColor(context, value);
+                    if (rgba) parsed[key] = rgba;
+                } else if (value !== null && typeof value !== "string") {
+                    if (!ArrayIsArray(value) || (value.length !== 3 && value.length !== 4)) invalid();
+                    const r = value[0],
+                        g = value[1],
+                        b = value[2],
+                        a = value.length === 4 ? value[3] : 1;
+                    const byte = n => NumberIsInteger(n) && n >= 0 && n <= 255;
+                    if (!NumberIsFinite(r) || !NumberIsFinite(g) || !NumberIsFinite(b) || !NumberIsFinite(a)) invalid();
+                    if (value.length === 3 && (!byte(r) || !byte(g) || !byte(b))) invalid();
+                    value = value.length === 3 ? [r, g, b] : [r, g, b, a];
+                    const channel = n => (n < 0 ? 0 : n > 255 ? 255 : MathRound(n));
+                    if (known) parsed[key] = [channel(r), channel(g), channel(b), channel(a * 255)];
+                }
+                normalized.colors[key] = value;
+            }
+        }
+        // An update with an unsupported background must not replace the visible theme.
+        if (images != null) invalid();
+        if (properties != null) {
+            if (!object(properties)) invalid();
+            const scheme = value => {
+                if (value == null) return null;
+                if (!call(ArrayPrototypeIncludes, ["dark", "light", "system", "auto"], value)) invalid();
+                return value;
+            };
+            const { color_scheme, content_color_scheme, ...extra } = properties;
+            const keys = ObjectKeys(extra);
+            for (let i = 0; i < keys.length; ++i) {
+                if (typeof extra[keys[i]] !== "string") invalid();
+            }
+            normalized.properties = {
+                color_scheme: scheme(color_scheme),
+                content_color_scheme: scheme(content_color_scheme),
+                ...extra,
+            };
+            if (color_scheme === "dark" || color_scheme === "light") parsed.color_scheme = color_scheme;
+        }
+        return [windowId, normalized, parsed];
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserAction/ColorValue
+    // The details of a setter of a badge color, with a CSS color as the RGBA bytes that the Hub reads. The engine parses
+    // the color, as a canvas does its fill style, so that the Hub parses no CSS. A string that is no color goes to the
+    // Hub as it is, which refuses it.
+    function badgeColorDetailsForHub(args) {
+        const details = args[0];
+        if (details.color == null) return [details];
+        if (ArrayIsArray(details.color)) {
+            if (details.color.length !== 4) throw new TypeErrorConstructor("The color is not a color");
+            details.color = mapArgumentArray(details.color, component => {
+                if (typeof component !== "number") throw new TypeErrorConstructor("The color is not a color");
+                return component;
+            });
+            return [details];
+        }
+        if (typeof details.color !== "string") throw new TypeErrorConstructor("The color is not a color");
+        const context = new OffscreenCanvasConstructor(1, 1).getContext("2d");
+        const color = parseCSSColor(context, details.color);
+        if (!color) return [details];
+        details.color = color;
+        return [details];
+    }
+
+    // A target that disappears during serialization would change the default for every tab.
+    function checkActionTarget({ tabId, windowId }) {
+        if ((tabId != null && typeof tabId !== "number") || (windowId != null && typeof windowId !== "number"))
+            throw new TypeErrorConstructor("Invalid arguments");
+    }
+
     function actionDetails(namespaceName, name, keys, normalize = firstArgument, takesCallback = true) {
         const method = `${namespaceName}.${name}`;
         call(ArrayPrototypePush, keys, "tabId");
@@ -4797,11 +5192,27 @@
             method,
             1,
             args => {
-                queryObject(args, method, keys, "details");
-                return normalize(args);
+                // Check the same values that the Hub will receive, even for getters and objects with toJSON().
+                const details = { __proto__: null, ...queryObject(args, method, keys, "details") };
+                checkActionTarget(details);
+                if (
+                    (details.title != null && typeof details.title !== "string") ||
+                    (details.text != null && typeof details.text !== "string") ||
+                    (details.popup != null && typeof details.popup !== "string") ||
+                    (details.panel != null && typeof details.panel !== "string")
+                )
+                    throw new TypeErrorConstructor(`Incorrect argument types for ${method}.`);
+                return normalize([details]);
             },
             takesCallback
         );
+    }
+
+    function popupArguments(args) {
+        // An empty string disables the popup and null clears the override.
+        const details = args[0];
+        if (details.popup) details.popup = resolveExtensionPageURL(details.popup);
+        return args;
     }
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action
@@ -4810,14 +5221,7 @@
     // The API of the extension's toolbar button, whose state the Hub keeps.
     function buildAction(namespaceName, isChrome) {
         const hubFunction = hubFunctions(namespaceName);
-        // Check before promiseFunction removes the callback; a null slot before it is still an extra argument.
-        const checkedCall =
-            (name, count, takesCallback, invoke) =>
-            (...args) => {
-                if (args.length > count + (takesCallback ? 1 : 0))
-                    throw new TypeErrorConstructor(`Incorrect argument types for ${namespaceName}.${name}.`);
-                return ReflectApply(invoke, undefined, args);
-            };
+        const checkedCall = checkedCalls(namespaceName);
         const getter = (name, takesCallback = true) =>
             checkedCall(
                 name,
@@ -4830,13 +5234,15 @@
                     takesCallback
                 )
             );
-        const setter = name =>
-            checkedCall(
-                name,
-                1,
-                true,
-                hubFunction(name, atMostArguments(`${namespaceName}.${name}`, 1, firstArgument), nothing)
-            );
+        const setter = name => {
+            const method = `${namespaceName}.${name}`;
+            const argumentsForHub = atMostArguments(method, 1, args => {
+                if (args[0] != null && typeof args[0] !== "number")
+                    throw new TypeErrorConstructor(`Incorrect argument types for ${method}.`);
+                return firstArgument(args);
+            });
+            return checkedCall(name, 1, true, hubFunction(name, argumentsForHub, nothing));
+        };
         const propertySetter = (name, key, normalize, takesCallback = true) =>
             checkedCall(
                 name,
@@ -4856,8 +5262,9 @@
             namespaceName === "pageAction" ? 0 : 1,
             args => {
                 if (args[0] == null) return [null];
-                const { windowId } = queryObject(args, openMethod, ["windowId"], "options");
-                return [windowId == null ? null : { windowId }];
+                const options = { __proto__: null, ...queryObject(args, openMethod, ["windowId"], "options") };
+                checkActionTarget(options);
+                return [options.windowId == null ? null : options];
             },
             isChrome
         );
@@ -4865,7 +5272,7 @@
             getTitle: getter("getTitle"),
             setTitle: propertySetter("setTitle", "title", firstArgument, isChrome || namespaceName !== "pageAction"),
             getPopup: getter("getPopup"),
-            setPopup: propertySetter("setPopup", "popup", firstArgument, isChrome || namespaceName !== "pageAction"),
+            setPopup: propertySetter("setPopup", "popup", popupArguments, isChrome || namespaceName !== "pageAction"),
             setIcon: checkedCall(
                 "setIcon",
                 1,
@@ -4881,7 +5288,7 @@
                 )
             ),
             openPopup: hubFunction("openPopup", openArguments, nothing, isChrome),
-            onClicked: onActionClicked.event,
+            onClicked: namespaceName === "pageAction" ? onPageActionClicked.event : onActionClicked.event,
         };
         if (namespaceName === "pageAction") {
             action.show = setter("show");
@@ -4903,9 +5310,13 @@
             enabledMethod,
             1,
             args => {
-                if (args[0] != null && typeof args[0] !== "number")
-                    queryObject(args, enabledMethod, ["tabId", "windowId"], "details");
-                return firstArgument(args);
+                if (args[0] == null || typeof args[0] === "number") return firstArgument(args);
+                const details = {
+                    __proto__: null,
+                    ...queryObject(args, enabledMethod, ["tabId", "windowId"], "details"),
+                };
+                checkActionTarget(details);
+                return [details];
             },
             isChrome
         );
@@ -4921,8 +5332,7 @@
             true,
             hubFunction("getUserSettings", atMostArguments(`${namespaceName}.getUserSettings`, 0))
         );
-        // FIXME: Fire onUserSettingsChanged as the user puts the button in the toolbar or takes it out.
-        if (namespaceName === "action") action.onUserSettingsChanged = makeEvent().event;
+        if (namespaceName === "action") action.onUserSettingsChanged = onUserSettingsChanged.event;
         return action;
     }
 
@@ -4942,6 +5352,13 @@
                 const value = options[keys[i]];
                 if (value != null) result[keys[i]] = value;
             }
+            checkActionTarget(result);
+            if (
+                (result.enabled != null && typeof result.enabled !== "boolean") ||
+                (result.path != null && typeof result.path !== "string") ||
+                (result.openPanelOnActionClick != null && typeof result.openPanelOnActionClick !== "boolean")
+            )
+                throw new TypeErrorConstructor(`Incorrect argument types for ${method}.`);
             return [result];
         });
     }

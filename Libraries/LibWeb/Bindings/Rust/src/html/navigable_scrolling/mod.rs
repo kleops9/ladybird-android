@@ -35,6 +35,7 @@ use libcompositing_rust::scrolling::scroll_snap_selection::{SnapSelectionStrateg
 use libcompositing_rust::scrolling::smooth_scroll_animation::SmoothScrollAnimation;
 use libcompositing_rust::scrolling::{ScrollAnimationKind, ScrollRequest};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Trace, Vm};
+use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::box_description::FfiAsyncScrollNodeStableId as StableId;
 use libweb_rust::dom::cssom_view::{self, ScrollBox, ScrollBoxLookup, ScrollLayoutUpdate};
@@ -45,10 +46,8 @@ use libweb_rust::dom::scroll_hooks::ScrollHooks;
 use libweb_rust::dom::visual_viewport::DocumentVisualViewport;
 
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::interface::{Ref, cell_from_abi, realm_of_node_document};
 use crate::bindings::promise::queue_a_microtask;
-use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::StoredPromise;
 use crate::css::visual_viewport::VisualViewport;
 use crate::dom::document::CppDocument;
@@ -101,13 +100,27 @@ pub(crate) const HOOKS: ScrollHooks = ScrollHooks {
     scroll_into_view: |target, block, inline, scroll_mode| {
         scroll_into_view::scroll_into_view(target, ScrollBehavior::Auto, block, inline, scroll_mode);
     },
+    scroll_caret_into_view: scroll_into_view::scroll_caret_into_view,
+    jump_to_scroll_offset: |document, id, offset| {
+        if let Some(scrolling) = scrolling_of_document(document)
+            && let Some(scrolling_box) = ScrollBox::of(on_main_thread(), document, id, ScrollBoxLookup::Layout)
+        {
+            let _call_in = scrolling.call_in();
+            scrolling.set_scroll_offset(scrolling_box, offset, CompositorScrollRequest::ProgrammaticJump);
+        }
+    },
+    re_snap_scroll_containers: |document| {
+        if let Some(scrolling) = scrolling_of_document(document) {
+            scrolling.re_snap_scroll_containers_after_layout_change();
+        }
+    },
     perform_a_scroll: perform_a_scroll_of_element,
-    scroll_window: |window, x, y, relative_displacement, promise| {
+    scroll_window: |window, x, y, behavior, relative_displacement, promise| {
         window_scroll::scroll(
             core::ptr::from_ref(window).cast_mut().cast(),
             Some(x),
             Some(y),
-            ScrollBehavior::Auto,
+            behavior,
             promise.map(StoredPromise::from),
             relative_displacement,
         );
@@ -124,9 +137,8 @@ fn perform_a_scroll_of_element(
     relative_displacement: Option<CssPixelPoint>,
     promise: Option<PromiseRef>,
 ) {
-    let document = cssom_view::node_document(on_main_thread(), element);
-    // SAFETY: The node document of a live element is live.
-    let scroll_promise = scrolling_of_document(unsafe { document.as_ref() }).map(|scrolling| {
+    let document = dom_bindings::node_document(on_main_thread(), element);
+    let scroll_promise = scrolling_of_document(document.cell()).map(|scrolling| {
         let element = (
             CppCell::of_node(element),
             cssom_view::unique_id_of(on_main_thread(), element),
@@ -205,14 +217,6 @@ unsafe extern "C" {
     /// document has no navigable.
     fn web_navigable_scrolling_of_document(document: *mut c_void) -> *mut c_void;
     fn web_navigable_scrolling_update_hover(navigable: *mut c_void);
-    /// Reads what the synthetic pseudo-element scroll node `id` has scrolled to into `offset`, or with `store`, stores
-    /// `offset` as that and answers whether that moved it. False if the pseudo-element does not exist.
-    fn web_navigable_scrolling_pseudo_element_scroll_offset(
-        document: *mut c_void,
-        id: StableId,
-        offset: &mut FfiCssPixelPoint,
-        store: bool,
-    ) -> bool;
 }
 
 /// The cell of the scrolls of the navigable of `document`, if it has a navigable.
@@ -531,6 +535,8 @@ pub(crate) struct NavigableScrolling {
     work: core::cell::Cell<ScrollingWork>,
     #[gc(untraced = "it holds no GC cells")]
     input: core::cell::Cell<UserScrollInput>,
+    #[gc(untraced = "it holds no GC cells")]
+    is_re_snapping_scroll_containers: core::cell::Cell<bool>,
     #[gc(untraced = "the bookkeeping holds no GC cells")]
     state: RefCell<State>,
 }
@@ -592,6 +598,7 @@ fn create(vm: &Vm, navigable: CppCell, active_document: Option<Document>) -> Scr
         active_document: GcRefCell::new(active_document),
         auto_scroll: GcRefCell::new(None),
         middle_button_scroll: GcRefCell::new(None),
+        is_re_snapping_scroll_containers: core::cell::Cell::new(false),
         work: core::cell::Cell::new(ScrollingWork {
             flags: 0,
             held_scroll_key: 0,
@@ -658,11 +665,7 @@ impl Document {
 
     /// The relevant realm of the document, which names its main world.
     fn realm(&self) -> Gc<Realm> {
-        // SAFETY: The document is live, and so is its relevant settings object.
-        unsafe {
-            CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(self.ptr()))
-        }
-        .realm()
+        realm_of_node_document(self.node())
     }
 
     fn layout_is_usable(&self) -> bool {
@@ -1030,10 +1033,7 @@ impl NavigableScrolling {
             NodeKind::VisualViewport => (id.node_id == document.id()).then(|| document.visual_viewport().offset()),
             NodeKind::Element => cssom_view::element_scroll_offset_of(on_main_thread(), document.node(), id.node_id),
             NodeKind::PseudoElement => {
-                let mut offset = FfiCssPixelPoint::default();
-                // SAFETY: The document is live.
-                unsafe { web_navigable_scrolling_pseudo_element_scroll_offset(document.ptr(), id, &mut offset, false) }
-                    .then(|| offset.into())
+                cssom_view::pseudo_element_scroll_offset_of(on_main_thread(), document.node(), id)
             }
         }
     }
@@ -1081,15 +1081,7 @@ impl NavigableScrolling {
                 cssom_view::store_element_scroll_offset_of(on_main_thread(), document.node(), id.node_id, offset)
             }
             NodeKind::PseudoElement => {
-                let mut offset = FfiCssPixelPoint::from(offset);
-                // SAFETY: The document is live.
-                let stored = unsafe {
-                    web_navigable_scrolling_pseudo_element_scroll_offset(document.ptr(), id, &mut offset, true)
-                };
-                if stored {
-                    cssom_view::note_pseudo_element_scrolled(on_main_thread(), document.node(), id.node_id);
-                }
-                stored
+                cssom_view::store_pseudo_element_scroll_offset_of(on_main_thread(), document.node(), id, offset)
             }
         };
         if !stored {
@@ -1123,22 +1115,16 @@ impl NavigableScrolling {
             .is_some_and(|scrolling_box| self.set_scroll_offset(scrolling_box, offset, request))
     }
 
-    /// Scrolls the box to `offset`, clamped to its scroll range, as Painting::set_scroll_offset() does.
+    /// Scrolls the box to `offset`, clamped to its scroll range.
     fn set_scroll_offset(
         &self,
         scrolling_box: ScrollBox<'_>,
         offset: CssPixelPoint,
         request: CompositorScrollRequest,
     ) -> bool {
-        if !scrolling_box.has_scrollable_overflow() {
-            return false;
-        }
-        let facts = scrolling_box.facts();
-        let offset = scrolling_box.clamp_scroll_offset(offset);
-        let Some(id) = facts.stable_id else {
-            return false;
-        };
-        offset != facts.scroll_offset && self.store_scroll_offset(id, offset, request)
+        scrolling_box
+            .move_to(offset)
+            .is_some_and(|(id, offset)| self.store_scroll_offset(id, offset, request))
     }
 
     fn did_store_scroll_offset(&self, id: StableId, request: CompositorScrollRequest) {

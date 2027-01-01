@@ -16,6 +16,8 @@ use super::engine_calls::with_engine;
 use super::pipeline::matched_rules::RuleSource;
 use super::scope_sheets::{FfiScopeSheets, for_each_sheet};
 use super::sheet_input::{host_of, sheet_source};
+use super::style_update::has_pending_transaction;
+use super::transaction::flush;
 use crate::css::cascaded_properties::CascadeOrigin;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::{DeclarationBlock, DeclarationBlockHeader};
@@ -29,23 +31,21 @@ use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::css::style_value::StyleValueData;
 use crate::dom::attributes::synchronize_attribute;
+use crate::dom::bindings::{OnMainThreadByContract, node};
 use crate::dom::cssom_view::forced_read;
+use crate::dom::document::begin_layout_read;
 use crate::dom::element::{as_element, inline_style_declarations};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::pseudo_element::referenced_element;
 use crate::dom::render_state_testing::debug_description;
 use crate::dom::selector_query::matches_selector;
 use crate::html::presentational_hints::attribute;
-use crate::html::style_element::is_style_element_class;
+use crate::html::style_element::{associated_sheet, is_style_element_class};
 use crate::render_state::DocumentHost;
 use crate::stage::{MainThread, OnMainThread};
-
-unsafe extern "C" {
-    /// The location of the sheet whose state is `companion`, which `location` receives, if it has one.
-    fn web_css_sheet_state_location(companion: *const c_void, location: *mut usize) -> bool;
-}
 
 /// Where a style sheet comes from.
 /// NB: The first of the values of CSS::StyleSheetIdentifier::Type.
@@ -87,18 +87,57 @@ fn style_sheet_identifier(main_thread: &mut MainThread<'_>, sheet: &NativeStyleS
         return None;
     };
 
-    let mut location = 0;
-    // SAFETY: The state of a sheet with an owner is live, and C++ gives up the string.
-    let url = unsafe {
-        web_css_sheet_state_location(sheet.companion(), &raw mut location)
-            .then(|| Utf16String::from_raw_owned(location))
-    };
     Some(StyleSheetIdentifier {
         owner_type,
         dom_element_unique_id,
-        url,
+        url: sheet.source().href(),
         rule_count: sheet.rules().len(),
     })
+}
+
+/// The text of the first sheet that is at `url` among `sheet` and the sheets it imports, if that has one.
+fn source_text_of_sheet_at(sheet: &NativeStyleSheet, url: &Utf16String) -> Option<Utf16String> {
+    if sheet.source().href().as_ref() == Some(url) {
+        return sheet.rules().source_text();
+    }
+    let mut text = None;
+    sheet.for_each_loaded_import(|imported| {
+        if text.is_none() {
+            text = source_text_of_sheet_at(imported, url);
+        }
+    });
+    text
+}
+
+/// The text of the style sheet of `document` that DevTools names by its style element, or else by the raw string `url`,
+/// if it is not 0. Returns a raw string which the caller takes over, or 0 if there is no such sheet.
+///
+/// # Safety
+///
+/// `url` must be a raw string that the caller gives up or 0, and this runs on the document thread, on which no code
+/// holds a borrow of a node.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_css_style_sheet_source(
+    document: &NodeCell,
+    element: Option<&NodeCell>,
+    url: usize,
+) -> usize {
+    // SAFETY: Guaranteed by the caller.
+    let cx = unsafe { OnMainThreadByContract::new() };
+    let element = element.map(|element| node(cx, element));
+    // SAFETY: Guaranteed by the caller.
+    let url = (url != 0).then(|| unsafe { Utf16String::from_raw_owned(url) });
+    let mut source = None;
+    if let Some(element) = element.filter(|element| is_style_element_class(element.class_id())) {
+        source = associated_sheet(element).and_then(|sheet| sheet.rules().source_text());
+    } else if let Some(url) = url {
+        for_each_sheet(node(cx, document), FfiScopeSheets::ListAndAdopted, &mut |sheet| {
+            if source.is_none() {
+                source = source_text_of_sheet_at(sheet, &url);
+            }
+        });
+    }
+    source.map_or(0, Utf16String::into_raw)
 }
 
 /// What DevTools names a style sheet of a document by, as CSS::StyleSheetIdentifier keeps it.
@@ -133,7 +172,7 @@ fn gather_style_sheets(
 ) {
     results.extend(style_sheet_identifier(main_thread, sheet));
 
-    for (index, identity) in sheet.active_import_rules() {
+    for (index, identity) in sheet.import_rules() {
         if let Some(imported) = sheet.imported_sheet(identity) {
             gather_style_sheets(main_thread, &imported, results);
         } else {
@@ -538,11 +577,23 @@ pub struct AppliedRulesOptions {
 pub fn applied_rules(
     cx: impl OnMainThread,
     element: &NodeCell,
-    is_pseudo_element: bool,
-    inline_declarations: Option<&DeclarationBlock>,
+    pseudo_element: Option<u8>,
     options: AppliedRulesOptions,
 ) -> Vec<AppliedRule> {
     let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    // Asking for the rules that match is an observation boundary. A read of the style of a detached document can arrive
+    // while mutation facts are still staged, which the committed arrangement does not know.
+    let (_, read) = begin_layout_read(element.document());
+    if has_pending_transaction(element.document(), read) {
+        flush(&mut main_thread, element.document());
+    }
+    let styled_element = match pseudo_element {
+        Some(pseudo_element) => referenced_element(element, pseudo_element),
+        None => Some(element),
+    };
+    let inline_declarations = styled_element
+        .and_then(|element| inline_style_declarations(&main_thread, element))
+        .map(DeclarationBlock::new);
     let document = element.document();
     let mut collector = RuleCollector {
         document,
@@ -550,7 +601,7 @@ pub fn applied_rules(
         include_user_agent_styles: options.include_user_agent_styles,
         rules: Vec::new(),
     };
-    collector.append_rules_for_element(&mut main_thread, element, inline_declarations, None);
+    collector.append_rules_for_element(&mut main_thread, element, inline_declarations.as_ref(), None);
     if !options.include_inherited {
         return collector.rules;
     }
@@ -560,7 +611,7 @@ pub fn applied_rules(
             .element_to_inherit_style_from()
             .map(|parent| NodeRef::from(parent.node()))
     };
-    let mut ancestor = if is_pseudo_element {
+    let mut ancestor = if pseudo_element.is_some() {
         Some(element)
     } else {
         parent_of(&main_thread, element)
@@ -572,16 +623,6 @@ pub fn applied_rules(
         ancestor = parent_of(&main_thread, element);
     }
     collector.rules
-}
-
-#[cfg(test)]
-mod ffi_test_stubs {
-    use super::*;
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_sheet_state_location(_: *const c_void, _: *mut usize) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

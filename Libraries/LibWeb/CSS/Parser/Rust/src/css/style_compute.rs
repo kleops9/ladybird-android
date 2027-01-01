@@ -1018,12 +1018,6 @@ pub fn map_logical_alias_to_physical(property_id: u16, writing_mode: u8, directi
     }
 }
 
-/// FFI accessor for map_logical_alias_to_physical().
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_map_logical_alias_to_physical(property_id: u16, writing_mode: u8, direction: u8) -> u16 {
-    map_logical_alias_to_physical(property_id, writing_mode, direction)
-}
-
 /// Maps a physical longhand to its logical alias for the given writing mode
 /// and direction, or returns the property itself when it has no logical alias.
 pub fn map_physical_to_logical_alias(property_id: u16, writing_mode: u8, direction: u8) -> u16 {
@@ -1142,6 +1136,7 @@ pub fn property_has_dedicated_compute_rule(property_id: u16) -> bool {
             | prop::BORDER_RIGHT_WIDTH
             | prop::BORDER_TOP_WIDTH
             | prop::CONTAIN
+            | prop::OUTLINE_OFFSET
             | prop::OUTLINE_WIDTH
             | prop::COLUMN_RULE_WIDTH
             | prop::ROW_RULE_WIDTH
@@ -1277,7 +1272,7 @@ pub fn longhand_computes_directly(property_id: u16) -> bool {
 }
 
 /// Whether `property_id` computes as a width snapped as a border width, which the device pixel
-/// ratio decides: a border, outline or column rule width, or a logical alias of one.
+/// ratio decides: a border, outline or column rule width, a logical alias of one, or outline-offset.
 pub fn property_snaps_as_border_width(property_id: u16) -> bool {
     is_line_width(property_id)
         || (table_row_bits(property_id) & LOGICAL_ALIAS_BIT != 0
@@ -1292,6 +1287,7 @@ pub fn is_line_width(property_id: u16) -> bool {
             | prop::BORDER_RIGHT_WIDTH
             | prop::BORDER_BOTTOM_WIDTH
             | prop::BORDER_LEFT_WIDTH
+            | prop::OUTLINE_OFFSET
             | prop::OUTLINE_WIDTH
             | prop::COLUMN_RULE_WIDTH
             | prop::ROW_RULE_WIDTH

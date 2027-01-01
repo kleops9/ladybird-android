@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Easing functions: the flat descriptor a host hands across FFI, an owned form that outlives the
-//! host's storage, and the evaluation of the owned form.
+//! Easing functions and their evaluation.
 
 use libipc_rust::wire::{Decode, Encode};
 
@@ -15,40 +14,16 @@ pub const STEP_POSITION_JUMP_BOTH: u8 = 3;
 pub const STEP_POSITION_START: u8 = 4;
 const MAXIMUM_STEP_POSITION: u8 = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[repr(u8)]
-pub enum FfiEasingKind {
-    Linear,
-    CubicBezier,
-    Steps,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
-#[repr(C)]
-pub struct FfiLinearEasingPoint {
+pub struct LinearEasingPoint {
     pub input: f64,
     pub output: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiEasingDescriptor {
-    pub kind: FfiEasingKind,
-    pub linear_points: *const FfiLinearEasingPoint,
-    pub linear_point_count: usize,
-    pub x1: f64,
-    pub y1: f64,
-    pub x2: f64,
-    pub y2: f64,
-    pub interval_count: i32,
-    pub step_position: u8,
-}
-
-/// An easing function that owns its control points, for values that outlive the descriptor they
-/// were handed in.
+/// An easing function, with its control points.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub enum Easing {
-    Linear(Vec<FfiLinearEasingPoint>),
+    Linear(Vec<LinearEasingPoint>),
     CubicBezier { x1: f64, y1: f64, x2: f64, y2: f64 },
     Steps { interval_count: i32, position: u8 },
 }
@@ -57,11 +32,11 @@ impl Default for Easing {
     /// The `linear` keyword.
     fn default() -> Self {
         Self::Linear(vec![
-            FfiLinearEasingPoint {
+            LinearEasingPoint {
                 input: 0.0,
                 output: 0.0,
             },
-            FfiLinearEasingPoint {
+            LinearEasingPoint {
                 input: 1.0,
                 output: 1.0,
             },
@@ -70,73 +45,6 @@ impl Default for Easing {
 }
 
 impl Easing {
-    /// # Safety
-    ///
-    /// The descriptor's linear point range must be live when its kind is linear.
-    pub unsafe fn from_descriptor(descriptor: &FfiEasingDescriptor) -> Self {
-        match descriptor.kind {
-            FfiEasingKind::Linear if descriptor.linear_point_count == 0 => Self::Linear(Vec::new()),
-            // SAFETY: The caller guarantees the point range is live for a linear descriptor.
-            FfiEasingKind::Linear => Self::Linear(
-                unsafe { ak::slice_from_raw_parts(descriptor.linear_points, descriptor.linear_point_count) }.to_vec(),
-            ),
-            FfiEasingKind::CubicBezier => Self::CubicBezier {
-                x1: descriptor.x1,
-                y1: descriptor.y1,
-                x2: descriptor.x2,
-                y2: descriptor.y2,
-            },
-            FfiEasingKind::Steps => Self::Steps {
-                interval_count: descriptor.interval_count,
-                position: descriptor.step_position,
-            },
-        }
-    }
-
-    /// The descriptor of the function, which borrows its control points.
-    #[must_use]
-    pub fn descriptor(&self) -> FfiEasingDescriptor {
-        let mut descriptor = FfiEasingDescriptor {
-            kind: self.kind(),
-            linear_points: std::ptr::null(),
-            linear_point_count: 0,
-            x1: 0.0,
-            y1: 0.0,
-            x2: 0.0,
-            y2: 0.0,
-            interval_count: 0,
-            step_position: 0,
-        };
-        match self {
-            Self::Linear(points) => {
-                descriptor.linear_points = points.as_ptr();
-                descriptor.linear_point_count = points.len();
-            }
-            &Self::CubicBezier { x1, y1, x2, y2 } => {
-                descriptor.x1 = x1;
-                descriptor.y1 = y1;
-                descriptor.x2 = x2;
-                descriptor.y2 = y2;
-            }
-            &Self::Steps {
-                interval_count,
-                position,
-            } => {
-                descriptor.interval_count = interval_count;
-                descriptor.step_position = position;
-            }
-        }
-        descriptor
-    }
-
-    pub fn kind(&self) -> FfiEasingKind {
-        match self {
-            Self::Linear(_) => FfiEasingKind::Linear,
-            Self::CubicBezier { .. } => FfiEasingKind::CubicBezier,
-            Self::Steps { .. } => FfiEasingKind::Steps,
-        }
-    }
-
     pub fn evaluate_at(&self, input_progress: f64, before_flag: bool) -> f64 {
         match self {
             Self::Linear(points) => evaluate_linear_easing(points, input_progress, before_flag),
@@ -221,7 +129,7 @@ impl Easing {
     }
 }
 
-pub fn evaluate_linear_easing(points: &[FfiLinearEasingPoint], input_progress: f64, before_flag: bool) -> f64 {
+pub fn evaluate_linear_easing(points: &[LinearEasingPoint], input_progress: f64, before_flag: bool) -> f64 {
     // https://drafts.csswg.org/css-easing/#linear-easing-function-output
     // To calculate linear easing output progress for a given linear easing function func,
     // an input progress value inputProgress, and an optional before flag (defaulting to false),
@@ -332,7 +240,8 @@ pub fn evaluate_cubic_bezier_easing(x1: f64, y1: f64, x2: f64, y2: f64, input_pr
 
         // 2. Otherwise, if the x value of P2 is greater than zero, use a straight line that passes through P2 and P0 as
         //    the tangent.
-        if x2 > 0.0 {
+        // INTEROP: The tangent is vertical if P1 is above or below P0. Other engines then go on at zero.
+        if y1 == 0.0 && x2 > 0.0 {
             return y2 / x2 * input_progress;
         }
 
@@ -349,7 +258,8 @@ pub fn evaluate_cubic_bezier_easing(x1: f64, y1: f64, x2: f64, y2: f64, input_pr
 
         // 2. Otherwise, if the x value of P1 is less than one, use a straight line that passes through P1 and P3 as the
         //    tangent.
-        if x1 < 1.0 {
+        // INTEROP: The tangent is vertical if P2 is above or below P3. Other engines then go on at one.
+        if y2 == 1.0 && x1 < 1.0 {
             return (1.0 - y1) / (1.0 - x1) * (input_progress - 1.0) + 1.0;
         }
 
@@ -363,7 +273,8 @@ pub fn evaluate_cubic_bezier_easing(x1: f64, y1: f64, x2: f64, y2: f64, input_pr
         let (a, b, c) = cubic_bezier_coefficients(x1, x2);
         3.0 * a * parameter * parameter + 2.0 * b * parameter + c
     };
-    let epsilon = 1e-7;
+    // NB: Where the curve is vertical, a small error in the input is a large one in the output.
+    let epsilon = 1e-12;
     let mut parameter = input_progress;
     for _ in 0..8 {
         let difference = cubic_bezier_at(x1, x2, parameter) - input_progress;
@@ -397,7 +308,18 @@ pub fn evaluate_cubic_bezier_easing(x1: f64, y1: f64, x2: f64, y2: f64, input_pr
 
 pub fn evaluate_steps_easing(interval_count: i32, position: u8, input_progress: f64, before_flag: bool) -> f64 {
     // https://drafts.csswg.org/css-easing-1/#step-easing-algo
-    let mut current_step = (input_progress * f64::from(interval_count)).floor();
+    // NB: The input progress is often the result of a division, so where it lands on a step up to an error of rounding,
+    //     it is on that step.
+    let exact_step_progress = input_progress * f64::from(interval_count);
+    let nearest_step = exact_step_progress.round();
+    let step_progress = if (exact_step_progress - nearest_step).abs() < 1e-9 {
+        nearest_step
+    } else {
+        exact_step_progress
+    };
+
+    // 1. Calculate the current step as floor(input progress value × steps).
+    let mut current_step = step_progress.floor();
 
     // 2. If the step position property is one of:
     //    - jump-start,
@@ -414,7 +336,6 @@ pub fn evaluate_steps_easing(interval_count: i32, position: u8, input_progress: 
     //    - the before flag is set, and
     //    - input progress value × steps mod 1 equals zero (that is, if input progress value × steps is integral), then
     //    decrement current step by one.
-    let step_progress = input_progress * f64::from(interval_count);
     if before_flag && step_progress.trunc() == step_progress {
         current_step -= 1.0;
     }
@@ -448,10 +369,10 @@ pub fn evaluate_steps_easing(interval_count: i32, position: u8, input_progress: 
 mod tests {
     use super::*;
 
-    fn linear_points(points: &[(f64, f64)]) -> Vec<FfiLinearEasingPoint> {
+    fn linear_points(points: &[(f64, f64)]) -> Vec<LinearEasingPoint> {
         points
             .iter()
-            .map(|&(input, output)| FfiLinearEasingPoint { input, output })
+            .map(|&(input, output)| LinearEasingPoint { input, output })
             .collect()
     }
 
@@ -521,21 +442,6 @@ mod tests {
         assert_eq!(rising_then_falling.output_range_over(0.75, 1.5), (0.0, 1.5));
         assert_eq!(steps(4, 1).output_range_over(0.0, 1.0), (0.0, 1.0));
         assert_eq!(steps(4, 1).output_range_over(0.0, 1.5), (0.0, 1.5));
-    }
-
-    #[test]
-    fn an_owned_easing_is_what_its_descriptor_describes() {
-        let easings = [
-            Easing::Linear(linear_points(&[(0.0, 0.0), (1.0, 2.0)])),
-            cubic_bezier(0.42, 0.0, 0.58, 1.0),
-            steps(4, 1),
-        ];
-        for easing in &easings {
-            assert!(easing.is_valid());
-            let descriptor = easing.descriptor();
-            assert_eq!(descriptor.kind, easing.kind());
-            assert_eq!(unsafe { Easing::from_descriptor(&descriptor) }, *easing);
-        }
     }
 
     #[test]

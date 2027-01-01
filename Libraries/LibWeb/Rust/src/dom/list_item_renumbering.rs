@@ -103,7 +103,7 @@ fn schedule_list_item_renumber(main_thread: &mut MainThread<'_>, list_owner: Nod
         .insert(list_owner.pointer());
 }
 
-pub(super) fn has_pending_list_item_renumbers(document: NodeRef) -> bool {
+pub(crate) fn has_pending_list_item_renumbers(document: NodeRef) -> bool {
     list_item_renumbers(document).is_some_and(|renumbers| !renumbers.pending.borrow().is_empty())
 }
 
@@ -113,10 +113,14 @@ pub extern "C" fn rust_dom_document_has_pending_list_item_renumbers(document: En
     has_pending_list_item_renumbers(document)
 }
 
+pub(crate) fn has_stale_list_item_counters(document: NodeRef) -> bool {
+    list_item_renumbers(document).is_some_and(|renumbers| !renumbers.stale.borrow().is_empty())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_document_has_stale_list_item_counters(document: EntryNode<'_>) -> bool {
     let (_, document) = document.enter();
-    list_item_renumbers(document).is_some_and(|renumbers| !renumbers.stale.borrow().is_empty())
+    has_stale_list_item_counters(document)
 }
 
 fn is_list_owner(node: NodeRef) -> bool {
@@ -314,7 +318,7 @@ fn list_item_renumber_affects_rendered_content(
         || subtree_renders_list_item_counters(main_thread, list_owner, read, true)
 }
 
-pub(super) fn process_pending_list_item_renumbers(
+pub(crate) fn process_pending_list_item_renumbers(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     read: &BegunRead,
@@ -346,15 +350,7 @@ pub(super) fn process_pending_list_item_renumbers(
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_process_pending_list_item_renumbers(document: EntryNode<'_>, read: &BegunRead) {
-    let (mut main_thread, document) = document.enter();
-    process_pending_list_item_renumbers(&mut main_thread, document, read);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_did_render_list_item_counter_value(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
+pub(crate) fn did_render_list_item_counter_value(element: NodeRef) {
     let Some(renumbers) = list_item_renumbers(element.document()) else {
         return;
     };
@@ -372,16 +368,14 @@ pub extern "C" fn rust_dom_did_render_list_item_counter_value(element: EntryNode
 
 /// A tree build that kept the boxes of a list whose `list-item` values a change moved left them with the values they
 /// had, as none of them showed one. A box built later that shows one inside the list is built from those.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_did_leave_list_item_counters_stale(list_owner: EntryNode<'_>) {
-    let (mut main_thread, list_owner) = list_owner.enter();
-    ensure_list_item_renumbers(&mut main_thread, list_owner.document())
+pub(crate) fn did_leave_list_item_counters_stale(main_thread: &mut MainThread<'_>, list_owner: NodeRef) {
+    ensure_list_item_renumbers(main_thread, list_owner.document())
         .stale
         .borrow_mut()
         .insert(list_owner.pointer());
 }
 
-fn reconcile_stale_list_item_counters_after_tree_build(
+pub(crate) fn reconcile_stale_list_item_counters_after_tree_build(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     rebuilt_roots: &[FfiNodeIdentity],
@@ -429,21 +423,6 @@ fn reconcile_stale_list_item_counters_after_tree_build(
     true
 }
 
-/// # Safety
-///
-/// `rebuilt_roots` must point at `rebuilt_roots_length` identities.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_document_reconcile_stale_list_item_counters_after_tree_build(
-    document: EntryNode<'_>,
-    rebuilt_roots: *const FfiNodeIdentity,
-    rebuilt_roots_length: usize,
-) -> bool {
-    let (mut main_thread, document) = document.enter();
-    // SAFETY: Guaranteed by the caller.
-    let rebuilt_roots = unsafe { ak::slice_from_raw_parts(rebuilt_roots, rebuilt_roots_length) };
-    reconcile_stale_list_item_counters_after_tree_build(&mut main_thread, document, rebuilt_roots)
-}
-
 /// Whether a pending layout tree build may mark a list whose item counters are stale, in a way that reaches the boxes of
 /// the elements `inherited_from` names, innermost first. A build that shows a counter value in such a list has the list
 /// built again (see reconcile_stale_list_item_counters_after_tree_build()). No mark tells that ahead of the build, so
@@ -458,8 +437,7 @@ pub(super) fn pending_tree_build_may_reconcile_stale_list_above(
     };
     let stale = renumbers.stale.borrow();
     if stale.is_empty()
-        || !layout_node_arena_host(document, false)
-            .is_some_and(|host| render_state_layout_tree_update_marks_need_build(host))
+        || !layout_node_arena_host(document, false).is_some_and(render_state_layout_tree_update_marks_need_build)
     {
         return false;
     }

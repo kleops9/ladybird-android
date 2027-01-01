@@ -19,7 +19,7 @@ pub(crate) fn serialize_a_javascript_value_to_a_json_string(
     value: Value,
 ) -> WebIdlResult<String> {
     // 1. Let result be ? Call(%JSON.stringify%, undefined, « value »).
-    let json_stringify = Value::from_object(realm.intrinsics().json_stringify_function().upcast::<Object>());
+    let json_stringify = Value::from_object(realm.intrinsics().json_stringify_function(vm).upcast::<Object>());
     let result = call(vm, json_stringify, Value::UNDEFINED, &[value])?;
 
     // 2. If result is undefined, then throw a TypeError.
@@ -51,7 +51,6 @@ pub(crate) fn serialize_a_javascript_value_to_json_bytes(
 
 /// An Infra value that converts to a JSON-compatible JavaScript value, of the kinds that something here serializes.
 pub(crate) enum InfraValue {
-    Null,
     Number(u32),
     String(Utf16String),
     Map(Vec<(&'static str, InfraValue)>),
@@ -70,7 +69,6 @@ fn convert_an_infra_value_to_a_json_compatible_javascript_value(
 ) -> Value {
     match value {
         // 1. If value is a string, boolean, number, or null, then return value.
-        InfraValue::Null => Value::NULL,
         InfraValue::Number(number) => Value::from_f64(f64::from(*number)),
         InfraValue::String(string) => Value::from_utf16_string(vm, string.clone()),
 
@@ -115,7 +113,7 @@ fn serialize_an_infra_value_to_a_json_string(vm: &Vm, realm: Gc<Realm>, value: &
     //            whitespace inserted.
     // NB: Script can get in here through toJSON on a prototype, and the abort of that script is the one thing that stops
     //     this. Whoever asked is about to be stopped as well, and nobody will look at the string.
-    let json_stringify = Value::from_object(realm.intrinsics().json_stringify_function().upcast::<Object>());
+    let json_stringify = Value::from_object(realm.intrinsics().json_stringify_function(vm).upcast::<Object>());
     let Ok(result) = call(vm, json_stringify, Value::UNDEFINED, &[js_value]) else {
         assert!(vm.interrupt_requested());
         return String::new();

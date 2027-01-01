@@ -121,13 +121,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         node
     }
 
-    /// `value`, refined: known to be an object, or the code exits. Objects
-    /// the code allocated need no check.
+    /// `value`, refined: known to be an object, or the code exits.
+    /// Allocations and object constants need no check.
     pub(super) fn check_object(&mut self, value: NodeId) -> NodeId {
-        if matches!(
-            self.graph.node(self.graph.unrefined(value)).op,
-            Op::AllocateObject { .. } | Op::AllocateArray { .. } | Op::AllocateFunction { .. }
-        ) {
+        if self.graph.known_tag(value) == Some(value::OBJECT_TAG) {
             return value;
         }
         self.emit_checked(Op::CheckObject, &[value], None)
@@ -162,11 +159,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// valid: the code depends on it staying valid if it was when the
     /// snapshot was taken (`valid`), and checks it otherwise.
     pub(super) fn check_prototype_chain(&mut self, validity: CellId, valid: bool) {
-        self.embed(validity);
         if valid {
-            self.assume(Dependency::WatchpointSetValid(validity));
+            self.assume_watchpoint_set_valid(validity);
             return;
         }
+        self.embed(validity);
         self.emit_checked(Op::CheckPrototypeChainValid { validity }, &[], None);
     }
 
@@ -197,8 +194,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             .default_array_prototype_chain_watchpoint_set
             .expect("arrays inherited no elements when the snapshot was taken");
         self.embed(self.runtime.array_prototype);
-        self.embed(watchpoint_set);
-        self.assume(Dependency::WatchpointSetValid(watchpoint_set));
+        self.assume_watchpoint_set_valid(watchpoint_set);
+    }
+
+    pub(super) fn assume_watchpoint_set_valid(&mut self, set: CellId) {
+        self.embed(set);
+        self.assume(Dependency::WatchpointSetValid(set));
     }
 
     /// Makes the code depend on `dependency` (see `Op::AssumeValid`) from
@@ -283,9 +284,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: While the watchpoint set is valid, the prototype holds
                 //     the object in the property, which needs no load.
                 if let Some(watchpoint) = entry.prototype_property_watchpoint {
-                    self.embed(watchpoint);
                     self.embed(expected);
-                    self.assume(Dependency::WatchpointSetValid(watchpoint));
+                    self.assume_watchpoint_set_valid(watchpoint);
                     return self.constant(bits);
                 }
                 self.load_constant_named(holder, offset, expected)
@@ -336,31 +336,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let value = self.read(base)?;
         if method.receiver == PrimitiveReceiver::Number {
             self.number(value);
-            self.embed(method.watchpoint);
-            self.embed(method.method);
-            self.assume(Dependency::WatchpointSetValid(method.watchpoint));
-            let bits = self.boxed_object(method.method);
-            if let Some(intrinsic) = method.intrinsic {
-                self.intrinsics.insert(bits, intrinsic);
-            }
-            let constant = self.constant(bits);
-            self.write(dst, constant)?;
-            return Ok(true);
+        } else {
+            self.emit_checked(Op::CheckString, &[value], None);
         }
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadType);
-        self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
-        self.embed(method.watchpoint);
         self.embed(method.method);
-        self.assume(Dependency::WatchpointSetValid(method.watchpoint));
+        self.assume_watchpoint_set_valid(method.watchpoint);
         let bits = self.boxed_object(method.method);
         if let Some(intrinsic) = method.intrinsic {
             self.intrinsics.insert(bits, intrinsic);
         }
         let constant = self.constant(bits);
-        self.end_hot_path(&mut slow_paths, &[constant]);
-        let result = self.join_hot_paths(slow_paths).expect("GetById has a value");
-        self.write(dst, result)?;
+        self.write(dst, constant)?;
         Ok(true)
     }
 
@@ -379,6 +365,31 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return Ok(false);
         };
         self.build_get(dst, base, entries, None)
+    }
+
+    /// At a site that has only seen primitive strings, guard the tag and
+    /// read the length directly. A different receiver resumes at GetLength.
+    pub(super) fn try_build_string_length(
+        &mut self,
+        instruction: &Instruction,
+        dst: Operand,
+        base: Operand,
+    ) -> Result<bool, CompileFailure> {
+        if self.keyed_feedback_bits(instruction) != Some(keyed_feedback_bits::STRING_LENGTH)
+            || !self.may_speculate(ExitKind::BadType)
+        {
+            return Ok(false);
+        }
+
+        let string = self.read(base)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadType);
+        let string = self.emit_checked(Op::CheckString, &[string], None);
+        let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
+        let length = self.int32_string_length(&mut slow_paths, address);
+        let boxed = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+        self.finish(slow_paths, boxed, dst)?;
+        Ok(true)
     }
 
     /// Arrays whose magical length property was the only receiver kind seen
@@ -451,25 +462,36 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if !same_length_getter || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
             return Ok(false);
         }
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        // NB: Exiting instead of running the slow path keeps loops bounded by the length free of code that may
-        //     change what they read.
-        self.exit_instead_of_slow_path(&mut slow_paths);
+        // A check can move out of a loop bounded by the length. Keep the
+        // slow path for sites which have needed the getter before.
+        let mut slow_paths = if self.may_speculate(ExitKind::SlowPath) {
+            None
+        } else {
+            Some(self.start_slow_paths(Some(Repr::Tagged))?)
+        };
         let (object, checked_getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
         debug_assert!(checked_getter.is_none(), "all entries have the same checked getter");
         let typed_array = self.emit_checked(Op::CheckTypedArray, &[object], Some(Repr::Tagged));
         let address = self.cell_address(typed_array);
         let length = self.emit(Op::LoadTypedArrayLength, &[address], Some(Repr::Int32));
-        let zero = self.int32_constant(0);
-        let length = self.branch_to_slow_path(
-            &mut slow_paths,
-            BranchCondition::Int32(Comparison::GreaterThan),
-            &[length, zero],
-            true,
-        );
-        let length = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
-        let result = self.join_slow_paths(slow_paths, Some(length));
-        self.write(dst, result.expect("GetLength has a value"))?;
+        let length = if let Some(paths) = &mut slow_paths {
+            let zero = self.int32_constant(0);
+            self.branch_to_slow_path(
+                paths,
+                BranchCondition::Int32(Comparison::GreaterThan),
+                &[length, zero],
+                true,
+            )
+        } else {
+            self.emit_checked(Op::CheckTypedArrayLength, &[length], Some(Repr::Int32))
+        };
+        let mut result = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+        if let Some(paths) = slow_paths {
+            result = self
+                .join_slow_paths(paths, Some(result))
+                .expect("GetLength has a value");
+        }
+        self.write(dst, result)?;
         Ok(true)
     }
 
@@ -936,8 +958,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             // NB: While the watchpoint set is valid, the accessor of the
             //     prototype keeps the function, which needs no check.
             if let Some(watchpoint) = first.prototype_property_watchpoint {
-                self.embed(watchpoint);
-                self.assume(Dependency::WatchpointSetValid(watchpoint));
+                self.assume_watchpoint_set_valid(watchpoint);
                 return None;
             }
             let address = self.cell_address(holder);

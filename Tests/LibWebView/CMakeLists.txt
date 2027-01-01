@@ -60,6 +60,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-extension-new-tab-page.py ARGS $<TARGET_FILE:WebDriver> $<TARGET_FILE:ladybird>)
+    ladybird_python_test(test-webdriver-extension-shortcuts.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-new-window-from-sandboxed-page.py ARGS $<TARGET_FILE:WebDriver>)
@@ -134,6 +135,7 @@ set(TEST_SOURCES
     TestSleepInhibitionReason.cpp
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
+    TestSystemCertificates.cpp
     TestSystemDescription.cpp
     TestTabIndicators.cpp
     TestTabPerformanceStats.cpp
@@ -201,6 +203,7 @@ if (NOT WIN32)
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
         TestExtensionCommands.cpp
+        TestExtensionDiscard.cpp
         TestExtensionIdentity.cpp
         TestExtensionMessagesAtStart.cpp
         TestExtensionToolbarIcons.cpp
@@ -233,6 +236,7 @@ if (NOT WIN32)
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
+        TestProcessPlacement.cpp
         TestRendererAllocatedIds.cpp
         TestRendererAttentionClaims.cpp
         TestRendererClipboardFormats.cpp

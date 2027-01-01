@@ -6,7 +6,6 @@
 
 //! AnimationEffect, https://www.w3.org/TR/web-animations-1/#the-animationeffect-interface
 
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
@@ -16,9 +15,7 @@ use libjs_rust::api::{Gc, Realm, Trace, Visitor};
 use libweb_rust::AnimationRecordRef;
 use libweb_rust::web_animations::{EffectRecordRef, ParsedEasing, parse_easing_function};
 
-use super::animation::{
-    animation_relevant_realm, current_time_for_observation, effect_timing_changed, update_style_if_needed,
-};
+use super::animation::{animation_relevant_realm, current_time_for_observation, effect_timing_changed};
 use super::animation_playback_event::time_value_as_css_numberish;
 use super::keyframe_effect::KeyframeEffect;
 use crate::bindings::conversions::ToJs;
@@ -29,10 +26,6 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use core::ops::Deref;
 use libjs_rust::api::{ThrowCompletionOr, Value, Vm};
-
-unsafe extern "C" {
-    fn web_animation_effect_visit_host_cells(effect: *const c_void, visitor: *mut c_void);
-}
 
 /// The union (unrestricted double or CSSNumericValue or DOMString) of the duration member of EffectTiming.
 pub(crate) enum UnrestrictedDoubleOrCSSNumericValueOrDOMString {
@@ -92,15 +85,10 @@ pub(crate) struct AnimationEffect {
     record: EffectRecordRef,
 }
 
-// SAFETY: Visits the cells of the host that keep the record's associated animation and target element alive, as the
-//         host visits them.
+// SAFETY: Visits the cells that keep the record's associated animation and target element alive.
 unsafe impl Trace for AnimationEffect {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        let Some(raw) = visitor.as_raw() else {
-            return;
-        };
-        // SAFETY: The effect holds a reference to the record, and the visitor is one LibGC passed in.
-        unsafe { web_animation_effect_visit_host_cells(self.record.as_host_ptr(), raw.as_ptr().cast()) };
+        self.record.visit_host_cells(visitor);
     }
 }
 
@@ -129,7 +117,7 @@ impl AnimationEffect {
 
     pub(crate) fn update_style_if_needed(&self) {
         if let Some(animation) = self.record.associated_animation() {
-            update_style_if_needed(&animation);
+            animation.update_style_of_owning_element();
         }
     }
 

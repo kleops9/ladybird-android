@@ -566,6 +566,31 @@ fn truthiness_values_and_tag_branches() {
 }
 
 #[test]
+fn branch_on_not_only_builds_a_phi_if_the_boolean_stays_live() {
+    let build = |value| {
+        let program = assemble(|label| {
+            vec![
+                Instruction::Not { dst: r(5), src: a(0) },
+                Instruction::JumpTrue {
+                    condition: r(5),
+                    target: label(3),
+                },
+                Instruction::Return { value: c(0) },
+                Instruction::Return { value },
+            ]
+        });
+        let snapshot = snapshot_for(&program, test_layout());
+        let graph = build_graph(&snapshot, crate::test_zone()).unwrap();
+        dump(&graph, &test_layout())
+    };
+    let text = build(c(1));
+    assert_eq!(text.matches("BranchTruthy").count(), 1, "{text}");
+    assert!(!text.contains("Phi"), "{text}");
+    let text = build(r(5));
+    assert!(text.contains("Phi (#false, #true"), "{text}");
+}
+
+#[test]
 fn truthiness_fallback_calls_stay_in_loops() {
     // `do { } while (a0)`, whose truthiness fallback calls the runtime.
     let program = assemble(|label| {
@@ -1470,7 +1495,7 @@ pub(crate) mod property_access {
         snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
             bits: OTHER_KEY | OTHER_ELEMENTS,
         }]);
-        snapshot.runtime.layout.single_ascii_character_strings = 0x1000;
+        snapshot.runtime.layout.single_latin1_character_strings = 0x1000;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(
             text.contains("LoadStringCodeUnit") && text.contains("SingleCharacterString"),
@@ -3006,27 +3031,27 @@ fn subtract_boolean_operands_as_integers() {
 }
 
 #[test]
-fn bitwise_operands_that_were_booleans_are_read_as_int32s() {
+fn bitwise_operands_use_their_int32_payload() {
     use crate::snapshot::arith_feedback::{BOOLEAN, INT32, OTHER, STRING};
     let text = dump_bitwise_or(INT32 | BOOLEAN);
-    assert_eq!(text.matches("BranchInt32OrBoolean").count(), 2, "{text}");
+    assert_eq!(text.matches("BranchInt32Payload").count(), 2, "{text}");
     assert!(text.contains("Int32BitwiseOr"), "{text}");
     // Operands of other kinds never came, so they exit rather than run the slow path.
     assert!(
         text.contains("Exit SlowPath") && !text.contains("CallSlowPath"),
         "{text}"
     );
-    // Other kinds that came, like undefined or strings, take the slow path.
+    // Keep a slow path for other operands, like objects and strings.
     for other in [OTHER, STRING] {
         let text = dump_bitwise_or(INT32 | BOOLEAN | other);
         assert_eq!(text.matches("CallSlowPath BitwiseOr").count(), 1, "{text}");
     }
-    // Other operands, like undefined, are no booleans.
+    // Undefined has a zero payload even at a site that has seen no booleans.
     let text = dump_bitwise_or(INT32 | OTHER);
-    assert!(!text.contains("BranchInt32OrBoolean"), "{text}");
-    // Without booleans, int32 speculation checks the operands instead.
+    assert_eq!(text.matches("BranchInt32Payload").count(), 2, "{text}");
+    // With only int32s, int32 speculation checks the operands instead.
     let text = dump_bitwise_or(INT32);
-    assert!(!text.contains("BranchInt32OrBoolean"), "{text}");
+    assert!(!text.contains("BranchInt32Payload"), "{text}");
     assert_eq!(text.matches("CheckInt32").count(), 2, "{text}");
 }
 

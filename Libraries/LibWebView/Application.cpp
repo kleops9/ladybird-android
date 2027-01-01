@@ -124,6 +124,7 @@
 #include <LibWebView/WebUI/SupportUI.h>
 #include <LibWebView/WebWorkerClient.h>
 #include <LibWebView/WorkerAgentManager.h>
+#include <RustFFI.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <LibWebView/TerminalWebView.h>
@@ -2461,8 +2462,11 @@ void Application::complete_webdriver_screenshot_command_if_answered(u64 command_
 void Application::reset_private_browsing_session()
 {
     m_file_downloader.discard_private_downloads();
-    if (auto session = m_private_session.strong_ref())
+    if (auto session = m_private_session.strong_ref()) {
+        // Old views can still have site data while their replacements are already open.
+        m_replaced_private_sessions.append(m_private_session);
         ExtensionDownloads::private_session_did_end(session->id());
+    }
 
     // RequestServer answers our own private client with the cookies of the session it was created for, so the next
     // private request made by the UI process needs a client of the new session.
@@ -2480,6 +2484,8 @@ void Application::private_browsing_did_end(BrowsingSession& session)
     if (m_private_session.ptr() == &session) {
         m_private_session.clear();
         settings().forget_private_host_settings();
+    } else {
+        m_replaced_private_sessions.remove_all_matching([&](auto const& previous) { return !previous || previous.ptr() == &session; });
     }
     ExtensionDownloads::private_session_did_end(session.id());
     m_file_downloader.discard_private_downloads(&session);
@@ -2636,6 +2642,27 @@ void Application::update_compositor_context_visibility(Web::CompositorContextId 
         ? Compositing::ContextVisibility::Visible
         : Compositing::ContextVisibility::Hidden;
     m_compositor_client->async_set_context_visibility(context_id, context_visibility);
+}
+
+void Application::nest_compositor_context(Web::CompositorContextId context_id, Optional<Web::CompositorContextId> parent_context_id)
+{
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    VERIFY(m_compositor_client);
+
+    m_compositor_client->async_nest_context(context_id, parent_context_id);
+}
+
+ErrorOr<Optional<Web::CompositorContextId>> Application::parent_of_compositor_context_for_testing(Web::CompositorContextId context_id)
+{
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return Error::from_string_literal("No Compositor process to ask");
+    auto response = m_compositor_client->try_parent_context_for_testing(context_id);
+    if (response.is_error())
+        return Error::from_string_literal("Compositor process disconnected");
+    if (!response.value().context_exists())
+        return Error::from_string_literal("No such compositor context");
+    return response.value().parent_context_id();
 }
 
 Optional<Application::RemoteLayer> Application::create_remote_layer()
@@ -3083,6 +3110,14 @@ ErrorOr<void> Application::launch_services()
     m_helper_output_relay = HelperOutputRelay::create();
 #endif
     m_process_manager = make<ProcessManager>();
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+    if (!m_browser_options.headless_mode.has_value() && !m_browser_options.webdriver_browser_endpoint.has_value()) {
+        FFI::frame_threads_enable_raising();
+        FFI::frame_threads_raise_main_thread(Core::System::getpid());
+        if (auto process_id = ui_process_id(); process_id.has_value())
+            FFI::frame_threads_raise_main_thread(*process_id);
+    }
+#endif
     m_process_manager->on_process_exited = [this](Process&& process, Optional<int> exit_status) {
         process_did_exit(move(process), exit_status);
     };
@@ -3459,7 +3494,7 @@ JsonObject Application::platform_features_report() const
 {
     JsonObject report;
     report.set("features"sv, platform_features_json({}));
-    report.set("describes_gpu"sv, PlatformFeatures::this_build.paints_through_vulkan);
+    report.set("describes_gpu"sv, PlatformFeatures::this_build.paints_through_vulkan || PlatformFeatures::this_build.shares_direct3d_textures);
     report.set("describes_ffmpeg"sv, PlatformFeatures::this_build.decodes_video_through_vulkan());
     report.set("facts"sv, m_system_facts.to_json());
     if (m_system_facts.probe_failure.has_value())
@@ -3475,6 +3510,9 @@ ByteString Application::describe_platform_features_for_report(Optional<FeaturePr
     if (auto const& gpu = m_system_facts.gpu; gpu.has_value()) {
         builder.appendff("GPU device: {} ({:04x}:{:04x})\n", gpu->device_name, gpu->vendor_id, gpu->device_id);
         builder.appendff("GPU driver: {} {}\n", gpu->driver_name, gpu->driver_info);
+    } else if (auto const& direct3d = m_system_facts.direct3d; direct3d.has_value()) {
+        builder.appendff("GPU device: {} ({:04x}:{:04x})\n", direct3d->device_name, direct3d->vendor_id, direct3d->device_id);
+        builder.appendff("GPU driver: {}\n", direct3d->driver_version);
     }
 
     // The identity is unique to the machine, and no rule reads it.
@@ -3858,6 +3896,7 @@ void Application::bring_up_compositor_process()
             unreachable_clients.append(client);
         }
     }
+    m_compositor_context_nesting.compositor_did_restart();
     // A Compositor that died while the pages reconnected has its own recovery queued, which reconnects them again.
     if (!can_send_compositor_process_ipc(m_compositor_client))
         return;
@@ -3915,47 +3954,64 @@ ErrorOr<void> Application::launch_request_server()
     return {};
 }
 
-// A request of script of an extension's page or worker to a host that the extension has a host permission for uses the
-// cookies of that host as its own pages do, first-party. LibFetch claims same-site status only for a request of script
-// (fetch() or XMLHttpRequest) whose every URL so far its origin may read as its own. The Hub takes that claim only from
-// a process that runs a loaded extension, for a context whose top-level site is the extension's own and that has no
-// cross-site ancestor, and only for a URL that this extension has a host permission for.
-// INTEROP: Other browsers treat every load that an extension starts to such a host as not foreign, also those of
-//          subresources and those after a redirect through other hosts. Those keep the usual cross-site treatment here.
-static void use_cookies_as_extension_with_host_permission(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext>& partition_context, HTTP::Cookie::SameSiteContext& same_site_context)
+static Optional<RequestServerSiteBindings::HostPermissionClient> host_permission_client(int client_id)
 {
-    if (same_site_context.status != HTTP::Cookie::SameSiteStatus::SameSite)
-        return;
-    if (url.scheme() != "http"sv && url.scheme() != "https"sv)
-        return;
-    auto extension = ExtensionWebRequests::extension_of_client(client_id);
-    if (!extension)
-        return;
-
-    auto accept = [&] {
-        if (!extension->is_loaded() || !partition_context.has_value() || partition_context->has_cross_site_ancestor)
-            return false;
-        if (partition_context->top_level_site != URL::Site::serialize_for_partitioning(extension->base_url().origin()))
-            return false;
-        if (!extension->has_host_permission(url))
-            return false;
-        auto site = URL::Site::serialize_for_partitioning(url.origin());
-        if (!site.has_value())
-            return false;
-        partition_context = HTTP::Cookie::PartitionContext { .top_level_site = site.release_value(), .has_cross_site_ancestor = false };
-        return true;
+    Optional<RequestServerSiteBindings::HostPermissionClient> host_permission_client;
+    auto check_bindings = [&](RequestServerSiteBindings const& bindings) {
+        if (!bindings.has_client(client_id))
+            return IterationDecision::Continue;
+        host_permission_client = bindings.host_permission_client(client_id).copy();
+        return IterationDecision::Break;
     };
-    if (accept())
-        return;
-
-    // NB: An HTTP(S) URL is never same-site with the context of an extension's page or worker, so a same-site status
-    //     that the Hub did not take is LibFetch's claim, which then has no effect.
-    same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
+    WebContentClient::for_each_client([&](WebContentClient& client) { return check_bindings(client.request_server_site_bindings()); });
+    WorkerAgentManager::the().for_each_request_server_site_bindings([&](RequestServerSiteBindings& bindings) { return check_bindings(bindings); });
+    return host_permission_client;
 }
 
-// Authentication entries are for a top-level site, like the cookies of a partition.
-static Optional<Utf16String> authentication_partition(Optional<HTTP::Cookie::PartitionContext> const& partition_context)
+static bool is_url_of_site(URL::URL const& url, Utf16String const& site)
 {
+    return URL::Site::serialize_for_partitioning(url.origin()) == site;
+}
+
+// A request of script of an extension's page or worker to a host that the extension has a host permission for uses the
+// cookies of that host as its own pages do, first-party. LibFetch sends such a request (fetch() or XMLHttpRequest) whose
+// every URL so far its origin may read as its own through the RequestServer of the host's site, on a client that the Hub
+// connected for that. That RequestServer gets the cookies only for a URL of its own site, and only while the extension
+// has a host permission for that URL.
+// INTEROP: Other browsers treat every load that an extension starts to such a host as not foreign, also those of
+//          subresources and those after a redirect through other hosts. Those keep the usual cross-site treatment here.
+// Returns false if the client may use no cookies at all for the URL.
+[[nodiscard]] static bool use_cookies_as_extension_with_host_permission(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext>& partition_context, HTTP::Cookie::SameSiteContext& same_site_context)
+{
+    auto client = host_permission_client(client_id);
+    if (client.has_value()) {
+        if (!is_url_of_site(url, client->site))
+            return false;
+
+        auto extension = ExtensionWebRequests::extension_of_client(client_id);
+        if (extension && extension->is_loaded() && extension->has_host_permission(url)) {
+            partition_context = HTTP::Cookie::PartitionContext { .top_level_site = client->site, .has_cross_site_ancestor = false };
+            return true;
+        }
+
+        // NB: Without the permission, this is a request in the extension's own context, like that of a subresource.
+        partition_context = HTTP::Cookie::PartitionContext { .top_level_site = client->extension_site, .has_cross_site_ancestor = false };
+        same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
+        return true;
+    }
+
+    // NB: An HTTP(S) URL is never same-site with the context of an extension's page or worker.
+    if (url.scheme().is_one_of("http"sv, "https"sv) && ExtensionWebRequests::extension_of_client(client_id))
+        same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
+    return true;
+}
+
+// Authentication entries are for a top-level site, like the cookies of a partition. Those that an extension's requests
+// use are the extension's own, also for a host that it has a host permission for.
+static Optional<Utf16String> authentication_partition(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context)
+{
+    if (auto client = host_permission_client(client_id); client.has_value())
+        return is_url_of_site(url, client->site) ? client->extension_site : Optional<Utf16String> {};
     return partition_context.map([](auto const& context) { return context.top_level_site; });
 }
 
@@ -3994,9 +4050,8 @@ void Application::configure_request_server_control_client(Requests::RequestContr
 
         // NB: The client must be bound to the context that it names before the Hub may give it another one.
         auto is_bound_to_context = the().request_server_client_may_use_cookies_in(client_id, partition_context);
-        auto is_first_party = is_bound_to_context && is_of_site(url, partition_context->top_level_site);
-        if (is_bound_to_context) {
-            use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
+        auto is_first_party = is_bound_to_context && !host_permission_client(client_id).has_value() && is_of_site(url, partition_context->top_level_site);
+        if (is_bound_to_context && use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context)) {
             for (auto const& cookie : cookies)
                 session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, partition_context, same_site_context);
         }
@@ -4015,7 +4070,8 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         // NB: The client must be bound to the context that it names before the Hub may give it another one.
         if (!the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
-        use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
+        if (!use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context))
+            return {};
         auto& cookie_jar = *session->cookie_jar;
         if constexpr (!REQUESTSERVER_WIRE_DEBUG)
             return cookie_jar.get_cookie(url, HTTP::Cookie::Source::Http, partition_context, same_site_context);
@@ -4031,7 +4087,7 @@ void Application::configure_request_server_control_client(Requests::RequestContr
 
     control_client.on_retrieve_authorization = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, Optional<u64> entry_id) -> Optional<Requests::RequestControlClient::Authorization> {
         auto session = session_of_client(client_id);
-        auto top_level_site = authentication_partition(partition_context);
+        auto top_level_site = authentication_partition(client_id, url, partition_context);
         if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
         auto authorization = entry_id.has_value()
@@ -4042,7 +4098,7 @@ void Application::configure_request_server_control_client(Requests::RequestContr
 
     control_client.on_reject_authentication_entry = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, u64 entry_id) {
         auto session = session_of_client(client_id);
-        auto top_level_site = authentication_partition(partition_context);
+        auto top_level_site = authentication_partition(client_id, url, partition_context);
         if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return;
         session->authentication_store.remove_rejected_entry(*top_level_site, url, realm, entry_id);
@@ -4050,7 +4106,7 @@ void Application::configure_request_server_control_client(Requests::RequestContr
 
     control_client.on_look_up_authentication_entry = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) -> Optional<u64> {
         auto session = session_of_client(client_id);
-        auto top_level_site = authentication_partition(partition_context);
+        auto top_level_site = authentication_partition(client_id, url, partition_context);
         if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
         return session->authentication_store.entry_for_realm(*top_level_site, url, realm);
@@ -4058,7 +4114,8 @@ void Application::configure_request_server_control_client(Requests::RequestContr
 
     control_client.on_prompt_for_credentials = [session_of_client](int client_id, u64 page_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, IPC::Reply<Optional<u64>> reply) {
         auto session = session_of_client(client_id);
-        if (!session || !partition_context.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
+        auto top_level_site = authentication_partition(client_id, url, partition_context);
+        if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return reply({});
 
         ViewImplementation* view = nullptr;
@@ -4071,12 +4128,12 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         });
         if (!view)
             return reply({});
-        prompt_for_credentials(*view, session.release_nonnull(), partition_context->top_level_site, url, realm, move(reply));
+        prompt_for_credentials(*view, session.release_nonnull(), top_level_site.release_value(), url, realm, move(reply));
     };
 
     control_client.on_store_url_credentials = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) {
         auto session = session_of_client(client_id);
-        auto top_level_site = authentication_partition(partition_context);
+        auto top_level_site = authentication_partition(client_id, url, partition_context);
         if (!session || !top_level_site.has_value() || !url.includes_credentials() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return;
         session->authentication_store.set_credentials(*top_level_site, url, realm, AuthenticationStore::credentials_of(url));
@@ -4278,6 +4335,10 @@ NonnullOwnPtr<DefaultBrowser> Application::create_default_browser()
 
 ChildIdentity Application::add_child_process(WebView::Process&& process)
 {
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+    if (process.type() == ProcessType::Compositor)
+        FFI::frame_threads_raise_main_thread(process.pid());
+#endif
     return m_process_manager->add_process(move(process));
 }
 
@@ -4367,7 +4428,7 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
         if (auto client = process.client<WebContentClient>()) {
             if (m_spare_web_content_process == client)
                 m_spare_web_content_process = nullptr;
-            client->did_lose_process();
+            client->process_did_exit({});
             if (!report_name.is_empty())
                 client->did_save_crash_report(report_name);
             m_web_content_clients.remove(client.release_nonnull());
@@ -4527,65 +4588,78 @@ NonnullRefPtr<Core::Promise<Application::BrowsingDataSizes>> Application::estima
 
 NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsingDataOptions const& options)
 {
-    RefPtr<Core::Promise<Empty>> promise;
-    bool did_change_history = false;
+    RefPtr<Core::Promise<Empty>> cache_clear;
+    bool failed = false;
 
-    if (options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes) {
-        promise = m_request_server_manager->clear_cache(options.since);
-
-        // FIXME: Maybe we should forward the "since" parameter to the WebContent process, but the in-memory cache is
-        //        transient anyways, so just assuming they were all accessed in the last hour is fine for now.
-        ViewImplementation::for_each_view([](ViewImplementation& view) {
-            // FIXME: This should be promoted from a debug request to a proper endpoint.
-            view.debug_request("clear-cache"sv);
-            return IterationDecision::Continue;
-        });
-    }
+    if (options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes)
+        cache_clear = m_request_server_manager->clear_cache(options.since, { .all_private_sessions = true });
 
     if (options.delete_history == ClearBrowsingDataOptions::Delete::Yes) {
-        if (auto result = CrashReportStore::the().remove_websites_saved_since(options.since); result.is_error())
+        if (auto result = CrashReportStore::the().remove_websites_saved_since(options.since); result.is_error()) {
             dbgln("Unable to remove the websites of crash reports: {}", result.error());
+            failed = true;
+        }
         CrashReportOutbox::the().reports_changed();
-        did_change_history = true;
     }
 
-    if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes)
-        m_file_downloader.remove_inactive_downloads_created_since(options.since);
+    if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes) {
+        if (!m_file_downloader.remove_inactive_downloads_created_since(options.since, { .all_private_sessions = true }))
+            failed = true;
+    }
 
     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
-        m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);
-        m_default_session->storage_jar->remove_items_accessed_since(options.since);
-        m_default_session->hsts_store->remove_policies_observed_since(options.since);
-        m_default_session->authentication_store.remove_entries_created_since(options.since);
-        if (auto& store = m_default_session->file_system_store)
-            store->remove_storage_keys_modified_since(options.since);
-        IndexedDBRegistry::the().clear_site_data_since(*m_default_session, options.since);
-        m_default_session->service_worker_registry->clear_site_data_since(options.since);
-
-        if (auto private_session = m_private_session.strong_ref()) {
-            private_session->cookie_jar->expire_cookies_accessed_since(options.since);
-            private_session->storage_jar->remove_items_accessed_since(options.since);
-            private_session->hsts_store->remove_policies_observed_since(options.since);
-            private_session->authentication_store.remove_entries_created_since(options.since);
-            if (auto& store = private_session->file_system_store)
-                store->remove_storage_keys_modified_since(options.since);
-            IndexedDBRegistry::the().clear_site_data_since(*private_session, options.since);
-            private_session->service_worker_registry->clear_site_data_since(options.since);
+        // A failure in one store shouldn't prevent clearing the others.
+        auto clear_site_data = [&](BrowsingSession& session) {
+            if (auto result = session.cookie_jar->expire_cookies_accessed_since(options.since); result.is_error()) {
+                dbgln("Unable to clear cookies: {}", result.error());
+                failed = true;
+            }
+            if (!session.storage_jar->remove_items_accessed_since(options.since))
+                failed = true;
+            if (auto result = session.hsts_store->remove_policies_observed_since(options.since); result.is_error()) {
+                dbgln("Unable to clear HSTS policies: {}", result.error());
+                failed = true;
+            }
+            session.authentication_store.remove_entries_created_since(options.since);
+            if (auto& store = session.file_system_store; store && !store->remove_storage_keys_modified_since(options.since))
+                failed = true;
+            if (!IndexedDBRegistry::the().clear_site_data_since(session, options.since))
+                failed = true;
+            if (!session.service_worker_registry->clear_site_data_since(options.since))
+                failed = true;
+        };
+        clear_site_data(*m_default_session);
+        auto private_sessions = m_replaced_private_sessions;
+        private_sessions.append(m_private_session);
+        for (auto const& weak_session : private_sessions) {
+            if (auto session = weak_session.strong_ref())
+                clear_site_data(*session);
         }
     }
 
-    if (did_change_history)
-        did_clear_history_since(options.since);
+    // The UI owns history and closed sessions. Wait for it and any pending cache clear
+    // before inviting the user to retry, even if a different store has already failed.
+    auto promise = Core::Promise<Empty>::construct();
+    auto history_done = [promise, cache_clear, failed](bool history_cleared) {
+        auto finish = [promise, failed = failed || !history_cleared] {
+            if (failed)
+                promise->reject(Error::from_string_literal("Could not clear browsing data"));
+            else
+                promise->resolve({});
+        };
+        if (cache_clear) {
+            cache_clear->when_resolved([finish](Empty) { finish(); })
+                .when_rejected([promise](Error& error) { promise->reject(move(error)); });
+        } else {
+            Core::deferred_invoke(move(finish));
+        }
+    };
+    if (options.delete_history == ClearBrowsingDataOptions::Delete::Yes)
+        clear_history_since(options.since, move(history_done));
+    else
+        history_done(true);
 
-    if (!promise) {
-        promise = Core::Promise<Empty>::construct();
-
-        Core::deferred_invoke([promise]() {
-            promise->resolve({});
-        });
-    }
-
-    return promise.release_nonnull();
+    return promise;
 }
 
 void Application::initialize_page_options()
@@ -5443,7 +5517,7 @@ void Application::remove_storage_change_listener(DevTools::TabDescription const&
         view->remove_storage_change_listener(listener_id);
 }
 
-void Application::inspect_indexed_database_storage(DevTools::TabDescription const& description, OnIndexedDBInspectionComplete on_complete) const
+static void inspect_indexed_databases(DevTools::TabDescription const& description, Web::IndexedDB::InspectionRequest request, String const& host, JsonValue names, JsonValue options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
 {
     auto view = ViewImplementation::find_view_by_id(description.id);
     if (!view.has_value()) {
@@ -5451,51 +5525,32 @@ void Application::inspect_indexed_database_storage(DevTools::TabDescription cons
         return;
     }
 
-    view->inspect_indexed_database_storage(move(on_complete));
+    view->inspect_indexed_databases(request, host, move(names), move(options), move(on_complete));
+}
+
+void Application::inspect_indexed_database_storage(DevTools::TabDescription const& description, OnIndexedDBInspectionComplete on_complete) const
+{
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::InspectStorage, {}, {}, {}, move(on_complete));
 }
 
 void Application::inspect_indexed_database_objects(DevTools::TabDescription const& description, String const& host, Optional<JsonArray> names, JsonObject options, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->inspect_indexed_database_objects(host, move(names), move(options), move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::InspectObjects, host, names.has_value() ? JsonValue { names.release_value() } : JsonValue {}, move(options), move(on_complete));
 }
 
 void Application::delete_indexed_database(DevTools::TabDescription const& description, String const& host, String const& name, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->delete_indexed_database(host, name, move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::DeleteDatabase, host, name, {}, move(on_complete));
 }
 
 void Application::clear_indexed_database_object_store(DevTools::TabDescription const& description, String const& host, String const& name, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->clear_indexed_database_object_store(host, name, move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::ClearObjectStore, host, name, {}, move(on_complete));
 }
 
 void Application::delete_indexed_database_record(DevTools::TabDescription const& description, String const& host, String const& name, OnIndexedDBInspectionComplete on_complete) const
 {
-    auto view = ViewImplementation::find_view_by_id(description.id);
-    if (!view.has_value()) {
-        on_complete(Error::from_string_literal("Unable to locate tab"));
-        return;
-    }
-
-    view->delete_indexed_database_record(host, name, move(on_complete));
+    inspect_indexed_databases(description, Web::IndexedDB::InspectionRequest::DeleteRecord, host, name, {}, move(on_complete));
 }
 
 u64 Application::add_indexed_database_change_listener(DevTools::TabDescription const& description, OnIndexedDatabaseChange on_indexed_database_change) const

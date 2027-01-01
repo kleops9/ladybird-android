@@ -7,8 +7,7 @@
 //! The activation behavior of the input element, and its input activation behavior in each type attribute state.
 //! https://html.spec.whatwg.org/multipage/input.html#the-input-element:activation-behaviour
 //!
-//! The legacy-pre-activation and legacy-canceled-activation behaviors are in radio_button_group.rs. Firing events and
-//! asking the page to show pickers stay in C++, which the steps here reach through hooks::input_step().
+//! The legacy-pre-activation and legacy-canceled-activation behaviors are in radio_button_group.rs.
 
 use crate::dom::dispatch::mouse_event_facts;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
@@ -22,6 +21,7 @@ use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
+use crate::dom::element_steps::ActivationEventTarget;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::event::EventRef;
 use crate::dom::node_ref::NodeRef;
@@ -78,13 +78,23 @@ pub(crate) fn has_activation_behavior(main_thread: &MainThread<'_>, input: NodeR
 
 /// The activation behavior of input elements, after which what the legacy-pre-activation behavior saved is forgotten,
 /// as its legacy-canceled-activation behavior does not run.
-pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRef, event: EventRef, _: bool) {
-    run_activation_behavior(main_thread, input, event);
+pub(crate) fn activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    event: EventRef,
+    event_target: ActivationEventTarget,
+) {
+    run_activation_behavior(main_thread, input, event, event_target);
     forget_legacy_pre_activation_state(input);
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#the-input-element:activation-behaviour
-fn run_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRef, event: EventRef) {
+fn run_activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    event: EventRef,
+    event_target: ActivationEventTarget,
+) {
     // The activation behavior for input elements are these steps:
 
     // 1. If element is not mutable, and element's type attribute is neither in the Checkbox nor in the Radio state, then
@@ -106,7 +116,7 @@ fn run_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRef, eve
     }
 
     // 4. Run the popover target attribute activation behavior given element and event's target.
-    if let Some(target) = event.target_node() {
+    if let Some(target) = event_target.node {
         popover_target_attribute_activation_behavior(main_thread, input, target);
     }
 }
@@ -330,13 +340,6 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef) -> R
     // 4. Show the picker, if applicable, for this.
     show_the_picker_if_applicable(main_thread, input);
     Ok(())
-}
-
-/// Shows the picker of `input`, an input element, if applicable, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_input_show_the_picker_if_applicable(input: EntryNode<'_>) {
-    let (mut main_thread, input) = input.enter();
-    show_the_picker_if_applicable(&mut main_thread, input);
 }
 
 /// A token of the accept attribute of an input element, which says which files the file picker of the element offers.

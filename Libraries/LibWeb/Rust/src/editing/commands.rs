@@ -9,7 +9,6 @@
 //! https://w3c.github.io/editing/docs/execCommand/#inline-formatting-commands
 //! https://w3c.github.io/editing/docs/execCommand/#state-override
 
-use crate::dom::entry_node::EntryNode;
 use core::ops::ControlFlow;
 
 use hashbrown::HashSet;
@@ -27,7 +26,7 @@ use crate::editing::algorithms::{
     legacy_font_size_for, length_of, move_node_preserving_ranges, split_the_parent_of_nodes, string,
 };
 use crate::editing::command_values::{
-    Command, effective_command_value, standard_inline_indeterminate, standard_inline_value,
+    Command, effective_command_value, parse_a_css_color, standard_inline_indeterminate, standard_inline_value,
     subscript_or_superscript_indeterminate,
 };
 use crate::editing::deletion::{DeletionDirection, active_range_points, delete_the_selection};
@@ -246,13 +245,13 @@ fn font_size_value(main_thread: &mut MainThread<'_>, document: NodeRef) -> ak::U
 /// the backColor and the foreColor commands take it.
 fn color_value(main_thread: &mut MainThread<'_>, value: &ak::Utf16String) -> Option<ak::Utf16String> {
     // 1. If value is not a valid CSS color, prepend "#" to it.
-    let mut color = crate::dom::hooks::parse_a_css_color(main_thread, value, None);
+    let mut color = parse_a_css_color(main_thread, value, None);
     let mut resulting_value = value.clone();
     if color.rgba.is_none() {
         let mut prefixed = vec![u16::from(b'#')];
         prefixed.extend_from_slice(&value.to_utf16());
         resulting_value = ak::Utf16String::from_utf16(&prefixed);
-        color = crate::dom::hooks::parse_a_css_color(main_thread, &resulting_value, None);
+        color = parse_a_css_color(main_thread, &resulting_value, None);
     }
 
     // 2. If value is still not a valid CSS color, or if it is currentColor, return false.
@@ -826,14 +825,6 @@ pub(crate) fn restore_recorded_overrides(
             restore_states_and_values(main_thread, document, &overrides);
         }
     }
-}
-
-/// Unsets the state override and the value override of the document for every command.
-/// https://w3c.github.io/editing/docs/execCommand/#state-override
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_reset_command_overrides(document: EntryNode<'_>) {
-    let (_, document) = document.enter();
-    history::reset_overrides(document);
 }
 
 /// INTEROP: Chromium canonicalizes caret positions for editing into the nearest equivalent text position. An

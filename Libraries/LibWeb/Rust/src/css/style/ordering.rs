@@ -70,7 +70,7 @@ impl RetainedState {
         let tree_scope = self.projection.tree_scope(node);
         let (origin, element_attachment) = match kind {
             ElementDeclarationKind::InlineStyle => (CascadeOrigin::Author, ElementAttachment::InlineStyle),
-            ElementDeclarationKind::PresentationalHint | ElementDeclarationKind::SvgPresentationAttribute => (
+            ElementDeclarationKind::PresentationalHint => (
                 CascadeOrigin::AuthorPresentationalHint,
                 ElementAttachment::PresentationalHint,
             ),
@@ -166,6 +166,8 @@ impl StyleEngine {
             atoms.insert(name);
             atoms.extend(classes.iter().copied());
         }
+        // NB: An element can have its name before the rules that name it are there.
+        atoms.extend(self.retained.view_transition_names.iter().map(|(_, &name)| name));
         (atoms, visited)
     }
 

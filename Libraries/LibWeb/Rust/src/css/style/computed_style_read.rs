@@ -7,9 +7,7 @@
 //! The computed style of an element, or of one of its pseudo-elements, as the CSSOM and the CSS Typed OM read it.
 //! https://drafts.csswg.org/cssom/#resolved-values
 
-use super::bridge::{
-    FfiDemandedPseudoElement, FfiStyleRecordView, PseudoElementRecordDemand, host_record_identity, retain_host_record,
-};
+use super::bridge::{PseudoElementRecordDemand, demanded_pseudo_element, host_record_identity, retain_host_record};
 use super::computed::{IN_DISPLAY_NONE_SUBTREE, ViewLonghands};
 use super::document_style::{begin_style_stabilization_epoch, end_style_stabilization_epoch};
 use super::engine_calls::answer_pseudo_element_record_demand;
@@ -45,18 +43,18 @@ use crate::dom::cssom_view::{forced_read, host_of};
 use crate::dom::document::{UpdateLayoutReason, layout_is_up_to_date, update_layout_if_needed_for_node};
 use crate::dom::element::as_element;
 use crate::dom::element_style::set_synthetic_pseudo_element_style;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::strings::BorrowedString;
+use crate::dom::svg_graphics_element::owner_svg_element;
+use crate::dom::view_transition_tree::view_transition_tree_element_of_kind;
 use crate::fast_hash::FastSet;
 use crate::layout::node_data::NodeSlotId;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use ak::{Utf16FlyString, Utf16String};
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 unsafe extern "C" {
     fn web_css_prepare_to_take_frame_in(element: &NodeCell);
@@ -114,7 +112,14 @@ pub(crate) fn computed_style_value(record: &Record, property: u16) -> Option<Sty
         .map(|value| value.clone().into_arc())
 }
 
-fn handle_value(handle: &ComputedStyleValueHandle) -> Option<StyleValueArc> {
+/// The computed value of the longhand `property` in the style of `record`, as [`computed_style_value`] has it but with
+/// no animations applied.
+pub(crate) fn computed_style_value_without_animations(record: &Record, property: u16) -> Option<StyleValueArc> {
+    let base = record.sample_of_animations().map_or(record, |sample| &sample.base);
+    computed_style_value(base, property)
+}
+
+pub(crate) fn handle_value(handle: &ComputedStyleValueHandle) -> Option<StyleValueArc> {
     // SAFETY: A handle that is not null points at the counted value its group keeps.
     handle.data().map(|value| unsafe {
         StyleValueArc::increment_strong_count(value);
@@ -128,13 +133,11 @@ fn is_keyword(value: &StyleValueData, expected: u16) -> bool {
 
 /// The computed style value `value` of an element with the effective zoom `zoom`, with its lengths unscaled.
 /// https://drafts.csswg.org/css-viewport/#zoom-om
-fn unscaled_by_zoom(property: u16, value: StyleValueArc, zoom: f32) -> RetainedStyleValueData {
-    if zoom != 1.0 && property != property_id::ZOOM {
-        let unscaled = crate::css::absolutize::rust_style_value_unscaled_by_zoom(&value, f64::from(zoom));
-        if !unscaled.is_null() {
-            // SAFETY: The call hands over one strong reference.
-            return RetainedStyleValueData::from_arc(unsafe { StyleValueArc::from_raw(unscaled) });
-        }
+pub(crate) fn unscaled_by_zoom(property: u16, value: StyleValueArc, zoom: f32) -> RetainedStyleValueData {
+    if property != property_id::ZOOM
+        && let Some(unscaled) = crate::css::absolutize::unscaled_by_zoom(&value, f64::from(zoom))
+    {
+        return unscaled;
     }
     RetainedStyleValueData::from_arc(value)
 }
@@ -180,7 +183,10 @@ pub(crate) fn has_animated_overlay(record: &Record) -> bool {
 }
 
 pub(crate) fn is_in_display_none_subtree(record: &Record) -> bool {
-    FfiStyleRecordView::of_record(record).dependency_flags & IN_DISPLAY_NONE_SUBTREE != 0
+    let dependency_flags = record
+        .sample_of_animations()
+        .map_or_else(|| record.view_dependency_flags(), |sample| sample.dependency_flags);
+    dependency_flags & IN_DISPLAY_NONE_SUBTREE != 0
 }
 
 /// Whether the node, or a node its style descends from, is display: none both beneath its animations and with them. One
@@ -230,8 +236,8 @@ fn install_engine_pseudo_element_style(
 ) {
     let target = AbstractElement::of_pseudo_element(element, pseudo_element);
     let demand = PseudoElementRecordDemand::CssomRead;
-    let demanded = FfiDemandedPseudoElement::from_raw(u32::from(pseudo_element))
-        .expect("a synthetic pseudo-element is one that a demand reads");
+    let demanded =
+        demanded_pseudo_element(pseudo_element).expect("a synthetic pseudo-element is one that a demand reads");
     let Some(node) = element.style_node_id() else {
         return;
     };
@@ -254,13 +260,6 @@ fn install_engine_pseudo_element_style(
     if record.is_some() {
         compose_installed_engine_record(main_thread, read, target, None);
     }
-}
-
-/// See [`has_inclusive_ancestor_hidden_by_display_none`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_has_inclusive_ancestor_hidden_by_display_none(node: EntryNode<'_>) -> bool {
-    let (main_thread, node) = node.enter();
-    has_inclusive_ancestor_hidden_by_display_none(&main_thread, node)
 }
 
 /// What a read knows of the box of the element it brings the style up to date of.
@@ -336,16 +335,16 @@ impl AbstractElement {
         let Some(pseudo_element) = self.pseudo_element.filter(|_| self.is_synthetic_pseudo_element()) else {
             return;
         };
-        // A style update keeps current the records of the pseudo-elements an element generates boxes for: its ::before,
-        // ::after and ::first-letter, and a list item's ::marker. A read settles any other kind again.
-        let is_kept_current = match pseudo_element {
-            pseudo_kind::BEFORE | pseudo_kind::AFTER | pseudo_kind::FIRST_LETTER => true,
-            pseudo_kind::MARKER => as_element(main_thread, self.element)
-                .installed_style()
-                .is_some_and(|style| style.computed_values().display().is_list_item()),
-            _ => false,
-        };
-        if is_kept_current && self.installed_style(main_thread).is_some() {
+        // A CSSOM read can install a record of its own. Only the originating element's record tells which
+        // pseudo-elements the style pass keeps current.
+        if matches!(
+            pseudo_element,
+            pseudo_kind::BEFORE | pseudo_kind::AFTER | pseudo_kind::FIRST_LETTER | pseudo_kind::MARKER
+        ) && as_element(main_thread, self.element)
+            .installed_style()
+            .is_some_and(|style| style.pseudo_element_styles().bits() & (1 << pseudo_element) != 0)
+            && self.installed_style(main_thread).is_some()
+        {
             return;
         }
 
@@ -418,6 +417,12 @@ impl AbstractElement {
     fn svg_sizing_properties_apply(self, main_thread: &MainThread<'_>) -> bool {
         if !self.element.class_id().is_a(NodeClassId::SVGElement) {
             return true;
+        }
+        // INTEROP: Like in other engines, they do not size an ‘svg’ that is nested in another one, which its attributes do.
+        //          https://github.com/w3c/svgwg/pull/1059
+        // FIXME: Those attributes should not be presentation attributes of a nested ‘svg’ either.
+        if self.element.class_id() == NodeClassId::SVGSVGElement && owner_svg_element(self.element).is_some() {
+            return false;
         }
         matches!(
             as_element(main_thread, self.element).local_name().raw_identity(),
@@ -633,6 +638,14 @@ fn standard_property_count() -> usize {
     usize::from(LAST_LONGHAND_PROPERTY_ID - FIRST_LONGHAND_PROPERTY_ID) + 1
 }
 
+/// The longhands in the order of the declarations of a computed style, which is lexicographical.
+// INTEROP: Other engines list the properties with a vendor prefix after the others.
+static LONGHANDS_IN_ORDER: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    let mut longhands: Vec<u16> = (FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).collect();
+    longhands.sort_by_key(|&property| (property_name(property).starts_with('-'), property_name(property)));
+    longhands
+});
+
 /// The names of the custom properties of a computed style, in order, and what they are the names for.
 struct ComputedCustomPropertyNames {
     names: Vec<Utf16String>,
@@ -673,6 +686,16 @@ impl ComputedStyleDeclarations {
     }
 
     fn owner(&self, element: NodeRef) -> AbstractElement {
+        // NB: An element stands for a view transition pseudo-element while the view transition tree holds it.
+        if let Some(pseudo_element) = self.pseudo_element
+            && let Some(element) =
+                view_transition_tree_element_of_kind(element, pseudo_element, self.name_argument.as_ref())
+        {
+            return AbstractElement {
+                element,
+                pseudo_element: None,
+            };
+        }
         AbstractElement {
             element,
             pseudo_element: self.pseudo_element,
@@ -725,8 +748,7 @@ impl ComputedStyleDeclarations {
             return Utf16String::default();
         }
         let Some(custom_property_index) = index.checked_sub(standard_property_count()) else {
-            let property = FIRST_LONGHAND_PROPERTY_ID + u16::try_from(index).expect("the index is that of a longhand");
-            return Utf16String::from_utf8(property_name(property));
+            return Utf16String::from_utf8(property_name(LONGHANDS_IN_ORDER[index]));
         };
         self.with_custom_property_names(&mut main_thread, owner, |names| {
             names.get(custom_property_index).cloned().unwrap_or_default()
@@ -818,13 +840,13 @@ impl ComputedStyleDeclarations {
         // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no element in
         // the shadow tree backs, or a named view transition one. The style engine derives the one it would have for this
         // read alone; a read it answers with none has no value.
-        let pseudo_element = u32::from(owner.pseudo_element?);
+        let pseudo_element = owner.pseudo_element?;
         let host = host_of(main_thread, owner.element)?;
         let name_argument = self.name_argument.as_ref().map_or(StyleAtomID(0), |name| {
             // SAFETY: The string is live.
             unsafe { super::host_atoms::intern(host, name.raw_identity()) }
         });
-        let record = FfiDemandedPseudoElement::from_raw(pseudo_element).and_then(|pseudo_element| {
+        let record = demanded_pseudo_element(pseudo_element).and_then(|pseudo_element| {
             let answer = answer_pseudo_element_record_demand(
                 host,
                 host.begun_read_of_script_call(forced_read()),
@@ -1197,65 +1219,6 @@ pub mod computed_style_map {
     }
 }
 
-/// The steps an inline style runs around a change of its declarations.
-pub mod inline_style {
-    use super::*;
-
-    unsafe extern "C" {
-        fn web_css_prepare_for_inline_style_change(element: &NodeCell);
-        /// Records that the declarations of the inline style of `element` changed, where its style attribute can follow
-        /// them later, and answers whether it can.
-        fn web_css_defer_inline_style_attribute_update(element: &NodeCell) -> bool;
-    }
-
-    /// Whether the text of the inline style of the element is parsed in quirks mode.
-    pub fn in_quirks_mode(cx: impl OnMainThread, element: &NodeCell) -> bool {
-        bindings::node(cx, element).document().document_core().in_quirks_mode()
-    }
-
-    pub fn prepare_to_update_style_attribute(cx: impl OnMainThread, element: &NodeCell) {
-        let (_main_thread, element) = bindings::main_thread_and_node(cx, element);
-        // OPTIMIZATION: A geometry read can leave paint-only selector facts pending. An inline
-        //               declaration is not a replayable fact, so consume the boundary while the old
-        //               declaration block is still authoritative.
-        super::super::sheet_input::flush_deferred_style_change_event(element.document());
-        // SAFETY: The element is live.
-        unsafe { web_css_prepare_for_inline_style_change(element.cell()) };
-    }
-
-    /// Steps 3 to 6 of https://drafts.csswg.org/cssom/#update-style-attribute-for, for an owner node that is not null.
-    pub fn update_style_attribute(
-        cx: impl OnMainThread,
-        owner_node: &NodeCell,
-        serialize: impl FnOnce() -> Utf16String,
-        updating: &std::cell::Cell<bool>,
-    ) {
-        let (mut main_thread, owner_node) = bindings::main_thread_and_node(cx, owner_node);
-        // OPTIMIZATION: Keep the parsed declaration block authoritative and serialize it only when
-        //               something observes the textual attribute value.
-        // SAFETY: The element is live.
-        if unsafe { web_css_defer_inline_style_attribute_update(owner_node.cell()) } {
-            return;
-        }
-
-        // 4. Set declaration block’s updating flag.
-        updating.set(true);
-
-        // 5. Set an attribute value for owner node using "style" and the result of serializing declaration block.
-        crate::dom::attributes::set_an_attribute_value(
-            &mut main_thread,
-            owner_node,
-            const { BorrowedString::constant("style") },
-            serialize(),
-            None,
-            None,
-        );
-
-        // 6. Unset declaration block’s updating flag.
-        updating.set(false);
-    }
-}
-
 #[cfg(test)]
 mod ffi_test_stubs {
     use super::*;
@@ -1268,10 +1231,4 @@ mod ffi_test_stubs {
     extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_update_view_transition_pseudo_element_styles(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_prepare_for_inline_style_change(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_defer_inline_style_attribute_update(_: &NodeCell) -> bool {
-        true
-    }
 }

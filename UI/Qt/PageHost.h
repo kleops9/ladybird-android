@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
@@ -43,6 +44,12 @@ class WaylandPageSurface;
 class WebContentView;
 enum class LayerUpdateStage : u8;
 
+// The images that can lie over the page, from the bottom up. Each is shown and hidden on its own.
+enum class ImageOverPage : u8 {
+    HoveredLink,
+    SwipeIndicator,
+};
+
 // The surface in the page area of a window. A view belongs to at most one page host, and the host shows one of its
 // views. Where the Compositor has remote layers, the Hub gives the host one, which the Compositor commits the frames of
 // the shown view into, so the host only has to place it. Elsewhere, the host shows the frames that the shown view is
@@ -65,7 +72,7 @@ public:
     // Without a view, the host shows nothing.
     void show_view(WebContentView*);
     bool shows(WebContentView const& view) const { return m_shown_view == &view; }
-    void view_was_opened_in_hub(WebContentView&);
+    void update_view_in_hub(WebContentView&);
     // None while the Hub does not know the host.
     Optional<u64> id_in_hub() const { return m_exists_in_hub ? Optional<u64> { m_id } : Optional<u64> {}; }
 
@@ -98,9 +105,6 @@ public:
     // The page is shown in a window of the host's own, which the Compositor presents into and hides while it has no
     // frame for it. Qt paints the page of the view otherwise.
     bool page_window_shows_page_of(WebContentView const&) const;
-    // An overlay that covers the page of a view is painted by Qt, which the page's window lies over, so the window shows
-    // no page while the shown view has such an overlay.
-    void overlays_of_view_may_have_changed(WebContentView&);
     void update_remote_layer_window_position();
     void set_clip_page_window_to_widget(bool);
 #endif
@@ -124,8 +128,8 @@ public:
     void view_let_go_of_backing_stores();
     void browser_window_commits_after_painting_page();
     // Shows an image over the page, at a position in the covered widget, and returns false where it cannot.
-    bool show_image_over_page(QImage const&, QPoint position);
-    void hide_image_over_page();
+    bool show_image_over_page(ImageOverPage, QImage const&, QPoint position);
+    void hide_image_over_page(ImageOverPage);
 #    endif
 #endif
 
@@ -135,8 +139,6 @@ private:
     void destroy_in_hub();
     void remote_layer_changed(Compositing::RemoteLayerHostHandle);
 
-    // The Hub counts a view among those of the host unless Qt paints the page of that view itself.
-    void tell_hub_whether_view_belongs_to_host(WebContentView&);
     void tell_hub_which_view_to_show();
 
     u64 m_id { 0 };
@@ -144,7 +146,7 @@ private:
     Vector<WebContentView*> m_views;
     WebContentView* m_shown_view { nullptr };
     bool m_exists_in_hub { false };
-    HashTable<WebContentView*> m_views_that_belong_to_host_in_hub;
+    HashMap<WebContentView*, bool> m_view_membership_in_hub;
     WebContentView* m_view_shown_in_hub { nullptr };
     // Runs while the host keeps a frame of the view it showed before, where the host shows backing stores. The
     // Compositor does the same for a remote layer.

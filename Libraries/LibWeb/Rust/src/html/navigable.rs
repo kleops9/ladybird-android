@@ -22,7 +22,7 @@ use ak::Utf16String;
 use libgc_api::capi::GCVisitor;
 use libgc_api::{ForeignCellRoot, Trace, WeakImpl};
 use liburl_rust::{
-    BasicParseOptions, FfiOrigin, RustUrl, Url, basic_parse,
+    FfiOrigin, RustUrl, Url,
     origin::{OpaqueOriginKind, Origin},
     url::ExcludeFragment,
 };
@@ -31,14 +31,14 @@ use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use super::browsing_context::{BrowsingContextRef, RawNullableBrowsingContextRef};
+use super::content_viewport::map_rect_to_page;
 use super::document_lifecycle::{
-    DocumentLifecycleQuery, abort_a_document_and_its_descendants, query, root_document, rooted_document,
-    steps_to_fire_beforeunload,
+    abort_a_document_and_its_descendants, root_node, rooted_node, steps_to_fire_beforeunload,
 };
 use super::event_loop::task::{TaskSource, queue_a_global_task};
 use super::iframe::stop_lazy_loading;
 use super::lazy_loading_element::will_lazy_load_element;
-use super::navigable_container::{node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
+use super::navigable_container::{about_blank, node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
 use super::navigation_hooks;
 use super::session_history_entry::{SessionHistoryEntry, SessionHistoryEntryField};
 use super::web_view_hints::WebViewHints;
@@ -55,6 +55,7 @@ use crate::dom::node_core::{DocumentLifecycleFlag, DocumentLoadingFlag, Document
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::dom::prefix::OpaqueCxx;
 use crate::dom::trace::WrappableMember;
+use crate::layout::used_values::FfiCssPixelRect;
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -139,6 +140,7 @@ unsafe extern "C" {
     fn web_html_remote_navigable_active_document_sandboxing_flag_set(navigable: RawNavigableRef) -> SandboxingFlagSet;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_has_cross_site_ancestor(navigable: RawNavigableRef) -> bool;
+    fn web_html_remote_navigable_active_window_has_sticky_activation(navigable: RawNavigableRef) -> bool;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_is_fully_active(navigable: RawNavigableRef) -> bool;
     /// The one permitted sandboxed navigator of the active browsing context of `navigable`, which must be an
@@ -670,6 +672,12 @@ impl NavigableRef {
         }
     }
 
+    /// Whether the active window of the navigable, which another process hosts, has sticky activation.
+    pub fn remote_active_window_has_sticky_activation(self) -> bool {
+        // SAFETY: The navigable is live, and another process hosts it.
+        unsafe { web_html_remote_navigable_active_window_has_sticky_activation(self) }
+    }
+
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-has-cross-site-ancestor
     // NB: Run with the navigable as window's navigable, which is null while a navigation that reuses the Window of an
     //     initial about:blank populates its next document, and once the navigable is destroyed.
@@ -849,6 +857,18 @@ impl LocalNavigableRef {
         // SAFETY: The navigable is live, and every LocalNavigable starts with a LocalNavigablePrefix, which
         //         LocalNavigable.cpp asserts.
         unsafe { &self.0.0.cast::<LocalNavigablePrefix>().as_ref().core }
+    }
+
+    /// The parent of the navigable, if this process hosts the document of that too.
+    pub(super) fn local_parent(self) -> Option<Self> {
+        self.parent()?.as_local()
+    }
+
+    /// The outermost navigable around this one whose document this process hosts.
+    pub(super) fn local_root(self) -> Self {
+        core::iter::successors(Some(self), |navigable| navigable.local_parent())
+            .last()
+            .unwrap_or(self)
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
@@ -1451,7 +1471,7 @@ impl LocalNavigableRef {
             }
             // NB: Firing beforeunload only shows an unload prompt where the document's relevant global object has sticky
             //     activation and its active sandboxing flag set does not have its sandboxed modals flag set.
-            if query(main_thread, document, DocumentLifecycleQuery::WindowHasStickyActivation)
+            if window_hooks::has_sticky_activation(main_thread, document)
                 && !document
                     .document_core()
                     .active_sandboxing_flag_set()
@@ -1459,11 +1479,11 @@ impl LocalNavigableRef {
             {
                 return false;
             }
-            documents_to_fire_beforeunload.push(root_document(document));
+            documents_to_fire_beforeunload.push(root_node(document));
         }
 
         for document in &documents_to_fire_beforeunload {
-            let document = rooted_document(document);
+            let document = rooted_node(document);
             // NB: An earlier document's beforeunload handler may have removed this one.
             if document
                 .document_core()
@@ -1721,8 +1741,7 @@ pub(crate) fn navigate(
     let mut initiator_origin_snapshot = Origin::new_opaque(OpaqueOriginKind::Standard);
 
     // 4. Let initiatorBaseURLSnapshot be about:blank.
-    let mut initiator_base_url_snapshot =
-        basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank is a valid URL");
+    let mut initiator_base_url_snapshot = about_blank();
 
     match source_document {
         // 5. If sourceDocument is null:
@@ -1980,6 +1999,20 @@ pub unsafe extern "C" fn rust_html_local_navigable_set_ongoing_navigation_withou
     // SAFETY: Guaranteed by the caller.
     let new_value = unsafe { new_value.to_ongoing_navigation() };
     navigable.local_core().ongoing_navigation.set(new_value);
+}
+
+/// See [`map_rect_to_page`], for C++.
+///
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_map_rect_to_page(
+    navigable: RawLocalNavigableRef,
+    rect: &mut FfiCssPixelRect,
+) {
+    // SAFETY: Guaranteed by the caller.
+    *rect = map_rect_to_page(&unsafe { main_thread() }, navigable, (*rect).into()).into();
 }
 
 /// Can run script.

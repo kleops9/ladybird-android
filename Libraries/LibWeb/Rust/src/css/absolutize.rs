@@ -2214,6 +2214,12 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
                     color: retain_new(rgb_color_function(0.0, 0.0, 0.0, 0.0, COLOR_SYNTAX_LEGACY)),
                 })));
             }
+            // NB: The color property has a current color here, the inherited one, which its currentcolor stands for.
+            if let Some(current_color) = context.current_color
+                && matches!(branch.data(), StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::CURRENTCOLOR)
+            {
+                return Some(Absolutized::Changed(retain_new(current_color.clone())));
+            }
             let mut changed = false;
             let absolutized = absolutize_child(branch, context, &mut changed)?;
             Some(Absolutized::Changed(absolutized))
@@ -2329,8 +2335,11 @@ impl<'a> ElementFacts<'a> {
         //        alway resolve to 0.
         let node = self.element.read(&self.main_thread);
 
-        // If there is no parent we are the root node
-        if !node.parent().is_some_and(|parent| parent.is_element()) {
+        // If there is no parent element or shadow root, we are the root node
+        if !node
+            .parent()
+            .is_some_and(|parent| parent.is_element() || parent.is_shadow_root())
+        {
             return (1, 1);
         }
 
@@ -2451,12 +2460,11 @@ mod color_channel_tests {
 /// https://drafts.csswg.org/css-viewport/#zoom-om
 /// Computed style APIs (i.e., all values returned by getComputedStyle()) that are non-auto and non-percentage lengths
 /// must be unscaled.
-/// The computed value `value` of an element whose effective zoom is `zoom`, with its lengths unscaled, retained for the
-/// caller; null where unscaling changes nothing.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_unscaled_by_zoom(value: &StyleValueData, zoom: f64) -> *const StyleValueData {
+/// The computed value `value` of an element whose effective zoom is `zoom`, with its lengths unscaled, or none
+/// where unscaling changes nothing.
+pub(crate) fn unscaled_by_zoom(value: &StyleValueData, zoom: f64) -> Option<RetainedStyleValueData> {
     if zoom == 1.0 || !zoom.is_normal() || zoom < 0.0 {
-        return std::ptr::null();
+        return None;
     }
     let length = crate::css::style_compute::FfiLengthResolutionContext {
         zoom: 1.0 / zoom,
@@ -2472,12 +2480,8 @@ pub extern "C" fn rust_style_value_unscaled_by_zoom(value: &StyleValueData, zoom
         style_sheet_resource_context: None,
         current_color: None,
     };
-    match crate::css::absolutize::absolutize(value, &context) {
-        Some(crate::css::absolutize::Absolutized::Changed(unscaled)) => {
-            let pointer = unscaled.pointer();
-            std::mem::forget(unscaled);
-            pointer
-        }
-        _ => std::ptr::null(),
+    match absolutize(value, &context) {
+        Some(Absolutized::Changed(unscaled)) => Some(unscaled),
+        _ => None,
     }
 }

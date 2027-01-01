@@ -9,6 +9,7 @@
 
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Autofill.h>
+#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/XMLSerializer.h>
@@ -85,6 +86,21 @@ void ConnectionFromClient::autofill(Web::PageId page_id, Web::HTML::CrossProcess
         return;
     Web::HTML::autofill(*document, values);
     update_input_method_state(page_id);
+}
+
+void ConnectionFromClient::update_input_type(Web::PageId page_id)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+
+    Utf16String input_type;
+    auto navigable = page->page().hosted_focused_navigable();
+    if (auto document = navigable ? navigable->active_document() : nullptr) {
+        if (auto const* input = as_if<Web::HTML::HTMLInputElement>(document->focused_area().ptr()))
+            input_type = Web::HTML::input_type_keyword(*input).to_utf16_string();
+    }
+    async_did_update_input_type(page_id, move(input_type));
 }
 
 void ConnectionFromClient::update_autofill_form(Web::PageId page_id)

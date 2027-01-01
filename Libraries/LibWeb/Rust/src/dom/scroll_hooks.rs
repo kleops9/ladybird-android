@@ -6,6 +6,7 @@
 
 //! The scrolls of navigables, which the Rust bindings perform, for the algorithms in this crate.
 
+use super::box_description::FfiAsyncScrollNodeStableId;
 use super::event_target::EventTargetCell;
 use super::node::NodeCell;
 use super::promise::PromiseRef;
@@ -32,6 +33,13 @@ pub struct ScrollHooks {
         inline: ScrollIntoViewAlignment,
         ScrollIntoViewMode,
     ),
+    /// Scrolls the caret at the offset in the text node into view, as near as it takes, if it has a client rect.
+    pub scroll_caret_into_view: fn(text: &NodeCell, offset: u32),
+    /// Scrolls the box of the scroll node to the offset, clamped to its scroll range, if it has scrollable overflow and
+    /// is not there yet.
+    pub jump_to_scroll_offset: fn(document: &NodeCell, FfiAsyncScrollNodeStableId, CssPixelPoint),
+    /// Re-snaps the scroll containers of the document, the active document of its navigable, that wait for it.
+    pub re_snap_scroll_containers: fn(document: &NodeCell),
     /// Performs a scroll of the element to the position where its document has a navigable, as for the displacement of
     /// a scrollBy() call if there is one, and resolves the promise with the promise that returns, or else with
     /// undefined.
@@ -42,10 +50,16 @@ pub struct ScrollHooks {
         relative_displacement: Option<CssPixelPoint>,
         Option<PromiseRef>,
     ),
-    /// Invokes scroll() on the window with x and y as arguments, as for the displacement of a scrollBy() call if there
-    /// is one, and resolves the promise with the promise that returns.
-    pub scroll_window:
-        fn(window: &EventTargetCell, x: f64, y: f64, relative_displacement: Option<CssPixelPoint>, Option<PromiseRef>),
+    /// Invokes scroll() on the window with x, y and the behavior as options, as for the displacement of a scrollBy()
+    /// call if there is one, and resolves the promise with the promise that returns.
+    pub scroll_window: fn(
+        window: &EventTargetCell,
+        x: f64,
+        y: f64,
+        ScrollBehavior,
+        relative_displacement: Option<CssPixelPoint>,
+        Option<PromiseRef>,
+    ),
 }
 
 pub(crate) fn hooks() -> &'static ScrollHooks {

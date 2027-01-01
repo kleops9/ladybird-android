@@ -23,10 +23,9 @@ use super::entry_node::EntryNode;
 use super::layout_invalidation::publish_dom_paint_facts;
 use super::node_core::ElementMember;
 use super::node_ref::NodeRef;
-use super::node_ref::RawNullableNodeRef;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
-use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::selector::PseudoElementType;
 use crate::css::style::bridge::FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND;
 use crate::css::style::bridge::LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND;
@@ -157,7 +156,16 @@ pub(crate) fn set_associated_shadow_host_pseudo_element(
         .referenced_elements
         .get_or_init(Box::default)[usize::from(index)]
     .set(Some(element.pointer()));
+    stand_for_pseudo_element(main_thread, element, pseudo_element);
+}
 
+/// Has `element` stand for `pseudo_element` of the host of its tree, without the host knowing it by that: an element of
+/// a view transition tree is one of many of its kind, and takes it before it joins the tree. See view_transition_tree.rs.
+pub(super) fn stand_for_pseudo_element(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    pseudo_element: PseudoElementType,
+) {
     ensure_pseudo_elements(main_thread, element)
         .associated_shadow_host_pseudo_element
         .set(Some(pseudo_element));
@@ -167,11 +175,14 @@ pub(crate) fn set_associated_shadow_host_pseudo_element(
     record_element_facts(main_thread, element, ELEMENT_FACTS_ALL);
 }
 
-/// One more than the number of the element-reference pseudo-element of its shadow host that `element` is, or 0.
+/// The element-reference pseudo-element of its shadow host that `element` is, if it is one.
+pub(crate) fn associated_shadow_host_pseudo_element(element: NodeRef) -> Option<PseudoElementType> {
+    pseudo_elements(element)?.associated_shadow_host_pseudo_element.get()
+}
+
+/// One more than the number of [`associated_shadow_host_pseudo_element`], or 0.
 pub(crate) fn associated_shadow_host_pseudo_element_plus_one(element: NodeRef) -> u8 {
-    pseudo_elements(element)
-        .and_then(|elements| elements.associated_shadow_host_pseudo_element.get())
-        .map_or(0, |pseudo_element| pseudo_element as u8 + 1)
+    associated_shadow_host_pseudo_element(element).map_or(0, |pseudo_element| pseudo_element as u8 + 1)
 }
 
 /// Has the element-reference pseudo-elements of `element` stand for no elements.
@@ -217,15 +228,13 @@ fn synthetic_pseudo_element_bits(element: NodeRef) -> u32 {
     })
 }
 
-pub(super) fn synthetic_pseudo_elements(element: NodeRef) -> impl Iterator<Item = u8> {
-    let bits = synthetic_pseudo_element_bits(element);
-    (0..GENERATED_FOR_LAST_SYNTHETIC).filter(move |pseudo_element| bits & 1 << pseudo_element != 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_synthetic_pseudo_elements(element: EntryNode<'_>) -> u32 {
-    let (_, element) = element.enter();
-    synthetic_pseudo_element_bits(element)
+pub(crate) fn synthetic_pseudo_elements(element: NodeRef) -> impl Iterator<Item = u8> {
+    let mut bits = synthetic_pseudo_element_bits(element);
+    core::iter::from_fn(move || {
+        let pseudo_element = bits.trailing_zeros() as u8;
+        bits &= bits.checked_sub(1)?;
+        Some(pseudo_element)
+    })
 }
 
 /// The style of the synthetic pseudo-element `pseudo_element` of `element`, which it is given if it has none yet.
@@ -258,48 +267,31 @@ pub extern "C" fn rust_dom_element_pseudo_element_style(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_referenced_element(
-    element: EntryNode<'_>,
-    pseudo_element: u8,
-) -> RawNullableNodeRef {
-    let (_, element) = element.enter();
-    referenced_element(element, pseudo_element).into()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_element_associated_shadow_host_pseudo_element_plus_one(element: EntryNode<'_>) -> u8 {
     let (_, element) = element.enter();
     associated_shadow_host_pseudo_element_plus_one(element)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_pseudo_element_scroll_offset(
-    element: EntryNode<'_>,
-    pseudo_element: u8,
-    offset: &mut FfiCssPixelPoint,
-) {
-    let (_, element) = element.enter();
-    *offset = synthetic_pseudo_element(element, pseudo_element)
+/// What the synthetic pseudo-element `pseudo_element` of `element` has scrolled to.
+pub(super) fn scroll_offset(element: NodeRef, pseudo_element: u8) -> CssPixelPoint {
+    synthetic_pseudo_element(element, pseudo_element)
         .map_or_else(CssPixelPoint::default, |synthetic| synthetic.scroll_offset.get())
-        .into();
 }
 
 /// Stores what the synthetic pseudo-element `pseudo_element` of `element` has scrolled to. Returns whether that changed
 /// it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_store_pseudo_element_scroll_offset(
-    element: EntryNode<'_>,
+pub(super) fn store_scroll_offset(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
     pseudo_element: u8,
-    offset: FfiCssPixelPoint,
+    offset: CssPixelPoint,
 ) -> bool {
-    let (main_thread, element) = element.enter();
-    let offset = offset.into();
     let Some(synthetic) = synthetic_pseudo_element(element, pseudo_element) else {
         return false;
     };
     if synthetic.scroll_offset.replace(offset) == offset {
         return false;
     }
-    publish_scroll_offset(&main_thread, element, pseudo_element, offset);
+    publish_scroll_offset(main_thread, element, pseudo_element, offset);
     true
 }

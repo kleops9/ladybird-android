@@ -4,18 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Probes of the interpreter's property lookup caches: those of named
-//! property accesses, of keyed accesses, and the hash tables of megamorphic
-//! caches.
+//! Probes of the local and shared property caches.
 
 mod keyed;
-mod megamorphic;
 mod property;
 
-pub(super) use property::CacheRegisters;
-pub(super) use property::DeferredCacheProbe;
-pub(super) use property::DeferredVmCacheProbe;
-pub(super) use property::PUT_BY_ID_RECORD_BYTES;
+pub(super) use keyed::DeferredPropertyTest;
 
 use super::Codegen;
 use crate::asm::Address;

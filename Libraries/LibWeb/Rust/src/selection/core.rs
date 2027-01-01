@@ -9,10 +9,9 @@
 //! A selection holds its document, its range, which is a Range of the Rust bindings, its direction, and the caret
 //! state that caret navigation keeps: the affinity of its focus and the preferred inline coordinate of vertical moves.
 //! The Rust bindings embed the core in the Selection object of the IDL, and the document holds that object, so the
-//! editing algorithms read and change the selection of a document without leaving Rust. Making a range and what
+//! editing algorithms read and change the selection of a document without leaving Rust. What
 //! changing the range does to the rest of the engine, such as associating the range with the selection, invalidating
-//! the painted selection and scheduling a selectionchange event, stay behind hooks of the C++ code, in
-//! Selection/Selection.cpp.
+//! the painted selection and scheduling a selectionchange event, is in changes.rs.
 
 use crate::stage::OnMainThread;
 use core::cell::Cell;
@@ -31,7 +30,7 @@ use crate::dom::range::{
     RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point,
     range_boundary_points, set_is_composed_range_of_selection, start_and_end_after_setting,
 };
-use crate::dom::trace::WrappableMember;
+use crate::dom::trace::{InterfaceObjectRef, WrappableMember};
 use crate::html::text_control::selected_text_of_active_text_control;
 use crate::stage::MainThread;
 
@@ -104,7 +103,7 @@ pub struct SelectionCore {
     #[gc(untraced)]
     direction: Cell<SelectionDirection>,
 
-    // NB: Which visual line the focus renders on when it sits at a soft wrap boundary, a TextAffinity. Every change of
+    // NB: Which visual line the focus renders on when it sits at a soft wrap boundary, a TEXT_AFFINITY_*. Every change of
     //     the range resets it to Downstream, and caret navigation sets it after moving.
     #[gc(untraced)]
     focus_affinity: Cell<u8>,
@@ -115,10 +114,9 @@ pub struct SelectionCore {
     preferred_inline_coordinate: Cell<Option<i32>>,
 }
 
-/// The selection associated with `document`, whatever its browsing context, once C++ has made it as it initializes the
-/// document.
+/// The selection associated with `document`, whatever its browsing context, once the bindings made it.
 pub(crate) fn selection_object_of(document: NodeRef) -> Option<&'static SelectionCore> {
-    let cell = document.document_core().selection_cell()?;
+    let cell = document.document_core().selection.get()?.cell();
     // SAFETY: The cell is that of a Selection object of the Rust bindings, whose core starts SELECTION_CORE_OFFSET bytes
     //         into it, and which the document keeps alive for as long as it lives.
     Some(unsafe { &*cell.as_ptr().byte_add(SELECTION_CORE_OFFSET).cast::<SelectionCore>() })
@@ -132,6 +130,21 @@ pub(crate) fn get_selection(document: NodeRef) -> Option<&'static SelectionCore>
         return None;
     }
     selection_object_of(document)
+}
+
+/// Associates `selection`, a new Selection object of the Rust bindings, with `document`.
+pub fn associate_with_document(cx: impl OnMainThread, document: &NodeCell, selection: InterfaceObjectRef) {
+    let main_thread = MainThread::of(cx);
+    node_of(&main_thread, document).document_core().selection.set(selection);
+}
+
+/// The Selection object of the Rust bindings that getSelection() of `document` returns.
+/// https://w3c.github.io/selection-api/#dom-document-getselection
+pub fn selection_of_document(cx: impl OnMainThread, document: &NodeCell) -> Option<InterfaceObjectRef> {
+    let main_thread = MainThread::of(cx);
+    let document = node_of(&main_thread, document);
+    let core = document.document_core();
+    core.has_browsing_context().then(|| core.selection.get()).flatten()
 }
 
 /// The range of the selection of `document`, if `document` has a selection and it has a range.
@@ -236,7 +249,7 @@ impl SelectionCore {
         self.direction.get()
     }
 
-    /// The TextAffinity of the focus.
+    /// The TEXT_AFFINITY_* of the focus.
     pub fn focus_affinity(&self) -> u8 {
         self.focus_affinity.get()
     }
@@ -293,6 +306,11 @@ impl SelectionCore {
             SelectionDirection::Forwards => SelectionDirection::Backwards,
             _ => SelectionDirection::Forwards,
         });
+    }
+
+    /// The range that holds what the user selected, where its start and end are in different trees.
+    pub(crate) fn composed_range(&self) -> Option<&RangeCell> {
+        range_of_member(&self.composed_range)
     }
 
     /// Has the selection be what its range holds.
@@ -392,18 +410,13 @@ impl SelectionCore {
         self.preferred_inline_coordinate.set(None);
 
         // NB: The old range stays alive on the stack, where the conservative scan finds it.
-        hooks::selection_range_changed(main_thread, self.document(), old_range, range);
+        // SAFETY: See above.
+        unsafe { super::changes::selection_range_changed(main_thread, self.document(), old_range, range) };
 
-        let touched_nodes = [old_points, self.composed_points(main_thread)]
-            .into_iter()
-            .flatten()
-            .flat_map(|(start, end)| {
-                crate::dom::element_visibility::nodes_touched_by_selection(main_thread, start, end)
-            });
-        crate::dom::element_visibility::update_relevance_to_the_user_around(
+        crate::dom::element_visibility::update_relevance_to_the_user_of_selection(
             main_thread,
             self.document(),
-            touched_nodes,
+            old_points,
         );
     }
 
@@ -424,8 +437,9 @@ impl SelectionCore {
         // 1. If the root of the range's boundary points are not the document associated with this, abort these steps.
         // SAFETY: The caller holds the live range.
         let ((start_container, _), _) = range_boundary_points(main_thread, unsafe { range.as_ref() });
-        let start_container = NodeRef::from(start_container);
-        if root(main_thread, start_container) != self.document() {
+        // INTEROP: A range in a shadow tree of the document is added too, as collapse() and setBaseAndExtent() take nodes
+        //          in one.
+        if !self.is_shadow_including_inclusive_ancestor_of_document(NodeRef::from(start_container)) {
             return;
         }
 

@@ -11,13 +11,14 @@
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/GradientInterpolation.h>
 #include <LibGfx/Matrix4x4.h>
-#include <LibWeb/Animations/RecordHandles.h>
+#include <LibWeb/Animations/RustFFI.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Node.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -25,16 +26,33 @@
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/ImagePaint.h>
-#include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/Painting/Scrolling.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 
 namespace Web::Painting {
+
+static bool s_paint_viewport_scrollbars = true;
+
+void set_paint_viewport_scrollbars(bool enabled)
+{
+    s_paint_viewport_scrollbars = enabled;
+}
+
+static Compositing::RustFFI::NodeSlotId viewport_row_slot(Layout::BegunRead const& read, DOM::Document const& document)
+{
+    return Layout::Node::slot_id(document.unsafe_layout_node(read));
+}
+
+// The node a layout row stands for, as the arena names it.
+static DOM::NodeIdentity node_identity_of(Layout::RustFFI::FfiNodeIdentity identity)
+{
+    if (identity.is_document)
+        return DOM::NodeIdentity::of_document();
+    return DOM::NodeIdentity::of_style_node(CSS::StyleNodeID { identity.style_node });
+}
 
 namespace {
 
@@ -121,22 +139,6 @@ Compositing::RustFFI::FfiVisualContextTreeInputs visual_context_tree_inputs(DOM:
 static Layout::RustFFI::DocumentHost* document_host(DOM::Document const& document)
 {
     return const_cast<DOM::Document&>(document).layout_node_arena().host();
-}
-
-void register_geometry_host(Layout::NodeArena& arena)
-{
-    Layout::RustFFI::FfiGeometryHostCallbacks callbacks {
-        .context = &arena,
-        .set_scroll_offset = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, CSSPixelPoint offset) {
-            auto* layout_node = static_cast<Layout::NodeArena*>(context)->node_if_live(*read, slot);
-            VERIFY(layout_node);
-            // NB: The compositor keeps the box in the same scroll range as it takes in the frame of this layout, from
-            //     wherever the user has scrolled it since. A jump to the offset this thread knows would take that
-            //     scroll back. But a later layout can widen the range again before any frame has this one's in it, and
-            //     the compositor then never clamps the box, so it reports where it keeps the box instead.
-            (void)set_scroll_offset(*layout_node, offset, CompositorScrollRequest::OffsetReport); },
-    };
-    Layout::RustFFI::document_host_set_geometry_host(arena.host(), callbacks);
 }
 
 Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document const& document, DisplayListDumpOptions const& options)
@@ -246,86 +248,27 @@ void dump_layout_tree(StringBuilder& builder, Layout::Node const& root, bool int
     dump_layout_tree(root, 0, interactive, &builder, append_bytes_to_string_builder);
 }
 
-// The time of the document's timeline its rendering update sampled the animations at: the frames sampled after the
-// update's never show them before it.
-static double rendering_update_timestamp(DOM::Document& document)
-{
-    if (auto time = document.timeline().current_time(); time.has_value() && time->type == Animations::RustFFI::TimeValueType::Milliseconds)
-        return time->value;
-    return -AK::Infinity<double>;
-}
-
 void commit_unrecorded_frame(Layout::BegunRead const& read, DOM::Document& document, Compositor::FlightPresentation presentation)
 {
     bool const sends_visual_context_tree = presentation.sealed.sends_visual_context_tree;
     presentation.presenter->lend_seal(presentation.sealed, [&](Layout::RustFFI::FfiSeal const& seal) {
-        Layout::RustFFI::render_state_commit_unrecorded_frame(document_host(document), &read, sends_visual_context_tree, rendering_update_timestamp(document), &seal);
+        Layout::RustFFI::render_state_commit_unrecorded_frame(document_host(document), &read, sends_visual_context_tree, Animations::RustFFI::animations_document_rendering_update_timestamp(&document), &seal);
     });
 }
 
-struct RecordingInputsStorage {
-    Layout::RustFFI::FfiRecordingInputs inputs {};
-    Vector<Layout::RustFFI::FfiGridOverlayInput> grid_overlays;
-    Vector<Layout::RustFFI::FfiFlexOverlayInput> flex_overlays;
-    ByteString inspector_highlight_label_text;
-};
-
-static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::BegunRead const& read, DOM::Document& document, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode cache_mode, HTML::PaintConfig const& config, InspectorOverlayInputs const& overlay_inputs)
+static Layout::RustFFI::FfiRecordingInputs recording_inputs(Layout::BegunRead const& read, DOM::Document& document, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode cache_mode, HTML::PaintConfig const& config)
 {
     auto navigable = document.navigable();
     auto has_root_blocking_wheel_event_listener = Painting::has_root_blocking_wheel_event_listener(document);
-    auto& inputs = storage.inputs;
+    Layout::RustFFI::FfiRecordingInputs inputs {};
     auto find_in_page_dim = document.page().find_in_page_dim(document);
     inputs.find_in_page_dim_opacity = find_in_page_dim.opacity;
     // The page counts as dimmed until the fade timer has ended the fade, because that is when the matches of an ended
     // find are cleared. Before then they would be painted as ordinary highlights.
     inputs.dims_page_for_find_in_page = find_in_page_dim.is_dimmed || find_in_page_dim.is_fading;
     inputs.find_in_page_current_match_scale = find_in_page_dim.current_match_scale;
-    if (overlay_inputs.highlighted_layout_node) {
-        inputs.has_inspector_highlight = true;
-        inputs.inspector_highlight_paintable = committed_row_slot(*overlay_inputs.highlighted_layout_node);
-    }
-    inputs.tooltip_color = overlay_inputs.tooltip_color;
-    inputs.tooltip_text_color = overlay_inputs.tooltip_text_color;
-    inputs.tooltip_border_color = overlay_inputs.tooltip_border_color;
-    auto& ffi_grid_overlays = storage.grid_overlays;
-    for (auto const& highlight : overlay_inputs.grid_highlights) {
-        ffi_grid_overlays.append({
-            .paintable = committed_row_slot(*highlight.layout_node),
-            .color = highlight.options.color,
-            .label_foreground_color = highlight.options.color.with_alpha(235).suggested_foreground_color(),
-            .show_area_names = highlight.options.show_area_names,
-            .show_line_numbers = highlight.options.show_line_numbers,
-            .show_track_sizes = highlight.options.show_track_sizes,
-            .show_infinite_lines = highlight.options.show_infinite_lines,
-        });
-    }
-    inputs.grid_overlays = ffi_grid_overlays.data();
-    inputs.grid_overlay_count = ffi_grid_overlays.size();
-    auto& ffi_flex_overlays = storage.flex_overlays;
-    for (auto const& highlight : overlay_inputs.flex_highlights) {
-        ffi_flex_overlays.append({
-            .paintable = committed_row_slot(*highlight.layout_node),
-            .color = highlight.options.color,
-        });
-    }
-    inputs.flex_overlays = ffi_flex_overlays.data();
-    inputs.flex_overlay_count = ffi_flex_overlays.size();
-    inputs.caret_debug_rect = overlay_inputs.caret_debug_rect;
-    auto& inspector_highlight_label_text = storage.inspector_highlight_label_text;
-    if (overlay_inputs.highlighted_layout_node) {
-        auto const& layout_node = *overlay_inputs.highlighted_layout_node;
-        auto border_rect = absolute_border_box_rect(layout_node);
-        StringBuilder description;
-        DOM::RustFFI::rust_layout_row_describe(&layout_node.document(), layout_node.document_host(), &read, Layout::Node::slot_id(&layout_node), &description, [](void* sink, u8 const* bytes, size_t length) {
-            static_cast<StringBuilder*>(sink)->append(StringView { bytes, length });
-        });
-        inspector_highlight_label_text = ByteString::formatted("{} {}x{} @ {},{}", description.string_view(), border_rect.width(), border_rect.height(), border_rect.x(), border_rect.y());
-        inputs.inspector_highlight_label = {
-            .text = inspector_highlight_label_text.bytes().data(),
-            .text_byte_count = inspector_highlight_label_text.length(),
-        };
-    }
+    if (config.should_show_caret_hit_test_debug_overlay)
+        inputs.caret_debug_rect = document.caret_hit_test_debug_rect();
     inputs.device_viewport_rect = navigable->present_viewport_rect();
     inputs.css_viewport_rect = navigable->viewport_rect();
     inputs.should_show_line_box_borders = config.should_show_line_box_borders;
@@ -339,7 +282,7 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.has_blocking_wheel_event_region_covering_viewport = has_root_blocking_wheel_event_listener;
     inputs.wheel_event_listener_state_generation = document.page().wheel_event_listener_state_generation();
     inputs.chrome_metrics = document.page().chrome_metrics();
-    inputs.paint_viewport_scrollbars = should_paint_viewport_scrollbars();
+    inputs.paint_viewport_scrollbars = s_paint_viewport_scrollbars;
     if (auto origin = navigable->middle_button_scroll_origin(); origin.has_value()) {
         inputs.middle_button_scroll_active = true;
         inputs.middle_button_scroll_origin = *origin;
@@ -349,6 +292,9 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
         inputs.window_is_focused = navigable->is_focused();
         auto palette = document.page().palette();
         inputs.palette_is_dark = palette.is_dark();
+        inputs.tooltip_color = palette.color(Gfx::ColorRole::Tooltip);
+        inputs.tooltip_text_color = palette.color(Gfx::ColorRole::TooltipText);
+        inputs.tooltip_border_color = palette.threed_shadow1();
         auto palette_color_scheme = palette.is_dark() ? CSS::PreferredColorScheme::Dark : CSS::PreferredColorScheme::Light;
         inputs.selection_background_from_palette = CSS::SystemColor::transform_selection_background_color(palette.selection(), palette_color_scheme);
         inputs.selection_background_light = CSS::SystemColor::transform_selection_background_color(palette.light_selection(), CSS::PreferredColorScheme::Light);
@@ -362,10 +308,10 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
         // The AT focus ring paints as an outline on one paintable, whether or not that element has a CSS outline of
         // its own. So the recorder learns which paintable that is here, up front — its paint-phase mask would
         // otherwise skip that paintable's outline phase as empty.
-        auto const* accessibility_focus_target = document.accessibility_focus_target();
+        auto const* accessibility_focus_target = as_if<DOM::Element>(DOM::RustFFI::rust_accessibility_focus_target(&document));
         inputs.accessibility_focus_target = Layout::Node::slot_id(accessibility_focus_target ? accessibility_focus_target->layout_node(read) : nullptr);
     }
-    inputs.caret = resolve_document_caret_paint(read, document);
+    Layout::RustFFI::rust_dom_document_caret_paint(&document, &read, &inputs.caret);
     {
         auto color_scheme = document.canvas_color_scheme(read);
         bool opaque_canvas = false;
@@ -386,18 +332,16 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
         inputs.canvas_fill_rect = config.canvas_fill_rect;
         inputs.canvas_color = CSS::SystemColor::canvas(color_scheme);
         inputs.opaque_canvas = opaque_canvas;
-        inputs.background_color = document.background_color(read);
     }
-    inputs.has_navigable_container_with_composited_context = reconcile_navigable_container_paint_facts(read, document);
+    inputs.has_navigable_container_with_composited_context = DOM::RustFFI::rust_html_update_paint_facts_of_navigable_containers(&document);
     inputs.surface_clear_color = surface_clear_color;
+    return inputs;
 }
 
-Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRead const& read, DOM::Document& document, u64 visual_context_tree_structural_epoch, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode cache_mode, HTML::PaintConfig const& config, InspectorOverlayInputs const& overlay_inputs, Optional<Compositor::FlightPresentation> committed)
+Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRead const& read, DOM::Document& document, u64 visual_context_tree_structural_epoch, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode cache_mode, HTML::PaintConfig const& config, Optional<Compositor::FlightPresentation> committed)
 {
     auto* host = document_host(document);
-    RecordingInputsStorage storage;
-    fill_recording_inputs(storage, read, document, surface_clear_color, cache_mode, config, overlay_inputs);
-    auto const& inputs = storage.inputs;
+    auto const inputs = recording_inputs(read, document, surface_clear_color, cache_mode, config);
     DisplayListRecording recording {
         .visual_context_tree_structural_epoch = visual_context_tree_structural_epoch,
         .cache_mode = cache_mode,
@@ -409,7 +353,7 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
     if (committed.has_value()) {
         recording.in_flight = true;
         committed->presenter->lend_seal(committed->sealed, [&](Layout::RustFFI::FfiSeal const& seal) {
-            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, rendering_update_timestamp(document), &seal);
+            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, Animations::RustFFI::animations_document_rendering_update_timestamp(&document), &seal);
         });
         return recording;
     }
@@ -422,11 +366,10 @@ Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const& read, DOM::D
 {
     auto* host = document_host(document);
     auto paint_config = document.navigable()->stamp_paint_config({ .records_whole_document = true });
-    RecordingInputsStorage storage;
-    fill_recording_inputs(storage, read, document, {}, PaintCommandCacheMode::ReadOnly, paint_config, {});
+    auto const inputs = recording_inputs(read, document, {}, PaintCommandCacheMode::ReadOnly, paint_config);
     CSSPixelSize size;
     CSSPixelPoint point_in_raster;
-    auto snapshot = document.page().compositor_host().snapshot_element(document, *host, read, viewport_row_slot(read, document), storage.inputs, committed_row_slot(layout_node), maximum_size, point_in_viewport, size, point_in_raster);
+    auto snapshot = document.page().compositor_host().snapshot_element(document, *host, read, viewport_row_slot(read, document), inputs, Layout::Node::slot_id(&layout_node), maximum_size, point_in_viewport, size, point_in_raster);
     if (!snapshot.has_value())
         return {};
     return ElementSnapshot {
@@ -434,6 +377,19 @@ Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const& read, DOM::D
         .size = size,
         .point_in_raster = point_in_raster,
     };
+}
+
+void capture_view_transition_image(Layout::BegunRead const& read, DOM::Document& document, Layout::Node const& layout_node, bool is_document_element, void* image)
+{
+    auto navigable = document.navigable();
+    HTML::PaintConfig unstamped_paint_config { .records_whole_document = !is_document_element };
+    // INTEROP: The image of the document element shows the color that the canvas is filled with below the background of
+    //          the document, as in other engines, though the specification has it drawn on a transparent canvas.
+    if (is_document_element && navigable->is_top_level_traversable())
+        unstamped_paint_config.canvas_fill_rect = Gfx::IntRect { {}, navigable->viewport_size_in_device_pixels() };
+    auto paint_config = navigable->stamp_paint_config(unstamped_paint_config);
+    auto const inputs = recording_inputs(read, document, {}, PaintCommandCacheMode::ReadOnly, paint_config);
+    document.page().compositor_host().capture_view_transition_image(document, *document_host(document), read, viewport_row_slot(read, document), inputs, Layout::Node::slot_id(&layout_node), is_document_element, image);
 }
 
 void render_vector_images(Layout::BegunRead const& read, DOM::Document& document)

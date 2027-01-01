@@ -20,6 +20,8 @@ mod rust_panic;
 pub mod authentication_store;
 pub mod authentication_store_ffi;
 pub mod authenticator;
+#[cfg(target_os = "linux")]
+pub mod background_processes;
 pub mod cbor;
 pub mod ceremony;
 pub mod client_data;
@@ -27,6 +29,8 @@ pub mod display_capture;
 pub mod downloads;
 pub mod ffi_bytes;
 pub mod flow;
+#[cfg(target_os = "linux")]
+pub mod frame_threads;
 pub mod hybrid;
 pub mod json_file;
 pub mod passkey_vault;
@@ -37,6 +41,8 @@ pub mod qr_code;
 pub mod reports;
 pub mod security_key;
 pub mod settings;
+#[cfg(windows)]
+pub mod system_certificates_windows;
 pub mod system_description;
 pub mod system_description_ffi;
 #[cfg(unix)]

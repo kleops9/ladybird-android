@@ -257,7 +257,11 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
     if condition == BranchCondition::Int32Value && graph.node(input).op == Op::BoxInt32 {
         return Some(true);
     }
-    if condition == BranchCondition::Int32OrBoolean && matches!(graph.node(input).op, Op::BoxInt32 | Op::BoxBool) {
+    if matches!(
+        condition,
+        BranchCondition::Int32OrBoolean | BranchCondition::Int32Payload
+    ) && matches!(graph.node(input).op, Op::BoxInt32 | Op::BoxBool)
+    {
         return Some(true);
     }
     if condition == BranchCondition::IdentityComparable {
@@ -283,6 +287,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         BranchCondition::Object => Some(tag == value::OBJECT_TAG),
         BranchCondition::NonNegativeInt32 => Some(value::as_int32(bits).is_some_and(|integer| integer >= 0)),
         BranchCondition::Int32Value => Some(tag == value::INT32_TAG),
+        BranchCondition::Int32Payload => Some((bits as i64) > value::CANONICAL_NAN as i64),
         BranchCondition::Int32OrBoolean => Some(tag == value::INT32_TAG || tag == value::BOOLEAN_TAG),
         BranchCondition::Double => Some(value::is_double(bits)),
         BranchCondition::String => Some(tag == value::STRING_TAG),
@@ -293,7 +298,6 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         BranchCondition::Bool
         | BranchCondition::Int32Test { .. }
         | BranchCondition::Float64(_)
-        | BranchCondition::ResolvedString
         | BranchCondition::Builtin(_)
         | BranchCondition::Accessor { .. }
         | BranchCondition::PropertyIteratorCacheValid
@@ -305,7 +309,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::OrdinaryIsExtensible
         | BranchCondition::HtmlDdaObject
         | BranchCondition::HoleFillableArray
-        | BranchCondition::ArrayIterator
+        | BranchCondition::ArrayIterator(_)
         | BranchCondition::ProxyObject
         | BranchCondition::Date
         | BranchCondition::DataView

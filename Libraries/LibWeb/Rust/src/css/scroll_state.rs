@@ -11,7 +11,7 @@ use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, OnceCell, UnsafeCell};
 use std::collections::HashMap;
 
-use libcompositing_rust::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use libcompositing_rust::css_pixels::CssPixelPoint;
 use libcompositing_rust::scrolling::{SnapAreaIdentity, SnappedAreas};
 use libgc_api::Trace;
 
@@ -30,12 +30,10 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts::{kind_and_style_make_scroll_container, kind_is_text};
-use crate::layout::render_state_row_scroll_offset;
-use crate::layout::shell_reads::layout_row_containing_block_if_live;
+use crate::layout::shell_reads::{layout_row_containing_block_if_live, row_scroll_offset};
 use crate::painting::ffi::{
-    FfiOptionalOverflowData, is_scroll_snap_container, layout_row_paintable_maximum_scroll_offset,
-    layout_row_paintable_minimum_scroll_offset, layout_row_paintable_wheel_scrollable_axes,
-    render_state_has_paintable_row, render_state_paintable_scrollable_overflow, render_state_sticky_device_offset,
+    is_scroll_snap_container, layout_row_paintable_wheel_scrollable_axes, render_state_has_paintable_row,
+    render_state_sticky_device_offset, scroll_range, scrollable_overflow,
 };
 use crate::painting::host::FfiSnapAreaIdentity;
 use crate::painting::paint_read::{PaintRead, PaintRow};
@@ -219,9 +217,7 @@ fn scrollable_edges(host: &DocumentHost, scrolling_box: NodeSlotId) -> u8 {
     if !render_state_has_paintable_row(host, scrolling_box) {
         return 0;
     }
-    let mut overflow = FfiOptionalOverflowData::default();
-    render_state_paintable_scrollable_overflow(host, scrolling_box, &mut overflow);
-    if !overflow.has_value {
+    if scrollable_overflow(host, scrolling_box).is_none() {
         return 0;
     }
 
@@ -229,12 +225,8 @@ fn scrollable_edges(host: &DocumentHost, scrolling_box: NodeSlotId) -> u8 {
     // programmatically in it, so its scroll range alone does not say that.
     let user_scrollable_axes = layout_row_paintable_wheel_scrollable_axes(host, scrolling_box);
 
-    let mut offset = FfiCssPixelPoint::default();
-    render_state_row_scroll_offset(host, scrolling_box, &mut offset);
-    let mut minimum_offset = FfiCssPixelPoint::default();
-    layout_row_paintable_minimum_scroll_offset(host, scrolling_box, &mut minimum_offset);
-    let mut maximum_offset = FfiCssPixelPoint::default();
-    layout_row_paintable_maximum_scroll_offset(host, scrolling_box, &mut maximum_offset);
+    let offset = row_scroll_offset(host, scrolling_box);
+    let (minimum_offset, maximum_offset) = scroll_range(host, scrolling_box);
     let mut edges = 0;
     if user_scrollable_axes.vertical {
         if offset.y > minimum_offset.y {
@@ -313,17 +305,14 @@ fn publish_scroll_state(main_thread: &MainThread<'_>, element: NodeRef, snapshot
     style_node
 }
 
-fn record_size_container_query_dependents(document: NodeRef, container: u32) {
-    let (Some(container), Some(host)) = (
-        StyleNodeID::from_raw(container),
-        document.document_core().style_engine_host(),
-    ) else {
+pub(crate) fn record_size_container_query_dependents(document: NodeRef, container: StyleNodeID) {
+    let Some(host) = document.document_core().style_engine_host() else {
         return;
     };
     // SAFETY: The document is live.
     unsafe { web_css_request_frame_for_first_recorded_input(document.cell(), true) };
     host.queue_change(ArenaChange::Style(StyleChange::RecordSizeContainerQueryDependents {
-        container: Some(container),
+        container,
     }));
 }
 
@@ -494,7 +483,9 @@ pub(crate) fn snapshot_post_layout_state(
         container.snapshot = snapshot;
         container.published_style_node_id = publish_scroll_state(main_thread, element, snapshot);
         any_state_changed = true;
-        record_size_container_query_dependents(document, style_node_id(main_thread, element));
+        if let Some(style_node) = element.style_node_id() {
+            record_size_container_query_dependents(document, style_node);
+        }
     }
 
     for key in containers_to_forget {
@@ -506,7 +497,9 @@ pub(crate) fn snapshot_post_layout_state(
         if container.snapshot != ScrollStateSnapshot::default() && element.is_connected() {
             publish_scroll_state(main_thread, element, ScrollStateSnapshot::default());
             any_state_changed = true;
-            record_size_container_query_dependents(document, style_node_id(main_thread, element));
+            if let Some(style_node) = element.style_node_id() {
+                record_size_container_query_dependents(document, style_node);
+            }
         }
     }
     any_state_changed
@@ -547,19 +540,14 @@ pub(crate) fn record_snapped_areas<Area: Copy + Into<SnapAreaIdentity>>(
     re_snapped_to_same_areas
 }
 
-/// Has the scroll container `row` of the layout of `document` be snapped to no snap areas.
-///
-/// # Safety
-///
-/// The document must be live, `host` its host, `read` a read of it, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_css_forget_snapped_areas(
-    document: EntryNode<'_>,
+/// Forgets the snap areas that the scroll container in `row` is snapped to.
+pub(crate) fn forget_snapped_areas(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
     host: &DocumentHost,
     read: &BegunRead,
     row: NodeSlotId,
 ) {
-    let (mut main_thread, document) = document.enter();
     let Some(state) = scroll_state(document) else {
         return;
     };
@@ -568,7 +556,7 @@ pub unsafe extern "C" fn rust_css_forget_snapped_areas(
     if map().is_empty() {
         return;
     }
-    if let Some(id) = async_scroll_node_stable_id(&mut main_thread, document, host, read, row) {
+    if let Some(id) = async_scroll_node_stable_id(main_thread, document, host, read, row) {
         map().remove(&key(&id));
     }
 }

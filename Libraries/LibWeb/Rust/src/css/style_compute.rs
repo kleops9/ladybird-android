@@ -43,6 +43,7 @@ use crate::css::property_metadata::longhands_for_shorthand;
 use crate::css::property_metadata::property_id;
 use crate::css::property_metadata::property_is_inherited;
 use crate::css::property_metadata::property_is_shorthand;
+use crate::css::style::style_computer::DEFAULT_USER_FONT_SIZE;
 use crate::css::style_value::{RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData};
 
 /// The metrics that the lengths relative to the font of a style with `font` resolve against.
@@ -663,8 +664,7 @@ pub(crate) fn style_reads_counter_style_environment(
 }
 
 /// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_color_depends_on_context(data: &StyleValueData) -> bool {
+pub(crate) fn color_depends_on_context(data: &StyleValueData) -> bool {
     crate::css::style_value::value_depends_on_current_color(data)
         || crate::css::style_value::value_depends_on_color_scheme(data)
 }
@@ -842,11 +842,18 @@ fn compute_line_width_list(
 // https://drafts.csswg.org/css-backgrounds/#compute-a-border-width
 pub(crate) fn snap_a_length_as_a_border_width(device_pixels_per_css_pixel: f64, length: CssPixels) -> CssPixels {
     // 1. Assert: len is non-negative.
-    // NB: The caller guarantees this; negative widths are invalid at parse time.
+    // NB: Only outline-offset can be negative, whose magnitude snaps.
+    if length < CssPixels::default() {
+        return -snap_a_length_as_a_border_width(device_pixels_per_css_pixel, -length);
+    }
 
     // 2. If len is an integer number of device pixels, do nothing.
     let device_pixels = length.to_double() * device_pixels_per_css_pixel;
-    if device_pixels == device_pixels.trunc() {
+    // NB: A length that is already snapped can be a little off that integer, as layout units can't represent it exactly.
+    let nearest_integer = device_pixels.round();
+    if device_pixels == nearest_integer
+        || length == CssPixels::nearest_value_for(nearest_integer / device_pixels_per_css_pixel)
+    {
         return length;
     }
 
@@ -985,11 +992,9 @@ fn compute_font_feature_tag_value_list(value: &StyleValueData) -> StyleValueArc 
         _ => unreachable!("font feature settings must contain OpenType tagged values"),
     };
 
-    // Keep the last occurrence of each tag; later declarations take precedence.
-    let mut survivors: Vec<usize> = (0..values.len())
-        .filter(|&i| !((i + 1)..values.len()).any(|j| packed_tag(i) == packed_tag(j)))
-        .collect();
-    survivors.sort_unstable_by_key(|&index| packed_tag(index));
+    let mut survivors: Vec<usize> = (0..values.len()).collect();
+    survivors.sort_unstable_by_key(|&index| (packed_tag(index), std::cmp::Reverse(index)));
+    survivors.dedup_by_key(|index| packed_tag(*index));
     let values = survivors
         .into_iter()
         .map(|index| values[index].clone_retained())
@@ -1539,14 +1544,6 @@ pub struct FfiEffectiveColorSchemeInput {
     pub document_supported_scheme_count: usize,
 }
 
-#[repr(C)]
-pub struct FfiDocumentLonghandInput {
-    pub color_scheme_input: FfiEffectiveColorSchemeInput,
-    pub device_pixels_per_css_pixel: f64,
-    pub initial_font_size_raw: i32,
-    pub default_font_size_raw: i32,
-}
-
 impl FfiEffectiveColorSchemeInput {
     /// # Safety
     /// The document-supported scheme storage must be valid for the returned
@@ -1588,10 +1585,37 @@ pub struct FfiStyleComputationEnvironment {
     pub style_sheet_resource_contexts: *const FfiStyleSheetResourceContext,
     pub style_sheet_resource_context_count: usize,
     pub device_pixels_per_css_pixel: f64,
-    pub initial_font_size_raw: i32,
     pub default_font_size_raw: i32,
     /// The effective zoom of the document element, whose font metrics `rem` and `rlh` lengths resolve against.
     pub root_effective_zoom: f64,
+}
+
+impl FfiStyleComputationEnvironment {
+    /// The environment of a style that no element has.
+    pub(crate) fn outside_an_element(
+        color_scheme_input: FfiEffectiveColorSchemeInput,
+        device_pixels_per_css_pixel: f64,
+    ) -> Self {
+        Self {
+            box_type_input: FfiBoxTypeTransformationInput::default(),
+            color_scheme_input,
+            is_th_element: false,
+            has_new_font_size: false,
+            new_font_size_includes_cascaded_value: false,
+            has_tree_counting_context: false,
+            sibling_count: 0,
+            sibling_index: 0,
+            random_base_values: std::ptr::null(),
+            random_base_value_count: 0,
+            document_base_url: std::ptr::null(),
+            document_base_url_length: 0,
+            style_sheet_resource_contexts: std::ptr::null(),
+            style_sheet_resource_context_count: 0,
+            device_pixels_per_css_pixel,
+            default_font_size_raw: DEFAULT_USER_FONT_SIZE.raw_value(),
+            root_effective_zoom: 0.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -2190,7 +2214,6 @@ pub(crate) unsafe fn drive_property_computation(
     let has_new_font_size = environment.has_new_font_size;
     let new_font_size_includes_cascaded_value = has_new_font_size && environment.new_font_size_includes_cascaded_value;
     let device_pixels_per_css_pixel = environment.device_pixels_per_css_pixel;
-    let initial_font_size_raw = environment.initial_font_size_raw;
     let default_font_size_raw = environment.default_font_size_raw;
     let tree_counting_context = environment
         .has_tree_counting_context
@@ -2708,6 +2731,7 @@ pub(crate) unsafe fn drive_property_computation(
                     | prop::BORDER_LEFT_WIDTH
                     | prop::BORDER_RIGHT_WIDTH
                     | prop::BORDER_TOP_WIDTH
+                    | prop::OUTLINE_OFFSET
                     | prop::OUTLINE_WIDTH
                     | prop::COLUMN_RULE_WIDTH
                     | prop::ROW_RULE_WIDTH,
@@ -2726,6 +2750,7 @@ pub(crate) unsafe fn drive_property_computation(
                     | prop::BORDER_LEFT_WIDTH
                     | prop::BORDER_RIGHT_WIDTH
                     | prop::BORDER_TOP_WIDTH
+                    | prop::OUTLINE_OFFSET
                     | prop::OUTLINE_WIDTH
                     | prop::COLUMN_RULE_WIDTH
                     | prop::ROW_RULE_WIDTH,
@@ -2840,8 +2865,7 @@ pub(crate) unsafe fn drive_property_computation(
                                 _ => None,
                             },
                             None => Some((
-                                CssPixels::from_raw(initial_font_size_raw).to_double()
-                                    * property_zoom.length_effective_zoom(),
+                                DEFAULT_USER_FONT_SIZE.to_double() * property_zoom.length_effective_zoom(),
                                 0,
                             )),
                         };
@@ -4939,65 +4963,13 @@ pub(crate) fn display_of(value: &RetainedStyleValueData) -> FfiDisplay {
 
 /// The document's own style, computed from `defaults`. Unlike a normal element drive, no cascade, inheritance, or
 /// element-specific adjustment participates.
-///
-/// # Safety
-/// `input` must point at a valid input block for the duration of this call.
-unsafe fn create_document_style_record(
+fn create_document_style_record(
     defaults: &crate::css::computed_values::DefaultGroups,
-    input: &FfiDocumentLonghandInput,
+    environment: &FfiStyleComputationEnvironment,
     viewport_size: FfiViewportSize,
     length: &FfiLengthResolutionContext,
 ) -> crate::css::style::pipeline::Record {
     let store = CascadedPropertyStore::new();
-    let environment = FfiStyleComputationEnvironment {
-        box_type_input: FfiBoxTypeTransformationInput {
-            display: FfiDisplay::inline(),
-            position: keyword::STATIC,
-            float_value: keyword::NONE,
-            is_br_element: false,
-            is_document_element: false,
-            is_mathml_element: false,
-            is_mathml_mtable: false,
-            is_mathml_mtr: false,
-            is_mathml_mtd: false,
-            has_parent_display: false,
-            parent_inlinifies: false,
-            writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
-            parent_writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
-            is_svg_element: false,
-            is_outermost_svg_element: false,
-            parent_display: FfiDisplay::block(),
-            is_wbr_element: false,
-            disallow_display_contents: false,
-            rewrite_inline_flow: false,
-            is_button_element: false,
-            force_line_height_normal: false,
-            check_input_line_height: false,
-            hide_audio_without_controls: false,
-            is_table_element: false,
-            force_position_static: false,
-            force_symbol_display_inline: false,
-            webkit_box_layout_transformation_applies: false,
-            in_top_layer: false,
-        },
-        color_scheme_input: input.color_scheme_input,
-        is_th_element: false,
-        has_new_font_size: false,
-        new_font_size_includes_cascaded_value: false,
-        has_tree_counting_context: false,
-        sibling_count: 0,
-        sibling_index: 0,
-        random_base_values: std::ptr::null(),
-        random_base_value_count: 0,
-        document_base_url: std::ptr::null(),
-        document_base_url_length: 0,
-        style_sheet_resource_contexts: std::ptr::null(),
-        style_sheet_resource_context_count: 0,
-        device_pixels_per_css_pixel: input.device_pixels_per_css_pixel,
-        initial_font_size_raw: input.initial_font_size_raw,
-        default_font_size_raw: input.default_font_size_raw,
-        root_effective_zoom: 1.0,
-    };
     // The document's values compute from nothing: from the default groups, which hold no values.
     crate::css::computed_values::with_default_seed(defaults, |seed| {
         let mut writer = crate::css::computed_values::GroupValuesWriter::seeded_for_child(
@@ -5022,7 +4994,7 @@ unsafe fn create_document_style_record(
                     &store,
                     None,
                     None,
-                    &environment,
+                    environment,
                     None,
                     phase,
                     length_resolution_context,
@@ -5058,28 +5030,20 @@ unsafe fn create_document_style_record(
     })
 }
 
-/// Computes the document's own style and interns the record holding its groups, which the caller pins, with the font
-/// the document's font resolver resolves for it, which a request it refills notes as `document_node`'s. Answers the
-/// record, or 0 where the document published no font resolver.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, and `input` must point at a valid input block for
-/// the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_intern_document_style(
+/// Computes the document's own style in `environment` and interns the record holding its groups, which the caller pins,
+/// with the font the document's font resolver resolves for it, which a request it refills notes as `document_node`'s.
+/// Answers the record, or 0 where the document published no font resolver.
+pub(crate) fn intern_document_style(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
-    input: &FfiDocumentLonghandInput,
-    document_node: u32,
+    environment: &FfiStyleComputationEnvironment,
+    document_node: crate::css::style::tree::StyleNodeID,
 ) -> u64 {
     let viewport_size = host.engine_memo().style_computer.viewport_size();
     crate::css::style::engine_calls::with_engine(read, host, |engine| {
         let length = FfiLengthResolutionContext::outside_an_element(viewport_size);
-        // SAFETY: Guaranteed by the caller.
-        let record = unsafe { create_document_style_record(engine.default_groups(), input, viewport_size, &length) };
-        let node = crate::css::style::tree::StyleNodeID::from_raw(document_node)
-            .expect("a document whose layout is updated has a style node");
-        crate::css::style::bridge::intern_document_style(engine, &record, node, &length)
+        let record = create_document_style_record(engine.default_groups(), environment, viewport_size, &length);
+        crate::css::style::bridge::intern_document_style(engine, &record, document_node, &length)
     })
 }
 
@@ -6517,18 +6481,6 @@ mod working_set;
 pub(crate) use adjustments::*;
 pub use working_set::AnimationWorkingSet;
 
-/// The computed value of `property` that the style `record` holds, or null, borrowed while the
-/// record lives.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_record_longhand(
-    record: &crate::css::style::pipeline::Record,
-    property: u16,
-) -> *const StyleValueData {
-    crate::css::style::ViewLonghands::of_record(record)
-        .handle(property)
-        .map_or(std::ptr::null(), |value| value.pointer())
-}
-
 /// Whether the style records `first` and `second` compute `property` to the same value, without their animations.
 pub(crate) fn style_records_compute_alike(
     first: &crate::css::style::pipeline::Record,
@@ -6545,14 +6497,6 @@ pub(crate) fn style_records_compute_alike(
     value(first)
         .zip(value(second))
         .is_some_and(|(first, second)| crate::css::transition::values_equal(first, second))
-}
-
-/// One bit per longhand of the style `record`: whether its value is important.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_record_importance_bits(record: &crate::css::style::pipeline::Record) -> *const u8 {
-    crate::css::style::ViewLonghands::of_record(record)
-        .importance_bits()
-        .as_ptr()
 }
 
 /// Computes the font-weight property from its absolutized value.

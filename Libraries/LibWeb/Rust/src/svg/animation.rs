@@ -16,7 +16,8 @@ use std::sync::Arc;
 use ak::{Utf16FlyString, Utf16StringUnits};
 use libcompositing_rust::easing::Easing;
 use libgc_api::Trace;
-use libgfx_rust::path::PathVertex;
+use libgfx_rust::geometry::FloatPoint;
+use libgfx_rust::path::{Path, PathVertex};
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 use smallvec::SmallVec;
@@ -27,14 +28,14 @@ use super::attribute_parser::{
     parse_svg_transform, transform_matrix, units_input,
 };
 use super::parser::{Input, Parser};
-use super::path_parser::parse_utf16_path;
+use super::path_parser::{ParsedPath, parse_utf16_path};
 use super::style_references::decode_fragment_identifier;
 use super::svg_element::{parse_presentation_attribute, presentation_attribute_property};
 use crate::animations::animation::{AnimationHandle, AnimationKind, SmilHolder};
 use crate::animations::bindings_api::{parse_easing_function, set_effect_target_element};
 use crate::animations::easing::CompactEasing;
 use crate::animations::effect::EffectHandle;
-use crate::animations::ffi::{run_procedure, web_animation_perform_host_effect};
+use crate::animations::ffi::run_procedure;
 use crate::animations::keyframes::{
     CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, is_animatable_property, key_of_offset,
 };
@@ -63,7 +64,7 @@ use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rare_extras::{ensure_svg_extras, svg_extras};
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal_ascii};
-use crate::dom::svg_geometry_element::equivalent_path_vertices;
+use crate::dom::svg_geometry_element::equivalent_path;
 use crate::dom::svg_graphics_element::{outermost_svg_element, owner_svg_element};
 use crate::html::fragment_scrolling::is_completely_loaded;
 use crate::html::hyperlink::xlink_href_value;
@@ -98,7 +99,7 @@ struct AnimationElementState {
     time_events_begin_time: Cell<Option<f64>>,
     time_events_iteration: Cell<f64>,
     time_events_last_checked_time: Cell<Option<f64>>,
-    referenced_motion_path_vertices: RefCell<Option<Vec<PathVertex>>>,
+    referenced_motion_path: RefCell<Option<MotionPath>>,
 }
 
 impl Drop for AnimationElementState {
@@ -126,7 +127,7 @@ unsafe impl Trace for SmilField {
         match self.0.get().map(|smil| &**smil) {
             Some(Smil::AnimationElement(state)) => {
                 if let Some((animation, _)) = &*state.animation.borrow() {
-                    animation.for_each_host_cell(|cell, _| {
+                    animation.for_each_host_cell(|cell| {
                         // SAFETY: The record of the animation names live cells.
                         unsafe { visitor.visit_foreign_cell(cell) };
                     });
@@ -311,7 +312,7 @@ impl TimeContainer {
         if !self.has_begun.get() {
             return;
         }
-        run_procedure(animation, web_animation_perform_host_effect, |procedures| {
+        run_procedure(animation, |procedures| {
             procedures.synchronize_with_smil_time_container(
                 self.zero_time.get(),
                 self.is_paused.get().then_some(self.paused_time.get()),
@@ -530,12 +531,18 @@ pub(crate) fn animation_attribute_change_steps(
             ak::fly_string_raw!("values"),
         ],
         NodeClassId::SVGAnimateMotionElement => &[
+            ak::fly_string_raw!("accumulate"),
             ak::fly_string_raw!("additive"),
             ak::fly_string_raw!("by"),
+            ak::fly_string_raw!("calcMode"),
             ak::fly_string_raw!("from"),
+            ak::fly_string_raw!("keyPoints"),
+            ak::fly_string_raw!("keySplines"),
+            ak::fly_string_raw!("keyTimes"),
             ak::fly_string_raw!("path"),
             ak::fly_string_raw!("rotate"),
             ak::fly_string_raw!("to"),
+            ak::fly_string_raw!("values"),
         ],
         NodeClassId::SVGSetElement => &[ak::fly_string_raw!("to")],
         _ => &[],
@@ -547,6 +554,7 @@ pub(crate) fn animation_attribute_change_steps(
         ak::fly_string_raw!("dur"),
         ak::fly_string_raw!("fill"),
         ak::fly_string_raw!("repeatCount"),
+        ak::fly_string_raw!("repeatDur"),
     ]
     .iter()
     .chain(class_names)
@@ -651,10 +659,22 @@ fn simple_duration(main_thread: &MainThread<'_>, element: NodeRef) -> f64 {
 
 // https://svgwg.org/specs/animations/#RepeatCountAttribute
 fn repeat_count(main_thread: &MainThread<'_>, element: NodeRef) -> f64 {
+    // NB: SMIL Animation ignores a value with any error in its syntax. Without a valid value, there is a single
+    //     iteration, unless a repeatDur attribute repeats the animation function for as long as it says.
+    attribute_value(main_thread, element, ak::fly_string_raw!("repeatCount"))
+        .and_then(parse_repeat_count)
+        .unwrap_or_else(|| {
+            if repeat_duration(main_thread, element).is_some() {
+                f64::INFINITY
+            } else {
+                1.0
+            }
+        })
+}
+
+// https://svgwg.org/specs/animations/#RepeatCountAttribute
+fn parse_repeat_count(repeat_count: Utf16StringUnits<'_>) -> Option<f64> {
     // Specifies the number of iterations of the animation function. It can have the following attribute values:
-    let Some(repeat_count) = attribute_value(main_thread, element, ak::fly_string_raw!("repeatCount")) else {
-        return 1.0;
-    };
 
     // <number>
     //     This is a (base 10) "floating point" numeric value that specifies the number of iterations. It can include
@@ -664,17 +684,28 @@ fn repeat_count(main_thread: &MainThread<'_>, element: NodeRef) -> f64 {
         && count > 0.0
         && count.is_finite()
     {
-        return f64::from(count);
+        return Some(f64::from(count));
     }
 
     // indefinite
     //     The animation is defined to repeat indefinitely (i.e. until the document ends).
-    if units_equal_ascii(repeat_count, "indefinite") {
-        return f64::INFINITY;
+    units_equal_ascii(repeat_count, "indefinite").then_some(f64::INFINITY)
+}
+
+// https://svgwg.org/specs/animations/#RepeatDurAttribute
+fn repeat_duration(main_thread: &MainThread<'_>, element: NodeRef) -> Option<f64> {
+    // Specifies the total duration for repeat. It can have the following attribute values:
+    let repeat_duration = attribute_value(main_thread, element, ak::fly_string_raw!("repeatDur"))?;
+
+    // "indefinite"
+    //     The animation is defined to repeat indefinitely (i.e. until the document ends).
+    if units_equal_ascii(repeat_duration, "indefinite") {
+        return Some(f64::INFINITY);
     }
 
-    // NB: SMIL Animation ignores a value with any error in its syntax, which leaves a single iteration.
-    1.0
+    // Clock-value
+    //     Specifies the duration in presentation time to repeat the animation function f(t).
+    parse_svg_clock_value_in_milliseconds(repeat_duration).filter(|duration| *duration > 0.0)
 }
 
 // https://svgwg.org/specs/animations/#FillAttribute
@@ -770,6 +801,9 @@ fn is_active_at(main_thread: &MainThread<'_>, element: NodeRef, time: f64) -> bo
     if let Some(end_time) = interval_end_time(main_thread, element) {
         active_end = active_end.min(end_time);
     }
+    if let Some(repeat_duration) = repeat_duration(main_thread, element) {
+        active_end = active_end.min(begin_time + repeat_duration);
+    }
     time < active_end
 }
 
@@ -801,13 +835,17 @@ fn easing(text: &str) -> Easing {
 fn has_motion_path(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     element.class_id() == NodeClassId::SVGAnimateMotionElement
         && (attribute_value(main_thread, element, ak::fly_string_raw!("path")).is_some()
-            || element_state(element).is_some_and(|state| state.referenced_motion_path_vertices.borrow().is_some()))
+            || element_state(element).is_some_and(|state| state.referenced_motion_path.borrow().is_some()))
 }
 
-fn use_size_attribute(target: NodeRef, property_id: u16) -> Option<usize> {
-    match (target.class_id(), property_id) {
-        (NodeClassId::SVGUseElement, property_id::WIDTH) => Some(ak::fly_string_raw!("width")),
-        (NodeClassId::SVGUseElement, property_id::HEIGHT) => Some(ak::fly_string_raw!("height")),
+/// The attribute that gives the size `property_id` of `target`, where that is an SVG length independent of CSS.
+fn size_attribute(target: NodeRef, property_id: u16) -> Option<usize> {
+    let class = target.class_id();
+    let is_sized_by_attributes = matches!(class, NodeClassId::SVGUseElement | NodeClassId::SVGSymbolElement)
+        || (class == NodeClassId::SVGSVGElement && owner_svg_element(target).is_some());
+    match property_id {
+        property_id::WIDTH if is_sized_by_attributes => Some(ak::fly_string_raw!("width")),
+        property_id::HEIGHT if is_sized_by_attributes => Some(ak::fly_string_raw!("height")),
         _ => None,
     }
 }
@@ -844,7 +882,7 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let previous = state.animation.borrow_mut().take();
     if let Some((animation, time_container)) = previous {
         time_container.remove_animation(&animation);
-        run_procedure(&animation, web_animation_perform_host_effect, |procedures| {
+        run_procedure(&animation, |procedures| {
             procedures.cancel(Invalidate::Yes);
         });
         synchronize_animated_transform(&animation);
@@ -909,18 +947,20 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
     };
     let mut timing_function = None;
 
-    // NB: An end time cuts the active duration short. With an indefinite simple duration, the animation holds the
-    //     value at its start for the active duration that remains.
-    if let Some(end_time) = interval_end_time(main_thread, element) {
-        let active_duration = end_time - begin_time;
+    // NB: An end time or a repeat duration cuts the active duration short. With an indefinite simple duration, the
+    //     animation holds the value at its start for the active duration that remains.
+    let active_duration_limit = interval_end_time(main_thread, element)
+        .map_or(f64::INFINITY, |end_time| end_time - begin_time)
+        .min(repeat_duration(main_thread, element).unwrap_or(f64::INFINITY));
+    if active_duration_limit.is_finite() {
         if timing.iteration_duration.milliseconds.is_infinite() {
-            timing.iteration_duration.milliseconds = active_duration;
+            timing.iteration_duration.milliseconds = active_duration_limit;
             timing.iteration_count = 1.0;
             timing_function = parse_easing_function(&ak::Utf16String::from_utf8("linear(0, 0)"));
         } else {
             timing.iteration_count = timing
                 .iteration_count
-                .min(active_duration / timing.iteration_duration.milliseconds);
+                .min(active_duration_limit / timing.iteration_duration.milliseconds);
         }
     }
 
@@ -954,19 +994,25 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
                 || attribute_value(main_thread, element, ak::fly_string_raw!("values")).is_some()
                 || attribute_value(main_thread, element, ak::fly_string_raw!("from")).is_some()
                 || attribute_value(main_thread, element, ak::fly_string_raw!("to")).is_none());
-        // NB: On use, width and height are SVG lengths independent of CSS. A to animation starts
-        //     at the value below it in the effect stack, and a by animation adds to that value.
-        let base_value = use_size_attribute(target, property_id)
-            .filter(|_| set.has_additive_keyframe() || set.has_implicit_keyframe())
+        // NB: On use, symbol and a nested svg, width and height are SVG lengths independent of CSS. A to animation starts
+        //     at the value below it in the effect stack, and a by animation adds to that value. Layout knows an animation
+        //     of the size of a viewport by its base value.
+        let is_viewport = target.class_id() != NodeClassId::SVGUseElement;
+        let base_value = size_attribute(target, property_id)
+            .filter(|_| is_viewport || set.has_additive_keyframe() || set.has_implicit_keyframe())
             .map(|name| {
-                attribute_value(main_thread, target, name)
-                    .and_then(|value| parse_for_target(main_thread, target, property_id, &code_units(value)))
+                attribute_in_no_namespace(as_element(main_thread, target), name)
+                    .and_then(|value| parse_for_target(main_thread, target, property_id, &code_units(value.units())))
                     .filter(|value| !matches!(**value, StyleValueData::Keyword { .. }))
                     .map(RetainedStyleValueData::from_arc)
                     .unwrap_or_else(|| {
-                        RetainedStyleValueData::from_owned(StyleValueData::Length {
-                            value: 0.0,
-                            unit: px_length_unit(),
+                        RetainedStyleValueData::from_owned(if is_viewport {
+                            StyleValueData::Percentage { value: 100.0 }
+                        } else {
+                            StyleValueData::Length {
+                                value: 0.0,
+                                unit: px_length_unit(),
+                            }
                         })
                     })
             });
@@ -980,10 +1026,10 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
         holders: SmilHolder::AnimationElement as u8,
     });
     let timeline = default_document_timeline(host_document(element));
-    run_procedure(&animation, web_animation_perform_host_effect, |procedures| {
+    run_procedure(&animation, |procedures| {
         procedures.set_timeline(Some(timeline));
     });
-    run_procedure(&animation, web_animation_perform_host_effect, |procedures| {
+    run_procedure(&animation, |procedures| {
         procedures.set_the_associated_effect(Some(&effect), Invalidate::Yes);
     });
     *state.animation.borrow_mut() = Some((animation.clone(), time_container.clone()));
@@ -1280,18 +1326,25 @@ enum CalcMode {
 fn calc_mode(main_thread: &MainThread<'_>, element: NodeRef) -> CalcMode {
     // The default mode is 'linear', however if the attribute does not support linear interpolation (e.g. for strings),
     // the ‘calcMode’ attribute is ignored and discrete interpolation is used.
+    // The default calculation mode (‘calcMode’) for ‘animateMotion’ is "paced".
     // NB: SMIL Animation ignores a value with any error in its syntax, which leaves the default mode.
+    let default_mode = if element.class_id() == NodeClassId::SVGAnimateMotionElement {
+        CalcMode::Paced
+    } else {
+        CalcMode::Linear
+    };
     let Some(calc_mode) = attribute_value(main_thread, element, ak::fly_string_raw!("calcMode")) else {
-        return CalcMode::Linear;
+        return default_mode;
     };
     [
         ("discrete", CalcMode::Discrete),
+        ("linear", CalcMode::Linear),
         ("paced", CalcMode::Paced),
         ("spline", CalcMode::Spline),
     ]
     .into_iter()
     .find_map(|(name, mode)| units_equal_ascii(calc_mode, name).then_some(mode))
-    .unwrap_or(CalcMode::Linear)
+    .unwrap_or(default_mode)
 }
 
 // NB: The values, keyTimes and keySplines attributes are lists separated by semicolons, which may end in one.
@@ -1398,9 +1451,9 @@ pub(crate) fn animation_base_value_changed(
     let Some(animations) = target.element_animations() else {
         return;
     };
-    let use_size = target.class_id() == NodeClassId::SVGUseElement
-        && (units_equal_ascii(name, "width") || units_equal_ascii(name, "height"));
-    if !use_size && !units_equal_ascii(name, transform_attribute_name(target).0) {
+    let is_size = (units_equal_ascii(name, "width") || units_equal_ascii(name, "height"))
+        && size_attribute(target, property_id::WIDTH).is_some();
+    if !is_size && !units_equal_ascii(name, transform_attribute_name(target).0) {
         return;
     }
     with_rooted_nodes(main_thread, |main_thread, elements| {
@@ -1414,7 +1467,7 @@ pub(crate) fn animation_base_value_changed(
             let uses_base_value = record.effect().is_some_and(|effect| {
                 let effect = effect.borrow();
                 let Some(set) = effect.keyframes() else { return false };
-                if use_size {
+                if is_size {
                     set.smil_base_value().is_some()
                         && attribute_value(main_thread, element, ak::fly_string_raw!("attributeName"))
                             .is_some_and(|attribute| crate::dom::strings::units_equal(attribute, name))
@@ -1511,14 +1564,21 @@ impl Transform {
 
 // https://svgwg.org/specs/animations/#complexDistances
 fn paced_offsets(values: &[Transform]) -> Option<Vec<f64>> {
-    let mut distances = vec![0.0];
-    let mut total = 0.0;
-    for pair in values.windows(2) {
+    paced_offsets_from_distances(values.windows(2).map(|pair| {
         let difference = |i: usize| f64::from(pair[1].values[i]) - f64::from(pair[0].values[i]);
-        total += match pair[0].kind {
+        match pair[0].kind {
             TRANSFORM_TRANSLATE | TRANSFORM_SCALE => ak::math::hypot(difference(0), difference(1)),
             _ => difference(0).abs(),
-        };
+        }
+    }))
+}
+
+/// The offsets of values that are the given distances apart, for a change at an even pace.
+fn paced_offsets_from_distances(distances_between_values: impl Iterator<Item = f64>) -> Option<Vec<f64>> {
+    let mut distances = vec![0.0];
+    let mut total = 0.0;
+    for distance in distances_between_values {
+        total += distance;
         distances.push(total);
     }
     if total == 0.0 {
@@ -1980,25 +2040,185 @@ fn motion_rotation(main_thread: &MainThread<'_>, element: NodeRef) -> MotionRota
     MotionRotation::default()
 }
 
+/// The path that the target of an animateMotion element moves along.
+#[derive(Clone, Default)]
+struct MotionPath {
+    vertices: Vec<PathVertex>,
+    /// Where each command of the path ends.
+    points: Vec<FloatPoint>,
+}
+
+impl MotionPath {
+    /// The motion path `path`, which is that of `commands` if those are given.
+    fn new(path: &Path, commands: Option<&ParsedPath>) -> Self {
+        // NB: LibGfx can split an arc command into several curves.
+        let mut points: Vec<_> = commands.map_or_else(
+            || path.end_points_of_elements().collect(),
+            |commands| commands.vertices().iter().map(|vertex| vertex.point).collect(),
+        );
+        let vertices = path.vertices();
+        // NB: A path that only moves has no elements, but still a point.
+        if points.is_empty() {
+            points.extend(vertices.first().map(|vertex| vertex.point));
+        }
+        Self { vertices, points }
+    }
+
+    fn length(&self) -> f32 {
+        self.vertices.last().map_or(0.0, |last| last.distance)
+    }
+
+    /// The vertex at a distance along the path. Where the path turns or jumps there, it is the one before that or the
+    /// one after it.
+    fn vertex_at(&self, distance: f32, before_turn: bool) -> PathVertex {
+        let next = if before_turn {
+            self.vertices.partition_point(|vertex| vertex.distance < distance)
+        } else {
+            self.vertices.partition_point(|vertex| vertex.distance <= distance)
+        };
+        let Some(end) = self.vertices.get(next) else {
+            return *self.vertices.last().expect("a motion path with a length has vertices");
+        };
+        let Some(start) = next.checked_sub(1).map(|index| self.vertices[index]) else {
+            return *end;
+        };
+        let fraction = (distance - start.distance) / (end.distance - start.distance);
+        let interpolate = |start: FloatPoint, end: FloatPoint| FloatPoint {
+            x: start.x + (end.x - start.x) * fraction,
+            y: start.y + (end.y - start.y) * fraction,
+        };
+        PathVertex {
+            point: interpolate(start.point, end.point),
+            distance,
+            direction: interpolate(start.direction, end.direction),
+        }
+    }
+
+    /// The vertices of the part of the path between two distances along it, from the first to the other.
+    fn vertices_between(&self, from: f32, to: f32) -> Vec<PathVertex> {
+        if from == to {
+            let vertex = self.vertex_at(from, from == self.length());
+            return vec![vertex, vertex];
+        }
+        let (start, end) = (from.min(to), from.max(to));
+        let mut vertices = Vec::new();
+        if start > 0.0 {
+            vertices.push(self.vertex_at(start, false));
+        }
+        // NB: The part has all vertices at the ends of the path, which are more than one where the path starts or ends
+        //     with subpaths without length.
+        let first = match start {
+            0.0 => 0,
+            start => self.vertices.partition_point(|vertex| vertex.distance <= start),
+        };
+        let last = if end == self.length() {
+            self.vertices.len()
+        } else {
+            self.vertices.partition_point(|vertex| vertex.distance < end)
+        };
+        vertices.extend_from_slice(&self.vertices[first..last]);
+        if end < self.length() {
+            vertices.push(self.vertex_at(end, true));
+        }
+        if from > to {
+            vertices.reverse();
+        }
+        vertices
+    }
+}
+
+// https://svgwg.org/specs/animations/#KeyPointsAttribute
+fn parse_key_points(attribute: &[u16]) -> Option<Vec<f64>> {
+    // ‘keyPoints’ takes a semicolon-separated list of floating point values between 0 and 1 and indicates how far along
+    // the motion path the object shall move at the moment in time specified by corresponding ‘keyTimes’ value.
+    split_semicolon_separated_list(attribute)
+        .into_iter()
+        .map(|item| {
+            parse_svg_number(Utf16StringUnits::Utf16(item))
+                .filter(|key_point| (0.0..=1.0).contains(key_point))
+                .map(f64::from)
+        })
+        .collect()
+}
+
 // https://svgwg.org/specs/animations/#AnimateMotionElement
 fn keyframes_along_motion_path(
     main_thread: &MainThread<'_>,
     element: NodeRef,
-    vertices: &[PathVertex],
+    path: &MotionPath,
 ) -> Vec<ProcessedKeyframe> {
     // NB: Follow polylines through the motion path, with enough points along its curves to stay as close to them as the
     //     length of the motion path is measured.
     // FIXME: Animate a position along the motion path rather than points along it, so that the target follows its curves
     //        exactly, as other engines do.
-    let (Some(first), Some(last)) = (vertices.first(), vertices.last()) else {
+    let Some(first) = path.vertices.first() else {
         return Vec::new();
     };
+
+    let calc_mode = calc_mode(main_thread, element);
+    let key_points = attribute_value(main_thread, element, ak::fly_string_raw!("keyPoints"));
+    if key_points.is_none() && calc_mode == CalcMode::Discrete {
+        // NB: The target jumps from the end of each command of the path to the next.
+        let points = path.points.iter().map(|point| Some(translation(point.x, point.y)));
+        return keyframes_between_translations(main_thread, element, points.collect());
+    }
+
+    // If a list of ‘keyPoints’ is specified, there must be exactly as many values in the ‘keyPoints’ list as in the
+    // ‘keyTimes’ list.
+    // NB: Without keyPoints, the target moves along the whole path at a constant velocity. The keyTimes are then only
+    //     what the keySplines divide the duration by.
+    let mut key_times = vec![0.0, 1.0];
+    let divides_duration =
+        key_points.is_some() || attribute_value(main_thread, element, ak::fly_string_raw!("keyTimes")).is_some();
+    if key_points.is_some() || calc_mode == CalcMode::Spline {
+        match attribute_value(main_thread, element, ak::fly_string_raw!("keyTimes")) {
+            Some(attribute) => {
+                let attribute = code_units(attribute);
+                let count = split_semicolon_separated_list(&attribute).len();
+                match parse_key_times(&attribute, count, calc_mode) {
+                    // NB: A single key point is where discrete motion stays, but no other motion.
+                    Some(parsed) if parsed.len() >= 2 || (calc_mode == CalcMode::Discrete && parsed.len() == 1) => {
+                        key_times = parsed;
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            None if key_points.is_some() => return Vec::new(),
+            None => {}
+        }
+    }
+    let key_points = match key_points {
+        Some(key_points) => match parse_key_points(&code_units(key_points)) {
+            Some(key_points) if key_points.len() == key_times.len() => key_points,
+            _ => return Vec::new(),
+        },
+        None => key_times.clone(),
+    };
+    let mut key_splines = Vec::new();
+    if calc_mode == CalcMode::Spline {
+        let Some(attribute) = attribute_value(main_thread, element, ak::fly_string_raw!("keySplines")).map(code_units)
+        else {
+            return Vec::new();
+        };
+        match parse_key_splines(&attribute, key_times.len() - 1) {
+            Some(parsed) => key_splines = parsed,
+            // INTEROP: The spec has each point of the path take an even part of the duration here, with a spline between
+            //          each two. Some other engines move at a constant velocity instead, for any number of splines.
+            None if !divides_duration => {
+                let spline_count = split_semicolon_separated_list(&attribute).len();
+                if spline_count == 0 || parse_key_splines(&attribute, spline_count).is_none() {
+                    return Vec::new();
+                }
+            }
+            None => return Vec::new(),
+        }
+    }
 
     // At any time t within a motion path animation of duration dur, the computed coordinate (x,y) along the motion path
     // is determined by finding the point (x,y) which is t/dur distance along the motion path using the user agent's
     // distance along the path algorithm.
-    // NB: Each vertex gets the fraction of the length of the motion path it is along as its offset, between which the
-    //     target moves in straight lines. A motion path without length keeps the target at its initial point.
+    // NB: Each vertex gets the time at which the target reaches it as its offset, between which the target moves in
+    //     straight lines. A motion path without length keeps the target at its initial point.
     let rotation = motion_rotation(main_thread, element);
     let mut rotations = MotionRotations {
         rotation,
@@ -2014,39 +2234,95 @@ fn keyframes_along_motion_path(
         }
         keyframe(offset, declarations)
     };
-    let length = last.distance;
+    let length = path.length();
+    // NB: The length of a path with huge coordinates can overflow, which leaves no distances along it.
+    if !length.is_finite() {
+        return Vec::new();
+    }
     if length == 0.0 {
         return vec![keyframe_at(0.0, first), keyframe_at(1.0, first)];
+    }
+
+    let mut keyframes = Vec::new();
+    if calc_mode == CalcMode::Discrete {
+        for (&time, &key_point) in key_times.iter().zip(&key_points) {
+            let distance = key_point as f32 * length;
+            let mut keyframe = keyframe_at(time, &path.vertex_at(distance, distance == length));
+            keyframe.easing = Some(easing("step-end"));
+            keyframes.push(keyframe);
+        }
+        if key_times.last() != Some(&1.0) {
+            let mut last = keyframes.last().expect("there is at least one key time").clone();
+            last.key = key_of_offset(1.0);
+            keyframes.push(last);
+        }
+        return keyframes;
     }
 
     // When a path is combined with a "paced" ‘calcMode’ setting, all "move to" commands are considered to have 0 length
     // (i.e. they always happen instantaneously), and is not considered in computing the pacing.
     // NB: The vertices where a subpath ends and where the next one starts are at the same distance, so the target jumps
     //     between them.
-    // FIXME: Divide the duration between the points of the path for the other calcMode values.
     // NB: Where the motion path changes direction at once, its vertex appears twice, so the target turns at once.
-    vertices
-        .iter()
-        .map(|vertex| keyframe_at(f64::from(vertex.distance / length), vertex))
-        .collect()
+    let mut add_motion = |times: (f64, f64), key_points: (f64, f64)| {
+        let distances = (key_points.0 as f32 * length, key_points.1 as f32 * length);
+        let vertices = path.vertices_between(distances.0, distances.1);
+        let last_index = vertices.len() - 1;
+        for (index, vertex) in vertices.iter().enumerate() {
+            let progress = if distances.0 == distances.1 {
+                index as f64 / last_index as f64
+            } else {
+                f64::from((vertex.distance - distances.0) / (distances.1 - distances.0))
+            };
+            keyframes.push(keyframe_at(times.0 + (times.1 - times.0) * progress, vertex));
+        }
+    };
+    for (index, (times, key_points)) in key_times.windows(2).zip(key_points.windows(2)).enumerate() {
+        let Some(key_spline) = key_splines.get(index) else {
+            add_motion((times[0], times[1]), (key_points[0], key_points[1]));
+            continue;
+        };
+        // NB: The spline eases the distance along the motion path, so follow it in short steps of an even pace.
+        const STEPS: u32 = 64;
+        let at = |step: u32| {
+            let time = f64::from(step) / f64::from(STEPS);
+            let progress = key_spline.evaluate_at(time, false).clamp(0.0, 1.0);
+            (
+                times[0] + (times[1] - times[0]) * time,
+                key_points[0] + (key_points[1] - key_points[0]) * progress,
+            )
+        };
+        for step in 0..STEPS {
+            let ((start_time, start), (end_time, end)) = (at(step), at(step + 1));
+            add_motion((start_time, end_time), (start, end));
+        }
+    }
+    keyframes
 }
 
 // https://svgwg.org/specs/animations/#AnimateMotionElement
 fn motion_keyframes(main_thread: &MainThread<'_>, element: NodeRef) -> Vec<ProcessedKeyframe> {
     // Regarding the definition of the motion path, the ‘mpath’ element overrides the ‘path’ attribute, which overrides
     // ‘values’, which overrides ‘from’, ‘by’ and ‘to’.
-    // FIXME: Take the motion path from the values attribute.
-    // FIXME: Apply the keyPoints attribute.
-    if let Some(vertices) =
-        element_state(element).and_then(|state| state.referenced_motion_path_vertices.borrow().clone())
-    {
-        return keyframes_along_motion_path(main_thread, element, &vertices);
+    if let Some(path) = element_state(element).and_then(|state| state.referenced_motion_path.borrow().clone()) {
+        return keyframes_along_motion_path(main_thread, element, &path);
     }
     if let Some(path) = attribute_value(main_thread, element, ak::fly_string_raw!("path")) {
-        let vertices = parse_utf16_path(&code_units(path), true)
-            .map(|path| path.to_gfx_path().vertices())
+        let path = parse_utf16_path(&code_units(path), true)
+            .map(|path| MotionPath::new(&path.to_gfx_path(), Some(&path)))
             .unwrap_or_default();
-        return keyframes_along_motion_path(main_thread, element, &vertices);
+        return keyframes_along_motion_path(main_thread, element, &path);
+    }
+    // FIXME: Apply the keyPoints attribute to the coordinate pairs of the other attributes.
+    if let Some(values) = attribute_value(main_thread, element, ak::fly_string_raw!("values")) {
+        let values = code_units(values);
+        let values: Option<Vec<_>> = split_semicolon_separated_list(&values)
+            .into_iter()
+            .map(|item| parse_coordinate_pair_as_translation(Utf16StringUnits::Utf16(item)).map(Some))
+            .collect();
+        return values.map_or_else(Vec::new, |values| {
+            keyframes_between_translations(main_thread, element, values)
+        });
     }
 
     let translation_of = |name| attribute_value(main_thread, element, name).map(parse_coordinate_pair_as_translation);
@@ -2067,47 +2343,87 @@ fn motion_keyframes(main_thread: &MainThread<'_>, element: NodeRef) -> Vec<Proce
             crate::css::animation::add_animation_values(from, &by)
         }),
     };
-    let Some(to_translation) = to_translation else {
+    if to_translation.is_none() {
         return Vec::new();
-    };
-
+    }
     // NB: Without a from value, this is a to animation, which animates from the underlying value. The keyframe effect
     //     takes its missing start keyframe from that value.
-    let mut keyframes = Vec::new();
-    if let Some(from_translation) = &from_translation {
-        keyframes.push(keyframe(0.0, [(property_id::TRANSLATE, from_translation.clone())]));
-    }
-    keyframes.push(keyframe(1.0, [(property_id::TRANSLATE, to_translation.clone())]));
+    keyframes_between_translations(main_thread, element, vec![from_translation, to_translation])
+}
+
+/// The keyframes of a motion through a list of translations, where a missing one stands for the underlying value.
+fn keyframes_between_translations(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+    translations: Vec<Option<StyleValueArc>>,
+) -> Vec<ProcessedKeyframe> {
+    // NB: The underlying value of a motion is no translation at all, so a to animation moves from the origin. Only
+    //     coordinates in absolute lengths give the motion a known direction and distance.
+    let points: Vec<Option<(f32, f32)>> = translations
+        .iter()
+        .map(|translation| translation.as_ref().map_or(Some((0.0, 0.0)), translation_in_pixels))
+        .collect();
+    let directions: Vec<(f32, f32)> = points
+        .windows(2)
+        .map(|points| match (points[0], points[1]) {
+            (Some(from), Some(to)) => (to.0 - from.0, to.1 - from.1),
+            _ => (0.0, 0.0),
+        })
+        .collect();
+
+    let calc_mode = calc_mode(main_thread, element);
+    let offsets = (calc_mode == CalcMode::Paced && points.iter().all(Option::is_some))
+        .then(|| {
+            paced_offsets_from_distances(
+                directions
+                    .iter()
+                    .map(|&(x, y)| ak::math::hypot(f64::from(x), f64::from(y))),
+            )
+        })
+        .flatten();
+    let keyframes = value_keyframes(main_thread, element, property_id::TRANSLATE, translations, offsets);
 
     let rotation = motion_rotation(main_thread, element);
     if rotation.is_none() {
         return keyframes;
     }
-
-    // NB: The underlying value of a motion is no translation at all, so a to animation moves from the origin. Only
-    //     coordinates in absolute lengths give the motion a known direction. Rotations do not come from the underlying
-    //     value, so a to animation gets a start keyframe for its rotation alone.
-    let from_point = from_translation
-        .as_ref()
-        .map_or(Some((0.0, 0.0)), translation_in_pixels);
-    let direction = match (from_point, translation_in_pixels(&to_translation)) {
-        (Some(from_point), Some(to_point)) => (to_point.0 - from_point.0, to_point.1 - from_point.1),
-        _ => (0.0, 0.0),
-    };
-    if from_translation.is_none() {
-        keyframes.insert(0, keyframe(0.0, []));
-    }
     let mut rotations = MotionRotations {
         rotation,
         previous_degrees: None,
     };
-    for keyframe in &mut keyframes {
+    let mut add_rotation = |keyframe: &mut ProcessedKeyframe, direction| {
         keyframe.declarations.push((
             KeyframeProperty::Id(property_id::ROTATE),
             RetainedStyleValueData::from_arc(rotations.rotation_for(direction)),
         ));
+    };
+
+    // NB: A target that jumps between the translations has no direction.
+    let is_moving = calc_mode != CalcMode::Discrete && keyframes.len() == directions.len() + 1;
+    let mut rotated_keyframes = Vec::with_capacity(2 * keyframes.len());
+    for (index, mut keyframe) in keyframes.into_iter().enumerate() {
+        if !is_moving {
+            add_rotation(&mut keyframe, (0.0, 0.0));
+            rotated_keyframes.push(keyframe);
+            continue;
+        }
+        // NB: The target turns at once where it changes direction, so the keyframe there appears twice.
+        let direction_before = index.checked_sub(1).map(|index| directions[index]);
+        let direction_after = directions.get(index).copied();
+        if let (Some(before), Some(after)) = (direction_before, direction_after)
+            && before != after
+        {
+            let mut keyframe_before_turn = keyframe.clone();
+            add_rotation(&mut keyframe_before_turn, before);
+            rotated_keyframes.push(keyframe_before_turn);
+        }
+        add_rotation(
+            &mut keyframe,
+            direction_after.or(direction_before).unwrap_or((0.0, 0.0)),
+        );
+        rotated_keyframes.push(keyframe);
     }
-    keyframes
+    rotated_keyframes
 }
 
 fn schedule_referenced_motion_path_update(main_thread: &mut MainThread<'_>, element: NodeRef) {
@@ -2129,15 +2445,15 @@ fn update_referenced_motion_path(main_thread: &mut MainThread<'_>, element: Node
     // NB: Only the first mpath child counts, as the content model allows one. Without a shape element that it refers to,
     //     the attributes of this element define the motion path.
     // FIXME: Follow changes to the geometry of the referenced element.
-    let vertices = element
+    let motion_path = element
         .children()
         .find(|child| element.is_connected() && child.class_id() == NodeClassId::SVGMPathElement)
         .and_then(|mpath| referenced_element(main_thread, mpath))
         .filter(|referenced| referenced.class_id().is_a(NodeClassId::SVGGeometryElement))
-        .map(|referenced| equivalent_path_vertices(main_thread, referenced));
+        .map(|referenced| equivalent_path(main_thread, referenced, MotionPath::new).unwrap_or_default());
     *ensure_element_state(main_thread, element)
-        .referenced_motion_path_vertices
-        .borrow_mut() = vertices;
+        .referenced_motion_path
+        .borrow_mut() = motion_path;
     update_animation(main_thread, element);
 }
 

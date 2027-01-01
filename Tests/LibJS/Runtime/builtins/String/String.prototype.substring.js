@@ -29,3 +29,49 @@ test("UTF-16", () => {
     expect(s.substring(1, 2)).toBe("\ude00");
     expect(s.substring(2, 2)).toBe("");
 });
+
+test("large slices of repetitions share the source storage", () => {
+    for (const pattern of ["x", "é", "雪", "😃", "ab雪"]) {
+        const source = pattern.repeat(1024);
+        const first = source.substring(20);
+        const second = first.slice(10);
+        expect(getStringExternalMemorySize(first)).toBe(0);
+        expect(getStringExternalMemorySize(second)).toBe(0);
+        expect(second.indexOf("!", 1)).toBe(-1);
+        expect(getStringExternalMemorySize(source)).toBeGreaterThan(0);
+        expect(getStringExternalMemorySize(first)).toBe(0);
+        expect(getStringExternalMemorySize(second)).toBe(0);
+        expect(second.charCodeAt(0)).toBe(pattern.charCodeAt(30 % pattern.length));
+    }
+});
+
+test("reading a substring follows the offset into a deferred source", () => {
+    for (const pattern of ["abc", "é¥", "雪", "😀"]) {
+        const source = pattern.repeat(2048);
+        const slice = source.substring(53, 1800);
+        const first = slice.substring(93).charCodeAt(21);
+        expect(first).toBe(pattern.charCodeAt(167 % pattern.length));
+        expect(getStringExternalMemorySize(source)).toBe(0);
+        expect(getStringExternalMemorySize(slice)).toBe(0);
+        expect(slice.charCodeAt(1724)).toBe(pattern.charCodeAt(1777 % pattern.length));
+    }
+
+    const left = "x".repeat(4096);
+    const right = "é".repeat(4096);
+    const rope = left + right;
+    expect(rope.substring(2, 6000).charCodeAt(4094)).toBe(0xe9);
+    expect(getStringExternalMemorySize(rope)).toBe(0);
+});
+
+test("scanning a nested substring keeps sharing the source", () => {
+    for (const pattern of ["té", "😃", "a雪水"]) {
+        const source = pattern.repeat(2048);
+        const first = source.substring(53, 4050);
+        const second = first.substring(14, 3983);
+        let i = 0;
+        while (i < second.length && second.charCodeAt(i) === pattern.charCodeAt((i + 67) % pattern.length)) ++i;
+        expect(i).toBe(second.length);
+        expect(getStringExternalMemorySize(first)).toBe(0);
+        expect(getStringExternalMemorySize(second)).toBe(0);
+    }
+});

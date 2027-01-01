@@ -21,6 +21,19 @@
             for (const request of [
                 () => commands.reset("unknown"),
                 () => commands.update({ name: "toggle", shortcut: "Shift+Y" }),
+                () => commands.update({ name: "toggle", shortcut: "Ctrl+MediaStop" }),
+                () => commands.getAll("toggle"),
+                () => commands.openShortcutSettings({}),
+                () => commands.openShortcutSettings(null),
+                () => commands.openShortcutSettings(() => {}),
+                () => commands.update({ name: "toggle", shortcut: "Alt+Z", desc: "Typo" }),
+                () => commands.update({ name: "toggle", shortcut: "Alt+Z" }, {}),
+                () => commands.reset("toggle", "_execute_action"),
+                () => commands.update({ name: "toggle", shortcut: "Alt+Z" }, null),
+                () => chrome.commands.reset("toggle", null, () => {}),
+                () => commands.update({ name: "toggle", shortcut: { toJSON: () => "Alt+Z" } }),
+                () => commands.update({ name: "toggle", description: () => "", shortcut: "Alt+Z" }),
+                () => commands.reset({ toJSON: () => "toggle" }),
             ]) {
                 try {
                     await request();
@@ -28,11 +41,18 @@
                     lines.push(error.message);
                 }
             }
+            await commands.update({ name: "toggle", description: null, shortcut: null });
+            await show();
             await commands.update({ name: "toggle", shortcut: "" });
             await show();
             await commands.update({ name: "toggle", shortcut: "Alt+Shift+D" });
             await commands.reset("toggle");
             await show();
+            for (const shortcut of ["MediaNextTrack", "MediaPrevTrack", "MediaPlayPause", "MediaStop"]) {
+                await commands.update({ name: "toggle", shortcut });
+                await show();
+            }
+            await commands.reset("toggle");
             const names = await new Promise(resolve =>
                 chrome.commands.getAll(all => resolve(all.map(entry => entry.name)))
             );

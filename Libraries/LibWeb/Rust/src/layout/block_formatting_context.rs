@@ -1523,6 +1523,9 @@ pub(crate) struct FloatBand {
 
 type FloatBands = SmallVec<[FloatBand; 4]>;
 
+/// The block containers whose pending block-start margins move their descendants, with how far.
+type PendingBlockStartMargins = SmallVec<[(Node, CssPixels); 2]>;
+
 impl FloatBand {
     /// The first band of a flow, which starts above every position in the flow and which no float touches until one is
     /// placed at its start.
@@ -1632,6 +1635,9 @@ pub(crate) struct BlockFormattingContext<'pass> {
     bands: RefCell<FloatBands>,
     /// The bands of the floats without a shape-outside, beside which line boxes go as beside the floats in `bands`.
     line_bands: RefCell<FloatBands>,
+    /// The pending ancestor block-start margins that every float in the bands was placed with, or None where the bands
+    /// don't hold every float, or hold them placed with different margins.
+    pending_margins_of_bands: RefCell<Option<PendingBlockStartMargins>>,
     /// The indices in `floats` of the floats with a shape-outside that take up space, whose float areas line boxes wrap
     /// around.
     shaped_floats: RefCell<SmallVec<[usize; 2]>>,
@@ -1888,6 +1894,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             deferred_float_sides: Cell::new(0),
             bands: RefCell::new(smallvec![FloatBand::above_every_float()]),
             line_bands: RefCell::new(smallvec![FloatBand::above_every_float()]),
+            pending_margins_of_bands: RefCell::new(None),
             shaped_floats: RefCell::new(SmallVec::new()),
             lowest_left_margin_edge: Cell::new(None),
             lowest_right_margin_edge: Cell::new(None),
@@ -2122,7 +2129,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             margin_bottom_is_quirky,
         );
         if self.has_floating_boxes() && self.margin_state().top_margin_group != group_before {
-            self.rebuild_float_bands();
+            self.update_float_bands();
         }
         margin
     }
@@ -3491,10 +3498,27 @@ impl<'pass> BlockFormattingContext<'pass> {
             let intrusions = self.intrusions_for_band_into_rect(band, containing_block_rect_in_root);
             let available_inline_size =
                 available_space.inline_size.to_px_or_zero() - intrusions.left - intrusions.right;
-            let has_floats_present = band.left_intrusion.is_some() || band.right_intrusion.is_some();
+            // https://www.w3.org/TR/CSS22/visuren.html#float-rules
+            // A float that is too wide for its containing block sticks out of it, unless a float of the same side is
+            // beside it or it would overlap a float of the opposite side.
+            let (intrusion_of_same_side, room_until_opposite_side) = match side {
+                FloatSide::Left => (
+                    band.left_intrusion,
+                    band.right_intrusion.map(|intrusion| {
+                        self.root_cells.content_inline_size - intrusion - containing_block_rect_in_root.x
+                    }),
+                ),
+                FloatSide::Right => (
+                    band.right_intrusion,
+                    band.left_intrusion
+                        .map(|intrusion| containing_block_rect_in_root.right() - intrusion),
+                ),
+            };
+            let may_stick_out = intrusion_of_same_side.is_none()
+                && room_until_opposite_side.is_none_or(|room| margin_box_inline_size <= room);
             let fits = available_space.inline_size == AvailableSize::Indefinite
                 || margin_box_inline_size <= available_inline_size
-                || !has_floats_present;
+                || may_stick_out;
             if !fits && let Some(next) = self.next_float_band_block_start_after(candidate_block_start) {
                 candidate_block_start = next;
                 continue;
@@ -3560,6 +3584,36 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
     }
 
+    fn pending_block_start_margins(&self) -> PendingBlockStartMargins {
+        let mut margins = PendingBlockStartMargins::new();
+        self.for_each_pending_ancestor_block_start_margin(None, |block_container, adjustment| {
+            margins.push((block_container, adjustment));
+        });
+        margins
+    }
+
+    fn float_bands_are_current(&self) -> bool {
+        self.pending_margins_of_bands
+            .borrow()
+            .as_ref()
+            .is_some_and(|margins| *margins == self.pending_block_start_margins())
+    }
+
+    /// Rebuilds the float bands if the pending block-start margins changed since they were built.
+    // OPTIMIZATION: This runs for most block-level boxes beside floats, and a rebuild visits every float.
+    fn update_float_bands(&self) {
+        if !self.float_bands_are_current() {
+            self.rebuild_float_bands();
+            return;
+        }
+        if cfg!(debug_assertions) {
+            let bands = self.bands.borrow().clone();
+            let line_bands = self.line_bands.borrow().clone();
+            self.rebuild_float_bands();
+            debug_assert!(bands == *self.bands.borrow() && line_bands == *self.line_bands.borrow());
+        }
+    }
+
     fn rebuild_float_bands(&self) {
         for bands in [&self.bands, &self.line_bands] {
             let mut bands = bands.borrow_mut();
@@ -3573,6 +3627,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         for (index, &floating_box) in floats.iter().enumerate() {
             self.add_float_to_bands(index, floating_box);
         }
+        *self.pending_margins_of_bands.borrow_mut() = Some(self.pending_block_start_margins());
     }
 
     fn update_lowest_floating_descendant_bottom_margin_edge(&self) {
@@ -4124,10 +4179,29 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds(
         &self,
         node: Node,
-        mut margins_of_innermost_group: Option<CollapsedMargins>,
+        margins_of_innermost_group: Option<CollapsedMargins>,
     ) -> CssPixels {
-        let states = self.margin_states.borrow();
         let mut adjustment = CssPixels::default();
+        self.for_each_pending_ancestor_block_start_margin(
+            margins_of_innermost_group,
+            |block_container, adjustment_of_group| {
+                if self.is_inclusive_ancestor_of(block_container, node) {
+                    adjustment += adjustment_of_group;
+                }
+            },
+        );
+        adjustment
+    }
+
+    /// Calls `callback` with each block container whose pending block-start margins move its descendants, and how far
+    /// they move them, from the innermost out. `margins_of_innermost_group` is as in
+    /// [`Self::block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds`].
+    fn for_each_pending_ancestor_block_start_margin(
+        &self,
+        mut margins_of_innermost_group: Option<CollapsedMargins>,
+        mut callback: impl FnMut(Node, CssPixels),
+    ) {
+        let states = self.margin_states.borrow();
         // NB: Contents that join the top margin group of their enclosing margin state hold their margins until they are
         //     laid out, so the group they join collapses theirs too.
         let mut margins_joining_enclosing_group = CollapsedMargins::default();
@@ -4158,15 +4232,12 @@ impl<'pass> BlockFormattingContext<'pass> {
                     .collapsed_margin()
                     - margins_before_block_container.collapsed_margin();
                 // NB: Most groups hold no margin, and the walk up the ancestors costs much more than this sum.
-                if adjustment_of_group != CssPixels::default()
-                    && self.is_inclusive_ancestor_of(state.block_container, node)
-                {
-                    adjustment += adjustment_of_group;
+                if adjustment_of_group != CssPixels::default() {
+                    callback(state.block_container, adjustment_of_group);
                 }
             }
             margins_joining_enclosing_group = CollapsedMargins::default();
         }
-        adjustment
     }
 
     pub(super) fn pending_margin_before_inline_content(&self) -> CssPixels {
@@ -4212,9 +4283,16 @@ impl<'pass> BlockFormattingContext<'pass> {
         if floating_boxes.len() == 0 {
             return;
         }
+        let first = self.floating_box_count();
         self.floats.borrow_mut().extend(floating_boxes);
         self.update_lowest_floating_descendant_bottom_margin_edge();
-        self.rebuild_float_bands();
+        if self.float_bands_are_current() {
+            for (index, &floating_box) in self.floats.borrow().iter().enumerate().skip(first) {
+                self.add_float_to_bands(index, floating_box);
+            }
+        } else {
+            self.rebuild_float_bands();
+        }
     }
 
     /// Notes what clearing floats reads of them for `node`, a block-level box at `flow_position`, or a line where none.
@@ -4981,8 +5059,22 @@ impl<'pass> BlockFormattingContext<'pass> {
         // A disc, circle or square marker is its symbol followed by a space, which leaves it closer to the list item's
         // text than markers usually sit. So it ends a little further from the list item's border box.
         let end_spacing = if super::generated_content::marker_shows_predefined_symbol(*marker_style, *list_item_style) {
+            // INTEROP: The letter-spacing and word-spacing of the list item don't move its symbol away in other engines,
+            //          so what they add between the symbol and the list item is left out.
+            // NB: Negative spacing that leaves the marker no size at all doesn't show in its size.
+            let spacing_after_symbol = if marker_inline_size == CssPixels::default() {
+                CssPixels::default()
+            } else {
+                let letters_after_symbol = if list_item_style.direction() == direction::LTR {
+                    2
+                } else {
+                    1
+                };
+                marker_style.letter_spacing() * letters_after_symbol + marker_style.word_spacing()
+            };
             CssPixels::from_integer(generated_content::PREDEFINED_SYMBOL_MARKER_END_SPACING)
                 .scaled(f64::from(marker_style.effective_zoom()))
+                - spacing_after_symbol
         } else if generated_content::marker_shows_list_style_image(*marker_style) {
             CssPixels::from_integer(generated_content::IMAGE_MARKER_END_SPACING)
         } else {
@@ -5741,7 +5833,7 @@ impl<'pass> BlockFormattingContext<'pass> {
 
         // Earlier sibling placement may have invalidated cached float bands.
         if self.has_floating_boxes() {
-            self.rebuild_float_bands();
+            self.update_float_bands();
         }
 
         let content_block_offset_before_floats =
@@ -6492,6 +6584,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 self.predict_float_beside_paragraph(node, block_container, containing_block_position_in_root.x)
         {
             self.floats.borrow_mut().push(float);
+            *self.pending_margins_of_bands.borrow_mut() = None;
         }
         let float_count_before_box = self.floating_box_count();
         if !sizing.sizes_to_contents {
@@ -7737,7 +7830,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         if !self.has_floating_boxes() {
             return false;
         }
-        self.rebuild_float_bands();
+        self.update_float_bands();
         let block_position_in_root = containing_block_position_in_root.y
             + self.block_offset_adjustment_from_pending_ancestor_block_start_margins(block_container)
             + block_offset;
@@ -10288,6 +10381,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             return;
         }
         self.floats.borrow_mut().truncate(state.float_count);
+        *self.pending_margins_of_bands.borrow_mut() = None;
         *self.bands.borrow_mut() = state.bands;
         *self.line_bands.borrow_mut() = state.line_bands;
         *self.shaped_floats.borrow_mut() = state.shaped_floats;
@@ -10398,6 +10492,10 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
         margin_box_rect.x = floating_box.margin_box_left_in_root_coordinate_space();
         floating_box.margin_box_rect_in_root_coordinate_space = margin_box_rect;
+        // NB: The bands keep the floats in them where they were, until the next update finds that their margins changed.
+        if !self.float_bands_are_current() {
+            *self.pending_margins_of_bands.borrow_mut() = None;
+        }
         self.floats.borrow_mut().push(floating_box);
         self.add_float_to_bands(self.floating_box_count() - 1, floating_box);
         (floating_box, content_block_offset)

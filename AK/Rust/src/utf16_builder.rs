@@ -230,6 +230,13 @@ impl Utf16StringBuilder {
 }
 
 impl Spare<'_> {
+    fn repeat_prefix(self, prefix_length: usize, total: usize) {
+        match self {
+            Self::Latin1(bytes) => repeat_prefix(&mut bytes[..total], prefix_length),
+            Self::Utf16(units) => repeat_prefix(&mut units[..total], prefix_length),
+        }
+    }
+
     #[inline(always)]
     fn copy(&mut self, view: Utf16View<'_>) {
         match (self, view) {
@@ -246,6 +253,132 @@ impl Spare<'_> {
                 crate::convert_latin1_to_utf16(bytes, out);
             }
         }
+    }
+}
+
+impl Utf16String {
+    /// Build a wide string by mapping each input element to one UTF-16 code unit.
+    #[inline]
+    pub fn from_utf16_mapping<T: Copy>(input: &[T], map: impl Fn(T) -> u16) -> Self {
+        let mut result = Utf16StringBuilder::wide(input.len());
+        let Spare::Utf16(output) = result.spare() else {
+            unreachable!()
+        };
+        for (&unit, slot) in input.iter().zip(&mut output[..input.len()]) {
+            slot.write(map(unit));
+        }
+        result.length = input.len() as u32;
+        result.into_utf16_string()
+    }
+}
+
+impl Utf16View<'_> {
+    /// Insert the separator at every code unit boundary, including the two ends.
+    pub fn insert_at_code_unit_boundaries(self, separator: Utf16View<'_>) -> Utf16String {
+        #[inline(always)]
+        fn write<T: Copy, U: Copy + From<T>>(unit: T, chunk: &mut [MaybeUninit<U>], separator: &[MaybeUninit<U>]) {
+            chunk[0].write(U::from(unit));
+            for (slot, &value) in chunk[1..].iter_mut().zip(separator) {
+                *slot = value;
+            }
+        }
+
+        // OPTIMIZATION: With a fixed stride, LLVM can interleave the input and separator
+        //               with a single vector store for each group of two, three or four lanes.
+        #[inline(always)]
+        fn fixed<const STRIDE: usize, T: Copy, U: Copy + From<T>>(input: &[T], output: &mut [MaybeUninit<U>]) {
+            let (separator, output) = output.split_at_mut(STRIDE - 1);
+            for (&unit, chunk) in input.iter().zip(output.as_chunks_mut::<STRIDE>().0) {
+                write(unit, chunk, separator);
+            }
+        }
+
+        fn interleave<T: Copy, U: Copy + From<T>>(input: &[T], output: &mut [MaybeUninit<U>], width: usize) {
+            match width {
+                1 => fixed::<2, _, _>(input, output),
+                2 => fixed::<3, _, _>(input, output),
+                3 => fixed::<4, _, _>(input, output),
+                _ => {
+                    let (separator, output) = output.split_at_mut(width);
+                    for (&unit, chunk) in input.iter().zip(output.chunks_exact_mut(width + 1)) {
+                        write(unit, chunk, separator);
+                    }
+                }
+            }
+        }
+
+        let width = separator.len();
+        let length = self
+            .len()
+            .checked_mul(width + 1)
+            .and_then(|length| length.checked_add(width))
+            .expect("UTF-16 string length overflow");
+        let mut result = if matches!((self, separator), (Self::Latin1(_), Utf16View::Latin1(_))) {
+            Utf16StringBuilder::with_capacity(length)
+        } else {
+            Utf16StringBuilder::wide(length)
+        };
+        // Copy or widen the separator once. The rest of the output consists
+        // of one group per input unit with a copy of this prefix after it.
+        let mut output = result.spare();
+        output.copy(separator);
+        match (self, output) {
+            (Self::Latin1(bytes), Spare::Latin1(output)) => interleave(bytes, output, width),
+            (Self::Latin1(bytes), Spare::Utf16(output)) => interleave(bytes, output, width),
+            (Self::Utf16(units), Spare::Utf16(output)) => interleave(units, output, width),
+            (Self::Utf16(_), Spare::Latin1(_)) => unreachable!(),
+        }
+        result.length = length as u32;
+        result.into_utf16_string()
+    }
+
+    /// Remove every occurrence of a code unit, returning None on a miss.
+    pub fn remove_code_unit(self, unit: u16) -> Option<Utf16String> {
+        let first = self.find_code_unit(unit)?;
+        let mut result = match self {
+            Self::Latin1(_) => Utf16StringBuilder::with_capacity(self.len() - 1),
+            Self::Utf16(_) => Utf16StringBuilder::wide(self.len() - 1),
+        };
+        // SAFETY: Both cases pass the input and output in the same code unit width.
+        let length = unsafe {
+            match (self, result.spare()) {
+                (Self::Latin1(input), Spare::Latin1(output)) => {
+                    copy_without::<u8, 64>(input, output, first, unit as u8)
+                }
+                (Self::Utf16(input), Spare::Utf16(output)) => copy_without::<u16, 32>(input, output, first, unit),
+                _ => unreachable!(),
+            }
+        };
+        result.length = length as u32;
+        Some(result.into_utf16_string())
+    }
+
+    /// Replace all occurrences of one code unit, returning None if nothing changes.
+    pub fn replace_code_unit(self, from: u16, to: u16) -> Option<Utf16String> {
+        if from == to {
+            return None;
+        }
+        self.find_code_unit(from)?;
+
+        // A lane always produces one unit. Keep the width checks outside
+        // the loop so the comparison and selection can run in parallel.
+        let replace = |unit| if unit == from { to } else { unit };
+        let bytes = match self {
+            Self::Utf16(units) => return Some(Utf16String::from_utf16_mapping(units, replace)),
+            Self::Latin1(bytes) if to > 0xff => {
+                return Some(Utf16String::from_utf16_mapping(bytes, |byte| replace(u16::from(byte))));
+            }
+            Self::Latin1(bytes) => bytes,
+        };
+        let mut result = Utf16StringBuilder::with_capacity(bytes.len());
+        let Spare::Latin1(output) = result.spare() else {
+            unreachable!()
+        };
+        for (&unit, slot) in bytes.iter().zip(&mut output[..bytes.len()]) {
+            slot.write(if unit == from as u8 { to as u8 } else { unit });
+        }
+        result.length = bytes.len() as u32;
+        Some(result.into_utf16_string())
     }
 }
 
@@ -375,25 +508,21 @@ impl Utf16StringBuilder {
     }
 
     pub fn append_repeated<'a>(&mut self, view: impl Into<Utf16View<'a>>, count: usize) {
-        self.repeat(view.into(), count);
+        let view = view.into();
+        let length = view.len().checked_mul(count).expect("UTF-16 string length overflow");
+        self.append_repeated_prefix(view, length);
     }
 
-    fn repeat(&mut self, view: Utf16View<'_>, count: usize) {
-        if count == 0 || view.is_empty() {
-            return;
+    /// Append exactly `length` code units, repeating the pattern as needed.
+    pub fn append_repeated_prefix(&mut self, view: Utf16View<'_>, length: usize) {
+        if length <= view.len() {
+            return self.append(view.slice(0..length));
         }
-        if count == 1 {
-            return self.append(view);
-        }
-
-        let length = view.len().checked_mul(count).expect("UTF-16 string length overflow");
+        assert!(!view.is_empty());
         self.reserve_for(view, length);
         let mut output = self.spare();
         output.copy(view);
-        match output {
-            Spare::Latin1(bytes) => repeat_prefix(&mut bytes[..length], view.len()),
-            Spare::Utf16(units) => repeat_prefix(&mut units[..length], view.len()),
-        }
+        output.repeat_prefix(view.len(), length);
         self.length += length as u32;
     }
 
@@ -406,11 +535,7 @@ impl Utf16StringBuilder {
         let start = self.len().checked_sub(length).expect("suffix exceeds string length");
         let additional = length.checked_mul(count).expect("UTF-16 string length overflow");
         self.reserve(additional);
-        let total = length + additional;
-        match self.storage_from(start) {
-            Spare::Latin1(bytes) => repeat_prefix(&mut bytes[..total], length),
-            Spare::Utf16(units) => repeat_prefix(&mut units[..total], length),
-        }
+        self.storage_from(start).repeat_prefix(length, length + additional);
         self.length += additional as u32;
     }
 
@@ -455,10 +580,126 @@ impl Utf16StringBuilder {
     }
 }
 
+/// # Safety
+///
+/// T must be u8 or u16.
+unsafe fn copy_without<T: Copy + Eq, const N: usize>(
+    input: &[T],
+    output: &mut [MaybeUninit<T>],
+    first: usize,
+    excluded: T,
+) -> usize {
+    output[..first].write_copy_of_slice(&input[..first]);
+    let input = &input[first + 1..];
+    let output = &mut output[first..][..input.len()];
+    let mut written = 0;
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+    ))]
+    let input = {
+        #[cfg(target_arch = "x86_64")]
+        let shuffle = is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("popcnt");
+        #[cfg(target_arch = "aarch64")]
+        let shuffle = true;
+        if shuffle && input.len() >= N {
+            let (blocks, tail) = input.as_chunks::<N>();
+            // SAFETY: The instructions are available, T is u8 or u16 and the
+            //         destination holds the entire unfiltered input.
+            written = unsafe { crate::utf16_pack::compact(blocks, output, excluded) };
+            tail
+        } else {
+            input
+        }
+    };
+    for &unit in input {
+        output[written].write(unit);
+        written += usize::from(unit != excluded);
+    }
+    first + written
+}
+
 #[cfg(all(test, ladybird_links_ak))]
 mod tests {
     use super::*;
     use crate::{Utf16FlyString, Utf16StringUnits};
+
+    #[test]
+    fn insert_at_every_code_unit_boundary() {
+        for length in [0, 1, 3, 7, 8, 10, 11, 12, 21, 22, 23, 31, 32, 63, 64, 65, 257] {
+            let bytes: Vec<_> = (0..length).map(|i| (17 * i) as u8).collect();
+            let units: Vec<_> = (0..length).map(|i| if i % 2 == 0 { 0xd840 } else { 0xdc00 }).collect();
+            for source in [Utf16View::Latin1(&bytes), Utf16View::Utf16(&units)] {
+                let narrow = [0, 0xff, b'x', 0x80, b'A'];
+                let wide = [0x100, 0xd840, 0xdc00, 0xff, 0];
+                for width in 0..=5 {
+                    for separator in [Utf16View::Latin1(&narrow[..width]), Utf16View::Utf16(&wide[..width])] {
+                        let result = source.insert_at_code_unit_boundaries(separator);
+                        let result = Utf16View::from(result.as_units());
+                        let stride = width + 1;
+                        assert_eq!(result.len(), stride * length + width);
+                        for i in 0..result.len() {
+                            let expected = if i % stride == width {
+                                source.unit(i / stride)
+                            } else {
+                                separator.unit(i % stride)
+                            };
+                            assert_eq!(result.unit(i), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remove_units_at_every_shuffle_position() {
+        for mask in 0..256 {
+            let bytes: Vec<_> = (0..259)
+                .map(|i| {
+                    if i == 0 || (mask & (1 << ((i - 1) % 8))) != 0 {
+                        0xff
+                    } else {
+                        (i % 251) as u8
+                    }
+                })
+                .collect();
+            let units: Vec<_> = bytes
+                .iter()
+                .map(|&byte| if byte == 0xff { 0xd840 } else { u16::from(byte) + 0x400 })
+                .collect();
+            for (input, excluded) in [(Utf16View::Latin1(&bytes), 0xff), (Utf16View::Utf16(&units), 0xd840)] {
+                let result = input.remove_code_unit(excluded).unwrap();
+                let expected: Vec<_> = (0..input.len())
+                    .map(|i| input.unit(i))
+                    .filter(|&unit| unit != excluded)
+                    .collect();
+                assert_eq!(result.to_utf16().as_ref(), expected);
+                assert!(input.remove_code_unit(0xdbff).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_units_preserves_or_changes_storage_width_as_needed() {
+        for length in [1, 7, 8, 11, 12, 22, 23, 31, 32, 63, 64, 65, 257] {
+            let bytes: Vec<_> = (0..length).map(|i| if i % 3 == 0 { 0xff } else { b'a' }).collect();
+            let view = Utf16View::Latin1(&bytes);
+            assert!(view.replace_code_unit(0xff, 0xff).is_none());
+            assert!(view.replace_code_unit(0x1ff, 0).is_none());
+            let ascii = view.replace_code_unit(0xff, 0).unwrap();
+            assert!(matches!(ascii.as_units(), Utf16StringUnits::Ascii(_)));
+            let wide = view.replace_code_unit(0xff, 0xd800).unwrap();
+            let Utf16StringUnits::Utf16(units) = wide.as_units() else {
+                panic!("replacing a byte with a surrogate widens the result");
+            };
+            for (i, &unit) in units.iter().enumerate() {
+                assert_eq!(unit, if i % 3 == 0 { 0xd800 } else { u16::from(b'a') });
+            }
+            let narrow = Utf16View::Utf16(units).replace_code_unit(0xd800, 0xff).unwrap();
+            assert!(matches!(narrow.as_units(), Utf16StringUnits::Latin1(result) if result == bytes));
+        }
+    }
 
     #[test]
     fn inline_storage_grows_and_widens_without_losing_the_prefix() {
@@ -548,6 +789,23 @@ mod tests {
                     expected.extend(pattern.to_utf16().repeat(count));
                     expected.push(0);
                     assert_eq!(builder.into_utf16_string().to_utf16().as_ref(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_prefix_can_end_inside_any_copy() {
+        for pattern in [Utf16View::Latin1(b"abc"), Utf16View::Utf16(&[0xdc00, 0x3001, 0xd800])] {
+            let repeated = pattern.to_utf16().repeat(5);
+            for length in 0..=repeated.len() {
+                for mut builder in [Utf16StringBuilder::new(), Utf16StringBuilder::with_utf16_capacity(8)] {
+                    builder.append_code_unit(42);
+                    builder.append_repeated_prefix(pattern, length);
+                    assert_eq!(
+                        builder.as_view().slice(1..builder.len()),
+                        Utf16View::Utf16(&repeated[..length])
+                    );
                 }
             }
         }

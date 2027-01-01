@@ -8,7 +8,7 @@
 //! each event as it dispatches it.
 //! https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
 
-use super::animation::{AnimationCell, AnimationHandle, HostCellKind};
+use super::animation::{AnimationCell, AnimationHandle};
 use super::composite_order::{TreeOrder, composite_order};
 use super::css_events::FfiCssEventType;
 use super::host_effects::PlaybackEventType;
@@ -92,6 +92,11 @@ impl PendingAnimationEvents {
         !self.provisional.is_empty()
     }
 
+    /// Whether the pending animation event queue holds an event of `animation`.
+    pub(crate) fn has_events_of(&self, animation: &AnimationHandle) -> bool {
+        self.pending.iter().any(|event| event.animation.ptr_eq(animation))
+    }
+
     /// Appends the provisional events to the pending animation event queue but those `drops` says to drop, answering how
     /// many it appended.
     pub(crate) fn commit_provisional_events(&mut self, mut drops: impl FnMut(&AnimationCell) -> bool) -> usize {
@@ -143,7 +148,7 @@ impl PendingAnimationEvents {
 
     /// Calls `visit` with each GC cell of the host that keeps alive the elements the records of the queued events
     /// name.
-    pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>, HostCellKind)) {
+    pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>)) {
         for event in self.pending.iter().chain(&self.provisional) {
             event.animation.for_each_host_cell(&mut visit);
         }

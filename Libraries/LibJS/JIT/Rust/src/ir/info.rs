@@ -427,6 +427,7 @@ impl Op<'_> {
             Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
             Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
             Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
+            Op::CheckTypedArrayLength => OpInfo::check(ExitKind::SlowPath, I::INT32),
             Op::CheckUint32IsInt32 => OpInfo::check(ExitKind::NotInt32, I::INT32),
             Op::LoadTypedArrayLength | Op::LoadTypedArrayDataOffset => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
@@ -438,6 +439,7 @@ impl Op<'_> {
             Op::LoadTypedArrayKind => OpInfo::pure(I::POINTER),
             Op::TypedArrayDataAddress => OpInfo::pure(I::POINTER),
             Op::CheckTypedArrayStorage => OpInfo::check(ExitKind::OutOfBounds, I::POINTER),
+            Op::CheckLoopLimit => OpInfo::pure(I::INT32_2).exiting(ExitKind::Hoisted),
             Op::CheckBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_2),
             Op::CheckBothBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_3),
             // NB: Typed array accesses take the address of the typed array last, which keeps it alive.
@@ -534,6 +536,7 @@ impl Op<'_> {
                 .never_empty(),
             Op::CheckNoAlias => OpInfo::pure(I::TAGGED_2).exiting(ExitKind::Hoisted),
             Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
+            Op::CheckString => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
             Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED).never_empty(),
             Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
             Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadClosure, I::TAGGED),
@@ -689,6 +692,7 @@ impl Op<'_> {
             //     checks they rely on as inputs.
             Op::StringLength => OpInfo::pure(I::POINTER),
             Op::LoadStringCodeUnit => OpInfo::pure(I::POINTER_INT32),
+            Op::LoadStringCodePoint => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32])),
             Op::SingleCharacterString => OpInfo::pure(I::INT32),
             Op::StringOrder => OpInfo::pure(I::POINTER_2),
             Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => OpInfo::pure(I::TAGGED_2),
@@ -882,6 +886,7 @@ impl BranchCondition {
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
             | BranchCondition::Int32Value
+            | BranchCondition::Int32Payload
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
@@ -897,14 +902,13 @@ impl BranchCondition {
             | BranchCondition::OrdinaryIsExtensible
             | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
-            | BranchCondition::ArrayIterator
+            | BranchCondition::ArrayIterator(_)
             | BranchCondition::ProxyObject
             | BranchCondition::DataView
             | BranchCondition::TypedArray
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
-            | BranchCondition::HoldsValidWatchpointSet
-            | BranchCondition::ResolvedString => &[Repr::Pointer],
+            | BranchCondition::HoldsValidWatchpointSet => &[Repr::Pointer],
             BranchCondition::PropertyIteratorCacheValid => &[Repr::Pointer, Repr::Pointer],
             BranchCondition::ElementsKind(_) | BranchCondition::Shape(_) => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],

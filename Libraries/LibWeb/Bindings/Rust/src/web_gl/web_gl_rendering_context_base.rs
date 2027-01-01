@@ -158,7 +158,14 @@ impl<V: Version> RenderingContext<V> {
         if ContextState::is_context_lost(self) {
             return Ok(None);
         }
-        Ok(Some(self.actual_context_parameters))
+        let antialias = self.is_drawing_buffer_antialiased();
+        if ContextState::is_context_lost(self) {
+            return Ok(None);
+        }
+        Ok(Some(WebGLContextAttributes {
+            antialias,
+            ..self.actual_context_parameters
+        }))
     }
 
     pub(crate) fn is_context_lost(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -1569,7 +1576,7 @@ impl<V: Version> RenderingContext<V> {
         // NB: GL refuses to change the program while transform feedback is active and not paused, or to one that was never
         //     linked.
         // FIXME: It also refuses a program that failed to link, which only the Compositor knows.
-        if program.is_none_or(|program| program.link_count() != 0)
+        if program.is_none_or(|program| program.was_linked())
             && !self.transform_feedback_activity(|activity| activity.is_active_and_unpaused())
         {
             self.set_current_program(program);

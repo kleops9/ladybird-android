@@ -13,12 +13,12 @@ use super::timeline::TimelineHandle;
 use super::timeline_state::TimelineState;
 use super::timing::{AnimationPlayState, AnimationPlayback, TimeValue};
 use super::weak_record_set::WeakRecordSet;
-use crate::css::ffi_support::RcRef;
 use crate::css::property_metadata::property_name;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::effect_descriptions::{EffectAnimation, TransitionReversing};
 use crate::css::style_value::{RetainedStyleValueData, optional_style_values_equal};
+use libgc_api::{Trace, Visitor};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -223,16 +223,6 @@ pub(crate) enum AnimationKind {
         /// The `SmilHolder` bits of what holds the animation.
         holders: u8,
     },
-}
-
-/// What a pointer to a GC cell of the host points at.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum HostCellKind {
-    /// A `GC::Cell`.
-    Cell,
-    /// A `DOM::Element`.
-    Element,
 }
 
 /// What of the host holds the animation of an SVG animation element, by bit. The animation is alive to the host while
@@ -602,13 +592,13 @@ impl AnimationCell {
 
     /// Calls `visit` with each GC cell of the host that keeps alive what the record names: the animation's object, or,
     /// for an animation without one, the cells the record names.
-    pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>, HostCellKind)) {
+    pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>)) {
         if let Some(object_cell) = self.object_cell() {
-            visit(object_cell, HostCellKind::Cell);
+            visit(object_cell);
             return;
         }
         if let AnimationKind::Smil { animation_element, .. } = *self.borrow().kind() {
-            visit(animation_element, HostCellKind::Element);
+            visit(animation_element);
         }
         self.for_each_named_cell(visit);
     }
@@ -616,17 +606,17 @@ impl AnimationCell {
     /// Calls `visit` with each GC cell of the host the record names, which the animation's object keeps alive: its
     /// owning element, the object of its associated effect, or the target of an effect without one, and the object of
     /// its timeline.
-    pub(crate) fn for_each_named_cell(&self, mut visit: impl FnMut(NonNull<c_void>, HostCellKind)) {
+    pub(crate) fn for_each_named_cell(&self, mut visit: impl FnMut(NonNull<c_void>)) {
         let record = self.borrow();
         if let Some(owner) = record.owning_element {
-            visit(owner, HostCellKind::Element);
+            visit(owner);
         }
         if let Some(effect) = record.effect() {
             match effect.object_cell() {
-                Some(object_cell) => visit(object_cell, HostCellKind::Cell),
+                Some(object_cell) => visit(object_cell),
                 None => {
                     if let Some(target) = effect.borrow().target_element() {
-                        visit(target, HostCellKind::Element);
+                        visit(target);
                     }
                 }
             }
@@ -659,13 +649,16 @@ impl AnimationRecordRef {
         self.0
     }
 
-    /// Takes a reference of its own to an animation the host holds a reference to.
-    ///
-    /// # Safety
-    /// `animation` must be an animation the host holds a reference to.
-    pub unsafe fn retained_from_host(animation: *const c_void) -> Self {
-        // SAFETY: Guaranteed by the caller.
-        Self(unsafe { AnimationHandle::retained_from_host(animation.cast()) })
+    pub(crate) fn handle(&self) -> &AnimationHandle {
+        &self.0
+    }
+
+    /// Visits the cells that keep alive what the record names.
+    pub fn visit_host_cells(&self, visitor: &mut Visitor<'_>) {
+        self.0.for_each_host_cell(|cell| {
+            // SAFETY: The record names live cells.
+            unsafe { visitor.visit_foreign_cell(cell) };
+        });
     }
 
     /// The animation, as the host names it.
@@ -676,6 +669,13 @@ impl AnimationRecordRef {
 
     pub(crate) fn cell(&self) -> &AnimationCell {
         &self.0.0
+    }
+}
+
+// SAFETY: Visits the cells that keep alive what the record names, which it names by value outside the heap.
+unsafe impl Trace for AnimationRecordRef {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.visit_host_cells(visitor);
     }
 }
 
@@ -705,37 +705,6 @@ impl AnimationHandle {
     /// Whether the handle is to `animation`.
     pub(crate) fn is(&self, animation: &AnimationCell) -> bool {
         std::ptr::eq(Rc::as_ptr(&self.0), animation)
-    }
-
-    /// Takes a reference of its own to the animation the host lends.
-    pub(crate) fn retained_from_lent(cell: RcRef<'_, AnimationCell>) -> Self {
-        Self(cell.to_rc())
-    }
-
-    /// Takes a reference of its own to an animation the host holds a reference to.
-    ///
-    /// # Safety
-    /// `cell` must be an animation the host holds a reference to.
-    pub(crate) unsafe fn retained_from_host(cell: *const AnimationCell) -> Self {
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            Rc::increment_strong_count(cell);
-            Self(Rc::from_raw(cell))
-        }
-    }
-
-    /// Hands the reference to the host, which gives it back to `from_raw`.
-    pub(crate) fn into_raw(self) -> *const AnimationCell {
-        Rc::into_raw(self.0)
-    }
-
-    /// Takes back a reference the host was handed.
-    ///
-    /// # Safety
-    /// `cell` must be a reference `into_raw` handed out, which the host gives up.
-    pub(crate) unsafe fn from_raw(cell: *const AnimationCell) -> Self {
-        // SAFETY: Guaranteed by the caller.
-        Self(unsafe { Rc::from_raw(cell) })
     }
 }
 

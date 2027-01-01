@@ -128,6 +128,9 @@ struct OpenGLContext::Impl {
     EGLint texture_target { 0 };
     bool uses_cpu_painting_surface { false };
     Optional<bool> supports_copy_texture {};
+    Optional<bool> reports_loss {};
+    GLenum reset_status { GL_NO_ERROR };
+    bool is_gpu_reset { false };
 
     // A shared drawing buffer is composited straight from GPU memory, so presenting moves the default framebuffer
     // to another color buffer instead of letting the page draw over the frame being composited. Besides the
@@ -190,7 +193,7 @@ OpenGLContext::~OpenGLContext()
 void OpenGLContext::free_surface_resources()
 {
 #ifdef ENABLE_WEBGL
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    make_current_unless_lost();
 
     if (m_impl->framebuffer) {
         glDeleteFramebuffers(1, &m_impl->framebuffer);
@@ -276,12 +279,14 @@ static EGLConfig get_egl_config(EGLDisplay display)
         EGL_NONE
     };
 
-    EGLint number_of_configs;
-    eglChooseConfig(display, config_attribs, NULL, 0, &number_of_configs);
+    EGLint number_of_configs = 0;
+    if (!eglChooseConfig(display, config_attribs, NULL, 0, &number_of_configs) || number_of_configs == 0)
+        return EGL_NO_CONFIG_KHR;
 
     Vector<EGLConfig> configs;
     configs.resize(number_of_configs);
-    eglChooseConfig(display, config_attribs, configs.data(), number_of_configs, &number_of_configs);
+    if (!eglChooseConfig(display, config_attribs, configs.data(), number_of_configs, &number_of_configs))
+        return EGL_NO_CONFIG_KHR;
     return number_of_configs > 0 ? configs[0] : EGL_NO_CONFIG_KHR;
 }
 
@@ -534,6 +539,8 @@ OwnPtr<OpenGLContext> OpenGLContext::create_on_display(RefPtr<Gfx::SkiaBackendCo
     }
 #    endif
 
+    auto const* display_extensions = eglQueryString(display, EGL_EXTENSIONS);
+    auto can_report_loss = display_extensions && StringView { display_extensions, strlen(display_extensions) }.split_view(' ').contains_slow("EGL_EXT_create_context_robustness"sv);
     EGLint context_attributes[] = {
         EGL_CONTEXT_CLIENT_VERSION,
         webgl_version == WebGLVersion::WebGL1 ? 2 : 3,
@@ -551,6 +558,9 @@ OwnPtr<OpenGLContext> OpenGLContext::create_on_display(RefPtr<Gfx::SkiaBackendCo
         EGL_EXTENSIONS_ENABLED_ANGLE,
         EGL_TRUE,
 #    endif
+        // NB: This has to stay the last attribute, since EGL_NONE ends the list.
+        can_report_loss ? EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT : EGL_NONE,
+        can_report_loss ? EGL_LOSE_CONTEXT_ON_RESET_EXT : EGL_NONE,
         EGL_NONE,
         EGL_NONE,
     };
@@ -660,7 +670,7 @@ void OpenGLContext::allocate_iosurface_color_buffer(ColorBuffer& color_buffer, G
     };
     color_buffer.surface = eglCreatePbufferFromClientBuffer(m_impl->display, EGL_IOSURFACE_ANGLE, color_buffer.shared_image_buffer->iosurface_handle().core_foundation_pointer(), m_impl->config, surface_attributes);
 
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    make_current_unless_lost();
 
     glGenTextures(1, &color_buffer.texture);
     with_texture_bound(color_buffer_texture_target(), color_buffer.texture, [&] {
@@ -673,7 +683,7 @@ void OpenGLContext::allocate_iosurface_color_buffer(ColorBuffer& color_buffer, G
 #if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
 void OpenGLContext::create_texture_from_egl_image(ColorBuffer& color_buffer)
 {
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    make_current_unless_lost();
 
     glGenTextures(1, &color_buffer.texture);
     with_texture_bound(GL_TEXTURE_2D, color_buffer.texture, [&] {
@@ -811,7 +821,7 @@ void OpenGLContext::allocate_cpu_painting_surface(ColorBuffer& color_buffer)
         Gfx::BitmapFormat::BGRA8888,
         Gfx::AlphaType::Premultiplied);
 
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    make_current_unless_lost();
 
     glGenTextures(1, &color_buffer.texture);
     with_texture_bound(GL_TEXTURE_2D, color_buffer.texture, [&] {
@@ -849,7 +859,7 @@ void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface()
         framebuffer_binding = GL_READ_FRAMEBUFFER_BINDING;
     }
 
-    GLint original_framebuffer;
+    GLint original_framebuffer = 0;
     glGetIntegerv(framebuffer_binding, &original_framebuffer);
 
     GLint original_read_buffer = GL_COLOR_ATTACHMENT0;
@@ -860,7 +870,7 @@ void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface()
     if (m_webgl_version == WebGLVersion::WebGL2)
         glReadBuffer(GL_COLOR_ATTACHMENT0);
 
-    GLint original_pack_alignment;
+    GLint original_pack_alignment = 0;
     glGetIntegerv(GL_PACK_ALIGNMENT, &original_pack_alignment);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
 
@@ -924,7 +934,8 @@ void OpenGLContext::allocate_painting_surface_if_needed()
 
     // The page's framebuffer and renderbuffer bindings outlive the drawing buffer, and those of the old default ones
     // move to the new ones.
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    if (!make_current_unless_lost())
+        return;
     auto webgl2 = m_webgl_version == WebGLVersion::WebGL2;
     GLint draw_framebuffer = 0;
     GLint read_framebuffer = 0;
@@ -951,6 +962,8 @@ void OpenGLContext::allocate_painting_surface_if_needed()
         }
         if (m_impl->uses_cpu_painting_surface)
             allocate_cpu_painting_surface(color_buffer);
+        if (!make_current_unless_lost())
+            return;
         VERIFY(color_buffer.is_allocated());
         VERIFY(eglGetCurrentContext() == m_impl->context);
 
@@ -993,6 +1006,8 @@ void OpenGLContext::allocate_painting_surface_if_needed()
             is_complete = is_complete && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             glBindFramebuffer(GL_FRAMEBUFFER, m_impl->framebuffer);
         }
+        if (!make_current_unless_lost())
+            return;
         if (is_complete)
             break;
 
@@ -1031,14 +1046,76 @@ void OpenGLContext::make_current()
 {
 #ifdef ENABLE_WEBGL
     allocate_painting_surface_if_needed();
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    make_current_unless_lost();
 #endif
+}
+
+bool OpenGLContext::is_lost()
+{
+#ifdef ENABLE_WEBGL
+    if (m_impl->reset_status != GL_NO_ERROR)
+        return true;
+    if (!m_impl->reports_loss.has_value())
+        m_impl->reports_loss = extension_list_contains(GL_EXTENSIONS, "GL_EXT_robustness"sv);
+    if (*m_impl->reports_loss)
+        m_impl->reset_status = glGetGraphicsResetStatusEXT();
+    if (m_impl->reset_status == GL_NO_ERROR)
+        return false;
+    // ANGLE gives the status "unknown" to a context that it loses by itself after an error, and never changes it again.
+    // A driver can answer the same for a reset, but no longer once that is over.
+    m_impl->is_gpu_reset = m_impl->reset_status != GL_UNKNOWN_CONTEXT_RESET_EXT || glGetGraphicsResetStatusEXT() == GL_NO_ERROR;
+    return true;
+#else
+    return false;
+#endif
+}
+
+RustFFI::ContextLoss OpenGLContext::loss()
+{
+#ifdef ENABLE_WEBGL
+    if (!is_lost())
+        return { .is_lost = false, .is_gpu_reset = false };
+    return { .is_lost = true, .is_gpu_reset = m_impl->is_gpu_reset };
+#else
+    return { .is_lost = false, .is_gpu_reset = false };
+#endif
+}
+
+RustFFI::ContextLoss OpenGLContext::loss_while_idle()
+{
+#ifdef ENABLE_WEBGL
+    // With Metal, the errors of work that the GPU has finished only surface at a flush.
+    if (make_current_unless_lost())
+        glFlush();
+#endif
+    return loss();
+}
+
+// A lost context is never made current again. And GL calls have no effect without a current context.
+bool OpenGLContext::make_current_unless_lost()
+{
+#ifdef ENABLE_WEBGL
+    if (m_impl->reset_status == GL_NO_ERROR) {
+        // NB: An error of the context that is current so far makes the switch away from it fail, and would look like
+        //     one of this context.
+        if (eglGetCurrentContext() != m_impl->context)
+            eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (!eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context))
+            m_impl->reset_status = GL_UNKNOWN_CONTEXT_RESET_EXT;
+    }
+    if (!is_lost())
+        return true;
+    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+#endif
+    return false;
 }
 
 void OpenGLContext::flush_drawing_buffer()
 {
 #ifdef ENABLE_WEBGL
     make_current();
+    if (is_lost())
+        return;
     resolve_drawing_buffer();
 
     // "Before the drawing buffer is presented for compositing the implementation shall ensure that all rendering operations have been flushed to the drawing buffer."
@@ -1075,6 +1152,8 @@ void OpenGLContext::present_drawing_buffer([[maybe_unused]] bool preserve_drawin
 {
 #ifdef ENABLE_WEBGL
     flush_drawing_buffer();
+    if (is_lost())
+        return;
 
     auto presented_index = m_impl->drawing_color_buffer_index;
     m_impl->presented_color_buffer_index = presented_index;
@@ -1092,6 +1171,8 @@ void OpenGLContext::present_drawing_buffer([[maybe_unused]] bool preserve_drawin
     if (preserve_drawing_buffer && !supports_copy_texture())
         return;
     if (!next_color_buffer.is_allocated() && !allocate_color_buffer(next_color_buffer))
+        return;
+    if (!make_current_unless_lost())
         return;
 
     if (preserve_drawing_buffer) {
@@ -1162,7 +1243,7 @@ void OpenGLContext::attach_color_buffer_to_default_framebuffer(ColorBuffer const
         framebuffer_target = GL_DRAW_FRAMEBUFFER;
         framebuffer_binding = GL_DRAW_FRAMEBUFFER_BINDING;
     }
-    GLint original_framebuffer;
+    GLint original_framebuffer = 0;
     glGetIntegerv(framebuffer_binding, &original_framebuffer);
 
     glBindFramebuffer(framebuffer_target, color_framebuffer());
@@ -1234,7 +1315,7 @@ bool OpenGLContext::copy_image_into_bound_texture([[maybe_unused]] SkImage const
 {
 #ifdef ENABLE_WEBGL
     auto destination_binding = texture_binding_for_copy_destination(target);
-    if (!destination_binding.has_value() || size.is_empty() || !can_copy_images_into_textures())
+    if (!destination_binding.has_value() || size.is_empty() || is_lost() || !can_copy_images_into_textures())
         return false;
 
     // Skia waits for its own drawing to finish, but ANGLE runs the copy on its own queue, so the next upload must not
@@ -1255,7 +1336,8 @@ bool OpenGLContext::copy_image_into_bound_texture([[maybe_unused]] SkImage const
     canvas.drawImageRect(&image, SkRect::MakeIWH(source_size.width(), source_size.height()), SkRect::MakeIWH(size.width(), size.height()), Gfx::to_skia_sampling_options(Gfx::ScalingMode::Bilinear), nullptr, SkCanvas::kStrict_SrcRectConstraint);
     m_skia_backend_context->flush_and_submit(*upload_color_buffer.painting_surface);
 
-    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    if (!make_current_unless_lost())
+        return false;
     GLint destination_texture = 0;
     glGetIntegerv(destination_binding.value(), &destination_texture);
     // The upload buffer holds premultiplied colors, as every Skia surface does.
@@ -1273,7 +1355,8 @@ void OpenGLContext::wait_for_copy_out_of_upload_color_buffer()
 #ifdef ENABLE_WEBGL
     if (m_impl->upload_copy_fence == EGL_NO_SYNC)
         return;
-    eglClientWaitSync(m_impl->display, m_impl->upload_copy_fence, 0, EGL_FOREVER);
+    if (m_impl->reset_status == GL_NO_ERROR)
+        eglClientWaitSync(m_impl->display, m_impl->upload_copy_fence, 0, EGL_FOREVER);
     eglDestroySync(m_impl->display, m_impl->upload_copy_fence);
     m_impl->upload_copy_fence = EGL_NO_SYNC;
 #endif
@@ -1332,8 +1415,8 @@ void OpenGLContext::resolve_drawing_buffer()
     if (!m_impl->resolve_framebuffer)
         return;
 
-    GLint original_read_framebuffer;
-    GLint original_draw_framebuffer;
+    GLint original_read_framebuffer = 0;
+    GLint original_draw_framebuffer = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &original_read_framebuffer);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &original_draw_framebuffer);
     // A blit is clipped to the scissor box, which belongs to the page.
@@ -1341,7 +1424,7 @@ void OpenGLContext::resolve_drawing_buffer()
     glDisable(GL_SCISSOR_TEST);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, m_impl->framebuffer);
-    GLint original_read_buffer;
+    GLint original_read_buffer = 0;
     glGetIntegerv(GL_READ_BUFFER, &original_read_buffer);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_impl->resolve_framebuffer);

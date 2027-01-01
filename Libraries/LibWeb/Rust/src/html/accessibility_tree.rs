@@ -189,7 +189,7 @@ fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: usize) ->
 }
 
 /// Whether `element` has the attribute `name`, and its value is `value`.
-fn attribute_is(main_thread: &MainThread<'_>, element: NodeRef, name: usize, value: &str) -> bool {
+pub(super) fn attribute_is(main_thread: &MainThread<'_>, element: NodeRef, name: usize, value: &str) -> bool {
     attribute(as_element(main_thread, element), name)
         .is_some_and(|attribute| units_equal_ascii(attribute.units(), value))
 }
@@ -232,7 +232,7 @@ fn code_point_offset_of(text: &[u16], offset: usize) -> usize {
 }
 
 /// Whether `text` is ASCII whitespace as AK has it, which includes U+000B, or empty.
-fn is_ascii_whitespace(units: Utf16StringUnits<'_>) -> bool {
+pub(crate) fn is_ascii_whitespace(units: Utf16StringUnits<'_>) -> bool {
     (0..units.len()).all(|index| matches!(units.code_unit_at(index), 0x09..=0x0D | 0x20))
 }
 
@@ -287,7 +287,7 @@ fn parent_element(node: NodeRef) -> Option<NodeRef> {
     node.parent().filter(|parent| parent.is_element())
 }
 
-fn is_text(node: NodeRef) -> bool {
+pub(crate) fn is_text(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::Text)
 }
 
@@ -2223,11 +2223,11 @@ pub(crate) fn accessible_text(
     AccessibleText { name, description }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_accessibility_tree_includes_element(element: EntryNode<'_>) -> bool {
-    let (mut main_thread, element) = element.enter();
+/// Whether the tree has a node for `element`. Brings layout up to date.
+pub(super) fn includes_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     let document = element.document();
-    let mut build = Build::new(&mut main_thread, document);
+    update_layout(main_thread, document, UpdateLayoutReason::InspectAccessibilityTree);
+    let mut build = Build::new(main_thread, document);
     let mut current = element;
     if let Some(group) = current.parent()
         && group.class_id() == NodeClassId::HTMLOptGroupElement

@@ -210,22 +210,6 @@ inline fn load_property_lookup_cache(
     property_cache
 }
 
-# The data of the property lookup cache of a keyed access: `empty` if it has none yet, `generic` if the
-# access saw too many keys to cache (see PropertyLookupCache::is_keyed_generic()).
-inline fn load_keyed_property_lookup_cache(
-    cache: PropertyLookupCacheIndex,
-    generic: Label,
-    else empty: Label
-) -> PropertyLookupCache {
-    let executable = exec_ctx.executable;
-    assert(executable != 0);
-    let mut property_cache = executable.property_lookup_caches[load(cache)];
-    guard property_cache != 0 else empty;
-    branch_eq(property_cache, PROPERTY_LOOKUP_CACHE_KEYED_GENERIC, generic);
-    and(property_cache, PROPERTY_LOOKUP_CACHE_DATA_POINTER_MASK);
-    property_cache
-}
-
 # The first entry of the property lookup cache of a private access, if it is for `object` and the private environment
 # of the running function.
 inline fn load_private_element_cache(
@@ -233,7 +217,7 @@ inline fn load_private_element_cache(
     object: Object,
     else miss: Label
 ) -> PropertyLookupCache {
-    guard let property_cache = load_keyed_property_lookup_cache(cache, miss) else miss;
+    guard let property_cache = load_property_lookup_cache(cache) else miss;
     let shape = object.shape;
     guard property_cache.shape == shape else miss;
     guard property_cache.shape_dictionary_generation == shape.dictionary_generation else miss;
@@ -1122,11 +1106,16 @@ inline fn load_primitive_string_utf16_code_unit(
 ) -> u32 {
     let deferred_kind_and_flags: u32 = alias(string.deferred_kind_and_flags);
     let deferred_kind = deferred_kind_and_flags & PRIMITIVE_STRING_DEFERRED_KIND_MASK;
-    if deferred_kind == PRIMITIVE_STRING_DEFERRED_KIND_INLINE {
+    if deferred_kind >= PRIMITIVE_STRING_DEFERRED_KIND_INLINE {
         let length = string.length_in_utf16_code_units;
         guard length > index else out_of_bounds;
-        let code_unit: u32 = alias(string.inline_string_storage[index]);
-        code_unit
+        if deferred_kind == PRIMITIVE_STRING_DEFERRED_KIND_INLINE_UTF16 {
+            let code_unit: u32 = alias(string.inline_utf16_storage[index]);
+            code_unit
+        } else {
+            let code_unit: u32 = alias(string.inline_string_storage[index]);
+            code_unit
+        }
     } else {
         guard deferred_kind == PRIMITIVE_STRING_DEFERRED_KIND_NONE else failure;
         let utf16_data = string.utf16_data;
@@ -2820,10 +2809,6 @@ handler PutByValue(
         call_slow_path(put_by_value);
     };
 
-    let slow_without_cache = || @cold {
-        call_slow_path(put_by_value_uncached);
-    };
-
     let try_cache = || @cold {
         guard call_interp(asm_try_put_by_value_cache) == 0 else slow;
         dispatch_next;
@@ -2834,7 +2819,7 @@ handler PutByValue(
     guard extract_tag(key) == INT32_TAG else {
         # Keys that are not array indices: the property lookup cache remembers the shapes and keys it has
         # seen, and matches string and symbol keys by identity.
-        guard let property_cache = load_keyed_property_lookup_cache(cache, slow_without_cache) else slow;
+        guard let property_cache = load_property_lookup_cache(cache) else slow;
         guard let Value<Object>(object) = load(base) else slow;
         guard property_cache.key is key else try_cache;
         let shape = object.shape;
@@ -3415,38 +3400,6 @@ handler GetByValue(
         call_slow_path(get_by_value);
     };
 
-    let slow_without_cache = || @cold {
-        call_slow_path(get_by_value_uncached);
-    };
-
-    # Accesses that saw too many keys for their own cache look up own data properties in the VM's keyed property
-    # lookup cache, like the runtime does: the entry is at the top bits of the Fibonacci hash of the shape and the
-    # identity of the name, the word of the storage of a fly string.
-    let try_vm_keyed_property_lookup_cache = |keyed_object: Object| @cold {
-        guard let Value<PrimitiveString>(name_string) = load(property) else slow_without_cache;
-        let name_flags: u32 = alias(name_string.deferred_kind_and_flags);
-        guard (name_flags & PRIMITIVE_STRING_DEFERRED_KIND_MASK) == PRIMITIVE_STRING_DEFERRED_KIND_NONE else slow_without_cache;
-        let keyed_name: u64 = alias(name_string.utf16_data);
-        let keyed_shape = keyed_object.shape;
-        let keyed_shape_bits: u64 = alias(keyed_shape);
-        let keyed_mixed = u32(keyed_shape_bits ^ keyed_name ^ (keyed_name >> 32));
-        let keyed_hash: u32 = keyed_mixed * KEYED_PROPERTY_LOOKUP_CACHE_HASH_MULTIPLIER;
-        let keyed_index: u64 = alias(keyed_hash >> KEYED_PROPERTY_LOOKUP_CACHE_INDEX_SHIFT);
-        let keyed_vm = current_vm();
-        let keyed_entry_address: u64 = keyed_vm.keyed_property_lookup_cache_entries + (keyed_index << KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_SIZE_SHIFT);
-        let keyed_entry: KeyedPropertyLookupCacheEntry = alias(keyed_entry_address);
-        guard keyed_entry.property_name == keyed_name else slow_without_cache;
-        guard keyed_entry.shape == keyed_shape else slow_without_cache;
-        guard keyed_entry.entry_type == PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_OWN_PROPERTY else slow_without_cache;
-        guard keyed_entry.shape_dictionary_generation == keyed_shape.dictionary_generation else slow_without_cache;
-        let keyed_value = keyed_object.named_properties[keyed_entry.property_offset];
-        guard keyed_value is not Value<Accessor> else slow_without_cache;
-        # NB: The runtime recorded multiple keys before the access gave up on its own cache.
-        record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_MULTIPLE_STRING_KEYS, cache, keyed_value);
-        store(dst, keyed_value);
-        dispatch_next;
-    };
-
     let try_cache = || @cold {
         guard call_interp(asm_try_get_by_value_cache) == 0 else slow;
         dispatch_next;
@@ -3462,10 +3415,7 @@ handler GetByValue(
         # Keys that are not array indices: the property lookup cache remembers the shapes and keys it has
         # seen, and matches string and symbol keys by identity.
         guard let Value<Object>(object) = load(base) else slow;
-        let keyed_executable = exec_ctx.executable;
-        let tagged_cache: u64 = alias(keyed_executable.property_lookup_caches[load(cache)]);
-        guard tagged_cache != PROPERTY_LOOKUP_CACHE_KEYED_GENERIC else try_vm_keyed_property_lookup_cache(object);
-        guard let property_cache = load_keyed_property_lookup_cache(cache, slow_without_cache) else slow;
+        guard let property_cache = load_property_lookup_cache(cache) else slow;
         guard property_cache.key is key else try_cache;
         let shape = object.shape;
         guard property_cache.shape == shape else try_cache;
@@ -3479,7 +3429,7 @@ handler GetByValue(
         store(dst, value);
         dispatch_next;
     };
-    # The code unit of a string at an index, as a string. Only ASCII code units have a string ready.
+    # The code unit of a string at an index, as a string. Only Latin-1 code units have a string ready.
     let string_index_slow = || @cold {
         call_slow_path(get_by_value);
     };
@@ -3489,9 +3439,9 @@ handler GetByValue(
         guard signed_index >= 0 else slow;
         let unsigned_index = assume_u32(signed_index);
         guard let code_unit = load_primitive_string_utf16_code_unit(string, unsigned_index, string_index_slow) else slow;
-        guard code_unit < 0x80 else slow;
+        guard code_unit < 0x100 else slow;
         let signed_code_unit: i32 = alias(code_unit);
-        let result: Value = call_helper_with_two_arguments(asm_helper_single_ascii_character_string, current_vm(), signed_code_unit);
+        let result: Value = call_helper_with_two_arguments(asm_helper_single_latin1_character_string, current_vm(), signed_code_unit);
         assert(extract_tag(result) == STRING_TAG);
         record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_PRIMITIVE_BASE, cache, result);
         store(dst, result);
@@ -3660,13 +3610,17 @@ handler GetLength(
         call_slow_path(get_length);
     };
 
-    let not_object = || {
+    let other = || @cold {
         record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_OTHER_ELEMENTS);
-        guard let Value<PrimitiveString>(string) = load(base) else slow;
+        call_slow_path(get_length);
+    };
+
+    let not_object = || {
+        guard let Value<PrimitiveString>(string) = load(base) else other;
         let length = string.length_in_utf16_code_units;
-        guard length <= INT32_MAX else slow;
+        guard length <= INT32_MAX else other;
         let produced: Value = box_i32(assume_i32(length));
-        record_cache_value_feedback(cache, produced);
+        record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_STRING_LENGTH, cache, produced);
         store(dst, produced);
         dispatch_next;
     };
@@ -4268,9 +4222,9 @@ handler IteratorClose(
     # An iterator without a return method closes without doing anything. After a close for an exception, the next
     # instruction throws it.
 
-    # In fast array mode, the iterator register holds a number. A watchpoint set of the realm tells if array
-    # iterators have a return method.
+    # In indexed mode the next register holds the iterable. Only the array case can use this watchpoint.
     if extract_tag(load(iterator_object)) == INT32_TAG {
+        guard load(iterator_next) is Value<Object> else slow;
         let watchpoint_vm = current_vm();
         let return_watchpoint_set = watchpoint_vm.current_realm.array_iterator_return_watchpoint_set;
         guard return_watchpoint_set != 0 else slow;
@@ -4752,12 +4706,8 @@ handler DefineField(
         call_slow_path(define_field);
     };
 
-    let slow_without_cache = || @cold {
-        call_slow_path(define_field);
-    };
-
     guard let Value<Object>(receiver) = load(object) else slow;
-    guard let property_cache = load_keyed_property_lookup_cache(cache, slow_without_cache) else slow;
+    guard let property_cache = load_property_lookup_cache(cache) else slow;
     let shape = receiver.shape;
     guard property_cache.shape == shape else slow;
     assert(property_cache.entry_type == PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_ADD_OWN_PROPERTY);

@@ -235,6 +235,13 @@ void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_v
     warnln("Hub asked for a tab for view {}, which no tab asked for", view_id);
 }
 
+// NB: The app clears its history and recently closed tabs itself before it asks the Hub to clear the rest, so there is
+//     nothing left to clear, and the Hub is waiting for the answer.
+void HubConnection::app_clear_history_since(UnixDateTime, IPC::Reply<bool> reply)
+{
+    reply(true);
+}
+
 void HubConnection::app_set_clipboard_text(String text, WebView::Application::ClipboardType)
 {
     AndroidApplication::set_clipboard_text(text);
@@ -765,14 +772,28 @@ void HubConnection::view_page_content(u64 view_id, u64 request_id, Optional<URL:
 
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
+    // NB: The Hub tells of every button of an extension, and the menu shows each extension once.
+    actions.remove_all_matching([](auto const& action) { return action.secondary; });
     m_extension_names.clear();
-    for (auto const& action : actions)
+    m_extension_buttons.clear();
+    for (auto const& action : actions) {
         m_extension_names.set(action.extension_id, action.display_name);
+        m_extension_buttons.set(action.extension_id, action.button);
+    }
     AndroidApplication::extension_actions_changed(actions, has_loaded_extensions);
 }
 
+void HubConnection::click_extension_button(u64 owner_view_id, String const& extension_id)
+{
+    auto button = m_extension_buttons.get(extension_id);
+    if (!button.has_value())
+        return;
+    // NB: A touch counts as a click of the primary mouse button without modifier keys.
+    async_extension_action_clicked(owner_view_id, extension_id, *button, 0, 0);
+}
+
 // NB: The header of a popup names the extension as the Hub knows it, never as its page calls itself.
-void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
+void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton, Gfx::IntSize size)
 {
     auto name = m_extension_names.get(extension_id).value_or(extension_id);
     AndroidApplication::extension_popup_open(view_id, owner_view_id, name, size);
@@ -864,9 +885,9 @@ void HubConnection::extension_idle_time(IPC::Reply<u64> reply)
 // FIXME: Let extensions search and change the history and the bookmarks, and read the recently closed tabs, which the app
 //        keeps in BrowserStore.kt. Until then they find none and their changes fail, rather than waiting for an answer
 //        forever.
-void HubConnection::extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply)
+void HubConnection::extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Optional<Vector<WebView::ExtensionHistoryPage>>> reply)
 {
-    reply({});
+    reply(Vector<WebView::ExtensionHistoryPage> {});
 }
 
 void HubConnection::extension_add_history_visit(WebView::ExtensionHistoryVisit, IPC::Reply<bool> reply)
@@ -875,6 +896,11 @@ void HubConnection::extension_add_history_visit(WebView::ExtensionHistoryVisit, 
 }
 
 void HubConnection::extension_remove_history_entry(URL::URL, IPC::Reply<bool> reply)
+{
+    reply(false);
+}
+
+void HubConnection::extension_clear_history(IPC::Reply<bool> reply)
 {
     reply(false);
 }
@@ -890,14 +916,19 @@ void HubConnection::extension_bookmarks_edit(String, IPC::Reply<String> reply)
     reply(R"({"error":"The bookmarks cannot be changed"})"_string);
 }
 
-void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
+void HubConnection::extension_read_closed_sessions(u64, IPC::Reply<String> reply)
 {
     reply("[]"_string);
 }
 
-void HubConnection::extension_restore_closed_tab(Optional<u64>, IPC::Reply<Optional<String>, u64> reply)
+void HubConnection::extension_forget_closed_session(Optional<u64>, u64, bool, IPC::Reply<bool> reply)
 {
-    reply("There is no such closed tab"_string, 0);
+    reply(false);
+}
+
+void HubConnection::extension_restore_closed_session(Optional<u64>, IPC::Reply<Optional<String>, u64, Optional<u64>> reply)
+{
+    reply("There is no such closed tab"_string, 0, {});
 }
 
 }

@@ -8,7 +8,6 @@ use crate::css::css_enums::keyword_from_ascii_case_insensitive;
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::{ParserString, ParserTokenKind, TextDetacher, TokenizerInput, tokenize_for_parser};
-use crate::css::ffi_support::{FfiUtf16View, OwnedArc};
 use crate::css::media_features::{MediaFeatureEnvironment, query_media_feature};
 use crate::css::parser::arbitrary_substitution::environment_variable;
 use crate::css::parser::component_value::{
@@ -19,7 +18,7 @@ use crate::css::parser::fonts_parser::{font_format_is_supported, font_tech_name_
 use crate::css::parser::syntax_parser::{at_rule_is_supported, supports_declaration_matches};
 use crate::css::parser::token_stream::TokenStream;
 use crate::css::parser::value_parser::{
-    FfiValueParsingContext, FfiValueParsingContextKind, NumericRange, ParseContext, equals_ascii_case_insensitive,
+    FfiValueParsingContext, NumericRange, ParseContext, SpecialContext, equals_ascii_case_insensitive,
     is_valid_custom_ident, parse_integer_from_stream, parse_length_from_stream, parse_number_from_stream,
     parse_numeric_from_stream, parse_ratio_value_with_context,
 };
@@ -33,7 +32,6 @@ use crate::css::style_value::StyleValueData;
 use crate::css::value_codes::VALUE_TYPE_RESOLUTION;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 include!(concat!(env!("OUT_DIR"), "/media_features_generated.rs"));
@@ -188,35 +186,33 @@ pub(crate) enum SupportsFeatureKind {
     Env,
 }
 
-/// The window and page inputs for media features.
-/// Each pointer is null or names a value that stays readable for `'a`.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiMediaEnvironment<'a> {
-    features: *const MediaFeatureEnvironment,
-    /// Where the evaluations note how far the viewport may move before one of them answers otherwise, or null.
-    steady_viewport: *mut FfiSteadyViewport,
-    lent: PhantomData<MediaEnvironment<'a>>,
-}
-
 /// The viewport sizes over which every media query evaluated since this was last reset answers what it answered: those
 /// wider than `wider_than` and narrower than `narrower_than`, and the same of their heights, in CSS pixels.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiSteadyViewport {
+#[derive(Clone, Copy, PartialEq)]
+pub struct SteadyViewport {
     pub wider_than: f64,
     pub narrower_than: f64,
     pub taller_than: f64,
     pub shorter_than: f64,
 }
 
-impl FfiSteadyViewport {
-    const NOWHERE: Self = Self {
+impl SteadyViewport {
+    pub const NOWHERE: Self = Self {
         wider_than: f64::INFINITY,
         narrower_than: f64::NEG_INFINITY,
         taller_than: f64::INFINITY,
         shorter_than: f64::NEG_INFINITY,
     };
+    pub const EVERYWHERE: Self = Self {
+        wider_than: f64::NEG_INFINITY,
+        narrower_than: f64::INFINITY,
+        taller_than: f64::NEG_INFINITY,
+        shorter_than: f64::INFINITY,
+    };
+
+    pub fn contains(&self, width: f64, height: f64) -> bool {
+        width > self.wider_than && width < self.narrower_than && height > self.taller_than && height < self.shorter_than
+    }
 
     /// The sizes of these over which comparing the media feature `id`, which is `queried` now, with `value` answers the
     /// same. `value_reads_viewport` says whether `value` itself moves with the viewport.
@@ -253,32 +249,27 @@ impl FfiSteadyViewport {
     }
 }
 
+/// The window and page inputs for media features.
 #[derive(Clone, Copy)]
 pub struct MediaEnvironment<'a> {
     features: Option<&'a MediaFeatureEnvironment>,
-    steady_viewport: Option<&'a Cell<FfiSteadyViewport>>,
+    /// Where the evaluations note how far the viewport may move before one of them answers otherwise.
+    steady_viewport: Option<&'a Cell<SteadyViewport>>,
 }
 
-impl<'a> FfiMediaEnvironment<'a> {
+impl<'a> MediaEnvironment<'a> {
     pub fn new(features: Option<&'a MediaFeatureEnvironment>) -> Self {
         Self {
-            features: features.map_or(std::ptr::null(), std::ptr::from_ref),
-            steady_viewport: std::ptr::null_mut(),
-            lent: PhantomData,
+            features,
+            steady_viewport: None,
         }
     }
 
-    pub fn features(&self) -> Option<&'a MediaFeatureEnvironment> {
-        // SAFETY: The features are null or lent for the lifetime of this environment.
-        unsafe { self.features.as_ref() }
-    }
-
-    pub fn borrow(&self) -> MediaEnvironment<'a> {
-        MediaEnvironment {
-            features: self.features(),
-            // SAFETY: The steady viewport is null or valid for 'a, as the type says, and only the thread the
-            //         environment is lent on reads and writes it.
-            steady_viewport: unsafe { self.steady_viewport.cast::<Cell<FfiSteadyViewport>>().as_ref() },
+    /// This environment, whose evaluations narrow `steady_viewport` to the sizes over which they answer the same.
+    pub fn keeping_steady(self, steady_viewport: &'a Cell<SteadyViewport>) -> Self {
+        Self {
+            steady_viewport: Some(steady_viewport),
+            ..self
         }
     }
 }
@@ -997,6 +988,9 @@ where
                 }
             }
         }
+    }
+    if kind == QueryKind::ScrollState {
+        return None;
     }
     {
         let mut transaction = stream.begin_transaction();
@@ -2418,12 +2412,7 @@ fn parse_feature_value_as(
     query: FeatureValueQuery,
 ) -> Option<StyleValueData> {
     let components = trim_whitespace(components);
-    let value_context = FfiValueParsingContext {
-        kind: FfiValueParsingContextKind::Special,
-        value: 2, // SpecialContext::MediaCondition
-        secondary_value: 0,
-        name: FfiUtf16View::default(),
-    };
+    let value_context = FfiValueParsingContext::special(SpecialContext::MediaCondition);
     let mut context = media_value_parse_context(&value_context);
     if query == FeatureValueQuery::ContainerSize {
         context.value_contexts = ak::Span::default();
@@ -2757,16 +2746,12 @@ fn evaluate_supports_expression(expression: &Expression) -> MatchResult {
     })
 }
 
-pub fn parse_and_evaluate_media_if_condition(
-    source: &[u16],
-    environment: &FfiMediaEnvironment<'_>,
-) -> Option<MatchResult> {
+pub fn parse_and_evaluate_media_if_condition(source: &[u16], environment: MediaEnvironment<'_>) -> Option<MatchResult> {
     // NB: Try a standalone media feature first, then fall back to a full media condition.
     let expression = parse_media_feature_from_source(source, &resolve_query_feature).or_else(|| {
         let values = components_from_source(source)?;
         parse_media_condition(&values, &resolve_query_feature)
     })?;
-    let environment = environment.borrow();
     Some(evaluate_media_expression(&expression, environment))
 }
 
@@ -3127,19 +3112,19 @@ fn parse_sizes_attribute(
 /// The source size that parsing a sizes attribute selects, in CSS pixels.
 /// https://html.spec.whatwg.org/multipage/images.html#parse-a-sizes-attribute
 ///
-/// # Safety
-/// The source, context, media environment, and optional auto width must remain readable for the
-/// duration of the call. The media environment's nested pointers must be valid for their lengths.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_source_size_in_pixels(
-    source: FfiUtf16View,
-    context: &ParseContext,
-    media_environment: &FfiMediaEnvironment<'_>,
-    img_auto_width: Option<&f64>,
+/// `img_auto_width` is what the auto keyword stands for, if the image has such a width.
+pub fn source_size_in_pixels(
+    source: TokenizerInput<'_>,
+    media_environment: MediaEnvironment<'_>,
+    img_auto_width: Option<f64>,
 ) -> f64 {
-    let source = source.units().expect("the sizes attribute has a text");
-    let media_environment = media_environment.borrow();
-    let source_size = parse_sizes_attribute(context, source, Some(media_environment), img_auto_width.copied());
+    // NB: The attribute is parsed alike in quirks mode, as the unitless length quirk is only for some properties.
+    let source_size = parse_sizes_attribute(
+        &ParseContext::default(),
+        source,
+        Some(media_environment),
+        img_auto_width,
+    );
 
     // https://html.spec.whatwg.org/multipage/images.html#source-size-2
     // When a source size has a unit relative to the viewport, it must be interpreted relative to the img element's
@@ -3188,33 +3173,6 @@ pub(crate) fn parse_supports_condition_handle(
     }))
 }
 
-/// Adds one strong reference to a borrowed query handle.
-///
-/// # Safety
-/// `handle` must be null or point to a live query handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn css_query_ref(handle: *const FfiQueryHandle) -> *const FfiQueryHandle {
-    if !handle.is_null() {
-        unsafe { Arc::increment_strong_count(handle) };
-    }
-    handle
-}
-
-/// Releases one strong reference to a query handle.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_query_unref(handle: OwnedArc<FfiQueryHandle>) {
-    drop(handle);
-}
-
-/// Evaluates a retained supports condition whose feature results were captured while parsing.
-/// Returns 3 when the handle does not contain a supports expression.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_query_evaluate_supports(handle: Option<&FfiQueryHandle>) -> u8 {
-    handle
-        .and_then(FfiQueryHandle::evaluate_supports)
-        .map_or(3, |result| result as u8)
-}
-
 /// Evaluate a retained container condition against a container's facts, answering its `style()`
 /// features with `style`.
 ///
@@ -3255,12 +3213,13 @@ pub(crate) fn serialized_query_condition(handle: &FfiQueryHandle) -> ak::Utf16St
 
 /// Whether a retained supports condition matches.
 pub(crate) fn supports_query_matches(handle: &FfiQueryHandle) -> bool {
-    css_query_evaluate_supports(Some(handle)) == 1
+    handle.evaluate_supports() == Some(MatchResult::True)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::css::parser::value_parser::FfiValueParsingContextKind;
 
     fn parse_single_container_query(source: &[u8]) -> Option<Expression> {
         let mut conditions = parse_container_condition_list(source, &resolve_query_feature)?;
@@ -3359,7 +3318,7 @@ mod tests {
                 ..Default::default()
             };
             let queries = parse_media_query_list(source.as_bytes(), &resolve_query_feature).unwrap();
-            evaluate_media_query(&queries[0], FfiMediaEnvironment::new(Some(&features)).borrow()) == MatchResult::True
+            evaluate_media_query(&queries[0], MediaEnvironment::new(Some(&features))) == MatchResult::True
         };
         for query in [
             "(dynamic-range: high)",
@@ -3391,7 +3350,7 @@ mod tests {
             parse_sizes_attribute(
                 &context,
                 source.as_bytes().into(),
-                Some(FfiMediaEnvironment::new(Some(&features)).borrow()),
+                Some(MediaEnvironment::new(Some(&features))),
                 auto_width,
             )
         };
@@ -3596,6 +3555,24 @@ mod tests {
     }
 
     #[test]
+    fn mixed_container_features_keep_the_boolean_expression() {
+        for source in [
+            b"style((x y) or (--ready))".as_slice(),
+            b"scroll-state((x y) or (stuck: top))",
+        ] {
+            let expression = parse_single_container_query(source).unwrap();
+            let (Expression::StyleFunction(condition) | Expression::ScrollStateFunction(condition)) = expression else {
+                panic!("Expected a container query function");
+            };
+            let result = condition.evaluate(&mut |operand| match operand {
+                Expression::StyleFeature(_) | Expression::QueryFeature(_) => MatchResult::True,
+                _ => MatchResult::Unknown,
+            });
+            assert!(result == MatchResult::True);
+        }
+    }
+
+    #[test]
     fn parses_and_serializes_scroll_state_queries() {
         let serialize = |source: &[u8]| {
             let expression = parse_single_container_query(source).unwrap();
@@ -3699,7 +3676,6 @@ mod tests {
             },
         };
 
-        assert_eq!(css_query_evaluate_supports(None), 3);
-        assert_eq!(css_query_evaluate_supports(Some(&handle)), 3);
+        assert!(handle.evaluate_supports().is_none());
     }
 }

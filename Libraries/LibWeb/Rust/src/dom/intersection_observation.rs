@@ -12,6 +12,7 @@
 use core::cell::RefCell;
 use core::ptr::NonNull;
 
+use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_pixels::{CssPixelFraction, CssPixelRect, CssPixels};
 use crate::css::parser::value_parser::IntersectionObserverMargin;
 use crate::dom::cssom_view::{forced_read, host_of, layout_node, principal_box};
@@ -29,7 +30,7 @@ use crate::painting::client_rects;
 use crate::painting::paint_read::{GeometryRead as _, PaintRead};
 use crate::painting::style_queries;
 use crate::painting::viewport_mapping::{
-    FfiViewportMapping, ResolvedViewportMapping, resolved_viewport_mapping_sampled_at,
+    LiveViewportMapping, ResolvedViewportMapping, resolved_viewport_mapping_sampled_at,
 };
 use crate::render_state::DocumentHost;
 use crate::stage::{MainThread, OnMainThread};
@@ -269,13 +270,7 @@ fn root_intersection_rectangle(
 
         // A local root another process embeds is the top-level viewport only where its embedder shows it, and a
         // margin cannot bring back what it shows none of.
-        if root_facts.has_viewport_intersection {
-            let intersection = CssPixelRect::new(
-                CssPixels::from_raw(root_facts.viewport_intersection_x),
-                CssPixels::from_raw(root_facts.viewport_intersection_y),
-                CssPixels::from_raw(root_facts.viewport_intersection_width),
-                CssPixels::from_raw(root_facts.viewport_intersection_height),
-            );
+        if let Some(intersection) = root_facts.viewport_intersection() {
             if intersection.is_empty() {
                 return None;
             }
@@ -638,40 +633,22 @@ fn is_shadow_including_inclusive_ancestor_of(ancestor: NodeRef, node: NodeRef) -
 }
 
 impl<'l> CompositorObservations<'l> {
-    /// The observations of the document whose intersection observers are `observers`, which `collect` hands over,
-    /// with the nodes they read kept alive in `nodes`. A document without intersection observers passes null.
-    ///
-    /// # Safety
-    ///
-    /// `observers` must be the live cell of the intersection observers of a document, or null, and `collect` the
-    /// export of the bindings that fills a collector with them.
-    pub(crate) unsafe fn collect(
-        main_thread: &mut MainThread<'_>,
-        nodes: &'l mut RootedNodes<'_>,
-        observers: *mut core::ffi::c_void,
-        collect: Option<unsafe extern "C" fn(observers: *mut core::ffi::c_void, collector: *mut core::ffi::c_void)>,
-    ) -> Self {
-        let mut collected = Vec::new();
-        let mut facts = ObservationFacts::default();
-        if let Some(collect) = collect
-            && !observers.is_null()
-        {
-            let mut collector = IntersectionObserverCollector {
-                main_thread,
-                nodes: &mut *nodes,
-                observers: Vec::new(),
-                facts: ObservationFacts::default(),
-                is_collecting_observer: false,
-            };
-            // SAFETY: Guaranteed by the caller; the bindings fill in the collector synchronously.
-            unsafe { collect(observers, (&raw mut collector).cast()) };
-            collected = collector.observers;
-            facts = collector.facts;
-        }
+    /// The observations of `document`, with the nodes they read kept alive in `nodes`.
+    pub(crate) fn collect(main_thread: &mut MainThread<'_>, nodes: &'l mut RootedNodes<'_>, document: NodeRef) -> Self {
+        let collect_observers = intersection_observer_hooks(main_thread).collect_observers;
+        let mut collector = IntersectionObserverCollector {
+            main_thread,
+            nodes: &mut *nodes,
+            observers: Vec::new(),
+            facts: ObservationFacts::default(),
+            is_collecting_observer: false,
+        };
+        collect_observers(document.cell(), &mut collector);
+        let IntersectionObserverCollector { observers, facts, .. } = collector;
 
         let mut observations = Self {
             nodes,
-            observers: collected,
+            observers,
             facts,
             elements_with_intersection_observation_descendants: FastSet::default(),
             elements_with_visibility_observation_descendants: FastSet::default(),
@@ -713,7 +690,7 @@ impl<'l> CompositorObservations<'l> {
     /// `scroll_margin` where there is one.
     pub(crate) fn transform_subtree_is_clipped_outside(
         main_thread: &MainThread<'_>,
-        viewport_mapping: &FfiViewportMapping<'_>,
+        viewport_mapping: &LiveViewportMapping<'_>,
         animated_target: NodeRef,
         root_bounds: CssPixelRect,
         scroll_margin: Option<&[IntersectionObserverMargin; 4]>,
@@ -745,7 +722,7 @@ impl<'l> CompositorObservations<'l> {
     pub(crate) fn transform_affects_intersection_observation(
         &mut self,
         main_thread: &RefCell<MainThread<'_>>,
-        viewport_mapping: &FfiViewportMapping<'_>,
+        viewport_mapping: &LiveViewportMapping<'_>,
         animated_target: NodeRef,
         query: &impl TransformObservationQuery,
         requires_main_thread_sampling: &mut bool,
@@ -828,4 +805,26 @@ impl<'l> CompositorObservations<'l> {
         }
         false
     }
+}
+
+/// What the bindings do with the IntersectionObserver objects that a document creates for itself. Runs no script.
+pub struct IntersectionObserverHooks {
+    /// Start intersection-observing a lazy loading element.
+    pub observe_a_lazy_loading_element: fn(document: &NodeCell, element: &NodeCell),
+    /// Stop intersection-observing a lazy loading element. The document must have observed one.
+    pub unobserve_a_lazy_loading_element: fn(document: &NodeCell, element: &NodeCell),
+    /// Has the document observe whether the video is in or near the viewport.
+    pub observe_a_video: fn(document: &NodeCell, video: &NodeCell),
+    pub unobserve_a_video: fn(document: &NodeCell, video: &NodeCell),
+    /// Whether the video is in or near the viewport, or none if no rendering update has observed it yet.
+    pub video_is_near_the_viewport: fn(document: &NodeCell, video: &NodeCell) -> Option<bool>,
+    /// Whether an intersection observer observes the element.
+    pub is_intersection_observation_target: fn(element: &NodeCell) -> bool,
+    /// Hands each observer of the document that has observation targets, and then each of its live targets, to the
+    /// collector. Runs no script.
+    pub collect_observers: fn(document: &NodeCell, collector: &mut IntersectionObserverCollector<'_, '_, '_>),
+}
+
+pub(crate) fn intersection_observer_hooks(_: &mut MainThread<'_>) -> &'static IntersectionObserverHooks {
+    &bindings_hooks().intersection_observers
 }

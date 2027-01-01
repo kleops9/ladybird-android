@@ -1737,8 +1737,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.build_tag_branch(BranchCondition::Undefined, condition, true_target, false_target)?;
                 return Ok(Some(Flow::Ended));
             }
-            Instruction::Not { dst, src } => self.build_truthiness_value(dst, src, true)?,
-            Instruction::ToBoolean { dst, value } => self.build_truthiness_value(dst, value, false)?,
+            Instruction::Not { dst, src } => return self.build_truthiness_value(dst, src, true).map(Some),
+            Instruction::ToBoolean { dst, value } => return self.build_truthiness_value(dst, value, false).map(Some),
             Instruction::StrictlyEquals { .. }
             | Instruction::StrictlyInequals { .. }
             | Instruction::StrictlyEqualsRhsInt32 { .. }
@@ -1908,15 +1908,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 return self.try_inline_super_call(instruction);
             }
             Instruction::GetLength { dst, base, cache, .. } => {
-                // NB: Lengths of arrays never reach the cache, so where the site saw arrays, its cache does not show
-                //     all receivers.
-                let saw_arrays = self
+                // NB: Array and string lengths never reach the property cache.
+                use crate::snapshot::keyed_feedback_bits::{MAGICAL_LENGTH, STRING_LENGTH};
+                let saw_uncached_lengths = self
                     .keyed_feedback_bits(instruction)
-                    .is_some_and(|bits| bits & crate::snapshot::keyed_feedback_bits::MAGICAL_LENGTH != 0);
+                    .is_some_and(|bits| bits & (MAGICAL_LENGTH | STRING_LENGTH) != 0);
                 if !self.try_build_arguments_length(dst, base)?
                     && !self.try_build_array_length(instruction, dst, base)?
+                    && !self.try_build_string_length(instruction, dst, base)?
                     && !self.try_build_typed_array_length(dst, base, cache)?
-                    && (saw_arrays || !self.try_build_native_getter(dst, base, cache)?)
+                    && (saw_uncached_lengths || !self.try_build_native_getter(dst, base, cache)?)
                 {
                     return Ok(None);
                 }
@@ -2242,9 +2243,48 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         )
     }
 
-    /// Stores the truthiness of `src` (negated if `negate`) as a boolean
-    /// value into `dst`, with a truthiness branch and a phi of constants.
-    fn build_truthiness_value(&mut self, dst: Operand, src: Operand, negate: bool) -> Result<(), CompileFailure> {
+    /// The two targets if the next instruction in this block consumes
+    /// `dst` in a truthiness test. Loop back edges need a CheckInterrupt
+    /// with the value of `dst` in its frame state, so leave those alone.
+    fn following_truthiness_branch(&mut self, dst: Operand) -> Option<(Label, Label)> {
+        let index = self.function.instruction_index + 1;
+        let next = self.function.instructions.get(index)?;
+        let fallthrough = Label(next.next_pc());
+        let targets = match next.instruction {
+            Instruction::JumpTrue { condition, target } if condition == dst => (target, fallthrough),
+            Instruction::JumpFalse { condition, target } if condition == dst => (fallthrough, target),
+            _ => return None,
+        };
+        // Argument slots can also be observed through the arguments object.
+        let block = self.function.cfg.block_for_pc(self.function.pc)?;
+        if dst.raw() >= self.function.layout.registers_and_locals_count
+            || !self.function.cfg.blocks[block].instructions.contains(&index)
+            || !self.instruction_has_run(next)
+        {
+            return None;
+        }
+        let live = self.live_out(index);
+        let dies = !live.contains(dst.raw() as usize);
+        self.release_slot_set(live);
+        dies.then_some(targets)
+    }
+
+    /// Branches on `src` directly where only the next jump needs the
+    /// boolean. Otherwise stores the truthiness of `src` (negated if
+    /// `negate`) as a boolean value into `dst`, with a truthiness branch
+    /// and a phi of constants.
+    fn build_truthiness_value(&mut self, dst: Operand, src: Operand, negate: bool) -> Result<Flow, CompileFailure> {
+        if let Some((if_true, if_false)) = self.following_truthiness_branch(dst) {
+            let (if_true, if_false) = if negate {
+                (if_false, if_true)
+            } else {
+                (if_true, if_false)
+            };
+            let if_true = self.block_for_label(if_true)?;
+            let if_false = self.block_for_label(if_false)?;
+            self.build_truthiness_branch(src, if_true, if_false)?;
+            return Ok(Flow::Ended);
+        }
         let value = self.read(src)?;
         let source = self.block;
         let frame = self.frame.clone();
@@ -2273,7 +2313,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let truthy = self.constant(truthy);
         let falsy = self.constant(falsy);
         let result = self.add_phi(&[truthy, falsy, truthy, falsy]);
-        self.write(dst, result)
+        self.write(dst, result)?;
+        Ok(Flow::Continue)
     }
 
     /// Builds an instruction as a generic node: write back every slot it may

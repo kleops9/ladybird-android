@@ -48,6 +48,7 @@
 #include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionBrowsingData.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
 #include <LibWebView/ExtensionDownloads.h>
@@ -59,6 +60,7 @@
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionTheme.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FileSystemStore.h>
@@ -159,7 +161,12 @@ struct DownloadFailure {
     String error;
 };
 
-using DownloadBody = Variant<ReadonlyBytes, NavigationLoader::ResponseBodyForDownload, NonnullRefPtr<ServiceWorkerNavigationBody>, DownloadFailure>;
+struct ResponseBodyInRequestServer {
+    NavigationLoader::ResponseBodyForDownload body;
+    RefPtr<Requests::RequestClient> owner;
+};
+
+using DownloadBody = Variant<ReadonlyBytes, ResponseBodyInRequestServer, NonnullRefPtr<ServiceWorkerNavigationBody>, DownloadFailure>;
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
 // Returns whether a download adopted the response body that RequestServer holds.
@@ -243,8 +250,8 @@ static bool handle_as_a_download(BrowsingSession& session, URL::URL const& respo
         (*service_worker_body)->read_to_end(move(on_bytes), move(on_end));
         return false;
     }
-    auto const& lease = body.get<NavigationLoader::ResponseBodyForDownload>();
-    auto download_id = file_downloader.adopt_download(session, response_url, destination.release_value(), Web::response_content_length(header_list), lease.request_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, may_issue_own_requests, retry_credentials, move(report_download_finished), may_replace_destination);
+    auto const& [lease, owner] = body.get<ResponseBodyInRequestServer>();
+    auto download_id = file_downloader.adopt_download(session, response_url, destination.release_value(), Web::response_content_length(header_list), lease.request_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, owner, may_issue_own_requests, retry_credentials, move(report_download_finished), may_replace_destination);
     return is_download_in_progress(file_downloader, download_id);
 }
 
@@ -1889,6 +1896,16 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    if (namespace_name == "commands"sv && function_name == "openShortcutSettings"sv) {
+        auto opener = sender->navigable.top_level_traversable().view();
+        auto result = ExtensionTabs::open_shortcut_settings(*extension, opener);
+        if (result.is_error())
+            reply(result.release_error(), {});
+        else
+            reply({}, {});
+        return;
+    }
+
     if (namespace_name == "commands"sv) {
         auto answer = Application::extension_registry().command_request(extension->id(), function_name, arguments_json);
         if (answer.is_error()) {
@@ -1896,10 +1913,7 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
             return;
         }
         if (function_name != "getAll"sv)
-            Application::the().extensions_did_change();
-        if (!answer.value().change.is_empty()) {
-            for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId id) { page.async_deliver_extension_event(id, {}, 0, "commands.onChanged"_string, answer.value().change); }, IncludeDocumentsToCommit::Yes);
-        }
+            ExtensionActions::commands_changed(*extension, answer.value().change);
         reply({}, move(answer.value().result));
         return;
     }
@@ -1922,8 +1936,8 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     }
 
     // NB: Private sessions keep no history, and the closed tabs that are kept are those outside them.
-    if (namespace_name.is_one_of("history"sv, "bookmarks"sv, "sessions"sv)) {
-        ExtensionPlaces::handle_request(*extension, move(reply), namespace_name, function_name, arguments_json);
+    if (namespace_name.is_one_of("history"sv, "bookmarks"sv, "sessions"sv, "topSites"sv)) {
+        ExtensionPlaces::handle_request(*extension, sender->navigable, move(reply), namespace_name, function_name, arguments_json);
         return;
     }
 
@@ -1932,22 +1946,33 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
-    if (namespace_name.is_one_of("sidebarAction"sv, "sidePanel"sv)) {
+    if (namespace_name.is_one_of("sidebarAction"sv, "sidePanel"sv, "theme"sv)) {
         Optional<u64> tab_id;
-        if (auto arguments = JsonValue::from_string(arguments_json); !arguments.is_error() && arguments.value().is_array()) {
+        if (namespace_name == "theme"sv) {
+            auto view = sender->navigable.top_level_traversable().view();
+            if (view.has_value() && ExtensionTabs::is_tab(*view) && !ExtensionTabs::window_id_of(*view).has_value() && ExtensionTheme::needs_current_window(function_name, arguments_json))
+                tab_id = view->view_id();
+        } else if (auto arguments = JsonValue::from_string(arguments_json); !arguments.is_error() && arguments.value().is_array()) {
             auto const& array = arguments.value().as_array();
             if (array.size() == 1 && array[0].is_object())
                 tab_id = array[0].as_object().get_u64("tabId"sv);
         }
-        Function<void()> run = [page = NonnullRefPtr { *this }, document_id, source = sender->navigable.make_weak_ptr(), extension, reply = move(reply), namespace_name, function_name, arguments_json, activated = has_extension_user_activation(document_id)] {
+        Function<void()> run = [page = NonnullRefPtr { *this }, document_id, source = sender->navigable.make_weak_ptr(), extension, tab_id, reply = move(reply), namespace_name, function_name, arguments_json, activated = has_extension_user_activation(document_id)] {
             if (!page->is_open())
                 return;
-            if (!source || !page->hosted_document_with_id(document_id)) {
+            if (!source || !extension->is_loaded() || !page->hosted_document_with_id(document_id)) {
                 reply("The document cannot use the API of the extension"_string, {});
                 return;
             }
             auto view = source->top_level_traversable().view();
-            auto result = ExtensionActions::handle_sidebar_request(*extension, view.has_value() ? ExtensionTabs::window_id_of(*view) : Optional<u64> {}, activated, namespace_name, function_name, arguments_json);
+            auto current_window = view.has_value() ? ExtensionTabs::window_id_of(*view) : Optional<u64> {};
+            if (namespace_name == "theme"sv && tab_id.has_value() && !current_window.has_value()) {
+                reply("The tab has no window"_string, {});
+                return;
+            }
+            auto result = namespace_name == "theme"sv
+                ? ExtensionTheme::handle_request(*extension, current_window, function_name, arguments_json)
+                : ExtensionActions::handle_sidebar_request(*extension, current_window, activated, namespace_name, function_name, arguments_json);
             if (result.is_error())
                 reply(result.release_error(), {});
             else
@@ -2045,6 +2070,9 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         else
             ExtensionOmnibox::suggest(*extension, answer.value);
         reply({}, "null"_string);
+        break;
+    case ExtensionAPIAnswer::Kind::RemoveBrowsingData:
+        ExtensionBrowsingData::remove(*extension, answer.value, move(reply));
         break;
     case ExtensionAPIAnswer::Kind::Notification:
         NotificationManager::the().handle_extension_request(*extension, id(), function_name, answer.value, move(reply));
@@ -2180,6 +2208,7 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
     case ExtensionAPIAnswer::Kind::DisconnectPort:
         ExtensionPorts::disconnect(*extension, { this, document_id, extension_uuid }, reply, answer.port_id);
         break;
+    case ExtensionAPIAnswer::Kind::RemoveBrowsingData:
     case ExtensionAPIAnswer::Kind::Notification:
     case ExtensionAPIAnswer::Kind::Omnibox:
     case ExtensionAPIAnswer::Kind::Reload:
@@ -3162,6 +3191,7 @@ void WebContentPage::did_change_theme_color(Gfx::Color color)
 
 void WebContentPage::did_change_background_color(Gfx::Color color)
 {
+    m_background_color = color;
     if (displays_tab())
         view().did_change_background_color({}, color);
 }
@@ -3859,7 +3889,6 @@ Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigatio
         .page_id = page.id(),
         .client_context = navigation_source_client_context(navigable, fetch_client),
         .inherited_url = move(inherited_url),
-        .content_script_precursor = navigable.active_document().content_script_precursor(),
         .active_sandboxing_flag_set = navigable.active_document().active_sandboxing_flag_set(),
         .embedder_policy = navigable.active_document().embedder_policy(),
         .session = page.client().session().make_weak_ptr(),
@@ -4292,11 +4321,17 @@ void WebContentPage::fetch_hyperlink_download(SourceOfNavigation source, Web::HT
     request->set_referrer_policy(referrer_policy);
     request->set_use_url_credentials(true);
 
+    // INTEROP: Chrome and Firefox send the cookies of a navigation that follows the hyperlink, which is a top-level
+    //          navigation if the hyperlink is in a top-level traversable. See
+    //          https://github.com/whatwg/html/issues/5548.
+    request->set_credentials_mode(Web::Fetch::Infrastructure::Request::CredentialsMode::Include);
+
     // AD-HOC: A link the user saves from the browser's UI is fetched with the cookies that opening it would send.
-    if (started_in_browser_ui == StartedInBrowserUI::Yes) {
-        request->set_credentials_mode(Web::Fetch::Infrastructure::Request::CredentialsMode::Include);
+    auto const& client = *source.client_context;
+    auto is_in_top_level_traversable = client.navigable_id == client.top_level_traversable_id;
+    if (started_in_browser_ui == StartedInBrowserUI::Yes || is_in_top_level_traversable) {
         request->set_uses_top_level_navigation_state(true);
-        request->set_top_level_navigation_initiator_origin(source.client_context->origin);
+        request->set_top_level_navigation_initiator_origin(client.origin);
     }
 
     fetch_download(move(source), fetch_client, move(request), move(proposed_filename), started_in_browser_ui, move(chosen_destination));
@@ -4414,7 +4449,7 @@ void WebContentPage::fetch_download(SourceOfNavigation source, Web::HTML::Serial
                         auto may_issue_own_requests = request->credentials_mode() == Web::Fetch::Infrastructure::Request::CredentialsMode::Include
                             ? FileDownloader::MayIssueOwnRequests::Yes
                             : FileDownloader::MayIssueOwnRequests::No;
-                        if (!handle_as_a_download(*session, response_url, *header_list, lease_body, proposed_filename, chosen_destination, interface_origin, may_issue_own_requests, credentials_of_later_requests(*request), move(stop_source_and_report))) {
+                        if (!handle_as_a_download(*session, response_url, *header_list, ResponseBodyInRequestServer { move(lease_body), handle->request()->client() }, proposed_filename, chosen_destination, interface_origin, may_issue_own_requests, credentials_of_later_requests(*request), move(stop_source_and_report))) {
                             handle->release_transfer_lease();
                             handle->stop();
                         }
@@ -4514,6 +4549,9 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
         report_download_finished(0, nullptr, "Navigation response is no longer available for download"sv);
         return;
     }
+    RefPtr<Requests::RequestClient> owner;
+    if (auto source = loader.response_body_request().strong_ref())
+        owner = source->client();
     // RequestServer ignores the stop of a request it moved, and ends one whose adoption it rejected.
     FileDownloader::ResponseFinished stop_source_and_report = [weak_source = loader.response_body_request(), report = move(report_download_finished)](u64 decoded_size, Requests::RequestTimingInfo const* timing, Optional<StringView> error) {
         if (auto source = weak_source.strong_ref(); source && error.has_value()) {
@@ -4528,7 +4566,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
         retry_credentials = FileDownloader::RequestCredentials::Include;
 
     // NB: A download that failed before adopting the response body leaves the loader to stop it.
-    if (handle_as_a_download(client().session(), response_url, *header_list, body.release_value(), {}, {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, retry_credentials, move(stop_source_and_report)))
+    if (handle_as_a_download(client().session(), response_url, *header_list, ResponseBodyInRequestServer { body.release_value(), move(owner) }, {}, {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, retry_credentials, move(stop_source_and_report)))
         loader.did_hand_response_body_to_a_download();
 
     //       6. Set saveExtraDocumentState to false.
@@ -4808,6 +4846,7 @@ void WebContentPage::did_request_before_unload(Web::HTML::CrossProcessId check_i
     if (Application::web_content_options().is_test_mode == IsTestMode::Yes)
         origins_with_before_unload_prompts_for_testing().set(source);
     traversable().open_dialog(*this, Web::PendingDialog::BeforeUnload, {}, move(reply), check_id);
+    view().end_extension_discard();
 
     // The UI can let go of a prompt without an answer. Let the page continue in that case.
     struct BeforeUnloadPrompt {
@@ -5524,7 +5563,7 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentPage::did_add_b
         return { {}, 0 };
 
     auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    auto added_entry = client().session().blob_url_store->add_an_entry(move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content, document->content_script_precursor());
+    auto added_entry = client().session().blob_url_store->add_an_entry(move(entry), document->origin(), WeakPtr<WebContentClient> { client() }, added_by_local_file_content);
     return { move(added_entry.url), added_entry.token };
 }
 

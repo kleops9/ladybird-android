@@ -12,6 +12,7 @@
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/ExtensionButton.h>
 #include <LibWebView/Forward.h>
 
 // The Hub's side of the menus API of extensions, also called contextMenus. It determines the
@@ -27,8 +28,8 @@ void page_will_request_context_menu(ViewImplementation&, WebContentPage const&, 
 // from the page that the request for it went to, and without that page extensions do not see it.
 Vector<ExtensionMenu> menus_for(ViewImplementation&, ContextMenuRequest&, Optional<String> const& selected_text, Optional<Web::PageId> selection_page);
 
-// The items for the menu of the tab itself or, given an extension ID, of its toolbar button.
-WEBVIEW_API Vector<ExtensionMenu> tab_menu_for(ViewImplementation&, u64 request_id, Optional<StringView> button_of = {});
+WEBVIEW_API Vector<ExtensionMenu> tab_menu_for(ViewImplementation&, u64 request_id);
+WEBVIEW_API Vector<ExtensionMenu> button_menu_for(ViewImplementation&, u64 request_id, StringView extension_id, ExtensionButton);
 
 // The tools supplied by extensions for the active tab of a window.
 WEBVIEW_API Vector<ExtensionMenu> tools_menu_for(ViewImplementation&, u64 request_id);
@@ -38,6 +39,9 @@ WEBVIEW_API Vector<ExtensionMenu> bookmark_menu_for(ViewImplementation&, u64 req
 
 // Rebuild the extension's part of an open menu for menus.refresh().
 void refresh(Extension const&);
+
+// Fill in newly decoded icons without picking up edits made since the menu opened.
+void icons_did_change(Extension const&);
 
 // The user clicked the item with the ID in the last context menu of the view, with the keyboard modifiers as the bits of
 // Web::UIEvents::KeyModifier, which fires menus.onClicked in the pages of its extension.

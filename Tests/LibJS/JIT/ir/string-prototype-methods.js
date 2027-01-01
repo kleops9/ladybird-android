@@ -180,3 +180,79 @@ console.log(
     replaces("x-y"),
     regexpReplaces("p-q")
 );
+
+function transform(s, count) {
+    if (!s.isWellFormed()) return "invalid";
+    return s.toWellFormed().normalize("NFC").repeat(count);
+}
+jit.prepare(transform);
+for (let i = 0; i < 10; ++i) transform("é", 2);
+jit.compile(transform);
+
+// CHECK-FUNCTION: transform
+// CHECK-PASS: graph building
+// CHECK: CallIntrinsic StringPrototypeIsWellFormed
+// CHECK: CallIntrinsic StringPrototypeToWellFormed
+// CHECK: CallIntrinsic StringPrototypeNormalize
+// CHECK: CallIntrinsic StringPrototypeRepeat
+// CHECK-COUNT-0: CallNative
+
+// The answer is known after the string and index guards.
+function unchanged(s) {
+    return s.slice(0).substring().substr(0).padStart(0).padEnd(-1).repeat(1);
+}
+jit.prepare(unchanged);
+for (let i = 0; i < 10; ++i) unchanged("abc");
+jit.compile(unchanged);
+
+// CHECK-FUNCTION: unchanged
+// CHECK-PASS: graph building
+// CHECK-COUNT-0: CallIntrinsic StringPrototype
+
+console.log(unchanged("abc"));
+
+function sliceLast(string) {
+    return string.slice(-1);
+}
+jit.prepare(sliceLast);
+for (let i = 0; i < 10; ++i) sliceLast("abc");
+jit.compile(sliceLast);
+
+// CHECK-FUNCTION: sliceLast
+// CHECK-PASS: graph building
+// CHECK: BranchIndexInBounds
+// CHECK: LoadStringCodeUnit
+// CHECK: SingleCharacterString
+// CHECK-COUNT-0: CallIntrinsic StringPrototypeSlice
+
+console.log(sliceLast("abc"), sliceLast(""), sliceLast("雪"));
+
+function takeCharacter(iterator) {
+    return iterator.next().value;
+}
+jit.prepare(takeCharacter);
+const letters = "abcdefghijklmnop"[Symbol.iterator]();
+for (let i = 0; i < 10; ++i) takeCharacter(letters);
+jit.compile(takeCharacter);
+
+// CHECK-FUNCTION: takeCharacter
+// CHECK-PASS: graph building
+// CHECK: CallIntrinsic StringIteratorStep
+// CHECK-COUNT-0: CallIntrinsic StringIteratorPrototypeNext
+
+console.log(takeCharacter(letters), takeCharacter(""[Symbol.iterator]()));
+
+function unitOfCharacter(s, i) {
+    return s.charAt(i).charCodeAt(0) + s.at(i).codePointAt() + s[i].charCodeAt(0);
+}
+jit.prepare(unitOfCharacter);
+for (let i = 0; i < 10; ++i) unitOfCharacter("a雪", i % 2);
+jit.compile(unitOfCharacter);
+
+// CHECK-FUNCTION: unitOfCharacter
+// CHECK-PASS: graph building
+// CHECK: LoadStringCodeUnit
+// CHECK: LoadStringCodeUnit
+// CHECK: LoadStringCodeUnit
+// CHECK-COUNT-0: SingleCharacterString
+// CHECK-COUNT-0: CallIntrinsic StringFromWideCodeUnit

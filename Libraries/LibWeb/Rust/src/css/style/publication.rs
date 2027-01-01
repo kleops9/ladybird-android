@@ -588,18 +588,14 @@ impl RetainedState {
             .map_or(node, |(_, host)| host)
     }
 
-    /// Where `node` stands among its element siblings, as the tree-counting functions count: an
-    /// element whose parent is a shadow root has no parent element, and is an only child. `None`
-    /// for a node the retained tree does not hold.
+    /// Where `node` stands among its element siblings, as the tree-counting functions count. The
+    /// children of a shadow root are siblings as well. `None` for a node the retained tree does not
+    /// hold.
     pub(super) fn sibling_position(&self, node: StyleNodeID) -> Option<SiblingPosition> {
         if !self.projection.is_live(node) {
             return None;
         }
-        let Some(parent) = self
-            .projection
-            .parent(node)
-            .filter(|&parent| self.projection.host_of(parent).is_none())
-        else {
+        let Some(parent) = self.projection.parent(node) else {
             return Some(SiblingPosition { count: 1, index: 1 });
         };
         // OPTIMIZATION: Each element of a run of many siblings asks for its place as a style pass reaches it, which
@@ -950,6 +946,17 @@ pub(super) mod pseudo_kind {
             kind,
             SEARCH_TEXT | SEARCH_TEXT_CURRENT | SELECTION | SPELLING_ERROR | HIGHLIGHT
         )
+    }
+
+    /// https://drafts.csswg.org/css-view-transitions-1/#view-transition-pseudo-elements
+    pub(in crate::css::style) const fn is_view_transition(kind: u8) -> bool {
+        kind == crate::css::selector::PseudoElementType::ViewTransition as u8 || is_named_view_transition(kind)
+    }
+
+    /// A ::view-transition-old() or a ::view-transition-new(), which shows a captured image as its replaced content.
+    pub(in crate::css::style) const fn is_view_transition_image(kind: u8) -> bool {
+        use crate::css::selector::PseudoElementType;
+        kind == PseudoElementType::ViewTransitionOld as u8 || kind == PseudoElementType::ViewTransitionNew as u8
     }
 
     /// https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo

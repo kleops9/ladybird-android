@@ -6,31 +6,45 @@
 
 //! What a tab does across the documents that one process hosts of it, for Page/Page.cpp.
 
-mod find_in_page;
+pub(crate) mod find_in_page;
 pub(crate) mod fullscreen;
 pub(crate) mod geolocation;
-mod notifications;
+pub(crate) mod media_context_menu;
+pub(crate) mod media_elements;
+pub(crate) mod notifications;
 #[expect(clippy::module_inception, reason = "it mirrors Page/Page.h")]
 pub(crate) mod page;
 pub(crate) mod page_client;
 mod pickers;
+pub(crate) mod platform_image;
 pub(crate) mod pointers;
 pub(crate) mod state;
 pub(crate) mod text_services;
-mod translation;
+pub(crate) mod translation;
 
 use libjs_rust::api::Vm;
 use libweb_rust::page::PageHooks;
 
 use crate::dom::document::document_of;
+use crate::picture_in_picture::picture_in_picture_controller;
 
 /// What the page does for the algorithms of libweb_rust.
 pub(crate) const HOOKS: PageHooks = PageHooks {
+    is_webdriver_active: |document| document_of(Vm::of_this_thread(), document).page().is_webdriver_active(),
     show_picker: pickers::show_picker,
     close_input_picker: pickers::close_input_picker,
     request_select_dropdown: pickers::request_select_dropdown,
     close_select_dropdown: pickers::close_select_dropdown,
+    request_fullscreen: fullscreen::request_fullscreen_without_promise,
     run_remaining_exit_fullscreen_steps: fullscreen::run_remaining_exit_fullscreen_steps,
+    exit_picture_in_picture: picture_in_picture_controller::exit_picture_in_picture_without_promise,
+    video_size_did_change: picture_in_picture_controller::video_size_did_change,
+    did_drop_highlighted_find_in_page_matches: |document| {
+        find_in_page::did_drop_highlighted_matches(&document_of(Vm::of_this_thread(), document));
+    },
+    clear_active_find_in_page_match: |document| {
+        find_in_page::clear_active_match(&document_of(Vm::of_this_thread(), document));
+    },
     queue_editing_tasks: |document, tasks| {
         let vm = Vm::of_this_thread();
         text_services::queue_editing_tasks(vm, &document_of(vm, document), tasks);
@@ -40,4 +54,5 @@ pub(crate) const HOOKS: PageHooks = PageHooks {
     request_writing_suggestion: text_services::request_writing_suggestion,
     replace_word_after_typing: text_services::replace_word_after_typing,
     schedule_translation_rescan: translation::schedule_translation_rescan,
+    editing_services: |document| text_services::editing_services(&document_of(Vm::of_this_thread(), document)),
 };

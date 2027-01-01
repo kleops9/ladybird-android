@@ -35,6 +35,20 @@ describe("normal behavior", () => {
         expect(a).toHaveLength(1);
     });
 
+    test("the length becomes read-only while converting the assigned value", () => {
+        const array = [1, 2, 3];
+        const value = {
+            valueOf() {
+                Object.defineProperty(array, "length", { writable: false });
+                return 3;
+            },
+        };
+
+        expect(Reflect.set(array, "length", value)).toBeTrue();
+        expect(Object.getOwnPropertyDescriptor(array, "length").writable).toBeFalse();
+        expect(Reflect.set(array, "length", 3)).toBeFalse();
+    });
+
     test("setting a huge array length", () => {
         var a = [];
         a.length = 0x80000000;
@@ -133,4 +147,18 @@ describe("behavior when obj has Array prototype", () => {
             expect(arr[2]).toEqual(12);
         });
     });
+});
+
+test("shortening a dictionary array stops at the last non-configurable index", () => {
+    const array = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    Object.defineProperty(array, 3, { configurable: false });
+    Object.defineProperty(array, 6, { configurable: false });
+    delete array[8];
+    expect(array.pop()).toBe(9);
+    expect(Reflect.set(array, "length", 2)).toBeFalse();
+    expect(array).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(array.push(7, 8)).toBe(9);
+    array.length = 7;
+    expect(7 in array).toBeFalse();
+    expect(8 in array).toBeFalse();
 });

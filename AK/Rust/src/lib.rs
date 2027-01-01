@@ -13,6 +13,7 @@ pub mod error;
 mod fast_hash;
 pub mod float_format;
 pub mod format;
+mod generation;
 mod generic_lexer;
 pub mod math;
 pub mod perf_map;
@@ -61,6 +62,7 @@ mod zone_map;
 
 pub use column::{Column, ColumnFull};
 pub use fast_hash::FastHasher;
+pub use generation::{Generation, GenerationCounter, SmallGeneration, SmallGenerationAdvance, SmallGenerationCounter};
 pub use generic_lexer::GenericLexer;
 pub use random::fill_with_random;
 pub use region::{ZeroedMemory, address_space_size};
@@ -1490,25 +1492,27 @@ pub const fn utf16_constant_fly_string_raw(string: &str) -> Option<usize> {
     }
 
     let entries = &static_fly_strings::UTF16_STATIC_STRING_ENTRIES;
+    let names = static_fly_strings::UTF16_STATIC_STRING_NAMES.as_bytes();
     let string = string.as_bytes();
     let (mut low, mut high) = (0, entries.len());
     while low < high {
         let middle = low + (high - low) / 2;
-        let entry = entries[middle].0.as_bytes();
+        let start = if middle == 0 { 0 } else { entries[middle - 1].0 as usize };
+        let length = entries[middle].0 as usize - start;
 
         // Compare the bytes, then the lengths, which is the order of the entries.
         let mut order = 0i32;
         let mut index = 0;
-        while order == 0 && index < string.len() && index < entry.len() {
-            order = string[index] as i32 - entry[index] as i32;
+        while order == 0 && index < string.len() && index < length {
+            order = string[index] as i32 - names[start + index] as i32;
             index += 1;
         }
         if order == 0 {
-            if string.len() == entry.len() {
+            if string.len() == length {
                 let offset = entries[middle].1 as usize;
                 return Some((offset << STATIC_STRING_OFFSET_SHIFT) | STATIC_STRING_TAG);
             }
-            order = if string.len() < entry.len() { -1 } else { 1 };
+            order = if string.len() < length { -1 } else { 1 };
         }
         if order < 0 {
             high = middle;
@@ -2040,7 +2044,10 @@ mod tests {
         assert_eq!(BLOCKQUOTE_RAW, Some(BLOCKQUOTE.raw_identity()));
         assert_eq!(utf16_constant_fly_string_raw("div"), utf16_short_string_raw("div"));
         assert_eq!(utf16_constant_fly_string_raw("blockquotes"), None);
-        for (string, offset) in static_fly_strings::UTF16_STATIC_STRING_ENTRIES {
+        let mut start = 0;
+        for (end, offset) in static_fly_strings::UTF16_STATIC_STRING_ENTRIES {
+            let string = &static_fly_strings::UTF16_STATIC_STRING_NAMES[start..end as usize];
+            start = end as usize;
             let raw = utf16_constant_fly_string_raw(string).unwrap();
             // SAFETY: The offset is that of an entry of the table.
             let fly = unsafe { Utf16FlyString::from_static_string_offset(offset) };

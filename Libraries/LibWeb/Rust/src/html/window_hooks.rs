@@ -12,13 +12,21 @@ use super::close_watcher::CloseWatcherManager;
 use super::environments::EnvironmentSettingsObjectCore;
 use super::window::WindowCore;
 use crate::bindings_hooks::bindings_hooks;
+use crate::dom::bindings::OnMainThread;
 use crate::dom::dispatch::relevant_window;
 use crate::dom::event_target::{EventTargetCell, EventTargetRef};
+use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::trace::fields_without_cells;
+use crate::dom::weak_node::WeakNode;
 use crate::stage::MainThread;
 
 /// The event targets are Windows. None of these runs script.
 pub struct WindowHooks {
+    /// Sets the [[Window]] internal slot value of the WindowProxy of the document's browsing context to the Window.
+    pub set_active_window: fn(document: &NodeCell, &EventTargetCell),
+    /// https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
+    pub has_sticky_activation: fn(&EventTargetCell) -> bool,
     /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
     pub has_transient_activation: fn(&EventTargetCell) -> bool,
     /// https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
@@ -32,10 +40,66 @@ pub struct WindowHooks {
     pub close_watcher_manager: fn(&EventTargetCell) -> NonNull<CloseWatcherManager>,
     /// https://drafts.csswg.org/cssom-view/#dom-window-innerheight
     pub inner_height: fn(&EventTargetCell) -> i32,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-time-origin
+    pub time_origin: fn(&EventTargetCell) -> f64,
+    /// Runs the steps along with the next animation frame callbacks of the Window.
+    pub request_animation_frame: fn(&EventTargetCell, AnimationFrameSteps),
+    /// Queues a new VisibilityStateEntry whose visibility state is that of the document and whose timestamp is the
+    /// given one, or the current high resolution time given the document's relevant global object.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#visibilitystateentry
+    pub queue_visibility_state_entry: fn(document: &NodeCell, timestamp: Option<f64>),
+    /// https://w3c.github.io/navigation-timing/#queue-the-navigation-timing-entry
+    pub queue_navigation_timing_entry: fn(document: &NodeCell),
+    /// Enables the client message queue of the ServiceWorkerContainer object whose associated service worker client is
+    /// the document's relevant settings object.
+    pub enable_client_message_queue: fn(document: &NodeCell),
+}
+
+type StepsForElement = Box<dyn FnOnce(&mut MainThread<'_>, NodeRef)>;
+
+/// What the browser does for an element in an animation frame, unless the element is gone by then.
+pub struct AnimationFrameSteps {
+    element: WeakNode,
+    steps: StepsForElement,
+}
+
+fields_without_cells!(AnimationFrameSteps);
+
+impl AnimationFrameSteps {
+    pub fn run(self, cx: impl OnMainThread) {
+        let mut main_thread = MainThread::of(cx);
+        if let Some(element) = self.element.get() {
+            (self.steps)(&mut main_thread, element);
+        }
+    }
+}
+
+/// Runs `steps` with `element` in the next animation frame of its document's Window. Answers whether there is one.
+pub(crate) fn request_animation_frame(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
+) -> bool {
+    let Some(window) = relevant_window(main_thread, element.into()) else {
+        return false;
+    };
+    let steps = AnimationFrameSteps {
+        element: WeakNode::new(element),
+        steps: Box::new(steps),
+    };
+    (hooks(main_thread).request_animation_frame)(window.cell(), steps);
+    true
 }
 
 pub(crate) fn hooks(_main_thread: &mut MainThread<'_>) -> &'static WindowHooks {
     &bindings_hooks().windows
+}
+
+/// Whether the relevant global object of `node` has sticky activation.
+/// https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
+pub(crate) fn has_sticky_activation(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
+    relevant_window(main_thread, node.into())
+        .is_some_and(|window| (hooks(main_thread).has_sticky_activation)(window.cell()))
 }
 
 /// Whether the relevant global object of `node` has transient activation.
@@ -75,6 +139,12 @@ pub(crate) fn is_same_origin_with_top_level_origin(main_thread: &mut MainThread<
         .as_ref()
         .expect("the settings object of a Window has a top-level origin");
     document.document_core().origin.get().is_same_origin(top_level_origin)
+}
+
+/// The time origin of the relevant settings object of `document`.
+pub(crate) fn time_origin(main_thread: &mut MainThread<'_>, document: NodeRef) -> f64 {
+    let window = relevant_window_of(main_thread, document);
+    (hooks(main_thread).time_origin)(window.cell())
 }
 
 fn relevant_window_of(main_thread: &mut MainThread<'_>, node: NodeRef) -> EventTargetRef {

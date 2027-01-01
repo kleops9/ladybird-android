@@ -7,6 +7,16 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- The Ladybird engine as of 1 January 2027. Sites with older servers that failed with "SSL handshake failed" load now. Files
+  that a server wrongly labels as text are downloaded instead of shown as garbled text. Tables, floating pictures,
+  backgrounds and SVG pictures are laid out and drawn right in more cases, and so are a page's own transitions between
+  views.
+- The part of the engine that draws WebGL, such as maps and 3D games, is a newer version.
+
+### Fixed
+- An extension that has a sidebar as well as a button is in the menu once, not twice.
+
 ## 0.4.5.3 (2026-12-31)
 
 ### Fixed

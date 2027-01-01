@@ -40,8 +40,8 @@ static constexpr size_t maximum_remembered_hosts = 16384;
 static constexpr size_t maximum_ungrouped_hosts = maximum_remembered_hosts / 4 * 3;
 
 // The registrable domains of hosts with a local address that the user navigated to. The hosts of one belong together, such
-// as those of services on the same network that share a login.
-static HashTable<String>& navigated_local_domains()
+// as those of services on the same network that share a login. A host that a page of its own site led to is here by itself.
+static HashTable<String>& navigated_local_hosts()
 {
     static auto& hosts = *new HashTable<String>;
     return hosts;
@@ -72,7 +72,7 @@ static String all_hosts_of(String const& domain)
 
 bool LocalNetworkGuard::remember_host(String const& host, HostLocation location)
 {
-    auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_domains();
+    auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_hosts();
     if (hosts.contains(host))
         return false;
     auto name = host.bytes_as_string_view();
@@ -124,7 +124,7 @@ void LocalNetworkGuard::did_reach_host(HostLocation location) const
         if (remember_host(host, location))
             requestserver_service_did_reach_host(host.bytes().data(), host.bytes().size(), to_underlying(location));
     };
-    remember(location == HostLocation::Internet ? m_host : m_domain);
+    remember(location == HostLocation::Internet || m_access == Access::SameSiteNavigation ? m_host : m_domain);
     if (location == HostLocation::Internet) {
         if (auto domain = domain_to_group(); domain.has_value())
             remember(all_hosts_of(*domain));
@@ -179,6 +179,14 @@ static bool is_local_ipv6(u8 const* bytes)
     static constexpr Array<u8, 12> nat64_prefix { 0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0 };
     if (nat64_prefix.span() == ReadonlySpan<u8> { bytes, 12 })
         return is_local_ipv4(embedded_ipv4(12));
+    // 64:ff9b:1::/48, NAT64 of the network itself (RFC 8215), which can also reach the network's own IPv4 addresses. With
+    // the whole prefix, the IPv4 address comes right after it, around a byte of zeros, and with a longer one at the end.
+    static constexpr Array<u8, 6> local_nat64_prefix { 0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01 };
+    if (local_nat64_prefix.span() == ReadonlySpan<u8> { bytes, 6 }) {
+        if (embedded_ipv4(12) == 0)
+            return is_local_ipv4(static_cast<u32>(bytes[6]) << 24 | static_cast<u32>(bytes[7]) << 16 | static_cast<u32>(bytes[9]) << 8 | bytes[10]);
+        return is_local_ipv4(embedded_ipv4(12));
+    }
     if (bytes[0] == 0x20 && bytes[1] == 0x02) // 2002::/16, 6to4
         return is_local_ipv4(embedded_ipv4(2));
     return (bytes[0] & 0xFE) == 0xFC                        // fc00::/7, unique local
@@ -247,6 +255,8 @@ RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url,
         is_same_site = URL::Site::serialize_for_partitioning(url.origin()) == key->top_level_site;
         if (key->is_cross_site_main_frame_navigation) {
             access = Access::Navigation;
+        } else if (key->is_main_frame_navigation) {
+            access = Access::SameSiteNavigation;
         } else if (auto top_level_site = URL::Parser::basic_parse(key->top_level_site); top_level_site.has_value()) {
             // Documents of the device itself have no host.
             if (!top_level_site->host().has_value() || top_level_site->host()->is_empty_host() || names_a_local_host(*top_level_site->host()))
@@ -286,10 +296,11 @@ bool LocalNetworkGuard::may_connect_to(bool address_is_local)
     case Access::Allowed:
         return true;
     case Access::Navigation:
+    case Access::SameSiteNavigation:
         did_reach_host(HostLocation::NavigatedLocalNetwork);
         return true;
     case Access::Refused:
-        return m_is_same_site && navigated_local_domains().contains(m_domain);
+        return m_is_same_site && (navigated_local_hosts().contains(m_domain) || navigated_local_hosts().contains(m_host));
     }
     VERIFY_NOT_REACHED();
 }
@@ -339,7 +350,7 @@ static StringView utf8_view(u8 const* bytes, size_t length)
     return { reinterpret_cast<char const*>(bytes), length };
 }
 
-void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool caused_by_browser)
+void* requestserver_local_network_guard_create(u8 const* url, size_t url_length, bool has_isolation_key, u8 const* top_level_site, size_t top_level_site_length, bool is_cross_site_main_frame_navigation, bool is_main_frame_navigation, bool caused_by_browser)
 {
     auto parsed_url = URL::Parser::basic_parse(utf8_view(url, url_length));
     if (!parsed_url.has_value())
@@ -349,7 +360,7 @@ void* requestserver_local_network_guard_create(u8 const* url, size_t url_length,
         auto site = String::from_utf8(utf8_view(top_level_site, top_level_site_length));
         if (site.is_error())
             return nullptr;
-        key = LocalNetworkGuard::IsolationKey { site.release_value(), is_cross_site_main_frame_navigation };
+        key = LocalNetworkGuard::IsolationKey { site.release_value(), is_cross_site_main_frame_navigation, is_main_frame_navigation };
     }
     auto guard = LocalNetworkGuard::create(*parsed_url, key, caused_by_browser ? LocalNetworkGuard::CausedBy::Browser : LocalNetworkGuard::CausedBy::Page);
     return guard ? guard.leak_ref() : nullptr;

@@ -103,13 +103,16 @@ jobs:
       - name: Build the native code
         id: native
         run: |
+          # The packages are complete once CMake has configured the build, which it installs them for.
+          trap '[ -f "Build/android-$ABI/build.ninja" ] && echo "has_packages=true" >> "$GITHUB_OUTPUT"' EXIT
           ccache --zero-stats
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
 
-      # Kept when the build fails too, as what was built still makes the next try quicker.
+      # Kept when the build fails too, as what was built still makes the next try quicker. The packages are only kept once
+      # they're all there: a cache is never written again under the same key.
       - uses: actions/cache/save@v6.1.0
-        if: always() && steps.native.outcome != 'skipped'
+        if: always() && steps.native.outputs.has_packages == 'true'
         with:
           path: Build/caches/vcpkg-binary-cache
           key: vcpkg-${{ env.ABI }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**', 'UI/Android/build.gradle.kts') }}

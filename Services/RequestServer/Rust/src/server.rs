@@ -1510,6 +1510,7 @@ impl request_server::Handler for ClientHandler {
         let local_network_guard = LocalNetworkGuard::create(
             url.as_str(),
             network_isolation_key.as_ref(),
+            false,
             if client.site_binding == RequestServer_SiteBinding::Unrestricted {
                 CausedBy::Browser
             } else {

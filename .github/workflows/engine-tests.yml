@@ -145,6 +145,8 @@ jobs:
         working-directory: ${{ env.SRC }}
         run: |
           as_builder() { runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" "$@"; }
+          # The packages are complete once CMake has configured the build, which it installs them for.
+          trap '[ -f "Build/release/build.ninja" ] && echo "has_packages=true" >> "$GITHUB_OUTPUT"' EXIT
           as_builder ccache --zero-stats || true
           # Built for the runner's own CPU, as by default, the objects that ccache keeps rarely match the next runner's,
           # as GitHub's runners have different CPUs. Upstream's CI builds for a baseline CPU too. ladybird.py takes no
@@ -156,7 +158,8 @@ jobs:
 
       # Kept when the build fails too, as what was built still makes the next try quicker. Only pushes
       # save the caches, and pull requests use those of android: GitHub keeps 10 GB for the whole repository. For the same
-      # reason, what this build had no use for goes.
+      # reason, what this build had no use for goes. The packages are only kept once they're all there: a cache is never
+      # written again under the same key.
       - name: Drop the compiler cache's old objects
         if: always() && steps.build.outcome == 'success' && github.event_name == 'push'
         run: |
@@ -165,7 +168,7 @@ jobs:
           chown -R builder: "$CCACHE_DIR"
 
       - uses: actions/cache/save@v6.1.0
-        if: always() && steps.build.outcome != 'skipped' && github.event_name == 'push'
+        if: always() && steps.build.outputs.has_packages == 'true' && github.event_name == 'push'
         with:
           path: ${{ env.SRC }}/Build/caches/vcpkg-binary-cache
           key: linux-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**') }}

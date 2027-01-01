@@ -79,7 +79,11 @@ private:
     NonnullRefPtr<SharedState> m_shared_state;
     ANativeWindow* m_window { nullptr };
     ASurfaceControl* m_surface_control { nullptr };
+    void set_shown_buffer(AHardwareBuffer*);
+
     Optional<BufferID> m_shown;
+    // Kept alive, so that no other buffer gets its address.
+    AHardwareBuffer* m_shown_buffer { nullptr };
     Gfx::IntSize m_shown_visible_size;
     Vector<BufferID> m_buffers_in_use;
     Vector<NonnullRefPtr<Core::Notifier>> m_release_fence_notifiers;

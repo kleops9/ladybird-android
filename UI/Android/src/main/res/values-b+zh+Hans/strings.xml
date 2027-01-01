@@ -171,6 +171,7 @@
     <string name="image_failed">无法获取图片</string>
     <string name="image_copied">已复制图片</string>
     <string name="link_copied">已复制链接</string>
+    <string name="text_too_long">文本过长，无法复制或分享</string>
     <string name="settings_general">常规</string>
     <string name="search_engine">搜索引擎</string>
     <string name="theme">主题</string>

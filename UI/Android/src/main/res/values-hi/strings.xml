@@ -171,6 +171,7 @@
     <string name="image_failed">इमेज नहीं मिल सकी</string>
     <string name="image_copied">इमेज कॉपी की गई</string>
     <string name="link_copied">लिंक कॉपी किया गया</string>
+    <string name="text_too_long">टेक्स्ट कॉपी या शेयर करने के लिए बहुत लंबा है</string>
     <string name="settings_general">सामान्य</string>
     <string name="search_engine">सर्च इंजन</string>
     <string name="theme">थीम</string>

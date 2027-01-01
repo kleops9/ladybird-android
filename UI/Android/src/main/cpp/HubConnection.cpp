@@ -224,7 +224,7 @@ void HubConnection::app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab
     AndroidApplication::open_url_in_new_tab(url.to_string(), activate_tab == Web::HTML::ActivateTab::Yes, is_private == WebView::IsPrivate::Yes);
 }
 
-void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab activate_tab)
+void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
     if (source_view_id.has_value()) {
         if (auto* source = RemoteViewAndroid::find(*source_view_id)) {
@@ -232,7 +232,8 @@ void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_v
             return;
         }
     }
-    warnln("Hub asked for a tab for view {}, which no tab asked for", view_id);
+    // The background page of an extension has a view, but no tab.
+    AndroidApplication::open_view_in_new_tab(view_id, activate_tab == Web::HTML::ActivateTab::Yes, is_private == WebView::IsPrivate::Yes);
 }
 
 void HubConnection::app_set_clipboard_text(String text, WebView::Application::ClipboardType)

@@ -11,6 +11,34 @@ explains how releases are made.
 - Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
 
 ### Fixed
+- The app no longer closes when you tap the toolbar of selected text after its page crashed. The toolbar also goes away when
+  you switch to another tab.
+- Copying or sharing very long text no longer closes the app. A message says that the text is too long.
+- Turning off "Block ads and trackers" for a site works for sites whose address starts with `www.` too.
+- Some sites that redirect you after you log in or accept cookies no longer end in an error page.
+- Going back after "Close all tabs" or "Close incognito tabs" no longer shows a page that was just closed.
+- A question that a page asked goes away with its tab, rather than staying over the next page.
+- Opening a tab when the tab switcher is empty opens one tab, not two.
+- Plugging a headset in or out no longer silences the microphone in a call.
+- Sites can ask for your location again if Android's question went away without your answer, and several questions for
+  permissions no longer get stuck.
+- Links that end in a bracket, such as those of many Wikipedia articles, open whole when you share them with the browser.
+- The address bar opens addresses such as `example.com?q=1` and searches for numbers such as `3.14`, not the other way around.
+- Switches in the settings no longer show their old state after you scroll.
+- A tab that you drag in the tab switcher no longer jumps back while a page loads.
+- Opening the browser from the recent apps no longer opens an old link again.
+- In reader view, the address bar, the page's information and shortcuts for the home screen use the page's own address.
+- Accents that hardware keyboards type with a key of their own, such as ´ and then e for é, work in pages.
+- Deleting an emoji no longer deletes the character before it too, and emoji that you paste into a page stay whole.
+- A page that keeps changing its title, such as a chat that counts messages, no longer counts as visited each time.
+- Downloads with very long names keep their file extension.
+- A download that can't be saved no longer keeps taking up space, and neither does the picture of a printed page.
+- A site that downloads many files at once asks one question, not one for each file.
+- Extensions can open tabs from the background. Their list no longer empties, and their questions no longer go away, when
+  the phone's colors change.
+- Links from a site to a device or service in your own network, under the same domain, open.
+- After a crash of the part that draws pages, a page no longer stays on an old picture, and pictures of tabs are no longer
+  half drawn.
 - The buttons that close tabs in the tab switcher can be seen in the light theme.
 
 ## 0.4.5.3 (2026-12-31)

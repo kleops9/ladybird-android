@@ -10,6 +10,7 @@
 #include "RemoteViewAndroid.h"
 #include <AK/AllOf.h>
 #include <AK/CharacterTypes.h>
+#include <AK/IPv4Address.h>
 #include <LibIPC/File.h>
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
@@ -113,9 +114,10 @@ LADYBIRD_JNI_STATIC(jstring, nativeSanitizeURL, JNIEnv* env, jobject, jstring te
     if (!has_scheme) {
         // Otherwise it's an address only if it starts with a host that has a real public suffix ("example.com/path"),
         // or is localhost or an IP address. Anything else is searched for, as in Chrome.
-        auto host_part = trimmed.find_first_split_view('/');
+        auto host_part = trimmed.find_first_split_view('/').find_first_split_view('?').find_first_split_view('#');
         auto host = host_part.find_first_split_view(':');
-        bool is_ip = !host.is_empty() && all_of(host, [](char c) { return is_ascii_digit(c) || c == '.'; }) && host.contains('.');
+        // The URL parser also takes fewer numbers for an IP address, but "3.14" is rather something to search for.
+        bool is_ip = host.split_view('.').size() == 4 && all_of(host, [](char c) { return is_ascii_digit(c) || c == '.'; }) && IPv4Address::from_string(host).has_value();
         bool is_localhost = host.equals_ignoring_ascii_case("localhost"sv);
         bool has_public_suffix = false;
         if (auto last_dot = host.find_last('.'); last_dot.has_value() && *last_dot > 0 && *last_dot + 1 < host.length()) {

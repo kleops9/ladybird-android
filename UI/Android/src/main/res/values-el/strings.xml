@@ -171,6 +171,7 @@
     <string name="image_failed">Δεν ήταν δυνατή η λήψη της εικόνας</string>
     <string name="image_copied">Η εικόνα αντιγράφηκε</string>
     <string name="link_copied">Ο σύνδεσμος αντιγράφηκε</string>
+    <string name="text_too_long">Το κείμενο είναι πολύ μεγάλο για αντιγραφή ή κοινοποίηση</string>
     <string name="settings_general">Γενικά</string>
     <string name="search_engine">Μηχανή αναζήτησης</string>
     <string name="theme">Θέμα</string>

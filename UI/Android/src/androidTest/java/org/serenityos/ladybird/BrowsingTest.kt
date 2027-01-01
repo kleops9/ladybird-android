@@ -1,18 +1,23 @@
 package org.serenityos.ladybird
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -33,10 +38,12 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
+import com.google.android.material.materialswitch.MaterialSwitch
 import java.net.URLEncoder
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -78,6 +85,114 @@ internal class BrowsingTest : BrowserTest() {
             onView(allOf(withId(R.id.card_title), withText("First page"))).perform(click())
             waitForTabCount(scenario, 1)
             waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    @Test
+    fun opensOneTabFromAnEmptySwitcher() = PageServer().use { server ->
+        server.servePage("/only", "Only page")
+        browse(server.url("/only")) { scenario ->
+            server.waitForReport("shown", "/only")
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(allOf(withId(R.id.card_close), hasSibling(withText("Only page")))).perform(click())
+            onView(withId(R.id.switcher_new_tab)).perform(click())
+            waitForTabCount(scenario, 1)
+        }
+    }
+
+    @Test
+    fun goesBackToATabThatIsLeft() = PageServer().use { server ->
+        server.servePage("/first", "First page", color = "rgb(200, 30, 30)")
+        server.servePage("/incognito", "Incognito page", color = "rgb(30, 30, 200)")
+        browse(server.url("/first")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            openIncognito(scenario, server.url("/incognito"))
+            server.waitForReport("shown", "/incognito")
+
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(withId(R.id.switcher_menu)).perform(click())
+            assertTrue("The menu can't close the incognito tabs", pressButton(string(R.string.close_incognito_tabs), timeoutSeconds = 10))
+            assertTrue("There's no switcher to leave", waitUntil { !isOnScreen("Incognito page") })
+            pressBack()
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    @Test
+    fun closesTheDialogOfATabThatCloses() = PageServer().use { server ->
+        server.servePage("/first", "First page", color = "rgb(200, 30, 30)")
+        server.servePage("/alert", "Alert", body = "<script>setTimeout(() => alert('Left behind'), 1000);</script>")
+        browse(server.url("/first")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            openIncognito(scenario, server.url("/alert"))
+            assertTrue("The page showed no dialog", waitUntil(timeoutSeconds = 40) { isOnScreen("Left behind") })
+            scenario.onActivity { LadybirdActivity.closeIncognitoTabsFromNotification() }
+            assertTrue("The dialog stays without its page", waitUntil { !isOnScreen("Left behind") })
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    /** Opens [url] in a new incognito tab. */
+    private fun openIncognito(scenario: ActivityScenario<LadybirdActivity>, url: String) {
+        // The first incognito tab has Android ask for this otherwise, over the page.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            instrumentation.uiAutomation.grantRuntimePermission(instrumentation.targetContext.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        val intent = Intent(IncognitoTabs.ACTION_NEW_INCOGNITO_TAB).setClass(instrumentation.targetContext, LadybirdActivity::class.java)
+        instrumentation.targetContext.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        assertTrue("No incognito tab opened", waitUntil {
+            var isShown = false
+            scenario.onActivity { isShown = it.findViewById<View>(R.id.incognito_ntp).isShown }
+            isShown
+        })
+        onView(withId(R.id.url_field)).perform(click(), replaceText(url), pressImeActionButton())
+    }
+
+    @Test
+    fun tellsAddressesFromSearches() = browse(null) {
+        // Without a search engine, there's nothing to open for what isn't an address.
+        val addresses = mapOf(
+            "example.com?q=1" to "https://example.com/?q=1",
+            "example.com#top" to "https://example.com/#top",
+            "example.com/a?b" to "https://example.com/a?b",
+            "localhost?a" to "http://localhost/?a",
+            "192.168.1.1" to "http://192.168.1.1/",
+            "127.0.0.1:8000/a" to "http://127.0.0.1:8000/a",
+            "3.14" to null,
+            "1.2.3" to null,
+            "1.2.3.400" to null,
+            "what?example.com" to null,
+        )
+        for ((text, url) in addresses)
+            assertEquals("For '$text'", url, WebViewImplementation.sanitizeURL(text, ""))
+    }
+
+    @Test
+    fun keepsASwitchThatIsScrolledAway() = browse(null) { scenario ->
+        lateinit var rows: RecyclerView
+        fun firstSwitch(action: (MaterialSwitch) -> Unit) {
+            scenario.onActivity { rows.scrollToPosition(0) }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity { action(rows.findViewHolderForAdapterPosition(0)!!.itemView.findViewById(R.id.settings_item_switch)) }
+        }
+        lateinit var page: SettingsPage
+        val choices = mutableListOf<Boolean>()
+        scenario.onActivity { activity ->
+            page = SettingsPage(activity, isNight = false, title = "Switches") {
+                for (i in 0 until 100)
+                    toggle(null, "Switch $i", checked = false) { if (i == 0) choices.add(it) }
+            }
+            page.dialog.show()
+            rows = page.dialog.findViewById(R.id.list_recycler)
+        }
+        try {
+            firstSwitch { (it.parent as View).performClick() }
+            scenario.onActivity { rows.scrollToPosition(99) }
+            instrumentation.waitForIdleSync()
+            firstSwitch { assertTrue("The switch went back", it.isChecked) }
+            firstSwitch { (it.parent as View).performClick() }
+            assertEquals(listOf(true, false), choices)
+        } finally {
+            scenario.onActivity { page.dialog.dismiss() }
         }
     }
 
@@ -205,6 +320,101 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun typesAccentsOfDeadKeys() = PageServer().use { server ->
+        // Android's own layout has the acute accent on Alt and E.
+        val layout = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        assumeTrue("The keyboard has no dead keys", DeadKeys.isDead(layout.get(KeyEvent.KEYCODE_E, KeyEvent.META_ALT_ON)))
+        server.servePage("/form", "Form", body = """
+            <input oninput="report('typed', this.value)" style="display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)">
+        """)
+        browse(server.url("/form")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
+            fun press(key: Int, meta: Int = 0) = onPageView(scenario) { view ->
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    view.dispatchKeyEvent(KeyEvent(0, 0, action, key, 0, meta))
+            }
+            press(KeyEvent.KEYCODE_E, KeyEvent.META_ALT_ON)
+            press(KeyEvent.KEYCODE_E)
+            assertEquals("é", server.nextReport("typed"))
+            // Reports that are on their way at the same time can overtake each other.
+            press(KeyEvent.KEYCODE_T)
+            assertEquals("ét", server.nextReport("typed"))
+        }
+    }
+
+    @Test
+    fun deletesAndPastesEmoji() = PageServer().use { server ->
+        server.servePage("/form", "Form", body = """
+            <input oninput="report('typed', this.value)" style="display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)">
+        """)
+        browse(server.url("/form")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
+            onPageView(scenario) { view ->
+                view.context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", "🐞"))
+                val connection = view.onCreateInputConnection(EditorInfo())!!
+                connection.commitText("ab🐞", 1)
+                // The keyboard counts in UTF-16.
+                connection.deleteSurroundingText(2, 0)
+                connection.commitText("c", 1)
+            }
+            // What's pasted doesn't wait for the keys that the page hasn't handled yet.
+            server.waitForReport("typed", "abc")
+            onPageView(scenario) { it.onCreateInputConnection(EditorInfo())!!.performContextMenuAction(android.R.id.paste) }
+            server.waitForReport("typed", "abc🐞")
+        }
+    }
+
+    @Test
+    fun countsAPageThatChangesItsTitleOnce() = PageServer().use { server ->
+        // Later than the two seconds in which another visit doesn't count.
+        server.servePage("/chat", "Chat", body = "<script>setTimeout(() => document.title = '(1) Chat', 4000);</script>")
+        browse(server.url("/chat")) { scenario ->
+            server.waitForReport("shown", "/chat")
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            assertTrue("The title didn't change", waitUntil { isOnScreen("(1) Chat") })
+            // What changes that often is written once the user leaves.
+            scenario.moveToState(Lifecycle.State.CREATED)
+            val entry = BrowserStore(instrumentation.targetContext).history.single { it.url == server.url("/chat") }
+            assertEquals("(1) Chat", entry.title)
+            assertEquals(1, entry.visitCount)
+        }
+    }
+
+    @Test
+    fun showsTheAddressOfAPageInReaderView() = PageServer().use { server ->
+        val text = "This is a sentence of an article that is long enough to read. ".repeat(20)
+        server.servePage("/article", "Article", body = "<article><h1>Article</h1>" + "<p>$text</p>".repeat(5) + "</article>")
+        browse(server.url("/article")) { scenario ->
+            server.waitForReport("shown", "/article")
+            onView(withId(R.id.menu_button)).perform(click())
+            // The menu's button has the same words, but only as its description.
+            onView(withText(R.string.more_options)).inRoot(isPlatformPopup()).perform(click())
+            assertTrue("The menu has no reader view", pressButton(string(R.string.reader_view), timeoutSeconds = 10))
+            assertTrue("The page didn't open in reader view", waitUntil { onPageView(scenario) { it.impl.documentUrl } == "about:srcdoc" })
+            onView(withId(R.id.url_field)).perform(click()).check(matches(withText(server.url("/article"))))
+        }
+    }
+
+    @Test
+    fun doesNotOpenALinkAgainFromTheRecentApps() = PageServer().use { server ->
+        server.servePage("/link", "Link")
+        browse(server.url("/link")) { scenario ->
+            server.waitForReport("shown", "/link")
+            waitForTabCount(scenario, 1)
+        }
+        // Android starts the app with the intent of its first start then.
+        val intent = intentFor(server.url("/link")).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+        ActivityScenario.launch<LadybirdActivity>(intent).use { scenario ->
+            scenario.onActivity { assumeTrue("Android drops the flag", it.intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) }
+            waitForTabCount(scenario, 1)
+        }
+    }
+
+    @Test
     fun selectsAndCopiesText() = PageServer().use { server ->
         server.servePage("/text", "Text", color = "rgb(250, 240, 200)", body = """
             <p style="margin: 0; font-size: 18vw; line-height: 100vh; text-align: center">Vedalia</p>
@@ -221,6 +431,59 @@ internal class BrowsingTest : BrowserTest() {
             assertTrue("The clipboard has '$copied'", waitUntil {
                 scenario.onActivity { copied = it.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() }
                 copied?.trim() == "Vedalia"
+            })
+        }
+    }
+
+    @Test
+    fun closesTheToolbarOfSelectedTextWithItsPage() = PageServer().use { server ->
+        server.servePage("/text", "Text", color = "rgb(250, 240, 200)", body = """
+            <p style="margin: 0; font-size: 18vw; line-height: 100vh; text-align: center">Vedalia</p>
+        """)
+        server.servePage("/other", "Other", color = "rgb(30, 30, 200)")
+        browse(server.url("/text")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(250, 240, 200))
+            val view = onPageView(scenario) { it }
+            fun hasToolbar(): Boolean {
+                var has = false
+                scenario.onActivity { has = view.hasSelectionToolbar }
+                return has
+            }
+            // The selection is lost if the GPU process restarts.
+            assertTrue("The selected text has no toolbar", waitUntil(timeoutSeconds = 40) {
+                touchPage(scenario, milliseconds = 1500)
+                waitUntil(timeoutSeconds = 5) { hasToolbar() }
+            })
+            openLink(server.url("/other"))
+            server.waitForReport("shown", "/other")
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+            assertFalse("The toolbar is still there, over another page", hasToolbar())
+        }
+    }
+
+    @Test
+    fun staysOpenWhenTextIsTooLongToCopy() = PageServer().use { server ->
+        server.servePage("/copy", "Copy", color = "rgb(200, 230, 200)", head = """
+            <script>
+                let next = "x".repeat(1500000);
+                addEventListener("click", async () => {
+                    const text = next;
+                    next = "short";
+                    await navigator.clipboard.writeText(text).catch(() => {});
+                    report("copied", text.length);
+                });
+            </script>
+        """)
+        browse(server.url("/copy")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            server.waitForReport("copied", "1500000")
+            touchPage(scenario)
+            server.waitForReport("copied", "5")
+            var copied: String? = null
+            assertTrue("The clipboard doesn't have the short text", waitUntil {
+                scenario.onActivity { copied = it.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() }
+                copied == "short"
             })
         }
     }

@@ -17,6 +17,7 @@ namespace Ladybird {
 // What the Hub asks of the app as a whole, which LadybirdActivity.kt does.
 struct AndroidApplication {
     static void open_url_in_new_tab(String const& url, bool activate, bool is_private);
+    static void open_view_in_new_tab(u64 view_id, bool activate, bool is_private);
     static void set_clipboard_text(String const&);
     static String clipboard_text();
     // Text that a page copied or cut.

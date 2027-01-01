@@ -53,7 +53,7 @@ internal abstract class BrowserTest {
     protected fun openLink(url: String) =
         instrumentation.targetContext.startActivity(intentFor(url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
-    private fun intentFor(url: String?) = (if (url != null) Intent(Intent.ACTION_VIEW, Uri.parse(url)) else Intent(Intent.ACTION_MAIN))
+    protected fun intentFor(url: String?) = (if (url != null) Intent(Intent.ACTION_VIEW, Uri.parse(url)) else Intent(Intent.ACTION_MAIN))
         .setClass(instrumentation.targetContext, LadybirdActivity::class.java)
 
     /**
@@ -75,10 +75,11 @@ internal abstract class BrowserTest {
     /** Waits until the toolbar counts [count] tabs. */
     protected fun waitForTabCount(scenario: ActivityScenario<LadybirdActivity>, count: Int) {
         var shown = ""
-        assertTrue("The toolbar doesn't count $count tabs, but $shown", waitUntil {
+        val isCount = waitUntil {
             scenario.onActivity { shown = it.findViewById<TextView>(R.id.tab_count).text.toString() }
             shown == count.toString()
-        })
+        }
+        assertTrue("The toolbar doesn't count $count tabs, but $shown", isCount)
     }
 
     /** The view of the page on screen. */

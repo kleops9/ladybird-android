@@ -7,8 +7,6 @@
 package org.serenityos.ladybird
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -144,6 +142,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     }
 
     fun dispose() {
+        endInteractions()
         if (impl.isInitialized)
             impl.setSurface(null)
         impl.dispose()
@@ -551,6 +550,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private var fingerDown = false
     private var selectionDragging = false
     private var selectionToolbar: ActionMode? = null
+    val hasSelectionToolbar get() = selectionToolbar != null
     private var selectionRequest = 0L
     /** Set when the selection is in a text field. */
     private var selectionEditable = false
@@ -633,9 +633,8 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
             override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
                 when (item.itemId) {
-                    android.R.id.copy -> context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
-                    android.R.id.cut -> {
-                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text))
+                    android.R.id.copy -> TextHandover.copy(context, "Text", text.orEmpty())
+                    android.R.id.cut -> if (TextHandover.copy(context, "Text", text.orEmpty())) {
                         // Backspace deletes the selection, as a cut does, and the page sees the edit as typing.
                         sendKey(KEY_BACKSPACE, 0)
                         resetInputMethod()
@@ -647,7 +646,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                     android.R.id.autofill -> post { autofill.request() }
                     SELECTION_SHARE -> {
                         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-                        context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        TextHandover.share(context, Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
                     SELECTION_SEARCH -> text?.let { client?.onSearchText(it) }
                     android.R.id.selectAll -> {
@@ -727,6 +726,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                 fingerDown = true
                 longPress = null
                 selectionToolbar?.finish()
+                typedText.clear()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> fingerDown = false
         }
@@ -803,12 +803,15 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (!isFocusedEditable)
             return null
+        typedText.clear()
         outAttrs.inputType = androidInputType(focusedInputType)
         outAttrs.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         if (isIncognito)
             outAttrs.imeOptions = outAttrs.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         return PageInputConnection()
     }
+
+    private val typedText = TypedText()
 
     /**
      * The page owns the text, so the keyboard's edits are replayed as key presses. While the keyboard is
@@ -834,7 +837,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         private fun replaceComposing(newText: String) {
             val common = composing.commonPrefixWith(newText).length
-            backspace(composing.codePointCount(common, composing.length))
+            backspace(TypedText.backspacesFor(composing.substring(common)))
             typeText(newText.substring(common))
             composing = newText
         }
@@ -846,28 +849,36 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
             replaceComposing(text.toString())
-            composing = ""
-            return true
+            return finishComposingText()
         }
 
         override fun finishComposingText(): Boolean {
+            typedText.add(composing)
             composing = ""
             return true
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            backspace(beforeLength)
+            backspace(typedText.delete(beforeLength))
+            repeat(afterLength) { sendKey(KEY_DELETE, 0) }
+            return true
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            backspace(typedText.deleteCodePoints(beforeLength))
             repeat(afterLength) { sendKey(KEY_DELETE, 0) }
             return true
         }
 
         override fun performEditorAction(actionCode: Int): Boolean {
             composing = ""
+            typedText.clear()
             sendKey(KEY_RETURN, '\n'.code)
             return true
         }
 
         override fun performContextMenuAction(id: Int): Boolean {
+            typedText.clear()
             when (id) {
                 android.R.id.paste, android.R.id.pasteAsPlainText -> {
                     composing = ""
@@ -896,13 +907,25 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     override fun onDetachedFromWindow() {
         // The tab is no longer on screen, and the user with it.
         autofill.cancel()
+        endInteractions()
         super.onDetachedFromWindow()
+    }
+
+    /** Ends what would act on the page later: once the view is off screen, that's another page, or none at all. */
+    private fun endInteractions() {
+        removeCallbacks(scrollUnansweredDrag)
+        clearHeldScroll()
+        // The answer to an earlier request would bring the toolbar back.
+        selectionRequest++
+        selectionToolbar?.finish()
     }
 
     private fun sendKey(key: Int, codePoint: Int, modifiers: Int = 0) {
         impl.keyEvent(true, key, modifiers, codePoint)
         impl.keyEvent(false, key, modifiers, codePoint)
     }
+
+    private val deadKeys = DeadKeys()
 
     /** Hardware keyboards (and the emulator's host keyboard) send KeyEvents directly. */
     private fun dispatchPageKey(event: KeyEvent): Boolean {
@@ -913,6 +936,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
             KeyEvent.ACTION_UP -> false
             else -> return false
         }
+        typedText.clear()
         var modifiers = 0
         if (event.isAltPressed) modifiers = modifiers or MOD_ALT
         if (event.isCtrlPressed) modifiers = modifiers or MOD_CTRL
@@ -924,6 +948,21 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         val typed = event.unicodeChar
         val unicode = if (typed != 0) typed else event.getUnicodeChar(event.metaState and KEY_COMBINATION_META.inv())
             .takeIf { it and KeyCharacterMap.COMBINING_ACCENT == 0 } ?: 0
+        if (special != null || (typed == 0 && unicode != 0)) {
+            if (down)
+                deadKeys.reset()
+        } else if (DeadKeys.isDead(typed)) {
+            if (down && event.repeatCount == 0)
+                deadKeys.type(typed).forEach { sendKey(keyCodeForCodePoint(it), it) }
+            return true
+        } else if (down) {
+            val characters = deadKeys.type(typed)
+            // An accent before the character, or on it.
+            if (characters.isNotEmpty() && characters != listOf(typed)) {
+                characters.forEach { sendKey(keyCodeForCodePoint(it), it) }
+                return true
+            }
+        }
         val codePoint = when {
             event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER -> '\n'.code
             special != null -> 0
@@ -953,6 +992,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        deadKeys.reset()
         if (impl.isInitialized)
             impl.setHasFocus(gainFocus)
     }

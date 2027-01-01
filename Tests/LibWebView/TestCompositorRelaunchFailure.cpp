@@ -134,6 +134,28 @@ TEST_CASE(crashes_of_a_compositor_that_ran_for_a_while_do_not_add_up)
     }
 }
 
+TEST_CASE(a_compositor_that_ran_for_a_while_starts_the_pauses_between_retries_over)
+{
+    Test::HeadlessTestEnvironment environment { "TestCompositorRelaunchFailure"sv };
+
+    auto app = TRY_OR_FAIL(environment.create_application());
+    Core::EventLoop::current().spin_until([&] { return app->has_compositor_process(); });
+    auto crash_compositor = [&] {
+        auto generation = app->compositor_generation();
+        kill_compositor();
+        Core::EventLoop::current().spin_until([&] { return app->compositor_generation() > generation && app->has_compositor_process(); });
+    };
+
+    // Each thing that can be turned off gets its own crashes before the Compositor is only tried again after a pause.
+    for (size_t i = 0; i < 20 && app->compositor_retry_count() == 0; ++i)
+        crash_compositor();
+    EXPECT_EQ(app->compositor_retry_count(), 1u);
+
+    app->set_compositor_stable_uptime_for_testing(AK::Duration::zero());
+    crash_compositor();
+    EXPECT_EQ(app->compositor_retry_count(), 0u);
+}
+
 TEST_CASE(an_iframe_with_a_pending_history_entry_paints_after_compositor_reconnect)
 {
     Test::HeadlessTestEnvironment environment { "TestCompositorRelaunchFailure"sv };

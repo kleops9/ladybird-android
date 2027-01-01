@@ -3734,8 +3734,10 @@ void Application::recover_compositor_process()
 
     // A Compositor that ran for a while before it crashed starts the count over, so that only crashes in quick
     // succession add up to the restart limit.
-    if (counts_as_crash && MonotonicTime::now() - m_compositor_launch_time >= m_compositor_stable_uptime)
+    if (counts_as_crash && MonotonicTime::now() - m_compositor_launch_time >= m_compositor_stable_uptime) {
         m_compositor_restart_count = 0;
+        m_compositor_retry_count = 0;
+    }
 
     if (counts_as_crash)
         relaunch_compositor_process_after_failure();

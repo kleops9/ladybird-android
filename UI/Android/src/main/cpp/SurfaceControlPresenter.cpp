@@ -131,7 +131,8 @@ void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, 
         return;
     }
     // NB: A buffer that is shown already was painted before it was, so its fence is not waited for.
-    bool const replaces_buffer = m_shown != buffer_id;
+    //     A Compositor that replaces one that ended gives its buffers the same IDs again.
+    bool const replaces_buffer = m_shown != buffer_id || m_shown_buffer != buffer;
     if (!replaces_buffer && m_shown_visible_size == visible_size)
         return;
     bool const is_new_layer = !m_surface_control;
@@ -152,6 +153,7 @@ void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, 
         if (!m_buffers_in_use.contains_slow(buffer_id))
             m_buffers_in_use.append(buffer_id);
         m_shown = buffer_id;
+        set_shown_buffer(buffer);
     }
     // NB: A backing store can be larger than the page, so that it need not be replaced while a window is resized.
     ARect const visible_rect { 0, 0, visible_size.width(), visible_size.height() };
@@ -160,6 +162,15 @@ void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, 
     ASurfaceTransaction_setOnComplete(transaction, completion, did_complete_transaction);
     ASurfaceTransaction_apply(transaction);
     ASurfaceTransaction_delete(transaction);
+}
+
+void SurfaceControlPresenter::set_shown_buffer(AHardwareBuffer* buffer)
+{
+    if (buffer)
+        AHardwareBuffer_acquire(buffer);
+    if (m_shown_buffer)
+        AHardwareBuffer_release(m_shown_buffer);
+    m_shown_buffer = buffer;
 }
 
 void SurfaceControlPresenter::hide()
@@ -180,6 +191,7 @@ void SurfaceControlPresenter::remove_surface_control()
     ASurfaceControl_release(m_surface_control);
     m_surface_control = nullptr;
     m_shown = {};
+    set_shown_buffer(nullptr);
     m_shown_visible_size = {};
 
     auto buffers = move(m_buffers_in_use);

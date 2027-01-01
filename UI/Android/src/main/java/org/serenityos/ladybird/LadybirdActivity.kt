@@ -202,6 +202,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         webApps = WebApps(this)
         setUpEngineEnvironment()
         val hubDownloads = File(cacheDir, "downloads").apply { mkdirs() }
+        // Pictures of printed pages (View::take_full_screenshot()) that were left behind when the app ended.
+        if (!hasInitializedEngine)
+            cacheDir.listFiles { _, name -> name.startsWith("page-") && name.endsWith(".png") }?.forEach { it.delete() }
         // The pages and the image decoders run in isolated processes. The Hub starts the background pages of extensions
         // before initNativeCode() returns, and only the app can start a process for each, so they're made ready first.
         if (store.sandbox && isolatedProcesses == null) {
@@ -220,6 +223,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         nativeStarted = true
+        hasInitializedEngine = true
         current = this
         // Android updates its certificates, and lets the user turn them off, without updating the app. The next start
         // uses what this one finds.
@@ -253,14 +257,19 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         acceptsShortcutWithoutToken = !store.shortcutsHaveToken
         addTokenToShortcuts()
         IncognitoTabs.addShortcuts(this)
-        // A new activity for the same task still has the intent of the first one, whose page is among the tabs.
-        if (sharedSiteNotifications?.handleClick(intent) != true && (savedInstanceState == null || tabs.isEmpty()))
+        // A new activity for the same task still has the intent of the first one, whose page is among the tabs. So has one
+        // that the user opens from the recent apps after leaving the browser, which may have closed that page since.
+        val isFromRecentApps = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val isNewIntent = if (savedInstanceState == null) !isFromRecentApps else tabs.isEmpty()
+        if (sharedSiteNotifications?.handleClick(intent) != true && isNewIntent)
             openUrlFromIntent(intent)
         acceptsShortcutWithoutToken = false
         if (tabs.isEmpty())
             createTab(null, activate = true)
 
         Handler(Looper.getMainLooper()).postDelayed({ CrashReports.onStarted(applicationContext, store) }, START_MS)
+
+        session.extensionPrompts.forEach { (requestId, prompt) -> showExtensionPrompt(requestId, prompt) }
 
         reportDefaultBrowserStatus()
         // At a start after a crash, its report takes the place of the question to be the default browser.
@@ -340,7 +349,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * links they share, or else a search for the text, as the address bar does.
      */
     private fun urlForSharedText(text: String): String? {
-        val link = SHARED_LINK.find(text)?.value?.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '"', '\'')
+        val link = SharedText.linkIn(text)
         val url = WebViewImplementation.sanitizeURL(link ?: text.trim().take(MAX_SHARED_SEARCH_LENGTH), store.searchEngine) ?: return null
         val uri = Uri.parse(url)
         if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrEmpty())
@@ -405,9 +414,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             createTab(null, activate = true)
     }
 
+    /** Closes the tab switcher for a tab that the caller shows then. */
     private fun hideTabSwitcherIfShown() {
         if (binding.tabSwitcher.root.isVisible)
-            hideTabSwitcher()
+            hideTabSwitcher(showsTabNext = true)
     }
 
     /**
@@ -448,6 +458,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onPause() {
         super.onPause()
         saveTabs()
+        if (::store.isInitialized)
+            store.saveTitles()
         // In picture-in-picture, the page stays on screen.
         if (!isInPictureInPictureMode)
             activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
@@ -547,11 +559,24 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         for (waiting in waitingPageDialogs.values.flatten())
             waiting.dismiss()
         waitingPageDialogs.clear()
+        for (prompt in extensionPrompts.values) {
+            prompt.setOnDismissListener(null)
+            prompt.dismiss()
+        }
+        // The activity that replaces this one asks again.
+        if (!isChangingConfigurations) {
+            for (requestId in session.extensionPrompts.keys)
+                nativeAnswerConfirmation(requestId, false)
+            session.extensionPrompts.clear()
+        }
         if (isChangingConfigurations) {
             for (tab in tabs)
                 tab.detach()
             session.leftTabs = LeftTabs(tabs.toList(), activeTab, nextTabId, tabGroups.toList(), nextGroupId)
         } else {
+            // Android won't tell a new activity what the user answered this one.
+            if (isFinishing && current === this)
+                permissionRequests.abandon()
             audioFocus?.abandon()
             MediaPlayback.shared?.release()
             MediaPlayback.shared = null
@@ -585,6 +610,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val incognitoHostsWithoutHttps = HashSet<String>()
         val upgradedHosts = HashMap<String, Long>()
         val incognitoUpgradedHosts = HashMap<String, Long>()
+        val extensionPrompts = LinkedHashMap<Long, ExtensionPrompt>()
     }
 
     /** Takes over the tabs of the activity that this one replaces, with their pages. */
@@ -685,9 +711,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // The page doesn't notice that its dialog is another one.
         val dialogs = pageDialogs.filterKeys { it.isShowing }
         pageDialogs.keys.removeAll(dialogs.keys)
-        for ((dialog, reopen) in dialogs) {
+        for ((dialog, pageDialog) in dialogs) {
             dialog.dismiss()
-            reopen()
+            pageDialog.reopen()
         }
     }
 
@@ -1097,7 +1123,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.menuButton.isVisible = !editing
         binding.suggestions.isVisible = editing
         if (editing) {
-            val fullUrl = if (tab == null || tab.url == Tab.NEW_TAB_URL) "" else tab.url
+            val fullUrl = if (tab == null || tab.url == Tab.NEW_TAB_URL) "" else tab.pageUrl
             binding.urlField.setText(fullUrl)
             binding.urlField.selectAll()
             binding.clearButton.isVisible = fullUrl.isNotEmpty()
@@ -1369,7 +1395,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (fullscreenTab === tab)
             exitFullscreen(byUser = true)
         val wasActive = activeTab === tab
-        waitingPageDialogs.remove(tab)
+        closeDialogsOf(tab)
         tab.close()
         tabs.removeAt(index)
         if (undoable)
@@ -1761,8 +1787,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
             return
         store.askedToNotifyOfIncognitoTabs = true
-        withAndroidPermission(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { granted ->
-            if (granted) {
+        permissionRequests.request(listOf(Manifest.permission.POST_NOTIFICATIONS)) { answer ->
+            if (answer == AndroidPermissionRequests.Answer.GRANTED) {
                 notifiedIncognitoTabs = -1
                 updateIncognitoNotification()
             }
@@ -1778,7 +1804,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val wasIncognito = activeTab?.isIncognito == true
         if (fullscreenTab?.isIncognito == true)
             exitFullscreen(byUser = true)
-        val next = if (wasIncognito) tabs.filter { !it.isIncognito && !it.hasOwnBar }.maxByOrNull { it.lastActive } else null
         if (wasIncognito) {
             hideFindBar()
             // What the user was typing into the address bar was incognito too.
@@ -1787,13 +1812,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         closeAllTabs(incognito = true)
         if (binding.tabSwitcher.root.isVisible && switcherShowsIncognito)
             setSwitcherMode(false)
-        if (wasIncognito) {
-            activeTab = null
-            if (next != null)
-                activateTab(next)
-            else if (!binding.tabSwitcher.root.isVisible)
-                createTab(null, activate = true)
-        }
+        if (activeTab == null && !binding.tabSwitcher.root.isVisible)
+            createTab(null, activate = true)
     }
 
     private fun updateToolbar() {
@@ -2142,6 +2162,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         saveTabs()
     }
 
+    override fun onTabTitleChanged(tab: Tab, url: String, title: String) {
+        if (!tab.isIncognito)
+            store.updateTitle(url, title)
+    }
+
     override fun onTabRequestsNewTab(opener: Tab, activate: Boolean, pageIndex: Long): Tab? {
         val tab = Tab(nextTabId++, this, url = "about:blank", openerId = opener.id, isIncognito = opener.isIncognito, groupId = opener.groupId)
         val index = tabs.indexOf(opener) + 1
@@ -2392,18 +2417,30 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             addView(view)
     }
 
-    /** The dialogs of pages, which wait until they're closed, and what shows them again. */
-    private val pageDialogs = mutableMapOf<Dialog, () -> Unit>()
+    /** A dialog that a page waits for until it's closed, which [onClose] tells it, and what shows it again. */
+    private class PageDialog(val tab: Tab?, val onClose: () -> Unit, val reopen: () -> Unit)
+    private val pageDialogs = mutableMapOf<Dialog, PageDialog>()
+
+    /** Closes the dialogs of a tab that goes away, which would stay over the next one and pass for its page's. */
+    private fun closeDialogsOf(tab: Tab) {
+        waitingPageDialogs.remove(tab)
+        for ((dialog, pageDialog) in pageDialogs.filterValues { it.tab === tab }) {
+            pageDialogs.remove(dialog)
+            dialog.dismiss()
+            pageDialog.onClose()
+        }
+    }
 
     /** The dialogs that ask one of WebViewImplementation's QUESTION_* kinds, which the page can take back. */
     private val questionDialogs = mutableMapOf<Pair<Tab, Int>, Dialog>()
 
     private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, reopen: () -> Unit) =
-        create().showForPage(onClose, question, reopen)
+        create().showForPage(onClose, question, reopen = reopen)
 
-    private fun Dialog.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, reopen: () -> Unit): Dialog {
+    /** Shows a dialog of the page in [tab], or one that no tab is known for, which stays when tabs close. */
+    private fun Dialog.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, tab: Tab? = question?.first, reopen: () -> Unit): Dialog {
         val dialog = this
-        pageDialogs[dialog] = reopen
+        pageDialogs[dialog] = PageDialog(tab, onClose, reopen)
         question?.let { questionDialogs[it] = dialog }
         dialog.setOnDismissListener {
             if (question != null && questionDialogs[question] === dialog)
@@ -2744,11 +2781,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * The Android permissions that a site's permission needs. The location and the microphone are asked for when a site
      * first uses them, as the engine says; the camera and notifications as soon as the user allows the site.
      */
-    private fun androidPermissionsToAskFirst(permission: Int): Array<String> = when (permission) {
-        WebViewImplementation.PERMISSION_CAMERA -> arrayOf(Manifest.permission.CAMERA)
+    private fun androidPermissionsToAskFirst(permission: Int): List<String> = when (permission) {
+        WebViewImplementation.PERMISSION_CAMERA -> listOf(Manifest.permission.CAMERA)
         WebViewImplementation.PERMISSION_NOTIFICATIONS ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
-        else -> emptyArray()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) listOf(Manifest.permission.POST_NOTIFICATIONS) else emptyList()
+        else -> emptyList()
     }
 
     override fun onTabPermissionRequest(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
@@ -2784,12 +2821,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 return@showForPage
             }
             // Allowing the site would get it nothing if Android doesn't let the app have the feature either.
-            withAndroidPermission(androidPermissionsToAskFirst(permission)) { granted ->
-                if (!granted)
+            permissionRequests.request(androidPermissionsToAskFirst(permission)) { answer ->
+                if (answer == AndroidPermissionRequests.Answer.DENIED)
                     Toast.makeText(applicationContext, getString(R.string.permission_denied_toast, words), Toast.LENGTH_LONG).show()
-                tab.view?.impl?.answerPermissionRequest(answerId, if (granted) outcome else WebViewImplementation.PROMPT_DISMISSED)
+                tab.view?.impl?.answerPermissionRequest(answerId, if (answer == AndroidPermissionRequests.Answer.GRANTED) outcome else WebViewImplementation.PROMPT_DISMISSED)
             }
-        }) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
+        }, tab = tab) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
         dialog.holdAllowingButtons()
         permissionPrompts[answerId] = dialog
     }
@@ -2869,35 +2906,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private val androidPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        val then = pendingAndroidPermission ?: return@registerForActivityResult
-        pendingAndroidPermission = null
-        then(result.values.any { it })
-        // A page that captures from the camera and the microphone at once has Android ask for each in turn.
-        waitingAndroidPermissions.removeFirstOrNull()?.let { (permissions, next) -> withAndroidPermission(permissions, next) }
-    }
-
-    /** Asks Android for the permissions unless the app has one of them already, then answers whether it has one. */
-    private fun withAndroidPermission(permissions: Array<String>, then: (Boolean) -> Unit) {
-        if (permissions.isEmpty() || permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
-            then(true)
-            return
-        }
-        if (pendingAndroidPermission != null) {
-            waitingAndroidPermissions.addLast(permissions to then)
-            return
-        }
-        pendingAndroidPermission = then
-        androidPermissionRequest.launch(permissions)
+        permissionRequests.onResult(result)
     }
 
     override fun onTabCancelPermissionPrompt(answerId: Long) {
         val dialog = permissionPrompts.remove(answerId) ?: return
         pageDialogs.remove(dialog)
         dialog.dismiss()
-    }
-
-    private val locationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        geolocation.onPermissionResult(result.values.any { it })
     }
 
     // --- Downloads ---
@@ -2925,29 +2940,41 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 refuse()
                 return
             }
-            var allowed = false
-            val dialog = menuDialog()
-                .setTitle(getString(R.string.multiple_downloads_title, site))
-                .setMessage(getString(R.string.multiple_downloads_message, fileName))
-                .setPositiveButton(getString(R.string.allow)) { _, _ -> allowed = true }
-                .setNegativeButton(getString(R.string.block), null)
-                .create()
-            dialog.setOnDismissListener {
-                if (allowed) {
-                    requests.allowsDownloads = true
-                    askBeforeInstallable(fileName, mimeType, refuse, keep)
-                } else {
-                    requests.blocksDownloads = true
-                    refuse()
-                }
+            val answer = { allowed: Boolean -> if (allowed) askBeforeInstallable(fileName, mimeType, refuse, keep) else refuse() }
+            // One question is enough for all that the page downloads in the meantime.
+            requests.waitingDownloads?.let {
+                it.add(answer)
+                return
             }
-            dialog.show()
-            dialog.holdAllowingButtons()
+            requests.waitingDownloads = mutableListOf(answer)
+            askToDownloadMore(requests, site, fileName)
             return
         }
         if (requests != null)
             requests.downloadCount++
         askBeforeInstallable(fileName, mimeType, refuse, keep)
+    }
+
+    /** Asks whether a site may download more than one file, for all of its downloads that wait for the answer. */
+    private fun askToDownloadMore(requests: Tab.SiteRequests, site: String?, fileName: String) {
+        var allowed = false
+        val dialog = menuDialog()
+            .setTitle(getString(R.string.multiple_downloads_title, site))
+            .setMessage(getString(R.string.multiple_downloads_message, fileName))
+            .setPositiveButton(getString(R.string.allow)) { _, _ -> allowed = true }
+            .setNegativeButton(getString(R.string.block), null)
+            .create()
+        dialog.showForPage({
+            if (allowed)
+                requests.allowsDownloads = true
+            // The dialog also closes with the activity, which is no answer for the downloads to come.
+            else if (!isDestroyed)
+                requests.blocksDownloads = true
+            val waiting = requests.waitingDownloads.orEmpty()
+            requests.waitingDownloads = null
+            waiting.forEach { it(allowed) }
+        }) { askToDownloadMore(requests, site, fileName) }
+        dialog.holdAllowingButtons()
     }
 
     /** Asks before a file that can install an app goes into the Downloads folder, and then calls [keep] or [refuse]. */
@@ -3076,7 +3103,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         switcher.switcherGrid.adapter = tabAdapter
         switcher.switcherNewTab.setOnClickListener {
             val group = openGroup
-            hideTabSwitcher()
+            hideTabSwitcher(showsTabNext = true)
             val tab = createTab(null, activate = true, incognito = group?.isIncognito ?: switcherShowsIncognito)
             if (group != null && group in tabGroups) {
                 moveTabToGroup(tab, group)
@@ -3098,7 +3125,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             } else {
                 listOf(
                     MenuItem(R.drawable.ic_incognito, R.string.new_incognito_tab) {
-                        hideTabSwitcher()
+                        hideTabSwitcher(showsTabNext = true)
                         createTab(null, activate = true, incognito = true)
                     },
                     MenuItem(R.drawable.ic_tab_reopen, R.string.recently_closed_tabs) { showRecentlyClosedTabs() },
@@ -3151,6 +3178,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (actionState != ItemTouchHelper.ACTION_STATE_DRAG || vh == null)
                 return
             dragged = vh
+            tabAdapter.holdsRefresh = true
             reordered = false
             farthest = 0f
             vh.itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -3226,6 +3254,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             rv.post {
                 if (moved)
                     applySwitcherOrder()
+                val missedRefresh = tabAdapter.stopHoldingRefresh()
+                // Pages can close their own tabs, also during the drag.
+                if (tab != null && tab !in tabs || target is SwitcherItem.TabItem && target.tab !in tabs || target is SwitcherItem.GroupItem && target.group !in tabGroups) {
+                    tabAdapter.refresh()
+                    return@post
+                }
                 when {
                     tab != null && target is SwitcherItem.TabItem -> groupTabs(target.tab, tab)
                     tab != null && target is SwitcherItem.GroupItem -> moveTabToGroup(tab, target.group)
@@ -3234,13 +3268,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                         ?.let { showTabGroupMenu(tab, it.title) }
                     stayed && item is SwitcherItem.GroupItem -> renameGroup(item.group)
                 }
+                if (missedRefresh)
+                    tabAdapter.refresh()
             }
         }
     }
 
     /** Puts the tabs in the order of the cards in the tab switcher, after the user moved some. */
     private fun applySwitcherOrder() {
-        val shown = tabAdapter.shownTabs()
+        val shown = tabAdapter.shownTabs().filter { it in tabs }
         val shownSet = shown.toHashSet()
         // The shown tabs take the places that they had among the others, in their new order.
         val ordered = shown.iterator()
@@ -3338,7 +3374,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             view.startAnimation(AnimationUtils.loadAnimation(this, animation))
     }
 
-    private fun hideTabSwitcher() {
+    /** Goes back to the tab, or to a new one if there is none, unless the caller [shows a tab next][showsTabNext]. */
+    private fun hideTabSwitcher(showsTabNext: Boolean = false) {
         binding.tabSwitcher.root.isVisible = false
         // Incognito tabs go at once, as a screenshot could show them once a normal tab is on screen.
         if (switcherShowsIncognito)
@@ -3347,7 +3384,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             animate(binding.tabSwitcher.root, R.anim.tabs_close)
         openGroup = null
         updateScreenshotPolicy()
-        if (activeTab == null || tabs.isEmpty())
+        if (activeTab == null && !showsTabNext)
             createTab(null, activate = true)
         applyChromeColors()
         showWaitingPageDialogs()
@@ -3356,7 +3393,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun closeAllTabs(incognito: Boolean) {
         for (tab in tabs.filter { it.isIncognito == incognito }) {
             val index = tabs.indexOf(tab)
-            waitingPageDialogs.remove(tab)
+            closeDialogsOf(tab)
             tab.close()
             // Closing all incognito tabs is meant to leave nothing of them, so it can't be undone.
             if (!incognito)
@@ -3367,8 +3404,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             forgetIncognito()
         }
         tabGroups.removeAll { it.isIncognito == incognito }
-        if (activeTab?.let { it !in tabs } != false)
-            activeTab = tabs.lastOrNull()
+        if (activeTab?.let { it !in tabs } != false) {
+            activeTab = null
+            // The switcher may cover it until the user goes back.
+            tabs.filter { !it.hasOwnBar }.maxByOrNull { it.lastActive }?.let { activateTab(it) }
+        }
         tabAdapter.refresh()
         updateTabCount()
         saveTabs()
@@ -3404,8 +3444,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
 
+        /** Whether the user is moving a card, which would jump back to its place if the cards were laid out again. */
+        var holdsRefresh = false
+        private var missedRefresh = false
+
+        /** Returns whether the cards have to be refreshed now. */
+        fun stopHoldingRefresh(): Boolean {
+            holdsRefresh = false
+            return missedRefresh.also { missedRefresh = false }
+        }
+
         @SuppressLint("NotifyDataSetChanged")
         fun refresh() {
+            if (holdsRefresh) {
+                missedRefresh = true
+                return
+            }
             items = switcherItems().toMutableList()
             notifyDataSetChanged()
             binding.tabSwitcher.switcherEmpty.isVisible = items.isEmpty() && switcherShowsIncognito && openGroup == null
@@ -3809,15 +3863,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab ?: return
         if (tab.url == Tab.NEW_TAB_URL)
             return
+        val url = tab.pageUrl
         val secure = tab.isConnectionSecure
-        val host = BrowserStore.hostOf(tab.url)
-        val origin = BrowserStore.originOf(tab.url)
+        val host = BrowserStore.hostOf(url)
+        val origin = BrowserStore.originOf(url)
+        val blockingSite = EngineSettings.contentBlockingSiteOf(url)
         val (rows, refresh) = SettingsPage.rows(this) {
             val settings = engineSettings
-            if (origin != null && settings.contentBlockingEnabled) {
-                toggle(R.drawable.ic_shield, getString(R.string.block_ads_trackers), getString(R.string.on_this_site), host !in settings.allowedSites) { block ->
+            if (blockingSite != null && settings.contentBlockingEnabled) {
+                toggle(R.drawable.ic_shield, getString(R.string.block_ads_trackers), getString(R.string.on_this_site), blockingSite !in settings.allowedSites) { block ->
                     val allowed = engineSettings.allowedSites
-                    settings.setAllowedSites(if (block) allowed - host else allowed + host)
+                    settings.setAllowedSites(if (block) allowed - blockingSite else allowed + blockingSite)
                     tab.view?.impl?.reload()
                 }
             }
@@ -3852,7 +3908,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (!title.isNullOrBlank())
                 putExtra(Intent.EXTRA_SUBJECT, title)
         }
-        startActivity(Intent.createChooser(intent, null))
+        TextHandover.share(this, Intent.createChooser(intent, null))
     }
 
     private enum class ImageAction { Copy, Share }
@@ -3919,8 +3975,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private fun copyToClipboard(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("URL", text))
-        Toast.makeText(this, getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
+        if (TextHandover.copy(this, "URL", text))
+            Toast.makeText(this, getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
     }
 
     // --- Settings ---
@@ -4568,7 +4624,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private fun addPageShortcut(tab: Tab, shortcuts: android.content.pm.ShortcutManager) {
-        val url = tab.url
+        val url = tab.pageUrl
         val icon = Icon.createWithAdaptiveBitmap(shortcutBitmap(tab))
         promptForText(getString(R.string.add_to_home_screen), getString(R.string.name), tab.title.ifBlank { BrowserStore.hostOf(url) }) { name ->
             val intent = Intent(this, LadybirdActivity::class.java)
@@ -4601,7 +4657,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             canvas.drawBitmap(favicon, null, android.graphics.RectF(left, left, left + side, left + side), paint)
         } else {
             canvas.drawColor(getColor(R.color.brand_indigo))
-            val letter = BrowserStore.hostOf(tab.url).removePrefix("www.").take(1).uppercase().ifEmpty { "?" }
+            val letter = BrowserStore.hostOf(tab.pageUrl).removePrefix("www.").take(1).uppercase().ifEmpty { "?" }
             val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = android.graphics.Color.WHITE
                 textSize = size * 0.3f
@@ -4641,7 +4697,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 makeSnackbar(getString(R.string.print_failed), Snackbar.LENGTH_LONG).show()
             return
         }
-        val name = tab.title.ifBlank { BrowserStore.hostOf(tab.url) }
+        val name = tab.title.ifBlank { BrowserStore.hostOf(tab.pageUrl) }
         val printManager = getSystemService(android.print.PrintManager::class.java)
         // No print job where Android can't show its print dialog, such as when its Print Spooler is turned off.
         if (runCatching { printManager.print(name, PagePrintAdapter(this, file, name), null) }.getOrNull() == null) {
@@ -5046,9 +5102,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     // --- Extensions: Firefox's, which the Hub runs. The app shows their buttons, popups and prompts, and tells the Hub
     // of its tabs. ---
 
-    private var extensionButtons = emptyList<ExtensionButton>()
     private var extensionPopup: ExtensionPopup? = null
     private val extensionPrompts = mutableMapOf<Long, androidx.appcompat.app.AlertDialog>()
+
+    /** What an extension asks, which outlives the activity: the Hub asks only once. */
+    private class ExtensionPrompt(val isInstall: Boolean, val title: String, val message: String)
 
     private fun showExtensions() {
         showListScreen(getString(R.string.extensions), getString(R.string.install), getString(R.string.extensions_empty), {
@@ -5156,18 +5214,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     @Suppress("unused")
     private fun onExtensionPrompt(requestId: Long, isInstall: Boolean, title: String, message: String) {
-        var answered = false
+        val prompt = ExtensionPrompt(isInstall, title, message)
+        session.extensionPrompts[requestId] = prompt
+        showExtensionPrompt(requestId, prompt)
+    }
+
+    private fun showExtensionPrompt(requestId: Long, prompt: ExtensionPrompt) {
         val answer = { accepted: Boolean ->
-            if (!answered) {
-                answered = true
-                extensionPrompts.remove(requestId)
+            extensionPrompts.remove(requestId)
+            if (session.extensionPrompts.remove(requestId) != null)
                 nativeAnswerConfirmation(requestId, accepted)
-            }
         }
         val dialog = menuDialog()
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton(if (isInstall) R.string.extension_add else R.string.allow) { _, _ -> answer(true) }
+            .setTitle(prompt.title)
+            .setMessage(prompt.message)
+            .setPositiveButton(if (prompt.isInstall) R.string.extension_add else R.string.allow) { _, _ -> answer(true) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> answer(false) }
             .setOnDismissListener { answer(false) }
             .show()
@@ -5177,6 +5238,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** The Hub no longer wants the answer of a prompt, as when the extension went away. */
     @Suppress("unused")
     private fun onExtensionPromptClose(requestId: Long) {
+        session.extensionPrompts.remove(requestId)
         val dialog = extensionPrompts.remove(requestId) ?: return
         dialog.setOnDismissListener(null)
         dialog.dismiss()
@@ -5535,12 +5597,26 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             onTabStateChanged(tab)
     }
 
+    /** The Hub made a page for a new tab that no tab asked for, such as one that an extension opens in the background. */
+    @Suppress("unused")
+    private fun openViewInNewTabFromHub(viewId: Long, activate: Boolean, isPrivate: Boolean) {
+        val tab = Tab(nextTabId++, this, url = Tab.ABOUT_BLANK, isIncognito = isPrivate)
+        tabs.add(tab)
+        tab.ensureView(this, viewId)
+        if (activate) {
+            activateTab(tab)
+        } else {
+            updateTabCount()
+            onTabStateChanged(tab)
+        }
+    }
+
     private fun setClipboardText(text: String) = copyToClipboard(text)
 
     /** Text that a page copied or cut. The engine only lets it after the user touched the page or pressed a key. */
     private fun onCopiedText(text: String) {
-        // More than Android's clipboard takes throws, which a page must not close the browser with.
-        runCatching { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text)) }
+        // Nothing that Android's clipboard throws must let a page close the browser.
+        runCatching { TextHandover.copy(this, "Text", text) }
             .onFailure { android.util.Log.w("Ladybird", "Couldn't copy ${text.length} characters: ${it.message}") }
     }
 
@@ -5596,6 +5672,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun importDownload(import: UnfinishedImports.Import) {
         Thread {
             val result = runCatching { downloads.importFile(import) }
+                // The user can't get at the app's own files, so it would only take up space.
+                .onFailure { import.source.delete() }
             runOnUiThread {
                 // Another activity may have taken this one's place by now, with a list of downloads of its own.
                 val activity = current ?: this
@@ -5677,8 +5755,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      */
     @Suppress("unused") // Called from native code.
     private fun onCaptureAuthorizationRequest(requestId: Long, device: Int) {
-        withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
-            if (!granted)
+        permissionRequests.request(listOf(capturePermission(device))) { answer ->
+            if (answer == AndroidPermissionRequests.Answer.DENIED)
                 captureDeniedThisSession[device] = true
             val activity = current ?: this
             val authorization = activity.captureAuthorization(device)
@@ -5759,7 +5837,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (passkeyPrompts[tab] === dialog)
                 passkeyPrompts.remove(tab)
             tab.view?.impl?.answerPasskeyChoice(answerId, chosen)
-        }) { onTabPasskeyChoice(tab, answerId, kind, rpId, options) }
+        }, tab = tab) { onTabPasskeyChoice(tab, answerId, kind, rpId, options) }
         passkeyPrompts[tab] = dialog
     }
 
@@ -5935,10 +6013,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             override fun onError(id: Long, type: Int, message: String) {
                 current?.nativeGeolocationError(id, type, message)
             }
-            override fun requestPermission(): Boolean {
-                val activity = current ?: return false
-                activity.locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-                return true
+            override fun requestPermission() {
+                permissionRequests.request(listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                    geolocation.onPermissionResult(it)
+                }
             }
         }).also { sharedGeolocation = it }
 
@@ -5993,12 +6071,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
 
         private var hasSetUpEngineEnvironment = false
+        private var hasInitializedEngine = false
         /** Whether the engine that runs now was started with the sandbox, which a change of the setting waits for. */
         private var engineIsSandboxed = true
 
         // The engine outlives the activity, and these go with it.
         private val timerService = TimerExecutorService()
         private val session = Session()
+        /** The buttons of the installed extensions. The Hub only sends them when they change. */
+        private var extensionButtons = emptyList<ExtensionButton>()
         @SuppressLint("StaticFieldLeak") // It only holds the application's context.
         private var audioFocus: AudioFocus? = null
         /** The activity on screen. It's cleared when that is destroyed. */
@@ -6017,9 +6098,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private var sharedGeolocation: Geolocation? = null
         @SuppressLint("StaticFieldLeak") // It only holds the application's context.
         private var sharedSiteNotifications: SiteNotifications? = null
-        /** What waits for the user to answer Android's prompt for a permission. */
-        private var pendingAndroidPermission: ((Boolean) -> Unit)? = null
-        private val waitingAndroidPermissions = ArrayDeque<Pair<Array<String>, (Boolean) -> Unit>>()
+        private val permissionRequests: AndroidPermissionRequests = AndroidPermissionRequests(
+            isGranted = { current?.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED },
+            prompt = { permissions -> current?.androidPermissionRequest?.launch(permissions.toTypedArray()) != null },
+        )
         /** This start of the app asked the user to make it the default browser already. */
         private var askedToBeDefaultBrowser = false
         private const val ANSWERED_WITHOUT_ASKING_MILLIS = 500L
@@ -6044,8 +6126,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
         /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_SHORTCUT_TOKEN = "org.serenityos.ladybird.SHORTCUT_TOKEN"
-        /** A web address in shared text, which ends at the first space. */
-        private val SHARED_LINK = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
         /** How much of shared text without a web address is searched for. */
         private const val MAX_SHARED_SEARCH_LENGTH = 1000
         private const val EXTRA_WEB_APP = "org.serenityos.ladybird.WEB_APP"

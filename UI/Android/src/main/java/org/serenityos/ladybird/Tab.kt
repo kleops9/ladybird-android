@@ -18,6 +18,8 @@ import android.view.ViewGroup
 interface TabHost {
     fun onTabStateChanged(tab: Tab)
     fun onTabNavigated(tab: Tab, url: String, title: String)
+    /** The page got another title, without the tab going anywhere. */
+    fun onTabTitleChanged(tab: Tab, url: String, title: String)
     /** The tab shows an error page for the address in [Tab.url]. */
     fun onTabLoadFailed(tab: Tab)
     fun onTabRequestsNewTab(opener: Tab, activate: Boolean, pageIndex: Long): Tab?
@@ -128,6 +130,8 @@ class Tab(
         var downloadCount = 0
         var allowsDownloads = false
         var blocksDownloads = false
+        /** The downloads that wait for the answer to the question on screen, which is told whether the user allows them. */
+        var waitingDownloads: MutableList<(allowed: Boolean) -> Unit>? = null
     }
 
     /** Those of the site on screen. Another site starts again, so that it doesn't get what the user allowed this one. */
@@ -321,11 +325,16 @@ class Tab(
         if (url != ABOUT_ERROR)
             this.url = url
         host.onTabStateChanged(this)
-        if (isErrorPage)
+        if (isErrorPage) {
             host.onTabLoadFailed(this)
-        else
+        } else {
+            navigatedUrl = url
             host.onTabNavigated(this, url, title)
+        }
     }
+
+    /** The address that [TabHost.onTabNavigated] was last told of. */
+    private var navigatedUrl: String? = null
 
     override fun onUrlChange(url: String) {
         if (url == ABOUT_ERROR || isBlankOnTheWay(url))
@@ -337,8 +346,15 @@ class Tab(
     override fun onTitleChange(title: String) {
         this.title = title
         host.onTabStateChanged(this)
-        if (!isLoading && !isErrorPage)
+        if (isLoading || isErrorPage)
+            return
+        // Many sites go from page to page without loading one, and then change the title.
+        if (url != navigatedUrl) {
+            navigatedUrl = url
             host.onTabNavigated(this, url, title)
+        } else {
+            host.onTabTitleChanged(this, url, title)
+        }
     }
 
     override fun onFaviconChange(favicon: Bitmap) {

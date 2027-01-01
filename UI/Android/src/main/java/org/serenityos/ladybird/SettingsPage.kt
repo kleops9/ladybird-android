@@ -39,7 +39,7 @@ class SettingsPage(
     sealed class Item {
         class Header(val text: String) : Item()
         class Link(val icon: Int?, val title: String, val summary: String?, val onClick: (() -> Unit)?) : Item()
-        class Toggle(val icon: Int?, val title: String, val summary: String?, val checked: Boolean, val onToggle: (Boolean) -> Unit) : Item()
+        class Toggle(val icon: Int?, val title: String, val summary: String?, var checked: Boolean, val onToggle: (Boolean) -> Unit) : Item()
         class Note(val text: String) : Item()
     }
 
@@ -172,11 +172,16 @@ private class SettingsRowsAdapter(private val activity: Activity) : RecyclerView
             is SettingsPage.Item.Toggle -> {
                 bindRow(view, item.icon, item.title, item.summary)
                 val switch = view.findViewById<MaterialSwitch>(R.id.settings_item_switch)
-                switch.isChecked = item.checked
-                view.contentDescription = "${item.title}, ${view.context.getString(if (item.checked) R.string.on else R.string.off)}"
+                fun showState() {
+                    switch.isChecked = item.checked
+                    view.contentDescription = "${item.title}, ${view.context.getString(if (item.checked) R.string.on else R.string.off)}"
+                }
+                showState()
                 view.setOnClickListener {
-                    switch.isChecked = !switch.isChecked
-                    item.onToggle(switch.isChecked)
+                    // The row may show another item once it's scrolled away, and this one gets a row again when it's back.
+                    item.checked = !item.checked
+                    showState()
+                    item.onToggle(item.checked)
                 }
             }
         }

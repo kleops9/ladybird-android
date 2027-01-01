@@ -53,6 +53,16 @@ SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 printf '### Android %s\n\n| Test | Result | Time | Crashes |\n|-|-|-|-|\n' "$("$ADB" shell getprop ro.build.version.release | tr -d '\r')" >> "$SUMMARY"
 FAILED=0
 
+# Without its data, the app starts as if it was just installed. A test that found the tabs of the one before would mislead.
+clear_data() {
+    for _ in {1..10}; do
+        timeout 30 "$ADB" shell pm clear "$APP" 2> /dev/null | grep -q '^Success' && return
+        sleep 1
+    done
+    echo "The app's data can't be erased." >&2
+    exit 1
+}
+
 run_test() {
     local test=$1 name=${2:-${1##*.}} start=$SECONDS output result=passed crashes
     "$ADB" logcat -c
@@ -86,8 +96,12 @@ collect() {
     "$ADB" exec-out "run-as $APP cat cache/ladybird.log 2> /dev/null" > "$directory/ladybird.log"
     "$ADB" exec-out "run-as $APP cat cache/failed-test.png 2> /dev/null" > "$directory/screenshot.png"
     # Only root can read the tombstones, which the emulator images without Google Play allow.
-    if "$ADB" root > /dev/null 2>&1; then
-        "$ADB" wait-for-device
+    if ! "$ADB" root 2>&1 | grep -q 'cannot run as root'; then
+        # The first time, the device's end of adb starts again, and until it does, it still answers without being root.
+        for _ in {1..30}; do
+            [ "$(timeout 5 "$ADB" shell id -u 2> /dev/null | tr -d '\r')" = 0 ] && break
+            sleep 1
+        done
         "$ADB" pull /data/tombstones "$directory/tombstones" > /dev/null 2>&1
     fi
     # An empty engine's log stays, to show that the engine wrote nothing there.
@@ -130,12 +144,12 @@ run_on_adopted_storage() {
 
 for test in $TESTS; do
     [ "${test%%#*}" = "$RESTART_TEST" ] && continue
-    "$ADB" shell pm clear "$APP" > /dev/null
+    clear_data
     run_test "$test"
 done
 
 # These keep the app's data from one to the next, and the app stops in between, as when Android needs its memory.
-"$ADB" shell pm clear "$APP" > /dev/null
+clear_data
 for test in $(grep "^$RESTART_TEST#" <<< "$TESTS"); do
     run_test "$test"
     "$ADB" shell am force-stop "$APP"

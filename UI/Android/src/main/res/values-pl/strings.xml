@@ -171,6 +171,7 @@
     <string name="image_failed">Nie udało się pobrać obrazu</string>
     <string name="image_copied">Skopiowano obraz</string>
     <string name="link_copied">Skopiowano link</string>
+    <string name="text_too_long">Tekst jest zbyt długi, aby go skopiować lub udostępnić</string>
     <string name="settings_general">Ogólne</string>
     <string name="search_engine">Wyszukiwarka</string>
     <string name="theme">Motyw</string>

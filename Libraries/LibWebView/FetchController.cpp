@@ -759,6 +759,18 @@ Web::ContentSecurityPolicy::ViolationReporter FetchController::violation_reporte
     };
 }
 
+// Whether an address that redirected can answer differently when it's asked again: once a form was sent to it, which it's
+// only asked for the result of now, or with the cookie that it just set. A redirect in the cache stays the same.
+static bool can_answer_differently_when_asked_again(StringView previous_method, Web::Fetch::Infrastructure::Request const& request, Web::Fetch::Infrastructure::Response& redirect_response)
+{
+    if (request.method() != previous_method)
+        return true;
+    // NB: A filtered response has no Set-Cookie header.
+    auto response = redirect_response.unsafe_response();
+    auto const& headers = *response->header_list();
+    return headers.contains("Set-Cookie"sv) && !HTTP::is_cacheable(static_cast<u32>(response->status()), headers);
+}
+
 // https://fetch.spec.whatwg.org/#fetch-controller-process-the-next-manual-redirect
 void FetchController::process_the_next_manual_redirect()
 {
@@ -769,6 +781,9 @@ void FetchController::process_the_next_manual_redirect()
     // NB: A redirect handed over after its fetch stopped has no continuation to answer.
     if (!redirect.continuation_id.has_value())
         return;
+
+    // NB: The steps below can turn a POST into a GET.
+    ByteString previous_method = redirect.fetch_params->request()->method();
 
     // https://fetch.spec.whatwg.org/#concept-http-redirect-fetch
     auto steps = Web::Fetch::Fetching::prepare_redirect_hop(redirect.fetch_params, redirect.response);
@@ -792,14 +807,22 @@ void FetchController::process_the_next_manual_redirect()
 
     // AD-HOC: A redirect to the same address without TLS, of a host that main fetch upgrades to HTTPS, leads right
     //         back to this response. Fail at once, as following it can only end in too many redirects, and waits for
-    //         this very response where it's cached.
+    //         this very response where it's cached. The address may answer differently the next time, but it's asked
+    //         only once more.
     if (auto const& url_list = redirect.fetch_params->request()->url_list(); url_list.size() >= 2) {
         auto upgraded_location = url_list.last();
         auto const& previous_url = url_list[url_list.size() - 2];
         if (upgraded_location.scheme() == "http"sv && upgraded_location.host().has_value() && upgraded_location.host()->is_domain()) {
             auto host = upgraded_location.host()->get<String>();
             upgraded_location.set_scheme("https"sv);
-            if (upgraded_location.equals(previous_url, URL::ExcludeFragment::Yes) && executor.known_hsts_host_provider().known_answer(host).value_or(false)) {
+            size_t times_asked = 0;
+            for (size_t i = 0; i + 1 < url_list.size(); ++i) {
+                if (upgraded_location.equals(url_list[i], URL::ExcludeFragment::Yes))
+                    ++times_asked;
+            }
+            auto leads_back = upgraded_location.equals(previous_url, URL::ExcludeFragment::Yes)
+                && (times_asked > 1 || !can_answer_differently_when_asked_again(previous_method, *redirect.fetch_params->request(), *redirect.response));
+            if (leads_back && executor.known_hsts_host_provider().known_answer(host).value_or(false)) {
                 m_pending_redirect = move(redirect);
                 resolve_redirect(Web::Fetch::Engine::Command::ResolveRedirect::Abandon {});
                 if (!m_cancelled && m_algorithms.process_response)

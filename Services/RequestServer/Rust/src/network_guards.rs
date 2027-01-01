@@ -31,6 +31,7 @@ mod ffi {
             top_level_site: *const u8,
             top_level_site_length: usize,
             is_cross_site_main_frame_navigation: bool,
+            is_main_frame_navigation: bool,
             caused_by_browser: bool,
         ) -> *mut c_void;
         pub fn requestserver_local_network_guard_install(guard: *mut c_void, handle: *mut CURL);
@@ -71,7 +72,12 @@ impl LocalNetworkGuard {
     /// The guard of a request for `url`, or None if nothing guards it. A request through a proxy has none, as the
     /// proxy's address is all that the guard would see.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
-    pub fn create(url: &str, key: Option<&HTTP_NetworkIsolationKey>, caused_by: CausedBy) -> Option<Self> {
+    pub fn create(
+        url: &str,
+        key: Option<&HTTP_NetworkIsolationKey>,
+        is_main_frame_navigation: bool,
+        caused_by: CausedBy,
+    ) -> Option<Self> {
         #[cfg(target_os = "android")]
         {
             let top_level_site = key.map(|key| key.top_level_site.to_string_lossy()).unwrap_or_default();
@@ -84,6 +90,7 @@ impl LocalNetworkGuard {
                     top_level_site.as_ptr(),
                     top_level_site.len(),
                     key.is_some_and(|key| key.is_cross_site_main_frame_navigation),
+                    is_main_frame_navigation,
                     caused_by == CausedBy::Browser,
                 )
             };

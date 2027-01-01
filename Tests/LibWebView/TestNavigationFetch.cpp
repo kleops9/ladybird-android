@@ -460,6 +460,56 @@ TEST_CASE(a_redirect_that_http_redirect_fetch_turns_down_ends_the_fetch_with_its
     EXPECT(outcome->responses[21]->is_network_error());
 }
 
+TEST_CASE(a_redirect_off_an_address_upgraded_by_hsts_is_followed_once_if_the_address_can_answer_differently)
+{
+    Test::HeadlessTestEnvironment environment { "TestNavigationFetchRedirectOffHTTPS"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto& session = WebView::Application::default_session();
+    VERIFY(session.hsts_store);
+    session.hsts_store->store_policy("hsts.test"_string, { .max_age = AK::Duration::from_seconds(3600) });
+
+    // Answers with the redirect that many times, and then with a page if one more request is to come. Returns the status
+    // that the fetch ends with, or nothing if that's a network error.
+    auto final_status_after = [&](StringView method, u32 status, Vector<HTTP::Header> headers, size_t redirects, bool then_answers) -> Optional<u32> {
+        Clients clients;
+        auto outcome = make_ref_counted<Outcome>();
+        auto request = navigation_request("https://hsts.test/login"sv);
+        request->set_method(method);
+        auto fetch = WebView::fetch(session, move(request), clients.loader(), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, recording(outcome));
+
+        headers.append({ "Location"sv, "http://hsts.test/login"sv });
+        auto& request_server = clients.wait_for_request_server(0);
+        for (size_t i = 1; i <= redirects; ++i) {
+            request_server.send_headers(request_server.wait_for_request(i == 1 ? method : "GET"sv), status, headers);
+            spin_until([&] { return outcome->responses.size() == i; });
+            fetch->process_the_next_manual_redirect();
+        }
+        if (then_answers) {
+            auto last_request = request_server.wait_for_request("GET"sv);
+            EXPECT_EQ(request_server.url_of(last_request).serialize(), "https://hsts.test/login"sv);
+            request_server.send_headers(last_request, 200);
+            request_server.send_finished(last_request);
+        }
+        spin_until([&] { return outcome->responses.size() == redirects + 1; });
+        auto const& last_response = *outcome->responses.last();
+        if (last_response.is_network_error())
+            return {};
+        return last_response.status();
+    };
+
+    // A form that was sent has its result at the same address.
+    EXPECT_EQ(final_status_after("POST"sv, 303, {}, 1, true), Optional<u32> { 200 });
+
+    // A page that asked for a cookie shows with it, but one that keeps redirecting isn't asked forever.
+    Vector<HTTP::Header> sets_cookie { { "Set-Cookie"sv, "session=1"sv }, { "Cache-Control"sv, "no-store"sv } };
+    EXPECT_EQ(final_status_after("GET"sv, 302, sets_cookie, 1, true), Optional<u32> { 200 });
+    EXPECT(!final_status_after("GET"sv, 302, sets_cookie, 2, false).has_value());
+
+    // The same request gets the same redirect again, from the cache or not.
+    EXPECT(!final_status_after("GET"sv, 302, {}, 1, false).has_value());
+    EXPECT(!final_status_after("GET"sv, 301, { { "Set-Cookie"sv, "session=1"sv }, { "Cache-Control"sv, "max-age=60"sv } }, 1, false).has_value());
+}
+
 TEST_CASE(a_navigation_upgraded_by_hsts_obtains_its_responses_opener_policy)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationParamsCreationHSTS"sv };

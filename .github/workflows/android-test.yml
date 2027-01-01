@@ -124,14 +124,17 @@ jobs:
       - name: Build the native code
         id: native
         run: |
+          # The packages are complete once CMake has configured the build, which it installs them for.
+          trap '[ -f "Build/android-$ABI/build.ninja" ] && echo "has_packages=true" >> "$GITHUB_OUTPUT"' EXIT
           ccache --zero-stats
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
 
       # Every branch can use the caches of android, but not those of another pull request. So only android saves them, or
-      # else a pull request that found none, for its own next run. They're kept when the build fails too.
+      # else a pull request that found none, for its own next run. They're kept when the build fails too, but the
+      # packages only once they're all there: a cache is never written again under the same key.
       - uses: actions/cache/save@v6.1.0
-        if: always() && steps.native.outcome != 'skipped' && steps.vcpkg-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/android' || steps.vcpkg-cache.outputs.cache-matched-key == '')
+        if: always() && steps.native.outputs.has_packages == 'true' && steps.vcpkg-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/android' || steps.vcpkg-cache.outputs.cache-matched-key == '')
         with:
           path: Build/caches/vcpkg-binary-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}

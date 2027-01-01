@@ -15,7 +15,7 @@ namespace RequestServer {
 enum class HostLocation : u8 {
     // It had an address on the internet, without TLS.
     Internet,
-    // A host of this registrable domain had an address on the local network, and the user navigated to it.
+    // This host, or one of this registrable domain, had an address on the local network, and the user navigated to it.
     NavigatedLocalNetwork,
 };
 

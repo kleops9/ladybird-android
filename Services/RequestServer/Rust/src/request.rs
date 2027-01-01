@@ -3748,6 +3748,7 @@ impl Request {
         self.local_network_guard = LocalNetworkGuard::create(
             self.url.serialize(ExcludeFragment::No),
             self.network_isolation_key.as_ref(),
+            self.same_site_context.is_top_level_navigation,
             caused_by,
         );
         if let Some(guard) = &self.local_network_guard {

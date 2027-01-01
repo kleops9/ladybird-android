@@ -845,16 +845,20 @@ mod tests {
     /// The color as a canvas resolves it when the fast path of its color cache leaves it to the full parser.
     fn parse_and_resolve(source: &str) -> [u8; 4] {
         // NB: The tests can't make the string that parse_color() takes, as C++ does.
-        let color = with_canvas_parse_context(SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE, None, |context| {
-            let (minimum, maximum) = (f64::from(f32::MIN), f64::from(f32::MAX));
-            parse_entire_css_primitive_from_source(
-                context,
-                VALUE_TYPE_COLOR,
-                source.as_bytes().into(),
-                minimum,
-                maximum,
-            )
-        });
+        let special = FfiValueParsingContext::special(SpecialContext::CanvasContextGenericValue);
+        let random_function_index = RandomFunctionIndex::new(0);
+        let context = ParseContext {
+            value_contexts: ak::Span::new(core::slice::from_ref(&special)),
+            random_function_index: Some(&random_function_index),
+            ..Default::default()
+        };
+        let color = parse_entire_css_primitive_from_source(
+            &context,
+            VALUE_TYPE_COLOR,
+            source.as_bytes().into(),
+            f64::from(f32::MIN),
+            f64::from(f32::MAX),
+        );
         let color = RetainedStyleValueData::from_arc(color.unwrap());
         let length = FfiLengthResolutionContext::default();
         let context = AbsolutizationContext {

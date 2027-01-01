@@ -53,6 +53,9 @@ public:
     PendingReplies<Vector<WebView::Translator::TargetLanguage>>& target_language_requests() { return m_target_language_requests; }
     PendingReplies<Optional<Vector<Web::TranslationRun>>>& translations() { return m_translations; }
 
+    // Clicks the button that the extension has in the menu, for the tab of the view.
+    void click_extension_button(u64 owner_view_id, String const& extension_id);
+
     // A position for a request or a watch of the Hub, as Kotlin's Geolocation names them.
     void did_get_position(u64 id, Core::GeolocationCoordinates const&);
     void did_fail_to_get_position(u64 id, Core::GeolocationError const&);
@@ -63,6 +66,7 @@ private:
     virtual void settings_changed(ByteString, u64) override;
     virtual void app_open_url_in_new_tab(URL::URL, Web::HTML::ActivateTab, Optional<u64>, WebView::IsPrivate) override;
     virtual void app_open_view_in_new_tab(u64, Optional<u64>, WebView::IsPrivate, Web::HTML::ActivateTab) override;
+    virtual void app_clear_history_since(UnixDateTime, IPC::Reply<bool>) override;
     virtual void app_set_clipboard_text(String, WebView::Application::ClipboardType) override;
     virtual void app_read_clipboard_text(WebView::Application::ClipboardType, IPC::Reply<Utf16String>) override;
     virtual void app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemClipboardItem>) override;
@@ -150,7 +154,7 @@ private:
     virtual void view_web_content_crashed(u64, WebView::ViewImplementation::WebContentCrashReason) override;
 
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool) override;
-    virtual void extension_popup_open(u64, u64, String, Gfx::IntSize) override;
+    virtual void extension_popup_open(u64, u64, String, WebView::ExtensionButton, Gfx::IntSize) override;
     virtual void extension_popup_resize(u64, Gfx::IntSize) override;
     virtual void extension_popup_show(u64) override;
     virtual void extension_popup_close(u64) override;
@@ -161,16 +165,20 @@ private:
     virtual void extension_sidebar_open(u64, u64, String) override;
     virtual void window_request(WebView::WindowRequest, IPC::Reply<Optional<String>, Optional<u64>>) override;
     virtual void extension_idle_time(IPC::Reply<u64>) override;
-    virtual void extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>>) override;
+    virtual void extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Optional<Vector<WebView::ExtensionHistoryPage>>>) override;
     virtual void extension_add_history_visit(WebView::ExtensionHistoryVisit, IPC::Reply<bool>) override;
     virtual void extension_remove_history_entry(URL::URL, IPC::Reply<bool>) override;
+    virtual void extension_clear_history(IPC::Reply<bool>) override;
     virtual void extension_bookmarks_read(IPC::Reply<String>) override;
     virtual void extension_bookmarks_edit(String, IPC::Reply<String>) override;
-    virtual void extension_read_closed_tabs(IPC::Reply<String>) override;
-    virtual void extension_restore_closed_tab(Optional<u64>, IPC::Reply<Optional<String>, u64>) override;
+    virtual void extension_read_closed_sessions(u64, IPC::Reply<String>) override;
+    virtual void extension_forget_closed_session(Optional<u64>, u64, bool, IPC::Reply<bool>) override;
+    virtual void extension_restore_closed_session(Optional<u64>, IPC::Reply<Optional<String>, u64, Optional<u64>>) override;
 
     // The names of the extensions, as the Hub last told of their buttons, for the headers of their popups.
     HashMap<String, String> m_extension_names;
+    // Which of its buttons stands for each extension in the menu.
+    HashMap<String, WebView::ExtensionButton> m_extension_buttons;
 
     PendingReplies<bool> m_confirmations;
     PendingReplies<Web::Permissions::PromptOutcome> m_permission_requests;

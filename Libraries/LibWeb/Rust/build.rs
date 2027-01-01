@@ -892,6 +892,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/shadow_root.rs"),
             manifest_dir.join("src/dom/node_objects.rs"),
             manifest_dir.join("src/dom/node_ref.rs"),
+            manifest_dir.join("src/dom/overscroll.rs"),
             manifest_dir.join("src/dom/pre_insert.rs"),
             manifest_dir.join("src/dom/prefix.rs"),
             manifest_dir.join("src/dom/range.rs"),

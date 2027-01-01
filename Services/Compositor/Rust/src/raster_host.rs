@@ -451,6 +451,7 @@ impl FfiRasterHost {
             set_iosurface_content_headroom: entry_point_never_called(),
             submit_frame: entry_point_never_called(),
             hand_off_once_gpu_work_is_scheduled: entry_point_never_called(),
+            take_acquire_fence: entry_point_never_called(),
             window_server_gpu_device: entry_point_never_called(),
             wrap_d3d12_resource_as_surface: entry_point_never_called(),
             flush_surface_for_presentation: entry_point_never_called(),

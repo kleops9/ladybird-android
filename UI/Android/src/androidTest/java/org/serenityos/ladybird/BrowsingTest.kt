@@ -204,6 +204,32 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** Android has other fonts for these names, which its other browsers show. */
+    @Test
+    fun showsAndroidsFontsForTheNamesOfOthers() = PageServer().use { server ->
+        server.servePage("/fonts", "Fonts", body = """
+            <span id="text" style="font-size: 100px; white-space: nowrap">Sphinx of black quartz, judge my vow: 1234567890</span>
+            <script>
+                const width = families => { text.style.fontFamily = families; return text.getBoundingClientRect().width; };
+                const wrong = [];
+                for (const [name, substitute, next] of [
+                    ["Arial", "Roboto", "monospace"], ["Helvetica", "Roboto", "monospace"], ["Tahoma", "Roboto", "monospace"],
+                    ["verdana", "Roboto", "monospace"], ["Times New Roman", "Noto Serif", "monospace"],
+                    ["Georgia", "Noto Serif", "monospace"], ["Courier New", "Cutive Mono", "sans-serif"],
+                    ["Monaco", "Droid Sans Mono", "sans-serif"],
+                ]) {
+                    const expected = width('"' + substitute + '"'), actual = width('"' + name + '", ' + next);
+                    if (actual != expected || expected == width(next))
+                        wrong.push(name + " " + actual + ", " + substitute + " " + expected + ", " + next + " " + width(next));
+                }
+                report("fonts", wrong.join("; ") || "ok");
+            </script>
+        """)
+        browse(server.url("/fonts")) {
+            assertEquals("ok", server.nextReport("fonts"))
+        }
+    }
+
     @Test
     fun selectsAndCopiesText() = PageServer().use { server ->
         server.servePage("/text", "Text", color = "rgb(250, 240, 200)", body = """

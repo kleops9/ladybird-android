@@ -8,6 +8,7 @@ explains how releases are made.
 ## Unreleased
 
 ### Changed
+- Animations and games that take a little longer than one refresh of the screen for a picture show more of them.
 - Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
 - Scrollbars only show while you scroll. Turn on "Always show scrollbars" in `about:settings` to keep them on screen.
 

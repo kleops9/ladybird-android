@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import android.widget.TextView
@@ -121,6 +122,40 @@ internal class BrowsingTest : BrowserTest() {
             onView(withId(R.id.menu_forward)).inRoot(isPlatformPopup()).perform(click())
             server.waitForReport("shown", "/next")
             waitForPageColor(scenario, Color.rgb(30, 30, 200))
+        }
+    }
+
+    /** As a game with a button to walk and one to jump has it: the first stays held, whatever a second finger does. */
+    @Test
+    fun holdsAButtonWhileAnotherIsTapped() = holdOneButtonAndTapAnother("div { touch-action: none }")
+
+    /** Many games hide what overflows the box that they are in, which doesn't make it one that a finger scrolls. */
+    @Test
+    fun holdsAButtonInABoxThatHidesItsOverflow() = holdOneButtonAndTapAnother("html { touch-action: none } main { overflow: hidden }")
+
+    private fun holdOneButtonAndTapAnother(style: String) = PageServer().use { server ->
+        server.servePage("/buttons", "Buttons", color = "rgb(200, 30, 30)", body = """
+            <style>
+                main { position: relative; height: 100%; }
+                div { position: absolute; top: 0; width: 50%; height: 100% }
+                #jump { left: 50% }
+                $style
+            </style>
+            <main><div id="walk"></div><div id="jump"></div></main>
+            <script>
+                const events = [];
+                for (const type of ["pointerdown", "pointerup", "pointercancel", "contextmenu"])
+                    document.addEventListener(type, event => {
+                        events.push(event.target.id + " " + type);
+                        if (event.target === walk && type !== "pointerdown")
+                            report("events", events.join(", "));
+                    });
+            </script>
+        """)
+        browse(server.url("/buttons")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            holdLeftAndTapRight(scenario, milliseconds = 2L * ViewConfiguration.getLongPressTimeout())
+            server.waitForReport("events", "walk pointerdown, jump pointerdown, jump pointerup, walk pointerup")
         }
     }
 

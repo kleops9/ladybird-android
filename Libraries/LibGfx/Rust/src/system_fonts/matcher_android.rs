@@ -59,8 +59,34 @@ pub(super) fn match_code_point(
     result
 }
 
-// FIXME: fonts.xml names the families of 'sans-serif', 'serif' and 'monospace', but the NDK leaves the names out.
-//        Until then, the font plugin picks them from its own list, in which Android's are.
-pub(super) fn resolve_family(_family: &Utf16FlyString, _weight: u16, _slope: u8) -> Option<Utf16FlyString> {
-    None
+/// The names of other fonts that Android gives to fonts of its own, and which other browsers on Android show with
+/// them. These are the aliases of fonts.xml.
+const ALIASES: &[(&str, &[&str])] = &[
+    ("Roboto", &["Arial", "Helvetica", "Tahoma", "Verdana"]),
+    (
+        "Noto Serif",
+        &[
+            "Baskerville",
+            "Georgia",
+            "Goudy",
+            "ITC Stone Serif",
+            "Palatino",
+            "Times",
+            "Times New Roman",
+        ],
+    ),
+    ("Cutive Mono", &["Courier", "Courier New"]),
+    ("Droid Sans Mono", &["Monaco"]),
+];
+
+// FIXME: fonts.xml names the families of 'sans-serif', 'serif' and 'monospace', and the other names that it gives them,
+//        but the NDK leaves all of these out. Until then, the font plugin picks the generic families from its own list,
+//        in which Android's are, and the other names are copied here.
+pub(super) fn resolve_family(family: &Utf16FlyString, _weight: u16, _slope: u8) -> Option<Utf16FlyString> {
+    let (installed, _) = ALIASES.iter().find(|(_, aliases)| {
+        aliases
+            .iter()
+            .any(|alias| family.as_units().eq_ignore_ascii_case(alias))
+    })?;
+    Some(Utf16FlyString::from_utf8(installed))
 }

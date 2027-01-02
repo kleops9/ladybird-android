@@ -13,6 +13,8 @@ explains how releases are made.
 
 ### Fixed
 - The buttons that close tabs in the tab switcher can be seen in the light theme.
+- Sites that ask for Arial, Verdana, Helvetica or another font that Android doesn't have are no longer shown in a
+  serif font. They get the font that other browsers on Android use for it.
 
 ## 0.4.5.3 (2026-12-31)
 
